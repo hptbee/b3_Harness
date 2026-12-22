@@ -25,7 +25,7 @@ Contract first. Validate at the edge. Prefer additive change.
 
 ## Procedure
 
-1. **Define input/output types** before handlers (OpenAPI, TS, or C# records).
+1. **Define input/output types** before handlers (OpenAPI, TS, or C# records); encode 64-bit IDs (`> 2^53 - 1`) and exact decimals/money as strings (or safe integer minor units) and timestamps as ISO-8601 — never rely on lossy IEEE-754 JSON floats, raw `BigInt`, or `Map`/`Set` serialization.
 2. **One error shape:** Node structured JSON or ASP.NET `ProblemDetails`; map `400`/`401`/`403`/`404`/`409`/`412`/`422`/`429`/`500` consistently.
 3. **Validate untrusted input** consistently across every entrypoint (body, query, headers, third-party JSON); update all affected consumers when contracts evolve. Internal code trusts parsed types.
 4. **Lists paginate with deterministic sort:** never return unbounded collections; pair sort fields with a unique tie-breaker (e.g., `(created_at DESC, id DESC)`) so pages do not drift or duplicate rows.
@@ -48,4 +48,4 @@ Contract tests or example request/response payloads; breaking change without mig
 
 ## Provenance
 
-ADAPT tikivn api-and-interface-design (Hyrum, boundaries, pagination) + ASP.NET `ProblemDetails` + standard HTTP reliability patterns.
+ADOPT RFC 9457 `ProblemDetails` + established HTTP contract, deterministic pagination, JSON wire-precision, and idempotency/deprecation practices (`decision-008`, `decision-019`, `decision-024`).
