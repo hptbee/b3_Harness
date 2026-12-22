@@ -20,7 +20,7 @@ use b3::guard::test_proof::{
     RequiredCaseProofOutcome, RequiredTestCase,
 };
 
-use super::common::prop::{run_regression_seeds, run_seeded_trials, ScenarioClass, SeededRng};
+use super::common::prop::{run_seeded_trials, SeededRng};
 use super::common::{
     clone_seeded_git_repo, ensure_test_run_dir, git_in, run_b3_env, run_b3_env_combined, write_lf,
     TempDirGuard,
@@ -65,7 +65,6 @@ fn make_minimal_plan(scope: &str, task_count: usize, rng: &mut SeededRng) -> Str
 #[test]
 fn v293_pra_parser_plan_and_evidence_index_boundary_fuzz() {
     // Classification: CURRENT_BEHAVIOR (zero-panic boundary fuzzing + deterministic DAG validation).
-    assert_eq!(ScenarioClass::CurrentBehavior.as_str(), "CURRENT_BEHAVIOR");
 
     // 1. >= 250 seeded malformed & boundary plan/evidence-index inputs must never panic.
     let executed = run_seeded_trials("v293_plan_boundary_fuzz", 250, |idx, _seed, rng| {
@@ -142,32 +141,26 @@ fn v293_pra_parser_plan_and_evidence_index_boundary_fuzz() {
     });
     assert!(executed >= 1, "seeded plan fuzz must execute >= 1 trial");
 
-    // 3. Pinned regression seeds guarantee cyclic & placeholder plans fail closed.
-    run_regression_seeds(
-        "v293_plan_invalid_regression",
-        &[0x11, 0x22, 0x33],
-        |_idx, _seed, _rng| {
-            let cyclic = concat!(
-                "# Cyclic\n- version: 1\n## Tasks\n",
-                "### T001\n- depends_on: [T002@integrated]\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
-                "### T002\n- depends_on: [T001@integrated]\n- scope: src/b.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
-            );
-            let parsed = parse_plan_markdown(cyclic, None);
-            assert!(
-                validate_plan(&parsed, "ship").is_err(),
-                "cyclic plan must fail validation"
-            );
+    // 3. Deterministic invalid-plan controls guarantee cyclic & placeholder plans fail closed.
+    let cyclic = concat!(
+        "# Cyclic\n- version: 1\n## Tasks\n",
+        "### T001\n- depends_on: [T002@integrated]\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        "### T002\n- depends_on: [T001@integrated]\n- scope: src/b.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+    );
+    let parsed = parse_plan_markdown(cyclic, None);
+    assert!(
+        validate_plan(&parsed, "ship").is_err(),
+        "cyclic plan must fail validation"
+    );
 
-            let placeholder = concat!(
-                "# Placeholder\n- version: 1\n## Tasks\n",
-                "### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: TBD\n- verification: echo ok\n",
-            );
-            let parsed_ph = parse_plan_markdown(placeholder, None);
-            assert!(
-                validate_plan(&parsed_ph, "ship").is_err(),
-                "placeholder AC must fail validation"
-            );
-        },
+    let placeholder = concat!(
+        "# Placeholder\n- version: 1\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: TBD\n- verification: echo ok\n",
+    );
+    let parsed_ph = parse_plan_markdown(placeholder, None);
+    assert!(
+        validate_plan(&parsed_ph, "ship").is_err(),
+        "placeholder AC must fail validation"
     );
 }
 
@@ -415,7 +408,6 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
     // D1 / S11 — Classification: CONFIRMED_DEFECT (owned by PR D).
     // `plan-check` and `verify-run` accept legitimate Next.js/SvelteKit dynamic route path
     // `src/app/[id]/page.tsx`, whereas `context-cache` (`cache.rs:203`) currently rejects `[` `]`.
-    assert_eq!(ScenarioClass::ConfirmedDefect.as_str(), "CONFIRMED_DEFECT");
 
     let tmp = TempDirGuard::new("v293-dynamic-brackets");
     let repo = tmp.path.join("repo");
@@ -662,11 +654,12 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
         !updated.contains("future_v293_key=keep_me"),
         "v2.9.2 CONFIRMED_DEFECT baseline: serialize_review_ledger drops unknown meta keys"
     );
-    // CURRENT_BEHAVIOR: ledger.rs lossily rewrites `|` in rationale to space so reload still passes
-    // (lossless `\\|` escaping is PROPOSED_INVARIANT for PR D).
+    // CURRENT_BEHAVIOR: ledger.rs lossily rewrites `|` in rationale to space while preserving
+    // surrounding text so reload still passes (lossless `\|` escaping is PROPOSED_INVARIANT for PR D).
     assert!(
-        updated.contains("checked a b invariant") || !updated.contains("checked a | b invariant"),
-        "v2.9.2 CURRENT_BEHAVIOR: `|` in rationale is sanitized on write: {updated}"
+        updated.contains("| checked a   b invariant |")
+            && !updated.contains("checked a | b invariant"),
+        "v2.9.2 CURRENT_BEHAVIOR: `|` in rationale must be sanitized to space without dropping text: {updated}"
     );
     let (ck_c, ck_o, ck_e) = run_b3_env_combined(
         &[
@@ -1057,7 +1050,6 @@ fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
 fn v293_pra_parser_cross_platform_path_shapes_and_unicode() {
     // S14 — Classification: CURRENT_BEHAVIOR (native host execution) + NOT_VERIFIED (non-host OS
     // native kernel behaviors: e.g. Linux case-sensitivity & macOS /private symlinks on Windows).
-    assert_eq!(ScenarioClass::NotVerified.as_str(), "NOT_VERIFIED");
 
     let tmp = TempDirGuard::new("v293-cross-platform-paths");
     let root: &Path = &tmp.path;

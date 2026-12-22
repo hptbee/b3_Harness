@@ -1,5 +1,5 @@
-//! Zero-dependency deterministic property, fuzzing, and scenario-classification helpers
-//! for B3 Harness v2.9.3 reliability suites (Rust MSRV 1.75, stdlib only).
+//! Zero-dependency deterministic property and boundary-fuzzing helpers for B3 Harness v2.9.3
+//! reliability suites (Rust MSRV 1.75, stdlib only).
 //!
 //! Single-owner integration binary mount convention (`D3`, `F01`):
 //! - `tests/guard_security_and_behavior.rs` owns `tests/reliability/parser_roundtrips.rs`
@@ -12,30 +12,6 @@
 use std::panic::{self, AssertUnwindSafe};
 
 pub const DEFAULT_BASE_SEED: u64 = 0xB302_0903_0000_0001;
-
-/// Explicit classification for every reliability scenario in PR A.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScenarioClass {
-    /// Observed v2.9.2 behavior (including intentional conservative behavior).
-    CurrentBehavior,
-    /// Reproducible incorrect outcome on current v2.9.2 behavior.
-    ConfirmedDefect,
-    /// Target invariant to be enforced in a future owning PR (PR B-E).
-    ProposedInvariant,
-    /// Behavior that cannot be executed natively on the current OS/environment.
-    NotVerified,
-}
-
-impl ScenarioClass {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CurrentBehavior => "CURRENT_BEHAVIOR",
-            Self::ConfirmedDefect => "CONFIRMED_DEFECT",
-            Self::ProposedInvariant => "PROPOSED_INVARIANT",
-            Self::NotVerified => "NOT_VERIFIED",
-        }
-    }
-}
 
 /// Cross-platform deterministic SplitMix64 PRNG (identical output on Windows, Linux, and macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,20 +65,6 @@ impl SeededRng {
         out
     }
 
-    /// Generates a legitimate relative path including POSIX paths, spaces, dynamic-route brackets,
-    /// and valid UTF-8 multibyte segments.
-    pub fn gen_valid_rel_path(&mut self) -> String {
-        let kind = self.gen_range(5);
-        let stem = self.gen_ascii_ident(2, 6);
-        match kind {
-            0 => format!("src/{stem}.rs"),
-            1 => format!("src/mod_{}/{stem}.ts", self.gen_ascii_ident(2, 4)),
-            2 => format!("src/with space/{stem} file.txt"),
-            3 => format!("src/app/[{stem}]/page.tsx"),
-            _ => format!("src/unicode_tệp/模块_{stem}.md"),
-        }
-    }
-
     /// Generates a mix of valid, boundary, and malformed path/token strings for parser fuzzing.
     pub fn gen_boundary_input(&mut self) -> String {
         const BOUNDARY_CORPUS: &[&str] = &[
@@ -134,7 +96,6 @@ impl SeededRng {
         if self.gen_bool(2, 3) {
             (*self.choose(BOUNDARY_CORPUS)).to_string()
         } else {
-            // Synthesize a structured random mutation combining fragments.
             let a = *self.choose(BOUNDARY_CORPUS);
             let b = *self.choose(BOUNDARY_CORPUS);
             let sep = *self.choose(&["/", "\\", "|", ",", "\r\n", "\n", " ", "="]);
@@ -155,16 +116,6 @@ impl SeededRng {
             deps.push(task_deps);
         }
         deps
-    }
-
-    /// Formats a deterministic UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
-    pub fn gen_utc_timestamp(&mut self, base_epoch_sec: u64, span_sec: u64) -> String {
-        let offset = if span_sec == 0 {
-            0
-        } else {
-            self.next_u64() % span_sec
-        };
-        format_utc_epoch(base_epoch_sec.saturating_add(offset))
     }
 }
 
@@ -257,45 +208,4 @@ where
         }
     }
     cases
-}
-
-/// Runs a fixed list of pinned regression seeds with full `REPRO_SEED=0x...` diagnostics.
-pub fn run_regression_seeds<F>(suite: &str, seeds: &[u64], mut f: F) -> usize
-where
-    F: FnMut(usize, u64, &mut SeededRng),
-{
-    for (idx, &seed) in seeds.iter().enumerate() {
-        let mut rng = SeededRng::new(seed);
-        let res = panic::catch_unwind(AssertUnwindSafe(|| f(idx, seed, &mut rng)));
-        if let Err(payload) = res {
-            let msg = panic_payload_to_string(payload);
-            panic!(
-                "regression seed failed: suite={suite} idx={idx}/{} \
-                 REPRO_SEED=0x{seed:016x} B3_TEST_SEED=0x{seed:016x}\n{msg}",
-                seeds.len()
-            );
-        }
-    }
-    seeds.len()
-}
-
-/// Howard Hinnant civil-from-days conversion for UTC formatting without external crates.
-pub fn format_utc_epoch(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let sod = epoch_secs % 86_400;
-    let hh = sod / 3600;
-    let mm = (sod % 3600) / 60;
-    let ss = sod % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }

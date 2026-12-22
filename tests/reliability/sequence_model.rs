@@ -10,11 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-use b3::json::JsonValue;
-
-use super::common::prop::{run_seeded_trials, ScenarioClass};
+use super::common::prop::run_seeded_trials;
 use super::common::{git_in, run_b3_env_combined, write_lf, TempDirGuard};
-use super::{done_row, pending_row, progress_row, RunHarness};
+use super::{done_row, json_str_array, pending_row, progress_row, RunHarness};
 
 fn ok_cmd() -> &'static str {
     if cfg!(windows) {
@@ -24,70 +22,56 @@ fn ok_cmd() -> &'static str {
     }
 }
 
-fn json_str_array(val: &JsonValue, key: &str) -> Vec<String> {
-    val.get(key)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+/// Extracts actual active `(task_id -> agent_id)` reservations from `run-check --format json`.
+fn actual_active_reservations(json: &b3::json::JsonValue) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(arr) = json.get("active_reservations").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if let (Some(tid), Some(aid)) = (
+                entry.get("task_id").and_then(|v| v.as_str()),
+                entry.get("agent_id").and_then(|v| v.as_str()),
+            ) {
+                out.insert(tid.to_string(), aid.to_string());
+            }
+        }
+    }
+    out
 }
 
-/// Independent reference model of observable v2.9.2 run lifecycle semantics (F06).
-/// Models the documented contract (exclusive claims, v2.9.2 `(task_id, agent_id)` immutability,
-/// confirmed exits, verification receipts, and DAG dependency propagation) without copying
-/// production guard internals.
+/// Independent reference model of observable v2.9.2 dispatch lifecycle semantics (F06).
+/// Models exclusive per-task active claims, v2.9.2 `(task_id, agent_id)` immutability,
+/// and confirmed exits without copying production guard internals.
 #[derive(Debug, Default)]
 struct ReferenceRunModel {
-    /// Active claims keyed by task_id -> (agent_id, write_path).
-    active_by_task: BTreeMap<String, (String, String)>,
-    /// All historically used `(task_id, agent_id)` pairs (v2.9.2 DISPATCH_IMMUTABLE rule).
+    /// Active claims keyed by `task_id -> agent_id`.
+    active_by_task: BTreeMap<String, String>,
+    /// All historically used `(task_id, agent_id)` pairs (v2.9.2 `DISPATCH_IMMUTABLE` rule).
     used_pairs: BTreeSet<(String, String)>,
-    /// Tasks with a valid passing verification receipt.
-    verified_tasks: BTreeSet<String>,
     /// Next unique agent suffix counter.
     next_agent_seq: u32,
 }
 
 impl ReferenceRunModel {
-    fn has_active_write_conflict(&self, write_path: &str) -> bool {
-        self.active_by_task.values().any(|(_, p)| p == write_path)
-    }
-
-    fn expected_record_ok(&self, task_id: &str, agent_id: &str, write_path: &str) -> bool {
-        if self
+    fn expected_record_ok(&self, task_id: &str, agent_id: &str) -> bool {
+        !self
             .used_pairs
             .contains(&(task_id.to_string(), agent_id.to_string()))
-        {
-            return false;
-        }
-        if self.active_by_task.contains_key(task_id) {
-            return false;
-        }
-        if self.has_active_write_conflict(write_path) {
-            return false;
-        }
-        true
+            && !self.active_by_task.contains_key(task_id)
     }
 
-    fn apply_record(&mut self, task_id: &str, agent_id: &str, write_path: &str) {
+    fn apply_record(&mut self, task_id: &str, agent_id: &str) {
         self.used_pairs
             .insert((task_id.to_string(), agent_id.to_string()));
-        self.active_by_task.insert(
-            task_id.to_string(),
-            (agent_id.to_string(), write_path.to_string()),
-        );
+        self.active_by_task
+            .insert(task_id.to_string(), agent_id.to_string());
     }
 
     fn expected_exit_ok(&self, task_id: &str, agent_id: &str, confirmed: bool) -> bool {
-        if !confirmed {
-            return false;
-        }
-        self.active_by_task
-            .get(task_id)
-            .is_some_and(|(a, _)| a == agent_id)
+        confirmed
+            && self
+                .active_by_task
+                .get(task_id)
+                .is_some_and(|a| a == agent_id)
     }
 
     fn apply_exit(&mut self, task_id: &str) {
@@ -128,7 +112,7 @@ fn write_three_task_plan(hs: &RunHarness, base_sha: &str) -> BTreeMap<String, St
 fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
     // F06 — Classification: CURRENT_BEHAVIOR.
     // Compares independent `ReferenceRunModel` expectations directly against real `b3 guard` CLI
-    // invocations across seeded multi-step sequences (default 10 traces x 10 steps = 100 transitions;
+    // invocations across seeded multi-step sequences (default 4 traces x 10 steps = 40 transitions;
     // scalable via `B3_PROP_CASES`).
     let tasks = [
         ("T001", "src/f1.txt"),
@@ -136,8 +120,6 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
         ("T003", "src/f3.txt"),
     ];
 
-    // Default runs 4 seeded multi-step CLI traces (40 real `b3` CLI transitions) to keep default
-    // Windows CI runtime fast; set `B3_PROP_CASES=25` for extended stress sweeps (F06).
     let executed = run_seeded_trials("v293_sequence_model_cli", 4, |trial_idx, _seed, rng| {
         let hs = RunHarness::new(&format!("v293-seq-{trial_idx}"), "ship");
         for (_, rel) in &tasks {
@@ -158,7 +140,7 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                 0 => {
                     // Fresh agent claim attempt on tid.
                     let agent = model.alloc_agent();
-                    let expect_ok = model.expected_record_ok(tid, &agent, path);
+                    let expect_ok = model.expected_record_ok(tid, &agent);
                     let (code, out, err) = hs.dispatch_record(
                         tid,
                         &agent,
@@ -175,7 +157,7 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                         "step={step} FreshClaim({tid},{agent}): model={expect_ok}, cli_code={code}\n{out}\n{err}"
                     );
                     if expect_ok {
-                        model.apply_record(tid, &agent, path);
+                        model.apply_record(tid, &agent);
                     }
                 }
                 1 => {
@@ -186,7 +168,7 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                             .find(|(t, _)| *t == prev_t)
                             .map(|(_, p)| *p)
                             .unwrap();
-                        let expect_ok = model.expected_record_ok(&prev_t, &prev_a, prev_path);
+                        let expect_ok = model.expected_record_ok(&prev_t, &prev_a);
                         assert!(!expect_ok, "v2.9.2 model forbids duplicate (task, agent)");
                         let (code, out, err) = hs.dispatch_record(
                             &prev_t,
@@ -206,7 +188,7 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                 }
                 2 => {
                     // Exit an active task (either unconfirmed -> must fail, or confirmed -> must free slot).
-                    if let Some((active_t, (active_a, _))) = model
+                    if let Some((active_t, active_a)) = model
                         .active_by_task
                         .iter()
                         .next()
@@ -231,28 +213,34 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                     // Verify a task cleanly.
                     let (vc, vo, ve) = hs.verify_task(&hs.repo, tid, ok_cmd(), path);
                     assert_eq!(vc, 0, "step={step} verify {tid} failed: {vo}\n{ve}");
-                    model.verified_tasks.insert(tid.to_string());
                 }
                 _ => {
-                    // Cross-check observable `run-check --format json` active count against ReferenceRunModel.
+                    // Cross-check exact active (task_id, agent_id) identities against ReferenceRunModel.
                     let (rc, json, raw) = hs.run_check_json(&[]);
                     assert!(
                         rc == 0 || rc == 2,
                         "step={step} run-check must remain parseable (0 or 2), got {rc}:\n{raw}"
                     );
-                    let active_dispatches = json
-                        .get("active_reservations")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
                     assert_eq!(
-                        active_dispatches,
-                        model.active_by_task.len(),
-                        "step={step} active_reservations count mismatch vs ReferenceRunModel\nraw={raw}"
+                        actual_active_reservations(&json),
+                        model.active_by_task,
+                        "step={step} active_reservations identity mismatch vs ReferenceRunModel\nraw={raw}"
                     );
                 }
             }
         }
+
+        // End-of-sequence oracle check: actual active (task_id, agent_id) identities must match model.
+        let (rc, json, raw) = hs.run_check_json(&[]);
+        assert!(
+            rc == 0 || rc == 2,
+            "final run-check must remain parseable (0 or 2), got {rc}:\n{raw}"
+        );
+        assert_eq!(
+            actual_active_reservations(&json),
+            model.active_by_task,
+            "end-of-sequence active_reservations identity mismatch vs ReferenceRunModel\nraw={raw}"
+        );
     });
     assert!(executed >= 1);
 }
@@ -263,10 +251,6 @@ fn v293_pra_sequence_same_second_retry_and_immutability_characterization() {
     // - Part A: CURRENT_BEHAVIOR (intentional v2.9.2 DISPATCH_IMMUTABLE on same (task, agent)).
     // - Part B: CURRENT_BEHAVIOR conservative tie rejection (`AMBIGUOUS_COMPLETED_DISPATCH` when
     //   two completed dispatches share identical UTC timestamps; PR B replaces with attempt_seq).
-    assert_eq!(
-        ScenarioClass::ProposedInvariant.as_str(),
-        "PROPOSED_INVARIANT"
-    );
 
     let hs = RunHarness::new("v293-s01-same-sec", "ship");
     write_lf(&hs.repo.join("src/f1.txt"), "v1\n");
@@ -699,8 +683,8 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
     );
 
     let hdr_v1 = hs.progress_header(&base_sha, "1");
-    let rows_v1_before_dispatch = format!(
-        "{}{}{}{}",
+    let abc_done_rows = format!(
+        "{}{}{}",
         done_row(
             "T001",
             &wr,
@@ -731,9 +715,11 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
             &fp_t3,
             "none",
         ),
-        pending_row("T004", &wr, &c3, "src/d.txt", &fp_t4),
     );
-    hs.write_progress(&format!("{hdr_v1}{rows_v1_before_dispatch}"));
+    hs.write_progress(&format!(
+        "{hdr_v1}{abc_done_rows}{}",
+        pending_row("T004", &wr, &c3, "src/d.txt", &fp_t4)
+    ));
 
     // Active worker on independent D (T004) started on plan v1.
     let (dc4, do4, de4) = hs.dispatch_record(
@@ -749,37 +735,7 @@ fn v293_pra_sequence_replan_resume_and_transitive_abc_preserving_d() {
     assert_eq!(dc4, 0, "{do4}\n{de4}");
 
     let rows_with_active_d = format!(
-        "{}{}{}{}",
-        done_row(
-            "T001",
-            &wr,
-            &base_sha,
-            "src/a.txt",
-            &c1,
-            &hs.receipt_path("T001"),
-            &fp_t1,
-            "none",
-        ),
-        done_row(
-            "T002",
-            &wr,
-            &c1,
-            "src/b.txt",
-            &c2,
-            &hs.receipt_path("T002"),
-            &fp_t2,
-            "none",
-        ),
-        done_row(
-            "T003",
-            &wr,
-            &c2,
-            "src/c.txt",
-            &c3,
-            &hs.receipt_path("T003"),
-            &fp_t3,
-            "none",
-        ),
+        "{abc_done_rows}{}",
         progress_row(
             "T004",
             "in_progress",
@@ -1094,7 +1050,8 @@ fn v293_pra_sequence_cross_run_and_cross_worktree_isolation() {
 
 #[test]
 fn v293_pra_sequence_review_coverage_freshness_and_blocker_retention() {
-    // S13 — Classification: CURRENT_BEHAVIOR.
+    // S13 — Classification: CURRENT_BEHAVIOR (post-review candidate edit triggers LEDGER_STALE;
+    // A->B->A blocker retention and HIGH-risk independence are covered in review_convergence_acceptance).
     let hs = RunHarness::new("v293-s13-review-fresh", "ship");
     let base_sha = hs.head_sha();
     write_lf(&hs.repo.join("src/app.txt"), "candidate A\n");

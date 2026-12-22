@@ -20,10 +20,7 @@ use b3::guard::test_proof::{
 };
 use b3::json::parse_json;
 
-use super::common::prop::{
-    derive_trial_seed, format_utc_epoch, parse_seed_str, run_seeded_trials, ScenarioClass,
-    SeededRng,
-};
+use super::common::prop::{derive_trial_seed, parse_seed_str, run_seeded_trials, SeededRng};
 use super::common::{
     clone_seeded_git_repo, ensure_test_run_dir, git_in, run_b3_env, run_b3_env_combined, write_lf,
     TempDirGuard,
@@ -87,17 +84,16 @@ fn build_progress_for_tasks(
 #[test]
 fn v293_pra_sens_prop_harness_seed_determinism_and_repro_output() {
     // Classification: CURRENT_BEHAVIOR (verifies T001 deterministic PRNG + REPRO_SEED diagnostics).
-    assert_eq!(ScenarioClass::CurrentBehavior.as_str(), "CURRENT_BEHAVIOR");
 
-    // 1. Cross-platform SplitMix64 determinism.
+    // 1. Cross-platform SplitMix64 and boundary-input generator determinism.
     let mut r1 = SeededRng::new(0x1234_5678_9ABC_DEF0);
     let mut r2 = SeededRng::new(0x1234_5678_9ABC_DEF0);
     for _ in 0..32 {
         assert_eq!(r1.next_u64(), r2.next_u64());
-        assert_eq!(r1.gen_valid_rel_path(), r2.gen_valid_rel_path());
+        assert_eq!(r1.gen_boundary_input(), r2.gen_boundary_input());
     }
 
-    // 2. Deterministic seed derivation and UTC epoch formatting.
+    // 2. Deterministic seed derivation and seed parsing.
     assert_eq!(
         derive_trial_seed(0x42, "suite_a", 7),
         derive_trial_seed(0x42, "suite_a", 7)
@@ -106,8 +102,6 @@ fn v293_pra_sens_prop_harness_seed_determinism_and_repro_output() {
         derive_trial_seed(0x42, "suite_a", 7),
         derive_trial_seed(0x42, "suite_a", 8)
     );
-    assert_eq!(format_utc_epoch(0), "1970-01-01T00:00:00Z");
-    assert_eq!(format_utc_epoch(1_700_000_000), "2023-11-14T22:13:20Z");
     assert_eq!(parse_seed_str("0x1a2b").unwrap(), 0x1a2b);
     assert_eq!(parse_seed_str("42").unwrap(), 42);
     assert!(parse_seed_str("not-a-seed").is_err());
