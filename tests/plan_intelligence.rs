@@ -5920,9 +5920,9 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         "run-check must flag plain command receipt as VERIFY_CASE_UNPROVEN when task declares required_cases:\n{rco1}"
     );
     assert!(
-        rco1.contains("--test-results-format <node-test-events|b3-test-results-v1>")
+        rco1.contains("--test-results-format RESULTS_FORMAT")
             && rco1.contains("--required-case '"),
-        "run-check next_checks must include --test-results-format and quoted --required-case:\n{rco1}"
+        "run-check next_checks must include safe --test-results-format and quoted --required-case:\n{rco1}"
     );
 
     // Real verify-run proving required_cases satisfies run-check into valid evidence!
@@ -5954,9 +5954,29 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         &env,
         &[],
     );
+    let rco2_json = b3::json::parse_json_strict(&rco2).expect("parse run-check json");
+    let ev_obj = rco2_json.get("evidence").expect("evidence object");
+    let ev_valid = ev_obj
+        .get("valid")
+        .and_then(b3::json::JsonValue::as_array)
+        .expect("evidence.valid array");
+    let ev_unproven = ev_obj
+        .get("unproven")
+        .and_then(b3::json::JsonValue::as_array)
+        .expect("evidence.unproven array");
+    let ev_missing = ev_obj
+        .get("missing")
+        .and_then(b3::json::JsonValue::as_array)
+        .expect("evidence.missing array");
     assert!(
-        rco2.contains("T001:verify:") && !rco2.contains("VERIFY_CASE_UNPROVEN"),
-        "proven required-case receipt must be accepted as valid by run-check:\n{rco2}"
+        ev_valid
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("T001:verify:"))),
+        "proven required-case receipt must appear in evidence.valid:\n{rco2}"
+    );
+    assert!(
+        ev_unproven.is_empty() && ev_missing.is_empty(),
+        "evidence.unproven and evidence.missing must be empty:\n{rco2}"
     );
 
     // Malformed required_cases in plan fails plan-check

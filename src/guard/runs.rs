@@ -5315,22 +5315,12 @@ impl<'a> RunEvaluator<'a> {
                         if vr.message.starts_with("VERIFY_CASE_UNPROVEN")
                             && !parsed_task_req_cases.is_empty()
                         {
-                            let mut flags = String::new();
-                            for c in &parsed_task_req_cases {
-                                let sel = c.cli_selector_hint_safe();
-                                flags.push_str(&format!(" --required-case '{sel}'"));
-                            }
-                            flags.push_str(
-                                " --test-results-format <node-test-events|b3-test-results-v1>",
-                            );
-                            out.next_checks.push(format!(
-                                "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify{}",
-                                self.wt_root.display(),
-                                task.id,
-                                task.verification,
-                                self.run_dir.display(),
-                                task.id,
-                                flags
+                            out.next_checks.push(build_verify_next_check_hint(
+                                self.wt_root,
+                                self.run_dir,
+                                &task.id,
+                                &task.verification,
+                                &parsed_task_req_cases,
                             ));
                         }
                     }
@@ -5338,25 +5328,12 @@ impl<'a> RunEvaluator<'a> {
             } else if need_verify_receipt {
                 proof_reasons.push("MISSING_VERIFY_RECEIPT".to_string());
                 self.ev.missing.push(format!("{}:verify:missing", task.id));
-                let req_flags: String = if parsed_task_req_cases.is_empty() {
-                    String::new()
-                } else {
-                    let mut flags = String::new();
-                    for c in &parsed_task_req_cases {
-                        let sel = c.cli_selector_hint_safe();
-                        flags.push_str(&format!(" --required-case '{sel}'"));
-                    }
-                    flags.push_str(" --test-results-format <node-test-events|b3-test-results-v1>");
-                    flags
-                };
-                out.next_checks.push(format!(
-                    "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify{}",
-                    self.wt_root.display(),
-                    task.id,
-                    task.verification,
-                    self.run_dir.display(),
-                    task.id,
-                    req_flags
+                out.next_checks.push(build_verify_next_check_hint(
+                    self.wt_root,
+                    self.run_dir,
+                    &task.id,
+                    &task.verification,
+                    &parsed_task_req_cases,
                 ));
             }
 
@@ -7098,6 +7075,42 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else {
         Ok(render_run_report(&state, opts, fmt))
     }
+}
+
+fn shell_hint_single_quote(raw: &str) -> String {
+    let clean = crate::fs::strip_unsafe_control_chars(raw)
+        .replace(['\r', '\n', '\t'], " ")
+        .replace(
+            ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'],
+            "'\\''",
+        );
+    format!("'{clean}'")
+}
+
+fn build_verify_next_check_hint(
+    wt_root: &Path,
+    run_dir: &Path,
+    task_id: &str,
+    verification: &str,
+    required_cases: &[super::test_proof::RequiredTestCase],
+) -> String {
+    let wt_q = shell_hint_single_quote(&display_clean(wt_root));
+    let cmd_q = shell_hint_single_quote(verification);
+    let rcpt_q = shell_hint_single_quote(&format!(
+        "{}/evidence/{task_id}.verify",
+        display_clean(run_dir)
+    ));
+    let mut flags = String::new();
+    if !required_cases.is_empty() {
+        for c in required_cases {
+            let sel = c.cli_selector_hint_safe();
+            flags.push_str(&format!(" --required-case '{sel}'"));
+        }
+        flags.push_str(" --test-results-format RESULTS_FORMAT");
+    }
+    format!(
+        "b3 guard verify-run --repo-root {wt_q} --task-id {task_id} --verify-cmd {cmd_q} --receipt-path {rcpt_q}{flags}"
+    )
 }
 
 #[cfg(test)]

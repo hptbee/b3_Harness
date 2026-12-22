@@ -36,7 +36,8 @@ Reproduced against baseline `b3` (`3c36f070`) before editing guard code, then ve
 | TODO target (`it.todo`) | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`target_todo`, `exit=1`) | Runtime CLI |
 | Green sibling only (target never executed) | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`target_not_executed_green_sibling`, `exit=1`) | Runtime CLI |
 | Wrong file / wrong suite / ambiguous duplicate | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`wrong_file` / `wrong_suite` / `ambiguous_duplicate_target`, `exit=1`) | Runtime CLI |
-| Incomplete/truncated report or unsupported runner | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`incomplete_test_report` / `unsupported_results_format`, `exit=1`) | Runtime CLI |
+| Incomplete/truncated report | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`incomplete_test_report`, `exit=1`) | Runtime CLI (`v292_required_case_proof_portable_b3_schema_and_disambiguation`) + Unit (`src/guard/test_proof.rs`) |
+| Unsupported results format | `VERIFY_PASS` (`status=PASS`) | `VERIFY_CASE_UNPROVEN` (`unsupported_results_format`, `exit=1`) | Runtime CLI (`v292_required_case_proof_portable_b3_schema_and_disambiguation`) |
 | Failing required suite when target itself passed | `VERIFY_FAIL` (`exit=1`) | `VERIFY_FAIL` (`exit=1`, `failure_kind=command_failed`) | Runtime CLI |
 | Proven target alongside unrelated skipped sibling | `VERIFY_PASS` (`status=PASS`) | `VERIFY_PASS` (`proven_cases=1`, `log_path=none`, `exit=0`) | Runtime CLI |
 | Plain command receipt (lint/build/non-test probe) | `VERIFY_PASS` / `VERIFY_VALID` | Preserved for command checks; rejected (`VERIFY_CASE_UNPROVEN`) when `--required-case` is demanded | Runtime CLI |
@@ -63,14 +64,15 @@ Executed end-to-end through `b3 guard verify-run --required-case ... --test-resu
 | Same task ID across different runs (`#102` cross-run ownership + intact owner reads + independent reuse) | `tests/guard_security_and_behavior.rs::v292_same_task_id_across_runs_preserves_owner_state_and_legitimate_reads` | Runtime CLI |
 | Plan/packet fallback (legacy plans unchanged fingerprint), `required_cases` packet & `run-check` handoff | `tests/plan_intelligence.rs::v292_plan_packet_fallback_and_required_cases_run_check_handoff` | Runtime CLI |
 | 4-host adapter sync parity (Cursor, Codex, Claude Code, Antigravity) & zero default `b3-implementer` | `tests/adapters_and_hosts.rs::v292_build_method_sync_and_four_host_parity_no_default_implementer` | Runtime CLI (isolated temp-dir sync) |
+| Security & parser hardening (spool-only `--test-results-file`, no state deletion, pre-delete validation ordering, `B3_VERIFY_RESULTS_PATH` binding, UTF-8 percent-decoding & byte-boundary safety, macOS `/private` & symlink root normalization, OOM/nesting/text caps, strict JSON typing, shell-safe `next_checks`, receipt control-char hygiene, KV/JSON `;` & `:` selector parity) | `tests/guard_security_and_behavior.rs::v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fields` + `src/guard/test_proof.rs::tests::sec_and_review_regressions_urls_utf8_nesting_segments_ndjson_and_hints` | Runtime CLI + Unit tests |
 | One Build method wiring, `b3-implement` direct path, Ship/Research-Ship/standalone boundaries, fast path, Bugbot policy, unaffected commands, 12-task pilot manifest + grader | `tests/eval_contracts.rs::v292_build_method_required_case_and_paired_pilot_contracts` + `node tests/fixtures/v292/paired-pilot/grader/grade.mjs` | Static contract + Runtime Node grader |
 
 ## 3. Reproducible 12-Task Paired Pilot (`A / B / C`) & Optional Role Decision
 
 - **Corpus & Grader:** `tests/fixtures/v292/paired-pilot/manifest.json` (`2` small edits, `2` business rules, `2` async UI, `2` API/DB, `2` CLI/state, `1` refactor, `1` integration) + out-of-worker `tests/fixtures/v292/paired-pilot/grader/grade.mjs`.
 - **Deterministic paired execution (run locally):**
-  - `node tests/fixtures/v292/paired-pilot/grader/grade.mjs`: `manifest_valid=true`, `P05` and `P08` both confirm Arm A narrow rerun misses Stage 1 (`false`) while Arm B preservation control catches Stage 1 (`true`) and passes Stage 2 (`true`).
-  - Static overhead delta (`Arm B vs Arm A`): `always_on_context_bytes_delta = 0`, `dispatch_count_delta = 0`.
+  - `node tests/fixtures/v292/paired-pilot/grader/grade.mjs`: executes real narrow (`--test-name-pattern`) Stage 0/Stage 1 reruns and full Stage 1/Stage 2 preservation controls for `P05` and `P08`, confirming `manifest_valid=true`, Arm A narrow rerun misses Stage 1 (`arm_A_narrow_rerun_catches_stage1=false`), and Arm B preservation control catches Stage 1 (`true`) and passes Stage 2 (`true`).
+  - Static overhead delta (measured via `cargo run -- context measure --strict`, separate from unrun live trials): `always_on_context_bytes_delta = 0 B`, `dispatch_count_delta = 0`. Live-trial fields in `grade.mjs` remain `"UNKNOWN"`.
 - **Live multi-host `A / B / C` trials:** `NOT_VERIFIED / UNKNOWN` offline (first-candidate passes over assigned, gradable passes, missing submissions, environment gaps, confirmed defects by severity/root cause, fix regressions, review rounds, wall time, and tokens by phase through merge readiness are reported as `UNKNOWN`; never inferred from bytes or test counts).
 - **Decision on Optional `b3-implementer` Role (Arm C):** **DEFERRED / NOT ADDED by default.** Without measured live incremental benefit over Arm B in correctness, ownership, or total cost, adding a 7th role would add on-demand prompt maintenance without proven value.
 

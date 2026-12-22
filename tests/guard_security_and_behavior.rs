@@ -10262,6 +10262,86 @@ fn v292_required_case_proof_portable_b3_schema_and_disambiguation() {
         vc_ok, 0,
         "reused receipt must pass verify-check: {vo_ok}\n{ve_ok}"
     );
+    // Negative --reuse-from control: requesting a different/unproven required case must NOT reuse
+    let rec_no_reuse = format!("{run_dir}/evidence/T_NOREUSE.verify");
+    let noop_cmd = if cfg!(windows) {
+        "Write-Output ok; exit 0"
+    } else {
+        "echo ok"
+    };
+    let (c3n, o3n, e3n) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_NOREUSE",
+            "--verify-cmd",
+            noop_cmd,
+            "--required-case",
+            "file=tests/api.test.js|suite=Orders::Retry|case=replays once|params=stock=1|shard=1/2|attempt=1",
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--reuse-from",
+            &rec_ok,
+            "--receipt-path",
+            &rec_no_reuse,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c3n, 1,
+        "unproven required case must NOT reuse rec_ok: {o3n}\n{e3n}"
+    );
+    assert!(
+        !o3n.contains("VERIFY_REUSED:") && format!("{o3n}\n{e3n}").contains("VERIFY_CASE_UNPROVEN"),
+        "{o3n}\n{e3n}"
+    );
+
+    // 3b. Runtime CLI incomplete_test_report control (truncated node:test stream missing terminal test:summary)
+    let trunc_stream =
+        r#"{"type":"test:start","data":{"name":"c1","nesting":0,"file":"tests/api.test.js"}}"#;
+    let trunc_cmd = if cfg!(windows) {
+        format!(
+            "Write-Output '{}'; exit 0",
+            trunc_stream.replace('\'', "''")
+        )
+    } else {
+        format!("printf '%s\\n' '{}'", trunc_stream)
+    };
+    let (ctr, otr, etr) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_TRUNC",
+            "--verify-cmd",
+            &trunc_cmd,
+            "--required-case",
+            "file=tests/api.test.js|case=c1",
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/T_TRUNC.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        ctr, 1,
+        "truncated node:test stream must fail UNPROVEN: {otr}\n{etr}"
+    );
+    assert!(
+        format!("{otr}\n{etr}").contains("VERIFY_CASE_UNPROVEN")
+            && format!("{otr}\n{etr}").contains("incomplete_test_report"),
+        "{otr}\n{etr}"
+    );
 
     // 4. Unsupported results format / missing format leaves criterion unproven (never PASS)
     let rec_unsup = format!("{run_dir}/evidence/T_UNSUP.verify");
@@ -10769,6 +10849,12 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
     );
     assert_eq!(c, 1, "UI stage0 original bug must be RED: {o}\n{e}");
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+    let ui_s0_log =
+        fs::read_to_string(format!("{run_dir}/evidence/UI_S0.verify.log")).unwrap_or_default();
+    assert!(
+        format!("{o}\n{e}\n{ui_s0_log}").contains("ignores late error"),
+        "UI stage0 RED must show expected failing case signature:\n{o}\n{e}\n{ui_s0_log}"
+    );
 
     // Stage 1 (intermediate regression): rerunning ONLY original failure PASSES (misses stale A regression!)
     let (c, o, e) = run_b3_env(
@@ -10826,6 +10912,12 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
         "UI stage1 with related race control must CATCH stale A regression: {o}\n{e}"
     );
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+    let ui_s1_log =
+        fs::read_to_string(format!("{run_dir}/evidence/UI_S1_PAIR.verify.log")).unwrap_or_default();
+    assert!(
+        format!("{o}\n{e}\n{ui_s1_log}").contains("v2-current"),
+        "UI stage1 pair RED must show expected stale-response assertion signature:\n{o}\n{e}\n{ui_s1_log}"
+    );
 
     // Stage 2 (final): all 3 cases PASS & prove via verify-check!
     let ui_s2_rcpt = format!("{run_dir}/evidence/UI_S2.verify");
@@ -10914,6 +11006,15 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
     );
     assert_eq!(c, 1, "SQLite stage0 original bug must be RED: {o}\n{e}");
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+    let db_s0_log =
+        fs::read_to_string(format!("{run_dir}/evidence/DB_S0.verify.log")).unwrap_or_default();
+    let db_s0_all = format!("{o}\n{e}\n{db_s0_log}");
+    assert!(
+        db_s0_all.contains("rolls back stock decrement after partial write failure")
+            && db_s0_all.contains("\"code\":\"ERR_ASSERTION\"")
+            && db_s0_all.contains("\"actual\":0,\"expected\":1"),
+        "SQLite stage0 RED must show expected rollback assertion signature:\n{db_s0_all}"
+    );
 
     // Stage 1 (intermediate regression): rerunning ONLY rollback test PASSES (misses zero-stock retry rejection!)
     let (c, o, e) = run_b3_env(
@@ -10975,6 +11076,15 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
         "SQLite stage1 with retry control must CATCH zero-stock replay rejection: {o}\n{e}"
     );
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+    let db_s1_log =
+        fs::read_to_string(format!("{run_dir}/evidence/DB_S1_PAIR.verify.log")).unwrap_or_default();
+    let db_s1_all = format!("{o}\n{e}\n{db_s1_log}");
+    assert!(
+        db_s1_all.contains("replays previously successful request at zero stock with exactly one effect")
+            && db_s1_all.contains("\"code\":\"ERR_ASSERTION\"")
+            && db_s1_all.contains("\"actual\":false,\"expected\":true"),
+        "SQLite stage1 pair RED must show expected zero-stock replay assertion signature:\n{db_s1_all}"
+    );
 
     // Stage 2 (final): all 3 cases PASS & validate via verify-check!
     let db_s2_rcpt = format!("{run_dir}/evidence/DB_S2.verify");
@@ -11282,15 +11392,18 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
         "{o_replay}\n{e_replay}"
     );
 
-    // Positive: fresh write to --test-results-file inside temp/spool dir during verify_cmd succeeds cleanly
+    // Positive: fresh write via $B3_VERIFY_RESULTS_PATH when --test-results-file is set binds
+    // B3_VERIFY_RESULTS_PATH directly to --test-results-file (CL-F4) without unused temp files.
     let write_explicit_cmd = if cfg!(windows) {
         format!(
-            "Set-Content -Path '{}' -Value '{}'; Write-Output ok",
-            results_file.replace('\'', "''"),
+            "Set-Content -Path $env:B3_VERIFY_RESULTS_PATH -Value '{}'; Write-Output ok",
             report.replace('\'', "''")
         )
     } else {
-        format!("printf '%s\\n' '{}' > '{}'; echo ok", report, results_file)
+        format!(
+            "printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"; echo ok",
+            report
+        )
     };
     let rec_fresh = format!("{run_dir}/evidence/T_FRESH.verify");
     let (c_fresh, o_fresh, e_fresh) = run_b3_env(
@@ -11318,11 +11431,51 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
     );
     assert_eq!(
         c_fresh, 0,
-        "fresh --test-results-file write must pass: {o_fresh}\n{e_fresh}"
+        "fresh --test-results-file write via $B3_VERIFY_RESULTS_PATH must pass: {o_fresh}\n{e_fresh}"
     );
     assert!(
         o_fresh.contains("VERIFY_PASS:") && o_fresh.contains("proven_cases=1"),
         "{o_fresh}"
+    );
+
+    // SEC-02: invalid --test-results-file targeting an existing valid receipt must fail BEFORE
+    // invalidating the destination receipt (and reject internal b3-spool-* / b3-test-results-* names).
+    let internal_spool_target = tmp
+        .path
+        .join("b3-test-results-123-456.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    write_lf(Path::new(&internal_spool_target), "keep-internal\n");
+    let (c_pre, o_pre, e_pre) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_FRESH",
+            "--verify-cmd",
+            ok_cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--test-results-file",
+            &internal_spool_target,
+            "--receipt-path",
+            &rec_fresh,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c_pre, 1,
+        "internal b3-test-results-* path must fail: {o_pre}\n{e_pre}"
+    );
+    assert!(
+        Path::new(&rec_fresh).exists() && Path::new(&internal_spool_target).exists(),
+        "invalid --test-results-file must fail BEFORE deleting prior valid receipt or internal spool file"
     );
 
     // SEC-01 + R2-1: --test-results-file inside repo checkout, UNC, drive-relative, '..', OR any B3 state

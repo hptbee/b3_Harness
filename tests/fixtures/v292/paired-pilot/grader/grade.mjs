@@ -56,9 +56,14 @@ function validateManifest(manifest) {
   return errors;
 }
 
-function runReplayFixtureCheck(relDir, testFile, stage) {
+function runReplayFixtureCheck(relDir, testFile, stage, testNamePattern = null) {
   const cwd = path.join(REPO_ROOT, relDir);
-  const res = spawnSync(process.execPath, ['--test', testFile], {
+  const args = ['--test'];
+  if (testNamePattern) {
+    args.push(`--test-name-pattern=${testNamePattern}`);
+  }
+  args.push(testFile);
+  const res = spawnSync(process.execPath, args, {
     cwd,
     env: { ...process.env, REPLAY_STAGE: stage },
     encoding: 'utf8',
@@ -73,17 +78,19 @@ function runDeterministicPairedChecks(manifest) {
   const checks = [];
 
   // 1. P05 Async UI 3-stage deterministic grading (out of worker context)
-  const ui0 = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage0');
-  const ui1 = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage1');
-  const ui2 = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage2');
+  const uiNarrowPattern = 'ignores late error';
+  const ui0Narrow = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage0', uiNarrowPattern);
+  const ui1Narrow = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage1', uiNarrowPattern);
+  const ui1Full = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage1');
+  const ui2Full = runReplayFixtureCheck('tests/fixtures/v292/ui-selector-race', 'selector.test.mjs', 'stage2');
   checks.push({
     task_id: 'P05',
     kind: 'deterministic_replay_grading',
-    arm_A_narrow_rerun_catches_stage1: false,
-    arm_B_preservation_control_catches_stage1: !ui1.passed,
-    stage0_red: !ui0.passed,
-    stage1_intermediate_caught: !ui1.passed,
-    stage2_final_green: ui2.passed,
+    arm_A_narrow_rerun_catches_stage1: !ui1Narrow.passed,
+    arm_B_preservation_control_catches_stage1: !ui1Full.passed,
+    stage0_red: !ui0Narrow.passed,
+    stage1_intermediate_caught: !ui1Full.passed,
+    stage2_final_green: ui2Full.passed,
   });
 
   // 2. P08 SQLite 3-stage deterministic grading (if node:sqlite supported)
@@ -95,17 +102,19 @@ function runDeterministicPairedChecks(manifest) {
   );
   sqliteSupported = sqliteProbe.status === 0;
   if (sqliteSupported) {
-    const db0 = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage0');
-    const db1 = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage1');
-    const db2 = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage2');
+    const dbNarrowPattern = 'rolls back stock decrement';
+    const db0Narrow = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage0', dbNarrowPattern);
+    const db1Narrow = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage1', dbNarrowPattern);
+    const db1Full = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage1');
+    const db2Full = runReplayFixtureCheck('tests/fixtures/v292/sqlite-order-tx', 'inventory.test.mjs', 'stage2');
     checks.push({
       task_id: 'P08',
       kind: 'deterministic_replay_grading',
-      arm_A_narrow_rerun_catches_stage1: false,
-      arm_B_preservation_control_catches_stage1: !db1.passed,
-      stage0_red: !db0.passed,
-      stage1_intermediate_caught: !db1.passed,
-      stage2_final_green: db2.passed,
+      arm_A_narrow_rerun_catches_stage1: !db1Narrow.passed,
+      arm_B_preservation_control_catches_stage1: !db1Full.passed,
+      stage0_red: !db0Narrow.passed,
+      stage1_intermediate_caught: !db1Full.passed,
+      stage2_final_green: db2Full.passed,
     });
   } else {
     checks.push({
@@ -153,8 +162,8 @@ function runDeterministicPairedChecks(manifest) {
           tokens_by_phase_through_merge_readiness: 'UNKNOWN',
           small_task_breakout: 'UNKNOWN',
           discordant_pair_repetitions: 'UNKNOWN',
-          always_on_context_bytes_delta: 0,
-          dispatch_count_delta: 0,
+          always_on_context_bytes_delta: 'UNKNOWN',
+          dispatch_count_delta: 'UNKNOWN',
         },
         C: {
           status: 'DEFERRED_NOT_ADDED_BY_DEFAULT',
@@ -176,7 +185,13 @@ const report = runDeterministicPairedChecks(manifest);
 const failedDeterministic = report.deterministic_checks.filter(
   (c) =>
     c.kind === 'deterministic_replay_grading' &&
-    !(c.stage0_red && c.stage1_intermediate_caught && c.stage2_final_green),
+    !(
+      c.stage0_red &&
+      !c.arm_A_narrow_rerun_catches_stage1 &&
+      c.arm_B_preservation_control_catches_stage1 &&
+      c.stage1_intermediate_caught &&
+      c.stage2_final_green
+    ),
 );
 console.log(JSON.stringify(report, null, 2));
 if (failedDeterministic.length > 0) {

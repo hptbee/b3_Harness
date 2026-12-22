@@ -5588,35 +5588,49 @@ fn resolve_safe_test_results_file(
             ));
         }
     }
-    let state_root = super::paths::resolve_repo_state_root(repo_root).ok();
-    let state_spool = state_root.as_ref().map(|sr| sr.join(".spool"));
-    let in_state_spool = state_spool
-        .as_ref()
-        .is_some_and(|sp| is_strict_descendant(&full, sp, case_ins));
-    if let Some(sr) = state_root.as_ref() {
-        if path_is_same_or_descendant(&full, sr, case_ins) && !in_state_spool {
+    if let Some(fname) = full.file_name().and_then(|n| n.to_str()) {
+        let low = fname.to_ascii_lowercase();
+        if low.starts_with("b3-spool-") || low.starts_with("b3-test-results-") {
             return Err(fail(
-                "VERIFY_RUN_FAIL: --test-results-file must not target B3 state files outside .spool",
+                "VERIFY_RUN_FAIL: --test-results-file must not target internal b3 spool files",
                 1,
             ));
         }
-        if let Some(state_base) = sr.parent() {
-            if std::env::var_os("B3_STATE_DIR").is_some()
-                && path_is_same_or_descendant(&full, state_base, case_ins)
-                && !in_state_spool
-            {
-                return Err(fail(
-                    "VERIFY_RUN_FAIL: --test-results-file must not target B3_STATE_DIR outside repo .spool",
-                    1,
-                ));
-            }
+    }
+    let state_root = super::paths::resolve_repo_state_root(repo_root).map_err(|e| {
+        fail(
+            format!(
+                "VERIFY_RUN_FAIL: cannot resolve repo state root for --test-results-file: {}",
+                e.message
+            ),
+            1,
+        )
+    })?;
+    let state_results_spool = state_root.join(".spool").join("results");
+    let in_state_results_spool = is_strict_descendant(&full, &state_results_spool, case_ins);
+    if path_is_same_or_descendant(&full, &state_root, case_ins) && !in_state_results_spool {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must not target B3 state files outside .spool/results",
+            1,
+        ));
+    }
+    if let Some(state_base) = state_root.parent() {
+        if path_is_same_or_descendant(&full, state_base, case_ins) && !in_state_results_spool {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target B3 state directory outside repo .spool/results",
+                1,
+            ));
         }
     }
-    let in_spool = resolve_verify_spool_dir(repo_root, full_log)
-        .is_some_and(|sd| is_strict_descendant(&full, &sd, case_ins));
-    if !in_spool && !in_state_spool {
+    let in_spool_subdir = resolve_verify_spool_dir(repo_root, full_log).is_some_and(|sd| {
+        is_strict_descendant(&full, &sd, case_ins)
+            && full
+                .parent()
+                .is_some_and(|p| is_strict_descendant(p, &sd, case_ins))
+    });
+    if !in_spool_subdir && !in_state_results_spool {
         return Err(fail(
-            "VERIFY_RUN_FAIL: --test-results-file must be a file inside verified temp/spool or repo .spool",
+            "VERIFY_RUN_FAIL: --test-results-file must reside inside a dedicated subdir of verified temp/spool or repo .spool/results",
             1,
         ));
     }
@@ -6271,6 +6285,19 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         }
     }
 
+    // Validate --test-results-file BEFORE invalidating any prior destination receipt so an
+    // invalid results path never destroys valid prior evidence.
+    let explicit_results_path = if !case_opts.test_results_file.trim().is_empty() {
+        Some(resolve_safe_test_results_file(
+            &repo_root,
+            &full_receipt,
+            &full_log,
+            case_opts.test_results_file,
+        )?)
+    } else {
+        None
+    };
+
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
         recheck_write_targets()?;
@@ -6374,16 +6401,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let out_cb_sink = Arc::clone(&out_sink);
     let err_cb_sink = Arc::clone(&err_sink);
 
-    let explicit_results_path = if !case_opts.test_results_file.trim().is_empty() {
-        let p = resolve_safe_test_results_file(
-            &repo_root,
-            &full_receipt,
-            &full_log,
-            case_opts.test_results_file,
-        )?;
+    if let Some(ref p) = explicit_results_path {
         // Invalidate any pre-existing results file before execution so stale/static files cannot
         // be replayed as proof of the current run.
-        match std::fs::symlink_metadata(&p) {
+        match std::fs::symlink_metadata(p) {
             Ok(meta) => {
                 if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
                     return Err(fail(
@@ -6391,7 +6412,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         1,
                     ));
                 }
-                std::fs::remove_file(&p).map_err(|e| {
+                std::fs::remove_file(p).map_err(|e| {
                     fail(
                         format!("VERIFY_RUN_FAIL: failed to clear prior --test-results-file: {e}"),
                         1,
@@ -6406,19 +6427,22 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 ));
             }
         }
-        Some(p)
-    } else {
-        None
-    };
+    }
 
-    let temp_results_guard = if !parsed_required_cases.is_empty() {
+    let temp_results_guard = if !parsed_required_cases.is_empty() && explicit_results_path.is_none()
+    {
         Some(TempResultsFileGuard::new_in_spool(&repo_root, &full_log)?)
     } else {
         None
     };
-    let temp_results_path_str = temp_results_guard
+    let temp_results_path_str = explicit_results_path
         .as_ref()
-        .map(|g| g.path.to_string_lossy().into_owned());
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            temp_results_guard
+                .as_ref()
+                .map(|g| g.path.to_string_lossy().into_owned())
+        });
 
     let sw = Instant::now();
     let spawn_res = {

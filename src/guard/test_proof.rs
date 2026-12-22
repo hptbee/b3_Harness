@@ -14,6 +14,10 @@ pub(crate) const MAX_TEST_RESULTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEST_NESTING: usize = 64;
 /// Maximum UTF-8 byte length for any single text field in a required-case selector or record.
 const MAX_CASE_TEXT_BYTES: usize = 512;
+/// Maximum structured test records retained from a single stream (bounds memory growth).
+const MAX_TEST_RECORDS: usize = 20_000;
+/// Maximum distinct per-file suite stacks tracked simultaneously (bounds memory growth).
+const MAX_SUITE_STACKS: usize = 4_096;
 
 /// Supported structured test result formats. Plain stdout guessing is intentionally unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,10 +314,10 @@ impl RequiredTestCase {
     /// Returns a lossless round-trippable CLI selector: uses compact KV when safe, or canonical
     /// JSON when any field contains `|` or `::` delimiters.
     pub fn cli_selector(&self) -> String {
-        let needs_json = self
-            .suite
-            .iter()
-            .any(|s| s.contains('|') || s.contains("::"))
+        let needs_json = self.file.contains('|')
+            || self.suite.iter().any(|s| {
+                s.contains('|') || s.contains("::") || s.starts_with(':') || s.ends_with(':')
+            })
             || self.case.contains('|')
             || self.params.as_deref().is_some_and(|p| p.contains('|'))
             || self.shard.as_deref().is_some_and(|s| s.contains('|'));
@@ -517,6 +521,46 @@ fn percent_decode_file_url_path(raw: &str) -> Option<String> {
     Some(text)
 }
 
+/// Canonicalizes the deepest existing ancestor of `path` (handling Windows 8.3 short paths,
+/// macOS `/var` <-> `/private/var` & `/tmp` <-> `/private/tmp`, and Unix symlinked parent roots)
+/// and re-attaches any remaining non-existent tail components.
+fn normalize_abs_event_path(path: &Path) -> String {
+    let expanded = expand_windows_long_existing_prefix(path);
+    let mut cur = expanded.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let resolved = loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            break out;
+        }
+        let Some(parent) = cur.parent() else {
+            break expanded;
+        };
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break expanded;
+        }
+        if parent == cur {
+            break expanded;
+        }
+        cur = parent;
+    };
+    let stripped = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+    let norm = normalize_path_value(&stripped);
+    #[cfg(target_os = "macos")]
+    {
+        crate::fs::collapse_macos_private_prefix(&norm)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        norm
+    }
+}
+
 fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
     let trimmed = raw_file.trim();
     if trimmed.is_empty() || has_control_chars(trimmed) {
@@ -571,14 +615,8 @@ fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
             && stripped.as_bytes()[0].is_ascii_alphabetic()
             && stripped.as_bytes()[1] == b':')
     {
-        let root_exp = strip_windows_verbatim_prefix(
-            &expand_windows_long_existing_prefix(repo_root).to_string_lossy(),
-        );
-        let root_norm = normalize_path_value(&root_exp);
-        let file_exp = strip_windows_verbatim_prefix(
-            &expand_windows_long_existing_prefix(candidate).to_string_lossy(),
-        );
-        let file_norm = normalize_path_value(&file_exp);
+        let root_norm = normalize_abs_event_path(repo_root);
+        let file_norm = normalize_abs_event_path(candidate);
 
         let root_prefix = format!("{}/", root_norm.trim_end_matches('/'));
         let rel = if case_ins {
@@ -627,11 +665,64 @@ fn is_file_name_match(name: &str, raw_file: &str, rel_file: Option<&str>) -> boo
     false
 }
 
-fn json_truthy_flag(val: Option<&JsonValue>) -> bool {
+fn parse_opt_truthy_flag(val: Option<&JsonValue>) -> Result<bool, &'static str> {
     match val {
-        Some(JsonValue::Bool(b)) => *b,
-        Some(JsonValue::String(s)) => !s.trim().is_empty(),
-        _ => false,
+        None | Some(JsonValue::Null) => Ok(false),
+        Some(JsonValue::Bool(b)) => Ok(*b),
+        Some(JsonValue::String(s)) => Ok(!s.trim().is_empty()),
+        Some(_) => Err("malformed_event_field"),
+    }
+}
+
+fn parse_opt_bool_strict(val: Option<&JsonValue>, default: bool) -> Result<bool, &'static str> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::Bool(b)) => Ok(*b),
+        Some(_) => Err("malformed_event_field"),
+    }
+}
+
+fn parse_opt_nonneg_i64_strict(val: Option<&JsonValue>) -> Result<i64, &'static str> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(0),
+        Some(v) => v
+            .as_i64()
+            .filter(|&n| n >= 0)
+            .ok_or("malformed_event_field"),
+    }
+}
+
+fn parse_opt_attempt_strict(val: Option<&JsonValue>) -> Result<Option<u32>, &'static str> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .map(Some)
+            .ok_or("malformed_event_field"),
+    }
+}
+
+fn parse_node_nesting_strict(val: Option<&JsonValue>) -> Result<usize, &'static str> {
+    let raw = match val {
+        None | Some(JsonValue::Null) => 0,
+        Some(v) => v.as_i64().ok_or("malformed_event_field")?,
+    };
+    usize::try_from(raw)
+        .ok()
+        .filter(|&n| n <= MAX_TEST_NESTING)
+        .ok_or("excessive_test_nesting")
+}
+
+fn incomplete_node_report(reason: &str, suite_failed: bool) -> StructuredTestReport {
+    StructuredTestReport {
+        runner: "node-test-events".to_string(),
+        complete: false,
+        incomplete_reason: Some(reason.to_string()),
+        suite_failed,
+        total_real_tests: 0,
+        records: Vec::new(),
     }
 }
 
@@ -646,6 +737,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
     let mut saw_terminal_summary = false;
     let mut suite_failed = false;
     let mut non_empty_lines = 0usize;
+    let mut stored_text_bytes = 0usize;
 
     for raw_line in raw.lines() {
         let line = raw_line.trim();
@@ -654,47 +746,23 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
         }
         non_empty_lines += 1;
         let Ok(ev) = parse_json_strict(line) else {
-            return StructuredTestReport {
-                runner: "node-test-events".to_string(),
-                complete: false,
-                incomplete_reason: Some("malformed_event_line".to_string()),
-                suite_failed,
-                total_real_tests: 0,
-                records: Vec::new(),
-            };
+            return incomplete_node_report("malformed_event_line", suite_failed);
         };
         let Some(ev_type) = ev.get("type").and_then(JsonValue::as_str) else {
-            return StructuredTestReport {
-                runner: "node-test-events".to_string(),
-                complete: false,
-                incomplete_reason: Some("missing_event_type".to_string()),
-                suite_failed,
-                total_real_tests: 0,
-                records: Vec::new(),
-            };
+            return incomplete_node_report("missing_event_type", suite_failed);
         };
         if !ev_type.starts_with("test:") {
-            return StructuredTestReport {
-                runner: "node-test-events".to_string(),
-                complete: false,
-                incomplete_reason: Some("unexpected_event_type".to_string()),
-                suite_failed,
-                total_real_tests: 0,
-                records: Vec::new(),
-            };
+            return incomplete_node_report("unexpected_event_type", suite_failed);
         }
         let Some(data) = ev.get("data").filter(|d| d.is_object()) else {
-            return StructuredTestReport {
-                runner: "node-test-events".to_string(),
-                complete: false,
-                incomplete_reason: Some("missing_event_data".to_string()),
-                suite_failed,
-                total_real_tests: 0,
-                records: Vec::new(),
-            };
+            return incomplete_node_report("missing_event_data", suite_failed);
         };
 
-        let raw_file = data.get("file").and_then(JsonValue::as_str).unwrap_or("");
+        let raw_file = match data.get("file") {
+            None | Some(JsonValue::Null) => "",
+            Some(JsonValue::String(s)) => s.as_str(),
+            Some(_) => return incomplete_node_report("malformed_event_field", suite_failed),
+        };
         let rel_file = if raw_file.is_empty() {
             None
         } else {
@@ -706,25 +774,34 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
 
         match ev_type {
             "test:start" => {
-                let raw_nesting = data.get("nesting").and_then(JsonValue::as_i64).unwrap_or(0);
-                let Some(nesting) = usize::try_from(raw_nesting)
-                    .ok()
-                    .filter(|&n| n <= MAX_TEST_NESTING)
-                else {
-                    return StructuredTestReport {
-                        runner: "node-test-events".to_string(),
-                        complete: false,
-                        incomplete_reason: Some("excessive_test_nesting".to_string()),
-                        suite_failed,
-                        total_real_tests: 0,
-                        records: Vec::new(),
-                    };
+                saw_terminal_summary = false;
+                let nesting = match parse_node_nesting_strict(data.get("nesting")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
                 };
-                let name = data
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let name = match data.get("name") {
+                    None | Some(JsonValue::Null) => String::new(),
+                    Some(JsonValue::String(s)) => {
+                        if s.len() > MAX_CASE_TEXT_BYTES {
+                            return incomplete_node_report(
+                                "excessive_case_name_length",
+                                suite_failed,
+                            );
+                        }
+                        s.clone()
+                    }
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
+                if !suite_stacks.contains_key(&stack_key) && suite_stacks.len() >= MAX_SUITE_STACKS
+                {
+                    return incomplete_node_report("results_stack_limit_exceeded", suite_failed);
+                }
+                stored_text_bytes = stored_text_bytes.saturating_add(name.len());
+                if stored_text_bytes > MAX_TEST_RESULTS_BYTES {
+                    return incomplete_node_report("results_memory_limit_exceeded", suite_failed);
+                }
                 let stack = suite_stacks.entry(stack_key).or_default();
                 if stack.len() > nesting {
                     stack.truncate(nesting);
@@ -735,25 +812,26 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 stack.push(name);
             }
             "test:pass" | "test:fail" => {
-                let raw_nesting = data.get("nesting").and_then(JsonValue::as_i64).unwrap_or(0);
-                let Some(nesting) = usize::try_from(raw_nesting)
-                    .ok()
-                    .filter(|&n| n <= MAX_TEST_NESTING)
-                else {
-                    return StructuredTestReport {
-                        runner: "node-test-events".to_string(),
-                        complete: false,
-                        incomplete_reason: Some("excessive_test_nesting".to_string()),
-                        suite_failed,
-                        total_real_tests: 0,
-                        records: Vec::new(),
-                    };
+                saw_terminal_summary = false;
+                let nesting = match parse_node_nesting_strict(data.get("nesting")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
                 };
-                let name = data
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let name = match data.get("name") {
+                    None | Some(JsonValue::Null) => String::new(),
+                    Some(JsonValue::String(s)) => {
+                        if s.len() > MAX_CASE_TEXT_BYTES {
+                            return incomplete_node_report(
+                                "excessive_case_name_length",
+                                suite_failed,
+                            );
+                        }
+                        s.clone()
+                    }
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
                 let details_type = data
                     .get("details")
                     .and_then(|d| d.get("type"))
@@ -771,11 +849,21 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     }
                     continue;
                 }
+                if records.len() >= MAX_TEST_RECORDS {
+                    return incomplete_node_report("results_record_limit_exceeded", suite_failed);
+                }
 
                 let suite: Vec<String> = suite_stacks
                     .get(&stack_key)
                     .map(|s| s.iter().take(nesting).cloned().collect())
                     .unwrap_or_default();
+                let suite_bytes: usize = suite.iter().map(String::len).sum();
+                stored_text_bytes = stored_text_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(suite_bytes);
+                if stored_text_bytes > MAX_TEST_RESULTS_BYTES {
+                    return incomplete_node_report("results_memory_limit_exceeded", suite_failed);
+                }
                 if let Some(stack) = suite_stacks.get_mut(&stack_key) {
                     if stack.len() > nesting {
                         stack.truncate(nesting);
@@ -794,31 +882,54 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     } else {
                         CaseOutcome::Failed
                     }
-                } else if json_truthy_flag(data.get("todo")) {
-                    CaseOutcome::Todo
-                } else if json_truthy_flag(data.get("skip")) {
-                    CaseOutcome::Skipped
                 } else {
-                    CaseOutcome::Passed
+                    let is_todo = match parse_opt_truthy_flag(data.get("todo")) {
+                        Ok(v) => v,
+                        Err(reason) => return incomplete_node_report(reason, suite_failed),
+                    };
+                    let is_skip = match parse_opt_truthy_flag(data.get("skip")) {
+                        Ok(v) => v,
+                        Err(reason) => return incomplete_node_report(reason, suite_failed),
+                    };
+                    if is_todo {
+                        CaseOutcome::Todo
+                    } else if is_skip {
+                        CaseOutcome::Skipped
+                    } else {
+                        CaseOutcome::Passed
+                    }
                 };
 
-                let params = data
-                    .get("params")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let shard = data
-                    .get("shard")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let attempt = data
-                    .get("attempt")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n >= 1);
+                let params = match data.get("params") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+                    Some(JsonValue::String(s)) => {
+                        let Ok(v) = validate_non_empty_text(s, "params") else {
+                            return incomplete_node_report("malformed_event_field", suite_failed);
+                        };
+                        Some(v)
+                    }
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
+                let shard = match data.get("shard") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+                    Some(JsonValue::String(s)) => {
+                        let Ok(v) = validate_non_empty_text(s, "shard") else {
+                            return incomplete_node_report("malformed_event_field", suite_failed);
+                        };
+                        Some(v)
+                    }
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
+                let attempt = match parse_opt_attempt_strict(data.get("attempt")) {
+                    Ok(a) => a,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
 
                 let line_no = data.get("line").and_then(JsonValue::as_i64);
                 let col_no = data.get("column").and_then(JsonValue::as_i64);
@@ -837,27 +948,45 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 meta_pos.push((nesting, line_no, col_no));
             }
             "test:summary" => {
-                let success = data.get("success").and_then(JsonValue::as_bool);
-                let counts = data.get("counts");
-                let failed = counts
-                    .and_then(|c| c.get("failed"))
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(0);
-                let cancelled = counts
-                    .and_then(|c| c.get("cancelled"))
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(0);
+                let success = match data.get("success") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Bool(b)) => Some(*b),
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
+                let counts = match data.get("counts") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(c) if c.is_object() => Some(c),
+                    Some(_) => {
+                        return incomplete_node_report("malformed_event_field", suite_failed)
+                    }
+                };
+                let failed = match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("failed")))
+                {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let cancelled =
+                    match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("cancelled"))) {
+                        Ok(n) => n,
+                        Err(reason) => return incomplete_node_report(reason, suite_failed),
+                    };
                 if success == Some(false) || failed > 0 || cancelled > 0 {
                     suite_failed = true;
                 }
                 if raw_file.is_empty() {
                     saw_terminal_summary = true;
-                } else if let Some(tests_count) = counts
-                    .and_then(|c| c.get("tests"))
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|n| u64::try_from(n).ok())
-                {
-                    file_summary_tests.insert(stack_key, tests_count);
+                } else {
+                    saw_terminal_summary = false;
+                    let tests_count =
+                        match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("tests"))) {
+                            Ok(n) => u64::try_from(n).unwrap_or(0),
+                            Err(reason) => return incomplete_node_report(reason, suite_failed),
+                        };
+                    if counts.and_then(|c| c.get("tests")).is_some() {
+                        file_summary_tests.insert(stack_key, tests_count);
+                    }
                 }
             }
             _ => {}
@@ -955,10 +1084,8 @@ fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTest
         }
         Some(_) => return Err("suite must be string or array".to_string()),
     };
-    let synthetic = obj
-        .get("synthetic")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+    let synthetic = parse_opt_bool_strict(obj.get("synthetic"), false)
+        .map_err(|_| "synthetic must be boolean".to_string())?;
     let params = match obj.get("params") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::String(s)) if s.trim().is_empty() => None,
@@ -971,11 +1098,8 @@ fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTest
         Some(JsonValue::String(s)) => Some(validate_non_empty_text(s, "shard")?),
         Some(_) => return Err("shard must be string".to_string()),
     };
-    let attempt = obj
-        .get("attempt")
-        .and_then(JsonValue::as_i64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n >= 1);
+    let attempt = parse_opt_attempt_strict(obj.get("attempt"))
+        .map_err(|_| "attempt must be positive integer".to_string())?;
 
     Ok(StructuredTestRecord {
         file: normalize_event_file(repo_root, raw_file),
@@ -1016,24 +1140,57 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
                     records: Vec::new(),
                 };
             }
-            let runner_raw = doc
-                .get("runner")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("b3-test-results-v1");
-            let runner = strip_unsafe_control_chars(runner_raw).trim().to_string();
-            let runner = if runner.is_empty() {
-                "b3-test-results-v1".to_string()
-            } else {
-                runner
+            let runner = match doc.get("runner") {
+                None | Some(JsonValue::Null) => "b3-test-results-v1".to_string(),
+                Some(JsonValue::String(s)) => {
+                    let clean = strip_unsafe_control_chars(s).trim().to_string();
+                    if clean.len() > MAX_CASE_TEXT_BYTES {
+                        return StructuredTestReport {
+                            runner: "b3-test-results-v1".to_string(),
+                            complete: false,
+                            incomplete_reason: Some("invalid_runner_name".to_string()),
+                            suite_failed: false,
+                            total_real_tests: 0,
+                            records: Vec::new(),
+                        };
+                    }
+                    if clean.is_empty() {
+                        "b3-test-results-v1".to_string()
+                    } else {
+                        clean
+                    }
+                }
+                Some(_) => {
+                    return StructuredTestReport {
+                        runner: "b3-test-results-v1".to_string(),
+                        complete: false,
+                        incomplete_reason: Some("invalid_runner_name".to_string()),
+                        suite_failed: false,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                }
             };
-            let complete = doc
-                .get("complete")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            let mut suite_failed = doc
-                .get("suite_failed")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
+            let Ok(complete) = parse_opt_bool_strict(doc.get("complete"), false) else {
+                return StructuredTestReport {
+                    runner,
+                    complete: false,
+                    incomplete_reason: Some("malformed_event_field".to_string()),
+                    suite_failed: false,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            };
+            let Ok(mut suite_failed) = parse_opt_bool_strict(doc.get("suite_failed"), false) else {
+                return StructuredTestReport {
+                    runner,
+                    complete: false,
+                    incomplete_reason: Some("malformed_event_field".to_string()),
+                    suite_failed: false,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            };
             let Some(cases_arr) = doc.get("cases").and_then(JsonValue::as_array) else {
                 return StructuredTestReport {
                     runner,
@@ -1044,6 +1201,16 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
                     records: Vec::new(),
                 };
             };
+            if cases_arr.len() > MAX_TEST_RECORDS {
+                return StructuredTestReport {
+                    runner,
+                    complete: false,
+                    incomplete_reason: Some("results_record_limit_exceeded".to_string()),
+                    suite_failed,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            }
             let mut records = Vec::with_capacity(cases_arr.len());
             for c in cases_arr {
                 match parse_b3_case_obj(repo_root, c) {
@@ -1112,6 +1279,16 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
             Some("case") => match parse_b3_case_obj(repo_root, &ev) {
                 Ok(rec) => {
                     saw_complete_summary = false;
+                    if records.len() >= MAX_TEST_RECORDS {
+                        return StructuredTestReport {
+                            runner,
+                            complete: false,
+                            incomplete_reason: Some("results_record_limit_exceeded".to_string()),
+                            suite_failed,
+                            total_real_tests: 0,
+                            records: Vec::new(),
+                        };
+                    }
                     if matches!(rec.outcome, CaseOutcome::Failed | CaseOutcome::Cancelled) {
                         suite_failed = true;
                     }
@@ -1129,23 +1306,59 @@ pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestRe
                 }
             },
             Some("summary") => {
-                if let Some(r) = ev.get("runner").and_then(JsonValue::as_str) {
-                    let clean_r = strip_unsafe_control_chars(r).trim().to_string();
-                    if !clean_r.is_empty() {
-                        runner = clean_r;
+                match ev.get("runner") {
+                    None | Some(JsonValue::Null) => {}
+                    Some(JsonValue::String(r)) => {
+                        let clean_r = strip_unsafe_control_chars(r).trim().to_string();
+                        if clean_r.len() > MAX_CASE_TEXT_BYTES {
+                            return StructuredTestReport {
+                                runner,
+                                complete: false,
+                                incomplete_reason: Some("invalid_runner_name".to_string()),
+                                suite_failed,
+                                total_real_tests: 0,
+                                records: Vec::new(),
+                            };
+                        }
+                        if !clean_r.is_empty() {
+                            runner = clean_r;
+                        }
+                    }
+                    Some(_) => {
+                        return StructuredTestReport {
+                            runner,
+                            complete: false,
+                            incomplete_reason: Some("invalid_runner_name".to_string()),
+                            suite_failed,
+                            total_real_tests: 0,
+                            records: Vec::new(),
+                        };
                     }
                 }
-                if ev
-                    .get("suite_failed")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false)
-                {
+                let Ok(sf) = parse_opt_bool_strict(ev.get("suite_failed"), false) else {
+                    return StructuredTestReport {
+                        runner,
+                        complete: false,
+                        incomplete_reason: Some("malformed_event_field".to_string()),
+                        suite_failed,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                };
+                if sf {
                     suite_failed = true;
                 }
-                saw_complete_summary = ev
-                    .get("complete")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+                let Ok(comp) = parse_opt_bool_strict(ev.get("complete"), false) else {
+                    return StructuredTestReport {
+                        runner,
+                        complete: false,
+                        incomplete_reason: Some("malformed_event_field".to_string()),
+                        suite_failed,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                };
+                saw_complete_summary = comp;
             }
             _ => {
                 return StructuredTestReport {
@@ -1625,5 +1838,96 @@ mod tests {
             !rep_trail.complete,
             "trailing case after summary(complete:true) must invalidate completeness"
         );
+
+        // CL-F1: cli_selector() preserves suite segments starting/ending with ':' and '|' in file
+        let colon_suite = RequiredTestCase::parse(
+            r#"{"file":"tests/a.js","suite":["HTTP:","GET",":v2"],"case":"ok"}"#,
+        )
+        .unwrap();
+        let colon_sel = colon_suite.cli_selector();
+        assert!(
+            colon_sel.starts_with('{'),
+            "leading/trailing ':' in suite must serialize as JSON: {colon_sel}"
+        );
+        assert_eq!(RequiredTestCase::parse(&colon_sel).unwrap(), colon_suite);
+
+        // CL-F3 + SEC-03: node-test-events resets terminal summary on trailing events & rejects bad field types
+        let node_trailing = concat!(
+            r#"{"type":"test:start","data":{"name":"c1","nesting":0,"file":"tests/a.js"}}"#,
+            "\n",
+            r#"{"type":"test:pass","data":{"name":"c1","nesting":0,"file":"tests/a.js"}}"#,
+            "\n",
+            r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"failed":0,"cancelled":0}}}"#,
+            "\n",
+            r#"{"type":"test:pass","data":{"name":"c2","nesting":0,"file":"tests/a.js"}}"#,
+            "\n"
+        );
+        assert!(
+            !parse_node_test_events(&fake_root(), node_trailing).complete,
+            "trailing node:test event after root summary must invalidate completeness"
+        );
+        let node_bad_file = r#"{"type":"test:summary","data":{"file":123,"success":true}}"#;
+        assert_eq!(
+            parse_node_test_events(&fake_root(), node_bad_file)
+                .incomplete_reason
+                .as_deref(),
+            Some("malformed_event_field")
+        );
+        let node_bad_skip = concat!(
+            r#"{"type":"test:pass","data":{"name":"c1","nesting":0,"file":"tests/a.js","skip":1}}"#,
+            "\n",
+            r#"{"type":"test:summary","data":{"success":true}}"#
+        );
+        assert_eq!(
+            parse_node_test_events(&fake_root(), node_bad_skip)
+                .incomplete_reason
+                .as_deref(),
+            Some("malformed_event_field")
+        );
+        let b3_bad_syn = r#"{"schema":"b3-test-results-v1","complete":true,"cases":[{"file":"tests/a.js","case":"c1","status":"pass","synthetic":"yes"}]}"#;
+        assert!(!parse_b3_test_results_v1(&fake_root(), b3_bad_syn).complete);
+        let huge_runner = "r".repeat(MAX_CASE_TEXT_BYTES + 1);
+        let b3_huge_runner = format!(
+            r#"{{"schema":"b3-test-results-v1","runner":"{huge_runner}","complete":true,"cases":[]}}"#
+        );
+        assert_eq!(
+            parse_b3_test_results_v1(&fake_root(), &b3_huge_runner)
+                .incomplete_reason
+                .as_deref(),
+            Some("invalid_runner_name")
+        );
+
+        // SEC-01: oversized case name in node:test events fails closed instead of unbounded allocation
+        let huge_name = "x".repeat(MAX_CASE_TEXT_BYTES + 1);
+        let node_huge_name = format!(
+            r#"{{"type":"test:start","data":{{"name":"{huge_name}","nesting":0,"file":"tests/a.js"}}}}"#
+        );
+        assert_eq!(
+            parse_node_test_events(&fake_root(), &node_huge_name)
+                .incomplete_reason
+                .as_deref(),
+            Some("excessive_case_name_length")
+        );
+
+        // F1 + CL-F2: macOS /private/var alias and Unix symlinked parent root normalize cleanly
+        assert_eq!(
+            crate::fs::collapse_macos_private_prefix("/private/var/folders/x/repo/tests/a.js"),
+            "/var/folders/x/repo/tests/a.js"
+        );
+        #[cfg(unix)]
+        {
+            let tmp = crate::guard::test_support::TempDirGuard::new("v292-sym-root");
+            let real_repo = tmp.path.join("real-repo");
+            let tests_dir = real_repo.join("tests");
+            std::fs::create_dir_all(&tests_dir).unwrap();
+            let real_file = tests_dir.join("a.test.mjs");
+            std::fs::write(&real_file, "").unwrap();
+            let link_repo = tmp.path.join("link-repo");
+            std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+            assert_eq!(
+                normalize_event_file(&link_repo, &real_file.to_string_lossy()),
+                Some("tests/a.test.mjs".to_string())
+            );
+        }
     }
 }
