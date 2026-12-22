@@ -2462,6 +2462,38 @@ fn test_verify_receipt_inner(
             .iter()
             .any(|p| p == ".");
 
+    // R1-1: Every required or proven test case file must be covered by the receipt's
+    // relevant_paths scope (or ALL) so modifying/skipping/deleting the test file invalidates
+    // freshness across verify-check, --reuse-from, precommit, and run-check.
+    if !rec_is_all {
+        let mut req_case_files: Vec<String> = Vec::new();
+        for c in required_cases {
+            if !req_case_files.iter().any(|p| p == &c.file) {
+                req_case_files.push(c.file.clone());
+            }
+        }
+        if let Some(ref proven) = parsed_proven_cases {
+            for c in proven {
+                if !req_case_files.iter().any(|p| p == &c.file) {
+                    req_case_files.push(c.file.clone());
+                }
+            }
+        }
+        if !req_case_files.is_empty() {
+            if let Some(uncovered) =
+                validate_receipt_covers_paths(&kv["relevant_paths"], &req_case_files)
+            {
+                return fail_sum(
+                    1,
+                    format!(
+                        "VERIFY_SCOPE_MISMATCH: uncovered required_case path ({})",
+                        uncovered.join(",")
+                    ),
+                );
+            }
+        }
+    }
+
     if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
         return fail_sum(
             1,
@@ -5500,6 +5532,45 @@ impl Drop for TempResultsFileGuard {
     }
 }
 
+/// Exclusive per-run lock file for an explicit `--test-results-file` path so concurrent
+/// verification jobs cannot delete, overwrite, or read each other's results file (R1-4).
+struct ExplicitResultsFileLock {
+    lock_path: PathBuf,
+}
+
+impl ExplicitResultsFileLock {
+    fn acquire(target: &Path) -> Result<Self, B3Error> {
+        let lock_path = PathBuf::from(format!("{}.b3-lock", target.to_string_lossy()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                Ok(Self { lock_path })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file is exclusively locked by another active verification run",
+                1,
+            )),
+            Err(e) => Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to acquire --test-results-file lock: {e}"),
+                1,
+            )),
+        }
+    }
+}
+
+impl Drop for ExplicitResultsFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
 fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
     path_is_same_or_descendant(cand, base, case_ins)
         && !path_is_same_or_descendant(base, cand, case_ins)
@@ -5580,7 +5651,7 @@ fn resolve_safe_test_results_file(
     if let Some(ext) = full.extension().and_then(|e| e.to_str()) {
         if matches!(
             ext.to_ascii_lowercase().as_str(),
-            "verify" | "receipt" | "dispatch" | "manifest" | "md" | "log"
+            "verify" | "receipt" | "dispatch" | "manifest" | "md" | "log" | "b3-lock"
         ) {
             return Err(fail(
                 "VERIFY_RUN_FAIL: --test-results-file uses reserved B3 artifact extension",
@@ -5756,6 +5827,16 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             1,
         ));
     }
+    // R1-4: Validate --test-results-format before resolving, locking, or clearing --test-results-file
+    // so an unusable format never mutates or deletes an existing file.
+    if !case_opts.test_results_file.trim().is_empty()
+        && TestResultsFormat::parse(case_opts.test_results_format.trim()).is_none()
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file requires a supported --test-results-format (node-test-events|b3-test-results-v1)",
+            1,
+        ));
+    }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let Some((full_receipt, receipt_rel)) =
@@ -5899,7 +5980,28 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         "VERIFY_RUN_FAIL",
     )?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
-    let rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
+    let mut rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
+
+    // R1-1: Auto-include required-case test files in the read/fingerprint scope of scoped runs
+    // (never expanding write ownership) so editing/skipping/deleting a required test invalidates
+    // the receipt. If a required-case filename contains a literal comma (incompatible with CSV
+    // relevant_paths), fall back safely to ALL scope.
+    if !parsed_required_cases.is_empty() && !rel_arr.is_empty() && !rel_arr.iter().any(|p| p == ".")
+    {
+        if parsed_required_cases.iter().any(|c| c.file.contains(',')) {
+            rel_arr.clear();
+        } else {
+            let current_csv = rel_arr.join(",");
+            for c in &parsed_required_cases {
+                if validate_receipt_covers_paths(&current_csv, std::slice::from_ref(&c.file))
+                    .is_some()
+                    && !rel_arr.iter().any(|p| p == &c.file)
+                {
+                    rel_arr.push(c.file.clone());
+                }
+            }
+        }
+    }
 
     if eff_scope.eq_ignore_ascii_case("full")
         && !rel_arr.is_empty()
@@ -6285,18 +6387,22 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         }
     }
 
-    // Validate --test-results-file BEFORE invalidating any prior destination receipt so an
-    // invalid results path never destroys valid prior evidence.
-    let explicit_results_path = if !case_opts.test_results_file.trim().is_empty() {
-        Some(resolve_safe_test_results_file(
-            &repo_root,
-            &full_receipt,
-            &full_log,
-            case_opts.test_results_file,
-        )?)
-    } else {
-        None
-    };
+    // Validate and exclusively lock --test-results-file BEFORE invalidating any prior destination
+    // receipt so invalid paths or concurrent collisions never destroy valid prior evidence or a
+    // peer worker's active results file (R1-4).
+    let (explicit_results_path, explicit_results_lock) =
+        if !case_opts.test_results_file.trim().is_empty() {
+            let p = resolve_safe_test_results_file(
+                &repo_root,
+                &full_receipt,
+                &full_log,
+                case_opts.test_results_file,
+            )?;
+            let lock = ExplicitResultsFileLock::acquire(&p)?;
+            (Some(p), Some(lock))
+        } else {
+            (None, None)
+        };
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
@@ -6602,6 +6708,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             None
         };
     drop(temp_results_guard);
+    drop(explicit_results_lock);
 
     let mut post_cfg_mismatch = false;
     let (post_fp, head_changed, tree_changed) = if pre_was_clean

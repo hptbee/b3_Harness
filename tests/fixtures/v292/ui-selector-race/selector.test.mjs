@@ -53,10 +53,10 @@ describe('ui selector A->B->A race', () => {
     const pB = ctrl.select('B');
     const pA2 = ctrl.select('A');
 
-    // Newer A2 completes first with fresh v2; earlier A1 resolves later with stale v1.
+    // Newer A2 completes first with fresh v2; earlier B and A1 resolve later with stale payloads.
     reqA2.resolve({ id: 'A', version: 'v2-current' });
     await pA2;
-    reqB.reject(new Error('cancelled B'));
+    reqB.resolve({ id: 'B', version: 'stale-B' });
     await pB;
     reqA1.resolve({ id: 'A', version: 'v1-stale' });
     await pA1;

@@ -669,7 +669,8 @@ fn parse_opt_truthy_flag(val: Option<&JsonValue>) -> Result<bool, &'static str> 
     match val {
         None | Some(JsonValue::Null) => Ok(false),
         Some(JsonValue::Bool(b)) => Ok(*b),
-        Some(JsonValue::String(s)) => Ok(!s.trim().is_empty()),
+        // Node.js `node:test` follows JS truthiness for string directives: `" "` is truthy!
+        Some(JsonValue::String(s)) => Ok(!s.is_empty()),
         Some(_) => Err("malformed_event_field"),
     }
 }
@@ -838,10 +839,30 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
                 let is_fail = ev_type == "test:fail";
-                if is_fail {
-                    suite_failed = true;
-                }
+                let is_todo = match parse_opt_truthy_flag(data.get("todo")) {
+                    Ok(v) => v,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let is_skip = match parse_opt_truthy_flag(data.get("skip")) {
+                    Ok(v) => v,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                let failure_type = if is_fail {
+                    data.get("details")
+                        .and_then(|d| d.get("error"))
+                        .and_then(|e| e.get("failureType"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                let is_cancelled = is_fail
+                    && (failure_type == "cancelledByParent" || failure_type == "testCancelled");
+
                 if details_type == "suite" {
+                    if is_fail && (is_cancelled || (!is_todo && !is_skip)) {
+                        suite_failed = true;
+                    }
                     if let Some(stack) = suite_stacks.get_mut(&stack_key) {
                         if stack.len() > nesting {
                             stack.truncate(nesting);
@@ -870,34 +891,21 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     }
                 }
 
-                let outcome = if is_fail {
-                    let failure_type = data
-                        .get("details")
-                        .and_then(|d| d.get("error"))
-                        .and_then(|e| e.get("failureType"))
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
-                    if failure_type == "cancelledByParent" || failure_type == "testCancelled" {
-                        CaseOutcome::Cancelled
-                    } else {
-                        CaseOutcome::Failed
-                    }
+                // R1-2: Node directives (`todo`, `skip`) take priority over `test:fail`/`test:pass`
+                // except on cancellation; an unrelated expected-TODO failure does not fail the suite,
+                // while a TODO or skipped target itself is always rejected as unproven.
+                let outcome = if is_cancelled {
+                    suite_failed = true;
+                    CaseOutcome::Cancelled
+                } else if is_todo {
+                    CaseOutcome::Todo
+                } else if is_skip {
+                    CaseOutcome::Skipped
+                } else if is_fail {
+                    suite_failed = true;
+                    CaseOutcome::Failed
                 } else {
-                    let is_todo = match parse_opt_truthy_flag(data.get("todo")) {
-                        Ok(v) => v,
-                        Err(reason) => return incomplete_node_report(reason, suite_failed),
-                    };
-                    let is_skip = match parse_opt_truthy_flag(data.get("skip")) {
-                        Ok(v) => v,
-                        Err(reason) => return incomplete_node_report(reason, suite_failed),
-                    };
-                    if is_todo {
-                        CaseOutcome::Todo
-                    } else if is_skip {
-                        CaseOutcome::Skipped
-                    } else {
-                        CaseOutcome::Passed
-                    }
+                    CaseOutcome::Passed
                 };
 
                 let params = match data.get("params") {
@@ -948,45 +956,42 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 meta_pos.push((nesting, line_no, col_no));
             }
             "test:summary" => {
-                let success = match data.get("success") {
-                    None | Some(JsonValue::Null) => None,
-                    Some(JsonValue::Bool(b)) => Some(*b),
-                    Some(_) => {
-                        return incomplete_node_report("malformed_event_field", suite_failed)
-                    }
+                // R1-3: Require a structurally valid `test:summary` with explicit boolean `success`
+                // and `counts` object containing non-negative integer `tests` (reject empty `{}`).
+                let Some(success) = data.get("success").and_then(JsonValue::as_bool) else {
+                    return incomplete_node_report("malformed_summary_event", suite_failed);
                 };
-                let counts = match data.get("counts") {
-                    None | Some(JsonValue::Null) => None,
-                    Some(c) if c.is_object() => Some(c),
-                    Some(_) => {
-                        return incomplete_node_report("malformed_event_field", suite_failed)
-                    }
+                let Some(counts) = data.get("counts").filter(|c| c.is_object()) else {
+                    return incomplete_node_report("malformed_summary_event", suite_failed);
                 };
-                let failed = match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("failed")))
-                {
+                let Some(tests_raw) = counts
+                    .get("tests")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| u64::try_from(n).ok())
+                else {
+                    return incomplete_node_report("malformed_summary_event", suite_failed);
+                };
+                for opt_key in ["passed", "skipped", "todo"] {
+                    if parse_opt_nonneg_i64_strict(counts.get(opt_key)).is_err() {
+                        return incomplete_node_report("malformed_event_field", suite_failed);
+                    }
+                }
+                let failed = match parse_opt_nonneg_i64_strict(counts.get("failed")) {
                     Ok(n) => n,
                     Err(reason) => return incomplete_node_report(reason, suite_failed),
                 };
-                let cancelled =
-                    match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("cancelled"))) {
-                        Ok(n) => n,
-                        Err(reason) => return incomplete_node_report(reason, suite_failed),
-                    };
-                if success == Some(false) || failed > 0 || cancelled > 0 {
+                let cancelled = match parse_opt_nonneg_i64_strict(counts.get("cancelled")) {
+                    Ok(n) => n,
+                    Err(reason) => return incomplete_node_report(reason, suite_failed),
+                };
+                if !success || failed > 0 || cancelled > 0 {
                     suite_failed = true;
                 }
                 if raw_file.is_empty() {
                     saw_terminal_summary = true;
                 } else {
                     saw_terminal_summary = false;
-                    let tests_count =
-                        match parse_opt_nonneg_i64_strict(counts.and_then(|c| c.get("tests"))) {
-                            Ok(n) => u64::try_from(n).unwrap_or(0),
-                            Err(reason) => return incomplete_node_report(reason, suite_failed),
-                        };
-                    if counts.and_then(|c| c.get("tests")).is_some() {
-                        file_summary_tests.insert(stack_key, tests_count);
-                    }
+                    file_summary_tests.insert(stack_key, tests_raw);
                 }
             }
             _ => {}

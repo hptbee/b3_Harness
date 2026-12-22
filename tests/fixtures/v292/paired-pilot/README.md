@@ -21,16 +21,29 @@ Isolated pilot specification and out-of-worker grader for comparing implementati
 ## Reproducible Commands
 
 ```bash
-# 1. Run deterministic paired pilot validation and out-of-worker replay grader
+# 1. Run deterministic paired pilot validation and out-of-worker structured replay grader
 node tests/fixtures/v292/paired-pilot/grader/grade.mjs
 
-# 2. Run Rust required-case proof, 3-stage UI/SQLite replays, and cross-run ownership suites
+# 2. Run grader positive/negative mutation and local 3-snapshot summary controls
+node --test tests/fixtures/v292/paired-pilot/grader/review.test.mjs
+
+# 3. Opt-in local 3-snapshot summary from an existing B3 run directory (docs/roadmap.md §v2.9.2)
+#    Reads metadata only (progress.md, evidence/*.verify, review-loop/*/ledger.md, dispatches/*.dispatch).
+#    Excludes source code, prompts, credentials, and raw logs; emits UNKNOWN for unobserved telemetry.
+node tests/fixtures/v292/paired-pilot/grader/grade.mjs --run-dir <RUN_DIR>
+
+# 4. Run Rust required-case proof, 3-stage UI/SQLite replays, and cross-run ownership suites
 cargo test --test guard_security_and_behavior v292_
 cargo test --test plan_intelligence v292_
 
-# 3. Verify zero always-on context growth and strict budgets
+# 5. Verify zero always-on context growth and strict budgets
 b3 context measure --strict
 ```
+
+## Arms vs Roadmap Lifecycle Snapshots
+
+- **Experiment Arms (`Arm A / Arm B / Arm C`):** Compare implementation configurations (`A` = frozen baseline, `B` = v2.9.2 Build + proof, `C` = optional `b3-implementer` deferred by default).
+- **Lifecycle Snapshots (`Snapshot A / Snapshot B / Snapshot C`, per `docs/roadmap.md`):** Measure three moments of the **same** task run (`A` = after build/verification before review, `B` = after review and fixes, `C` = final independent grading) via `grade.mjs --run-dir <RUN_DIR>`.
 
 ## Live Multi-Host Protocol (`NOT_VERIFIED` / `UNKNOWN` Offline)
 

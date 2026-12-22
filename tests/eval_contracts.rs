@@ -4799,9 +4799,22 @@ fn v292_build_method_required_case_and_paired_pilot_contracts() {
         let stdout_s = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout_s.contains("\"manifest_valid\": true")
+                && stdout_s.contains("\"fix_induced_regression_confirmed\": true")
                 && stdout_s.contains("\"status\": \"DEFERRED_NOT_ADDED_BY_DEFAULT\"")
                 && stdout_s.contains("\"tokens_by_phase_through_merge_readiness\": \"UNKNOWN\""),
             "unexpected paired pilot grader output:\n{stdout_s}"
+        );
+
+        let rev_out = std::process::Command::new("node")
+            .args(["--test"])
+            .arg(root.join("tests/fixtures/v292/paired-pilot/grader/review.test.mjs"))
+            .output()
+            .expect("run paired pilot grader review tests");
+        assert!(
+            rev_out.status.success(),
+            "paired pilot grader review.test.mjs failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&rev_out.stdout),
+            String::from_utf8_lossy(&rev_out.stderr)
         );
     }
 }

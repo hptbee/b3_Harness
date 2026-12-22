@@ -6036,4 +6036,111 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         .expect("multi-spec inline required_cases with JSON semicolons must validate");
     assert_eq!(multi_plan.tasks[0].required_cases.len(), 2);
     assert_eq!(multi_plan.tasks[1].required_cases.len(), 2);
+
+    // R1-1 run-check sibling: legacy narrow receipt missing required_cases test file in relevant_paths
+    // must be rejected by run-check (VERIFY_SCOPE_MISMATCH) even when proven_cases matches!
+    let valid_rcpt_text = std::fs::read_to_string(&rcpt).unwrap();
+    let narrow_rcpt_text = valid_rcpt_text
+        .lines()
+        .map(|l| {
+            if l.starts_with("relevant_paths=") {
+                "relevant_paths=src/widget.js".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(&rcpt, &narrow_rcpt_text);
+    let (_, rco_narrow, _) = run_b3_env(
+        &["guard", "run-check", "--repo-root", r, "--format", "json"],
+        None,
+        &env,
+        &[],
+    );
+    assert!(
+        rco_narrow.contains("VERIFY_SCOPE_MISMATCH")
+            && rco_narrow.contains("tests/widget.test.mjs"),
+        "run-check must reject receipt whose relevant_paths omits required_cases file:\n{rco_narrow}"
+    );
+    // Restore valid receipt before R1-7 test
+    write_lf(&rcpt, &valid_rcpt_text);
+
+    // R1-7 end-to-end: file containing `|` round-trips losslessly through plan -> fingerprint -> packet -> verify
+    let pipe_spec = r#"{"file":"tests/input|suite=second","case":"target"}"#;
+    let pipe_plan_md = format!(
+        "# Pipe Plan\n- plan_id: pipe-p\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/widget.js\n\
+         - acceptance_criteria: AC1: pipe file\n\
+         - verification: echo ok\n\
+         - required_cases:\n  - {pipe_spec}\n"
+    );
+    let pipe_plan = b3::guard::plan::parse_plan_markdown(&pipe_plan_md, None);
+    b3::guard::plan::validate_plan(&pipe_plan, "").expect("pipe file plan validates");
+    let pipe_plan_fp =
+        b3::guard::plan::compute_task_contract_fp(&pipe_plan, &pipe_plan.tasks[0]).unwrap();
+    let (pfk, pfo, pfe) = run_b3(&[
+        "guard",
+        "fingerprint",
+        "--scope",
+        "src/widget.js",
+        "--criteria",
+        "AC1: pipe file",
+        "--verification",
+        "echo ok",
+        "--required-case",
+        pipe_spec,
+    ]);
+    assert_eq!(pfk, 0, "{pfo}\n{pfe}");
+    assert_eq!(
+        pipe_plan_fp,
+        pfo.trim(),
+        "plan and CLI fingerprints must agree for `|` in file field"
+    );
+    let pipe_report = r#"{"schema":"b3-test-results-v1","runner":"pipe-pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/input|suite=second","case":"target","status":"pass"}]}"#;
+    let pipe_cmd = if cfg!(windows) {
+        format!("Write-Output '{}'; exit 0", pipe_report.replace('\'', "''"))
+    } else {
+        format!("printf '%s\\n' '{}'", pipe_report)
+    };
+    let pipe_rcpt = run_dir.join("evidence/T_PIPE.verify");
+    let (pvc, pvo, pve) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_PIPE",
+            "--verify-cmd",
+            &pipe_cmd,
+            "--required-case",
+            &pipe_plan.tasks[0].required_cases[0],
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            pipe_rcpt.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pvc, 0, "pipe-file verify-run must pass: {pvo}\n{pve}");
+    let (pvck, pvco, pvce) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            pipe_rcpt.to_str().unwrap(),
+            "--required-case",
+            pipe_spec,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pvck, 0, "pipe-file verify-check must pass: {pvco}\n{pvce}");
 }

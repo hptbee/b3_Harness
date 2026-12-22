@@ -1,8 +1,10 @@
 // Isolated 3-stage Async UI selector controller for B3 v2.9.2 regression replay.
-// Stage 0: buggy (no race/cancellation guard: late error from B and stale A both corrupt state).
-// Stage 1: intermediate fix (guards late error by activeId, but still checks activeId instead of
-//          request sequence on success -> reselecting A lets stale earlier A overwrite newer A).
-// Stage 2: final fix (monotonic request sequence + AbortController cancellation).
+// Stage 0: buggy on late errors ONLY — success handler already guards by monotonic `seq === latestSeq`
+//          (so stale success A(1)->B(2)->A(3) passes), while error handler is unguarded.
+// Stage 1: intermediate fix introduces a fix-induced regression — developer replaces `seq === latestSeq`
+//          with a shared `id === activeId` guard across both handlers. That fixes late error from B,
+//          but regresses A(1)->B(2)->A(3) stale success because activeId is still 'A'.
+// Stage 2: final fix — monotonic request sequence + AbortController cancellation on both paths.
 
 export function createSelectorController(fetchItem, stage = 'stage2') {
   let state = {
@@ -39,12 +41,15 @@ export function createSelectorController(fetchItem, stage = 'stage2') {
       .then(
         (data) => {
           if (stage === 'stage0') {
-            state = { ...state, status: 'ready', data, error: null };
+            // Stage 0 already prevents stale success via sequence check; only late errors are broken.
+            if (seq === latestSeq) {
+              state = { ...state, status: 'ready', data, error: null };
+            }
             return;
           }
           if (stage === 'stage1') {
-            // BUG: checking id === activeId fixes B->A mismatch, but fails on A(1)->B(2)->A(3)
-            // when stale A(1) resolves AFTER newer A(3) because activeId is still 'A'.
+            // FIX-INDUCED REGRESSION: replacing `seq === latestSeq` with `id === activeId` fixes
+            // B->A late errors, but lets stale A(1) overwrite newer A(3) on A->B->A reselection.
             if (id === activeId) {
               state = { ...state, status: 'ready', data, error: null };
             }
@@ -57,6 +62,7 @@ export function createSelectorController(fetchItem, stage = 'stage2') {
         },
         (err) => {
           if (stage === 'stage0') {
+            // Stage 0 bug: unguarded error handler lets late error from B overwrite ready A.
             state = { ...state, status: 'error', error: err.message };
             return;
           }
