@@ -5363,3 +5363,368 @@ fn pr104r12_2_validate_plan_rejects_comma_scope_and_keeps_readonly_comma() {
         );
     }
 }
+
+#[test]
+fn pr104r13_dispatch_path_validation_unified_roundtrip() {
+    let tmp = TempDirGuard::new("b3-pr104r13-dispatch-paths");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let repo_s = repo.to_string_lossy().replace('\\', "/");
+    let state_s = state.to_string_lossy().replace('\\', "/");
+    let env = [("B3_STATE_HOME", state_s.as_str())];
+
+    common::git_in(&repo, &["init", "-b", "main"]);
+    common::git_in(&repo, &["config", "user.name", "Test"]);
+    common::git_in(&repo, &["config", "user.email", "test@example.com"]);
+    for rel in [
+        "src/ok.rs",
+        "docs/v1..2.md",
+        "docs/lang=en.md",
+        "docs/v1..2-ref.md",
+        "docs/lang=fr.md",
+        "docs/Release - Notes.md",
+        "src/pages/[id].tsx",
+        "docs/a, b.md",
+    ] {
+        write_lf(&repo.join(rel), "seed\n");
+    }
+    common::git_in(&repo, &["add", "."]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+
+    let (rc, run_out, run_err) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--slug",
+            "r13",
+            "--timestamp",
+            "20261222-0300",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc, 0, "{run_out}\n{run_err}");
+    let run_id = run_out.trim().to_string();
+    let (rr, rr_out, rr_err) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rr, 0, "{rr_out}\n{rr_err}");
+    let run_dir = std::path::PathBuf::from(rr_out.trim());
+    write_lf(
+        &run_dir.join("master-plan.md"),
+        "# R13\n- plan_id: p\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: docs,src\n\
+         - consumed_outputs: `docs/a, b.md`\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n",
+    );
+    let fp = "0".repeat(64);
+    let disp_dir = run_dir.join("dispatches");
+
+    let find_dispatch_file = |tid: &str, aid: &str| -> Option<std::path::PathBuf> {
+        let prefix = format!(
+            "{}__{}__",
+            tid.to_ascii_lowercase(),
+            aid.to_ascii_lowercase()
+        );
+        std::fs::read_dir(&disp_dir).ok()?.flatten().find_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            (name.starts_with(&prefix) && name.ends_with(".dispatch")).then(|| e.path())
+        })
+    };
+
+    // 1. Valid paths (regression + ordinary positive controls) must survive
+    //    record -> run-check -> exit -> persisted inspection -> run-check.
+    let valid_cases = [
+        ("T001", "v1", "docs/v1..2.md", "docs/lang=en.md"),
+        ("T002", "v2", "docs/lang=en.md", "docs/v1..2.md"),
+        (
+            "T003",
+            "v3",
+            "docs/Release - Notes.md",
+            "src/pages/[id].tsx",
+        ),
+        (
+            "T004",
+            "v4",
+            "src/pages/[id].tsx",
+            "docs/Release - Notes.md",
+        ),
+        ("T005", "v5", "src/ok.rs", "docs/v1..2-ref.md"),
+    ];
+    for (tid, aid, writes, reads) in valid_cases {
+        let (c, o, e) = run_b3_env(
+            &[
+                "guard",
+                "run-dispatch",
+                "--action",
+                "record",
+                "--repo-root",
+                &repo_s,
+                "--task-id",
+                tid,
+                "--agent-id",
+                aid,
+                "--plan-version",
+                "1",
+                "--fingerprint",
+                &fp,
+                "--mode",
+                "SHARED_DISJOINT_WRITES",
+                "--worker-root",
+                &repo_s,
+                "--write-paths",
+                writes,
+                "--read-paths",
+                reads,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(c, 0, "record {tid}/{aid} ({writes}, {reads}): {o}\n{e}");
+
+        let (cc, co, ce) = run_b3_env(
+            &["guard", "run-check", "--repo-root", &repo_s],
+            None,
+            &env,
+            &[],
+        );
+        assert!(
+            !format!("{co}\n{ce}").contains("DISPATCH_CORRUPT"),
+            "run-check after record {tid}/{aid} (rc={cc}): {co}\n{ce}"
+        );
+
+        let (ec, eo, ee) = run_b3_env(
+            &[
+                "guard",
+                "run-dispatch",
+                "--action",
+                "exit",
+                "--repo-root",
+                &repo_s,
+                "--task-id",
+                tid,
+                "--agent-id",
+                aid,
+                "--host-confirmed",
+                "--outcome",
+                "completed",
+                "--read-paths",
+                "docs/v1..2-ref.md,docs/lang=fr.md",
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(ec, 0, "exit {tid}/{aid} ({writes}, {reads}): {eo}\n{ee}");
+
+        let disp_file = find_dispatch_file(tid, aid)
+            .unwrap_or_else(|| panic!("missing dispatch file for {tid}/{aid}"));
+        let raw = std::fs::read_to_string(&disp_file).unwrap();
+        assert!(
+            raw.contains(&format!("write_paths={writes}")),
+            "write_paths mismatch in {disp_file:?}:\n{raw}"
+        );
+        assert!(
+            raw.contains(&format!("read_paths={reads}")),
+            "read_paths mismatch in {disp_file:?}:\n{raw}"
+        );
+        assert!(
+            raw.contains("\"docs/v1..2-ref.md\"") && raw.contains("\"docs/lang=fr.md\""),
+            "read_snapshot missing exit reads in {disp_file:?}:\n{raw}"
+        );
+        if tid == "T001" {
+            assert!(
+                raw.contains("\"docs/a, b.md\""),
+                "read_snapshot must preserve consumed_outputs comma path in {disp_file:?}:\n{raw}"
+            );
+        }
+    }
+
+    let (cc, co, ce) = run_b3_env(
+        &["guard", "run-check", "--repo-root", &repo_s],
+        None,
+        &env,
+        &[],
+    );
+    assert!(
+        !format!("{co}\n{ce}").contains("DISPATCH_CORRUPT"),
+        "final run-check (rc={cc}): {co}\n{ce}"
+    );
+
+    // 2. Unsupported paths must be rejected BEFORE persisting any dispatch file.
+    let bad_paths = [
+        ("semi", "docs/a;b.md"),
+        ("pipe", "docs/a|b.md"),
+        ("tilde", "~secret/a.md"),
+        ("double_slash", "src//a.rs"),
+        ("dotdot_seg", "../escape.rs"),
+        ("colon_ads", "README:ads"),
+        ("glob_star", "a*b.rs"),
+        ("backtick_comma", "`docs/a, b.md`"),
+        ("dotenv", ".env"),
+        ("git_config", ".git/config"),
+        ("b3_ship", ".b3/ship/x.md"),
+        ("split_bracket_env", "[[.env,a]]"),
+        ("split_bracket_pair", "[[src/a.rs,src/b.rs]]"),
+        ("split_bracket_empty", "[[,]]"),
+        ("split_bracket_none", "[[none,a]]"),
+        ("win_dotdot_space", "src/.. /foo.rs"),
+        ("win_dotdot_triple", "src/.../foo.rs"),
+    ];
+    for (idx, (label, bad)) in bad_paths.iter().enumerate() {
+        for (dir_tag, writes, reads) in [("w", *bad, ""), ("r", "src/ok.rs", *bad)] {
+            let tid = format!("T1{:02}", idx + 1);
+            let aid = format!("bad_{dir_tag}_{idx}");
+            let (c, o, e) = run_b3_env(
+                &[
+                    "guard",
+                    "run-dispatch",
+                    "--action",
+                    "record",
+                    "--repo-root",
+                    &repo_s,
+                    "--task-id",
+                    &tid,
+                    "--agent-id",
+                    &aid,
+                    "--plan-version",
+                    "1",
+                    "--fingerprint",
+                    &fp,
+                    "--mode",
+                    "SHARED_DISJOINT_WRITES",
+                    "--worker-root",
+                    &repo_s,
+                    "--write-paths",
+                    writes,
+                    "--read-paths",
+                    reads,
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_ne!(c, 0, "{label}/{dir_tag} should be rejected: {o}\n{e}");
+            assert!(
+                find_dispatch_file(&tid, &aid).is_none(),
+                "{label}/{dir_tag} must not persist dispatch state for {tid}/{aid}"
+            );
+        }
+    }
+
+    // [none] must be rejected for non-empty write_paths (allow_empty = false).
+    let (bn_c, bn_o, bn_e) = run_b3_env(
+        &[
+            "guard",
+            "run-dispatch",
+            "--action",
+            "record",
+            "--repo-root",
+            &repo_s,
+            "--task-id",
+            "T199",
+            "--agent-id",
+            "bad_w_bracket_none",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &repo_s,
+            "--write-paths",
+            "[none]",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_ne!(bn_c, 0, "bracket_none write must fail: {bn_o}\n{bn_e}");
+    assert!(
+        find_dispatch_file("T199", "bad_w_bracket_none").is_none(),
+        "bracket_none write must not persist dispatch state"
+    );
+
+    // 3. Unsupported exit --read-paths must be rejected before mutating persisted state.
+    let (rc2, ro2, re2) = run_b3_env(
+        &[
+            "guard",
+            "run-dispatch",
+            "--action",
+            "record",
+            "--repo-root",
+            &repo_s,
+            "--task-id",
+            "T200",
+            "--agent-id",
+            "active1",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &repo_s,
+            "--write-paths",
+            "src/ok.rs",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc2, 0, "{ro2}\n{re2}");
+    let active_file = find_dispatch_file("T200", "active1")
+        .expect("missing active dispatch file for T200/active1");
+    let before = std::fs::read_to_string(&active_file).unwrap();
+    let (ec2, eo2, ee2) = run_b3_env(
+        &[
+            "guard",
+            "run-dispatch",
+            "--action",
+            "exit",
+            "--repo-root",
+            &repo_s,
+            "--task-id",
+            "T200",
+            "--agent-id",
+            "active1",
+            "--host-confirmed",
+            "--outcome",
+            "completed",
+            "--read-paths",
+            "docs/a;b.md",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_ne!(ec2, 0, "bad exit read path must fail: {eo2}\n{ee2}");
+    let after = std::fs::read_to_string(&active_file).unwrap();
+    assert_eq!(
+        before, after,
+        "failed exit must leave active dispatch record unchanged"
+    );
+    assert!(after.contains("state=active\n"));
+}

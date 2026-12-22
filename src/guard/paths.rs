@@ -15,7 +15,7 @@ use crate::fs::{
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
-use crate::guard::plan::{compute_task_contract_fp, is_safe_plan_rel_path, parse_plan_markdown};
+use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -1300,13 +1300,36 @@ pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn is_safe_dispatch_rel_path(p: &str) -> bool {
-    is_safe_plan_rel_path(p)
-        && !test_secret_path(p)
-        && !is_protected_dot_b3_config_rel(p)
-        && !test_checkpoint_staging_path(p, true)
-        && !p
+    let norm = p.trim();
+    let trimmed = norm.trim_end_matches('/');
+    norm == p
+        && !norm.is_empty()
+        && !trimmed.is_empty()
+        && norm != "."
+        && !norm.starts_with('/')
+        && !norm.starts_with('~')
+        && !norm.contains('\\')
+        && !norm.contains("//")
+        && !norm.contains('`')
+        && !crate::fs::has_dotdot_segment(norm)
+        && !has_control_chars(norm)
+        && !norm
+            .bytes()
+            .any(|b| matches!(b, b';' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
+        && !test_secret_path(trimmed)
+        && !is_protected_dot_b3_config_rel(trimmed)
+        && !test_checkpoint_staging_path(trimmed, true)
+        && !norm
             .split('/')
             .any(|s| s == "." || s.eq_ignore_ascii_case(".git"))
+}
+
+pub(crate) fn is_safe_dispatch_csv_path(p: &str) -> bool {
+    is_safe_dispatch_rel_path(p)
+        && !p.contains(',')
+        && p != "none"
+        && p != "[]"
+        && !(p.starts_with('[') && p.ends_with(']'))
 }
 
 fn normalized_safe_dispatch_paths(paths: &[String]) -> Option<Vec<String>> {
@@ -2939,6 +2962,17 @@ pub(crate) fn read_approach_header_checked(
     Ok(header)
 }
 
+fn parse_dispatch_csv_paths(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "none" {
+        return Vec::new();
+    }
+    t.split(',')
+        .map(normalize_path_value)
+        .filter(|p| !p.is_empty() && p != "none")
+        .collect()
+}
+
 pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
     let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
     let mut kv: HashMap<&str, &str> = HashMap::new();
@@ -3007,7 +3041,7 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
                         .iter()
                         .map(|item| {
                             item.as_str()
-                                .filter(|p| super::plan::is_safe_plan_rel_path(p))
+                                .filter(|p| is_safe_dispatch_rel_path(p))
                                 .map(str::to_owned)
                         })
                         .collect::<Option<Vec<_>>>()
@@ -3024,8 +3058,10 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         })
         .transpose()?;
     let base_sha = opt("base_sha");
-    let write_paths = parse_norm_paths(&opt("write_paths"));
-    let read_paths = parse_norm_paths(&opt("read_paths"));
+    let raw_write_paths = opt("write_paths");
+    let raw_read_paths = opt("read_paths");
+    let write_paths = parse_dispatch_csv_paths(&raw_write_paths);
+    let read_paths = parse_dispatch_csv_paths(&raw_read_paths);
     let recorded_at_utc = val("recorded_at_utc");
     let exit_outcome = opt("exit_outcome");
     let exited_at_utc = opt("exited_at_utc");
@@ -3034,8 +3070,11 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
     let bad_ts = !valid_timestamp_utc(&recorded_at_utc)
         || ((state == "exited" || !exited_at_utc.is_empty())
             && !valid_timestamp_utc(&exited_at_utc));
-    let bad_paths = !write_paths.iter().all(|p| is_safe_plan_rel_path(p))
-        || !read_paths.iter().all(|p| is_safe_plan_rel_path(p));
+    let bracket_wrapped = |raw: &str| raw.starts_with('[') && raw.ends_with(']');
+    let bad_paths = bracket_wrapped(&raw_write_paths)
+        || bracket_wrapped(&raw_read_paths)
+        || !write_paths.iter().all(|p| is_safe_dispatch_csv_path(p))
+        || !read_paths.iter().all(|p| is_safe_dispatch_csv_path(p));
     if bad_base || bad_ts || bad_paths {
         return Err(fail(
             format!(
@@ -4055,6 +4094,306 @@ mod progress_identity_tests {
                 err.message.contains("DISPATCH_CORRUPT"),
                 "{name}: {}",
                 err.message
+            );
+        }
+    }
+
+    #[test]
+    fn pr104r13_dispatch_path_roundtrip_property() {
+        use crate::guard::runs::{serialize_dispatch_record, validate_dispatch_paths_csv};
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+
+        let dir = TempDirGuard::new("pr104r13-roundtrip");
+        let fp = "a".repeat(64);
+        let good_sha = "b".repeat(40);
+        let mk_rec = |writes: Vec<String>, reads: Vec<String>, snap: Option<Vec<String>>| {
+            super::DispatchRecord {
+                file_path: dir.path.join("rt.dispatch"),
+                state: "exited".to_string(),
+                task_id: "T001".to_string(),
+                agent_id: "w1".to_string(),
+                dispatch_plan_version: "1".to_string(),
+                dispatch_fingerprint: fp.clone(),
+                mode: "SHARED_DISJOINT_WRITES".to_string(),
+                worker_root: "/repo".to_string(),
+                base_sha: good_sha.clone(),
+                write_paths: writes,
+                read_paths: reads,
+                read_snapshot: snap,
+                stage: String::new(),
+                recorded_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                exit_outcome: "completed".to_string(),
+                exited_at_utc: "2026-01-01T00:00:01Z".to_string(),
+            }
+        };
+
+        let prefixes = [
+            "",
+            "docs/",
+            "src/pages/",
+            "~/",
+            "/",
+            "../",
+            ".git/",
+            ".b3/ship/",
+        ];
+        let stems = [
+            "v1..2",
+            "lang=en",
+            "Release - Notes",
+            "[id]",
+            "[bracket]",
+            "a;b",
+            "a|b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a`b",
+            "a, b",
+            "a//b",
+            "a\\b",
+            "..",
+            ".",
+            "none",
+            "[]",
+            ".env",
+        ];
+        let exts = ["", ".md", ".tsx", ".rs"];
+        let mut candidates = Vec::new();
+        for prefix in prefixes {
+            for stem in stems {
+                for ext in exts {
+                    candidates.push(format!("{prefix}{stem}{ext}"));
+                }
+            }
+        }
+        candidates.extend([
+            "docs/a\nb.md".to_string(),
+            "docs/a\rb.md".to_string(),
+            "docs/a\0b.md".to_string(),
+            " docs/ok.md".to_string(),
+            "docs/ok.md ".to_string(),
+            "src/./a.rs".to_string(),
+            "docs/v1..2.md".to_string(),
+            "docs/lang=en.md".to_string(),
+        ]);
+
+        let mut admitted_count = 0usize;
+        let mut rejected_count = 0usize;
+        let rt_file = dir.path.join("rt.dispatch");
+        for (idx, p) in candidates.iter().enumerate() {
+            // Check admission parity against is_safe_dispatch_csv_path for single items
+            // (skip empty/none/[] sentinel handling where validate_dispatch_paths_csv treats
+            // them as empty list when allow_empty=true).
+            let admit_w = validate_dispatch_paths_csv(p, "DISPATCH_FAIL", false);
+            let admit_r = validate_dispatch_paths_csv(p, "DISPATCH_FAIL", true);
+            match (admit_w, admit_r) {
+                (Ok(ws), Ok(rs)) => {
+                    admitted_count += 1;
+                    assert_eq!(ws, rs, "write/read admission mismatch for {p:?}");
+                    if !p.contains(',') {
+                        assert_eq!(ws.len(), 1, "unexpected split for {p:?}: {ws:?}");
+                    } else {
+                        assert!(!ws.is_empty(), "empty split for {p:?}");
+                        assert!(
+                            !super::is_safe_dispatch_csv_path(p),
+                            "comma path must fail CSV predicate: {p:?}"
+                        );
+                        let direct_rec = mk_rec(vec![p.clone()], Vec::new(), None);
+                        assert!(
+                            serialize_dispatch_record(&direct_rec).is_err(),
+                            "serialize must reject literal comma CSV path {p:?}"
+                        );
+                    }
+                    for item in &ws {
+                        assert!(
+                            super::is_safe_dispatch_csv_path(item),
+                            "admitted path failed predicate: {p:?} -> {item:?}"
+                        );
+                    }
+                    let rec = mk_rec(ws.clone(), rs.clone(), Some(rs.clone()));
+                    let serialized = serialize_dispatch_record(&rec)
+                        .unwrap_or_else(|e| panic!("serialize failed for {p:?}: {}", e.message));
+                    fs::write(&rt_file, serialized).unwrap();
+                    let reloaded = super::parse_dispatch_file(&rt_file)
+                        .unwrap_or_else(|e| panic!("reload failed for {p:?}: {}", e.message));
+                    assert_eq!(
+                        reloaded.write_paths, ws,
+                        "write round-trip mismatch {idx}: {p:?}"
+                    );
+                    assert_eq!(
+                        reloaded.read_paths, rs,
+                        "read round-trip mismatch {idx}: {p:?}"
+                    );
+                    assert_eq!(
+                        reloaded.read_snapshot,
+                        Some(rs),
+                        "snapshot round-trip mismatch {idx}: {p:?}"
+                    );
+
+                    // Paired with an ordinary path.
+                    let paired = format!("src/ok.rs,{p}");
+                    let is_bracket_wrapped = p.starts_with('[') && p.ends_with(']');
+                    if is_bracket_wrapped && ws.len() == 1 && ws[0] != p.trim() {
+                        assert!(
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", false).is_err(),
+                            "bracket-wrapped token {p:?} must be rejected when paired"
+                        );
+                    } else {
+                        let pw =
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", false).unwrap();
+                        let pr =
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", true).unwrap();
+                        let prec = mk_rec(pw.clone(), pr.clone(), Some(pr.clone()));
+                        let pser = serialize_dispatch_record(&prec).unwrap();
+                        fs::write(&rt_file, pser).unwrap();
+                        let pre = super::parse_dispatch_file(&rt_file).unwrap();
+                        assert_eq!(pre.write_paths, pw);
+                        assert_eq!(pre.read_paths, pr);
+                        assert_eq!(pre.read_snapshot, Some(pr));
+                    }
+                }
+                (Err(_), Err(_)) => {
+                    rejected_count += 1;
+                    let direct_rec = mk_rec(vec![p.clone()], Vec::new(), None);
+                    assert!(
+                        serialize_dispatch_record(&direct_rec).is_err(),
+                        "serialize must reject unadmitted path {p:?}"
+                    );
+                }
+                (Err(_), Ok(rs)) => {
+                    // Only empty/sentinel tokens ("none", "[]") may be allowed empty on read.
+                    assert!(
+                        rs.is_empty(),
+                        "read admission accepted non-empty rejected write path {p:?}: {rs:?}"
+                    );
+                    rejected_count += 1;
+                }
+                (Ok(ws), Err(_)) => {
+                    panic!("write admitted {ws:?} while read rejected {p:?}");
+                }
+            }
+        }
+        assert!(admitted_count > 10 && rejected_count > 50);
+
+        // Explicit untrimmed, split-bracket, trailing-slash secret, and Windows dotdot-segment checks.
+        for bad_csv in [
+            "[[.env,a]]",
+            "[[src/a.rs,src/b.rs]]",
+            "[[,]]",
+            "[[none,a]]",
+            "[none]",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+        ] {
+            assert!(
+                validate_dispatch_paths_csv(bad_csv, "DISPATCH_FAIL", false).is_err(),
+                "validate_dispatch_paths_csv must reject {bad_csv:?}"
+            );
+        }
+        for bad_direct in [
+            " docs/ok.md",
+            "docs/ok.md ",
+            ".env/",
+            "keys/id_rsa/",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+        ] {
+            let direct_rec = mk_rec(vec![bad_direct.to_string()], Vec::new(), None);
+            assert!(
+                serialize_dispatch_record(&direct_rec).is_err(),
+                "serialize_dispatch_record must reject {bad_direct:?}"
+            );
+        }
+        // Reversed pairing order + bracket-wrapped joined CSV rejected by serializer and parser.
+        let joined_bracket_rec = mk_rec(
+            vec!["[src/a.rs".to_string(), "src/b.rs]".to_string()],
+            Vec::new(),
+            None,
+        );
+        assert!(
+            serialize_dispatch_record(&joined_bracket_rec).is_err(),
+            "serialize_dispatch_record must reject split-bracket CSV"
+        );
+        let raw_bracket = format!(
+            "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+             dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+             mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\nbase_sha={good_sha}\n\
+             write_paths=[src/a.rs,src/b.rs]\nread_paths=none\n\
+             recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+             exited_at_utc=2026-01-01T00:00:01Z\n"
+        );
+        fs::write(&rt_file, raw_bracket).unwrap();
+        assert!(
+            super::parse_dispatch_file(&rt_file).is_err(),
+            "parse_dispatch_file must reject bracket-wrapped CSV"
+        );
+        // Reversed pairing order for valid regression paths.
+        for valid in ["docs/v1..2.md", "docs/lang=en.md", "src/pages/[id].tsx"] {
+            let rev_paired = format!("{valid},src/ok.rs");
+            let pw = validate_dispatch_paths_csv(&rev_paired, "DISPATCH_FAIL", false).unwrap();
+            let rec = mk_rec(pw.clone(), pw.clone(), Some(pw.clone()));
+            fs::write(&rt_file, serialize_dispatch_record(&rec).unwrap()).unwrap();
+            let pre = super::parse_dispatch_file(&rt_file).unwrap();
+            assert_eq!(pre.write_paths, pw);
+        }
+
+        // JSON read_snapshot preserves backticked read-only comma paths and new valid forms,
+        // while rejecting unsafe paths in both serializer and parser.
+        let good_snap = vec![
+            "docs/a, b.md".to_string(),
+            "docs/v1..2.md".to_string(),
+            "docs/lang=en.md".to_string(),
+        ];
+        let good_rec = mk_rec(
+            vec!["src/ok.rs".to_string()],
+            Vec::new(),
+            Some(good_snap.clone()),
+        );
+        let ser = serialize_dispatch_record(&good_rec).unwrap();
+        fs::write(&rt_file, ser).unwrap();
+        let reloaded = super::parse_dispatch_file(&rt_file).unwrap();
+        assert_eq!(reloaded.read_snapshot, Some(good_snap));
+
+        for bad in [
+            ".env",
+            ".env/",
+            "keys/id_rsa/",
+            ".git/config",
+            "../escape",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+            "docs/a;b.md",
+            "src\\a.rs",
+            "docs/a|b.md",
+            "~secret/a.md",
+            "src//a.rs",
+            "docs/`a`.md",
+        ] {
+            let bad_rec = mk_rec(
+                vec!["src/ok.rs".to_string()],
+                Vec::new(),
+                Some(vec![bad.to_string()]),
+            );
+            assert!(
+                serialize_dispatch_record(&bad_rec).is_err(),
+                "serialize_dispatch_record must reject bad read_snapshot item {bad:?}"
+            );
+            let raw = format!(
+                "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+                 dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+                 mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\nbase_sha={good_sha}\n\
+                 write_paths=src/ok.rs\nread_paths=none\n\
+                 read_snapshot=[\"{}\"]\n\
+                 recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+                 exited_at_utc=2026-01-01T00:00:01Z\n",
+                bad.replace('\\', "\\\\")
+            );
+            fs::write(&rt_file, raw).unwrap();
+            assert!(
+                super::parse_dispatch_file(&rt_file).is_err(),
+                "parse_dispatch_file must reject bad read_snapshot item {bad:?}"
             );
         }
     }

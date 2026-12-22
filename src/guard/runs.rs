@@ -1431,7 +1431,25 @@ fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
     )
 }
 
-fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
+pub(crate) fn serialize_dispatch_record(rec: &DispatchRecord) -> Result<String, B3Error> {
+    for p in rec.write_paths.iter().chain(rec.read_paths.iter()) {
+        if !is_safe_dispatch_csv_path(p) {
+            return Err(fail(
+                format!("DISPATCH_FAIL: unsupported dispatch path '{p}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(snap) = rec.read_snapshot.as_ref() {
+        for p in snap {
+            if !is_safe_dispatch_rel_path(p) {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: unsupported dispatch path '{p}'"),
+                    1,
+                ));
+            }
+        }
+    }
     let w = if rec.write_paths.is_empty() {
         "none".to_string()
     } else {
@@ -1442,12 +1460,18 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
     } else {
         rec.read_paths.join(",")
     };
+    if (w.starts_with('[') && w.ends_with(']')) || (r.starts_with('[') && r.ends_with(']')) {
+        return Err(fail(
+            "DISPATCH_FAIL: unsupported bracket-wrapped dispatch path list",
+            1,
+        ));
+    }
     let snapshot = rec
         .read_snapshot
         .as_ref()
         .map(|paths| format!("read_snapshot={}\n", json_arr(paths).to_json_string()))
         .unwrap_or_default();
-    format!(
+    Ok(format!(
         "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
         rec.state,
         rec.task_id,
@@ -1461,10 +1485,10 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
         rec.recorded_at_utc,
         or_none(&rec.exit_outcome),
         or_none(&rec.exited_at_utc)
-    )
+    ))
 }
 
-fn validate_dispatch_paths_csv(
+pub(crate) fn validate_dispatch_paths_csv(
     raw: &str,
     err_prefix: &str,
     allow_empty: bool,
@@ -1478,6 +1502,20 @@ fn validate_dispatch_paths_csv(
         };
     }
     let parsed = split_path_csv_checked(raw, err_prefix, true, None)?;
+    if parsed.is_empty() {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err(fail(format!("{err_prefix}: missing paths"), 1))
+        };
+    }
+    let joined = parsed.join(",");
+    if joined.starts_with('[') && joined.ends_with(']') {
+        return Err(fail(
+            format!("{err_prefix}: invalid bracket-wrapped dispatch path list"),
+            1,
+        ));
+    }
     for p in &parsed {
         if is_protected_dot_b3_config_rel(p)
             || test_checkpoint_staging_path(p, true)
@@ -1487,6 +1525,12 @@ fn validate_dispatch_paths_csv(
         {
             return Err(fail(
                 format!("{err_prefix}: protected path '{p}' not allowed in dispatch scope"),
+                1,
+            ));
+        }
+        if !is_safe_dispatch_csv_path(p) {
+            return Err(fail(
+                format!("{err_prefix}: invalid dispatch path '{p}'"),
                 1,
             ));
         }
@@ -1815,12 +1859,6 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             // The parent can carry forward discoveries no longer listed in the checkpoint.
             let observed = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
             for path in observed {
-                if !is_safe_plan_rel_path(&path) {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: invalid read path '{path}'"),
-                        1,
-                    ));
-                }
                 if !rec
                     .write_paths
                     .iter()
@@ -1834,7 +1872,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         rec.state = "exited".to_string();
         rec.exit_outcome = outcome.to_string();
         rec.exited_at_utc = format_utc_iso8601_now();
-        let record = serialize_dispatch_record(&rec);
+        let record = serialize_dispatch_record(&rec)?;
         if record.len() as u64 > MAX_CHECKPOINT_BYTES {
             return Err(fail(
                 "DISPATCH_FAIL: dispatch record exceeds max size limit",
@@ -2350,7 +2388,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         ));
     }
 
-    let record = serialize_dispatch_record(&rec);
+    let record = serialize_dispatch_record(&rec)?;
     // Exit replaces the two "none" fields with a timestamp and an outcome.
     let exit_growth = rec.recorded_at_utc.len() + "completed".len() - 2 * "none".len();
     if (record.len() + exit_growth) as u64 > MAX_CHECKPOINT_BYTES {

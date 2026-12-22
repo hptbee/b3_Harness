@@ -613,8 +613,11 @@ fn split_path_csv_inner(
     Ok(list)
 }
 
-fn has_dotdot_segment(slash_path: &str) -> bool {
-    slash_path.split('/').any(|seg| seg == "..")
+pub(crate) fn has_dotdot_segment(slash_path: &str) -> bool {
+    slash_path.split('/').any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".." || (trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'.'))
+    })
 }
 
 /// Returns `true` if `path_val` belongs to B3's active local checkpoint directories

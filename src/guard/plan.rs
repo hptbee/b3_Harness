@@ -247,7 +247,7 @@ pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
         && norm != "."
         && !norm.starts_with('/')
         && !norm.starts_with('~')
-        && !norm.contains("..")
+        && !crate::fs::has_dotdot_segment(&norm.replace('\\', "/"))
         && !norm.contains("//")
         && !has_control_chars(norm)
         && !norm
