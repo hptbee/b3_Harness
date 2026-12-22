@@ -1,0 +1,8 @@
+id: wf-ship-v292-build-method-and-check-selection
+artifact: skills/engineering/problem-solving/SKILL.md
+intent: Consequential Build loads build-method.md on demand and selects checks by intent, domain, phase, and risk even when optional packet hints are trimmed
+scenario: |
+  A task packet trims optional suggested_skills to stay within packet budget on a stateful retry fix. The worker must still select the required state/idempotency check by intent and risk rather than dropping it because the hint was omitted.
+expected_outcome: PASS
+failure_mode: trimmed-hint-drops-required-check
+notes: File extensions and packet suggested_skills are hints only; build-method.md requires intent/domain/phase/risk check selection and authoritative write-point edits.

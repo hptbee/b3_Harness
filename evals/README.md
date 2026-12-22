@@ -2,7 +2,7 @@
 
 Philosophy: [`docs/evaluation.md`](../docs/evaluation.md).
 
-**Status:** `461` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
+**Status:** `467` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
 
 ```bash
 cargo test --test eval_contracts
@@ -22,7 +22,7 @@ Static contract assertions and YAML schema checks only — live behavioral AI ev
 | `workflows/hooks/` | 8 | Native Guard & event-driven hook scenarios (Tier 0 containment, Tier 1 precommit reuse, `off` workflow fallback, `audit` mode, host protocol honesty, opt-in install/user-hook preservation, recursion/parallelism, 96% clarification boundary) |
 | `workflows/static-analysis/` | 8 | Adaptive static analysis & offloading scenarios (Parent-once 5-priority untrusted-safe discovery + `REUSE`, `FALLBACK` vs explicit `BOOTSTRAP`, `L1`-`L4` dead code + production-consumer verification, unused deps/duplicates/complexity, security/boundary offloading, scoped safe auto-fix + `VERIFY_STALE`, baseline regression attribution, and `WORKFLOW_ONLY` hook/guard boundary) |
 | `workflows/context-intelligence/` | 8 | v2.4 Adaptive Execution & Context Intelligence corpus (XS single-file fix, S local refactor, M multi-file feature, L cross-module change, monorepo hierarchical context navigation, general chat without `/b3-*`, context resume/compaction, and concurrent subagent execution) |
-| `workflows/ship/` | 68 | Lifecycle scenarios for `/b3-ship` (4-mode wave partitioning, ownership provenance, JIT freshness, context routing, verify receipts, synthesis scenarios `01`–`08`, pre-code complexity trigger, routine `XS` zero-overhead, v2.9 final review, and v2.9.1 defect prevention). Live `/b3-ship` agent compliance **NOT VERIFIED** |
+| `workflows/ship/` | 74 | Lifecycle scenarios for `/b3-ship` (4-mode wave partitioning, ownership provenance, JIT freshness, context routing, verify receipts, synthesis scenarios `01`–`08`, pre-code complexity trigger, routine `XS` zero-overhead, v2.9 final review, v2.9.1 defect prevention, and v2.9.2 Build method / required-case proof / narrow-rerun controls). Live `/b3-ship` agent compliance **NOT VERIFIED** |
 | `workflows/research-ship/` | 14 | Research-first delivery scenarios for `/b3-research-ship` (evidence freshness, contradictory sources, domain-unit isolation, governance/editorial gates, provider-neutral `merge-policy-check`, and resume). Live host/PR compliance **NOT VERIFIED** |
 
 See [`../skills/README.md`](../skills/README.md).

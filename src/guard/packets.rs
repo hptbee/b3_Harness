@@ -1782,6 +1782,7 @@ pub(crate) fn render_context_packet(
                     ("source_refs", json_arr(&source_refs)),
                     ("verification_cmd", s(&task.verification)),
                     ("verify_receipt_status", s(verify_receipt_status)),
+                    ("required_cases", json_arr(&task.required_cases)),
                     ("dispatch", s(&dispatch_desc)),
                     (
                         "constraints",
@@ -1839,11 +1840,17 @@ pub(crate) fn render_context_packet(
                 ] {
                     lines.push(format!("{tag}={}", join_or_none(items)));
                 }
+                lines.extend([format!(
+                    "verify_cmd={} | receipt_status={verify_receipt_status}",
+                    sanitize_line_val(&task.verification)
+                )]);
+                if !task.required_cases.is_empty() {
+                    lines.push(format!(
+                        "required_cases={}",
+                        sanitize_line_val(&task.required_cases.join(" ; "))
+                    ));
+                }
                 lines.extend([
-                    format!(
-                        "verify_cmd={} | receipt_status={verify_receipt_status}",
-                        sanitize_line_val(&task.verification)
-                    ),
                     format!("dispatch={compact_dispatch_desc}"),
                     "constraints=owned_write_only;no_nested_agents;references_only".to_string(),
                     format!(

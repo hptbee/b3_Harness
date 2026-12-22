@@ -1,0 +1,8 @@
+id: wf-ship-v292-standalone-boundaries-and-packet-fallback
+artifact: commands/b3-implement.md
+intent: Standalone commands preserve direct routing and bounded permissions while legacy plans/packets without new fields remain valid
+scenario: |
+  /b3-implement runs directly through problem-solving/SKILL.md (skipping feature-implementation.md), /b3-debug and /b3-refactor reuse applicable checks without nesting Ship or starting a review loop, and an existing plan without required_cases executes normally.
+expected_outcome: PASS
+failure_mode: standalone-scope-creep-or-legacy-packet-breakage
+notes: Consume existing plans and packets without requiring new planner fields; keep b3-fixer, debugging, and refactoring strictly within existing permission boundaries.

@@ -14,6 +14,7 @@ pub mod runs;
 pub mod scope;
 pub mod snapshot;
 pub mod symbol;
+pub mod test_proof;
 pub mod verify;
 pub mod wave;
 pub mod worktree;

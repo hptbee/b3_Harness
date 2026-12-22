@@ -1,0 +1,8 @@
+id: wf-ship-v292-research-only-stays-readonly-phase-g-inherits
+artifact: workflows/research-ship.md
+intent: Research Ship inherits Ship Build obligations only at authorized Phase G while research-only mode stays strictly read-only on product code
+scenario: |
+  A /b3-research-ship run in research-only mode finishes Phase F analysis and must stop after Phase H without entering Phase G implementation or modifying product code.
+expected_outcome: PASS
+failure_mode: research-only-leaks-into-build-implementation
+notes: Phase G is skipped in research-only mode; only authorized research+implement runs inherit Ship Build and pre-review convergence at Phase G.

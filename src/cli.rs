@@ -208,6 +208,7 @@ pub enum GuardSubcommand {
         sources: Vec<String>,
         evidence_conditions: Vec<String>,
         verification: Vec<String>,
+        required_cases: Vec<String>,
     },
     CheckFreshness {
         repo_root: String,
@@ -248,6 +249,7 @@ pub enum GuardSubcommand {
         ignore_dirty_paths: String,
         expected_cmd: String,
         relevant_paths: String,
+        required_cases: Vec<String>,
     },
     VerifyRun {
         repo_root: String,
@@ -260,6 +262,9 @@ pub enum GuardSubcommand {
         log_path: String,
         reuse_from: String,
         timeout_ms: Option<u64>,
+        required_cases: Vec<String>,
+        test_results_format: String,
+        test_results_file: String,
     },
     VerifyCheck {
         repo_root: String,
@@ -270,6 +275,7 @@ pub enum GuardSubcommand {
         target_commit_sha: String,
         has_target_commit_sha: bool,
         expected_scope: String,
+        required_cases: Vec<String>,
     },
     CheckWorktree {
         repo_root: String,
@@ -1613,6 +1619,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut sources = Vec::new();
             let mut evidence_conditions = Vec::new();
             let mut verification = Vec::new();
+            let mut required_cases = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1687,6 +1694,15 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             "FINGERPRINT_FAIL",
                         )?);
                     }
+                    "--required-case" => {
+                        required_cases.push(take_val(
+                            rest,
+                            &mut i,
+                            "--required-case",
+                            iv,
+                            "FINGERPRINT_FAIL",
+                        )?);
+                    }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard fingerprint [flags]", 0));
                     }
@@ -1711,6 +1727,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 sources,
                 evidence_conditions,
                 verification,
+                required_cases,
             })
         }
         "check-freshness" => {
@@ -1842,17 +1859,57 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 mut expected_cmd,
                 mut relevant_paths,
             ) = Default::default();
-            parse_flags!(
-                "PRECOMMIT_FAIL";
-                str: {
-                    "--repo-root" => repo_root,
-                    "--allowed-paths" => allowed_paths,
-                    "--require-verify-receipt" => require_verify_receipt,
-                    "--ignore-dirty-paths" => ignore_dirty_paths,
-                    "--expected-cmd" => expected_cmd,
-                    "--relevant-paths" => relevant_paths,
+            let mut required_cases = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, iv) = parse_opt(&rest[i]);
+                match flag {
+                    "--repo-root" => {
+                        repo_root = take_val(rest, &mut i, "--repo-root", iv, "PRECOMMIT_FAIL")?;
+                    }
+                    "--allowed-paths" => {
+                        allowed_paths =
+                            take_val(rest, &mut i, "--allowed-paths", iv, "PRECOMMIT_FAIL")?;
+                    }
+                    "--require-verify-receipt" => {
+                        require_verify_receipt = take_val(
+                            rest,
+                            &mut i,
+                            "--require-verify-receipt",
+                            iv,
+                            "PRECOMMIT_FAIL",
+                        )?;
+                    }
+                    "--ignore-dirty-paths" => {
+                        ignore_dirty_paths =
+                            take_val(rest, &mut i, "--ignore-dirty-paths", iv, "PRECOMMIT_FAIL")?;
+                    }
+                    "--expected-cmd" => {
+                        expected_cmd =
+                            take_val(rest, &mut i, "--expected-cmd", iv, "PRECOMMIT_FAIL")?;
+                    }
+                    "--relevant-paths" => {
+                        relevant_paths =
+                            take_val(rest, &mut i, "--relevant-paths", iv, "PRECOMMIT_FAIL")?;
+                    }
+                    "--required-case" => {
+                        required_cases.push(take_val(
+                            rest,
+                            &mut i,
+                            "--required-case",
+                            iv,
+                            "PRECOMMIT_FAIL",
+                        )?);
+                    }
+                    "-h" | "--help" if iv.is_none() => {
+                        return Err(fail("Usage: b3 guard precommit [flags]", 0));
+                    }
+                    other => {
+                        return Err(fail(format!("PRECOMMIT_FAIL: unknown option '{other}'"), 1));
+                    }
                 }
-            );
+                i += 1;
+            }
             Ok(GuardSubcommand::Precommit {
                 repo_root,
                 allowed_paths,
@@ -1860,6 +1917,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 ignore_dirty_paths,
                 expected_cmd,
                 relevant_paths,
+                required_cases,
             })
         }
         "verify-run" => {
@@ -1873,6 +1931,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut log_path = String::new();
             let mut reuse_from = String::new();
             let mut timeout_ms: Option<u64> = None;
+            let mut required_cases = Vec::new();
+            let mut test_results_format = String::new();
+            let mut test_results_file = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1906,6 +1967,23 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     }
                     "--reuse-from" => {
                         reuse_from = take_val(rest, &mut i, "--reuse-from", iv, "VERIFY_RUN_FAIL")?;
+                    }
+                    "--required-case" => {
+                        required_cases.push(take_val(
+                            rest,
+                            &mut i,
+                            "--required-case",
+                            iv,
+                            "VERIFY_RUN_FAIL",
+                        )?);
+                    }
+                    "--test-results-format" => {
+                        test_results_format =
+                            take_val(rest, &mut i, "--test-results-format", iv, "VERIFY_RUN_FAIL")?;
+                    }
+                    "--test-results-file" => {
+                        test_results_file =
+                            take_val(rest, &mut i, "--test-results-file", iv, "VERIFY_RUN_FAIL")?;
                     }
                     "--timeout-ms" => {
                         let raw = take_val(rest, &mut i, "--timeout-ms", iv, "VERIFY_RUN_FAIL")?;
@@ -1946,6 +2024,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 log_path,
                 reuse_from,
                 timeout_ms,
+                required_cases,
+                test_results_format,
+                test_results_file,
             })
         }
         "verify-check" => {
@@ -1957,6 +2038,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut target_commit_sha = String::new();
             let mut has_target_commit_sha = false;
             let mut expected_scope = String::new();
+            let mut required_cases = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1994,6 +2076,15 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         expected_scope =
                             take_val(rest, &mut i, "--expected-scope", iv, "VERIFY_CHECK_FAIL")?;
                     }
+                    "--required-case" => {
+                        required_cases.push(take_val(
+                            rest,
+                            &mut i,
+                            "--required-case",
+                            iv,
+                            "VERIFY_CHECK_FAIL",
+                        )?);
+                    }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard verify-check [flags]", 0));
                     }
@@ -2015,6 +2106,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 target_commit_sha,
                 has_target_commit_sha,
                 expected_scope,
+                required_cases,
             })
         }
         "check-worktree" => {

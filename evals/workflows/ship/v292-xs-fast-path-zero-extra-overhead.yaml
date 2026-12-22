@@ -1,0 +1,8 @@
+id: wf-ship-v292-xs-fast-path-zero-extra-overhead
+artifact: workflows/ship.md
+intent: Clear XS/S LOW fast path incurs zero extra required reference, artifact, dispatch, or redundant test run while preserving risk promotion
+scenario: |
+  A clear 1-file XS LOW copy fix runs via /b3-implement or /b3-ship without touching contracts, auth, state, or concurrency.
+expected_outcome: PASS
+failure_mode: fast-path-bloated-with-mandatory-build-paperwork
+notes: Keep XS/S LOW fast path inline with zero extra required references or dispatches, while still escalating risky one-line changes that touch auth, contracts, schema, or shared state.

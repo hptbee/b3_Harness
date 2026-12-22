@@ -6517,3 +6517,73 @@ fn v291_b3_planner_materializes_readonly_across_host_adapters() {
     let synced_claude = fs::read_to_string(b3.join(".claude/agents/b3-planner.md")).unwrap();
     assert_eq!(synced_claude, claude_planner);
 }
+
+#[test]
+fn v292_build_method_sync_and_four_host_parity_no_default_implementer() {
+    let tmp = TempDirGuard::new("v292-4host-parity");
+    for host in ["cursor", "codex", "claude", "antigravity"] {
+        let snap = tmp.path.join(format!("b3-{host}"));
+        copy_b3_snapshot(&snap, true);
+        let snap_s = snap.to_str().unwrap();
+        let (sc, so, se) = run_b3_env(
+            &["sync", "--repo-root", snap_s, "--host", host],
+            None,
+            &[("B3_SKIP_CONFIG_INIT", "1")],
+            &[],
+        );
+        assert_eq!(sc, 0, "b3 sync --host {host} failed:\n{so}\n{se}");
+        let (vc, vo, ve) = run_b3_env(
+            &[
+                "sync",
+                "--repo-root",
+                snap_s,
+                "--host",
+                host,
+                "--verify-only",
+            ],
+            None,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            vc, 0,
+            "b3 sync --verify-only --host {host} failed:\n{vo}\n{ve}"
+        );
+
+        // Canonical build-method.md is present and no default b3-implementer agent was materialized
+        assert!(
+            snap.join("skills/engineering/problem-solving/references/build-method.md")
+                .is_file(),
+            "{host}: missing canonical build-method.md"
+        );
+        assert!(
+            !snap.join("agents/b3-implementer.md").exists(),
+            "{host}: unexpected default b3-implementer.md"
+        );
+        match host {
+            "cursor" => {
+                assert!(snap
+                    .join(".cursor/skills/engineering/problem-solving/references/build-method.md")
+                    .is_file());
+                assert!(!snap.join(".cursor/agents/b3-implementer.md").exists());
+            }
+            "codex" => {
+                assert!(snap
+                    .join(".agents/skills/problem-solving/references/build-method.md")
+                    .is_file());
+            }
+            "claude" => {
+                assert!(snap
+                    .join(".claude/skills/problem-solving/references/build-method.md")
+                    .is_file());
+                assert!(!snap.join(".claude/agents/b3-implementer.md").exists());
+            }
+            "antigravity" => {
+                let manifest = fs::read_to_string(snap.join(".agents/skills.json")).unwrap();
+                assert!(manifest.contains("skills/engineering"));
+                assert!(manifest.contains("adapters/command-skills"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
