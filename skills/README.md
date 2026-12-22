@@ -49,4 +49,4 @@ Reusable methods. Standard: [`docs/skill-standard.md`](../docs/skill-standard.md
 
 Empty category directories are omitted. Do not add placeholder skills.
 
-Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`, `research/decisions/decision-020-v2-1-intelligent-minimalism.md`, `research/decisions/decision-024-v2-9-2-domain-skill-effectiveness.md`.
+Provenance: `research/decisions/decision-008-skill-synthesis.md`, `research/decisions/decision-019-full-system-skill-synthesis.md`, `research/decisions/decision-020-v2-1-intelligent-minimalism.md`, `research/decisions/decision-025-v2-9-2-domain-skill-effectiveness.md`.

@@ -4949,8 +4949,8 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
         "threejs missing shared useGLTF protection, clamped delta, 3-cycle plateau, or U04 review fixes"
     );
 
-    // 5. All 25 v2.9.2 PR B domain activation/near-miss/multi-skill fixtures exist with valid bucket/owner semantics (F04).
-    for rel in [
+    // 5. All 25 v2.9.2 PR B domain activation/near-miss/multi-skill fixtures exist with valid bucket/owner semantics (F04) and valid YAML plain-scalar hygiene (R2-02).
+    let pr_b_fixtures = [
         "evals/skills/react-components/should-not-trigger/rename-local-tsx-variable.yaml",
         "evals/skills/react-components/should-trigger/rapid-selection-stale-race.yaml",
         "evals/skills/react-components/should-trigger/strict-mode-observer-cleanup.yaml",
@@ -4976,9 +4976,33 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
         "evals/skills/threejs/should-trigger/preserve-shared-usegltf-cache-on-unmount.yaml",
         "evals/skills/threejs/should-trigger/frame-rate-independent-clamped-delta.yaml",
         "evals/skills/threejs/should-not-trigger/non-3d-file-in-three-repo.yaml",
-    ] {
-        assert!(root.join(rel).is_file(), "missing v2.9.2 domain eval fixture: {rel}");
+    ];
+    for rel in pr_b_fixtures {
+        let p = root.join(rel);
+        assert!(p.is_file(), "missing v2.9.2 domain eval fixture: {rel}");
+        let raw = normalize_lf(&fs::read_to_string(&p).expect("read PR B fixture"));
+        for (idx, line) in raw.lines().enumerate() {
+            if let Some((_, val_raw)) = line.split_once(':') {
+                let val = val_raw.trim();
+                let is_quoted = (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                    || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2);
+                let is_block = matches!(val, "|" | ">" | "|-" | ">-");
+                if !val.is_empty() && !is_quoted && !is_block {
+                    assert!(
+                        !val.contains(": ") && !val.ends_with(':'),
+                        "{rel}:{}: unquoted plain YAML scalar contains ': ' or trailing ':' (R2-02): {line}",
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
+    let skills_readme = read_lf("skills/README.md");
+    assert!(
+        skills_readme.contains("decision-025-v2-9-2-domain-skill-effectiveness.md")
+            && !skills_readme.contains("decision-024-v2-9-2-domain-skill-effectiveness.md"),
+        "skills/README.md must reference decision-025, not retired decision-024 domain skill filename (R2-03)"
+    );
 
     // F04 deterministic bucket/owner/preferred_skill consistency check across all evals/skills/**
     // (Static schema consistency only — never proves live LLM activation.)
@@ -5271,7 +5295,7 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
             let js_probe = r#"
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { Readable } from 'node:stream';
+import { Readable, PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 // Bounded overall deadline so no probe path can hang indefinitely (F06)
@@ -5395,15 +5419,18 @@ const delayedOutcome = await withTrackedServer(async (_req, res) => {
 });
 assert.deepEqual(delayedOutcome, { status: 200, body: 'delayed-ok' });
 
-// 4. F06-C: Premature client disconnect (deterministic res.once('close') sync; zero fixed-sleep race)
-async function runPrematureDisconnectProbe(usePipelineWithResClose) {
+// 4. F06-C + R2-01: Premature client disconnect, pre-GET destruction, ECONNRESET & leaky PassThrough mutant.
+//    Captures observable `sourceDestroyed` BEFORE fallback cleanup so upstream leaks are never masked.
+async function runPrematureDisconnectProbe(mode, clientAction = 'destroy-after-first-chunk') {
+  let handlerInvoked = false;
   let sourceDestroyed = false;
   let abortedOnDisconnect = false;
   let expectedPipelineErr = null;
   let settleServer;
   const serverDone = new Promise((r) => { settleServer = r; });
 
-  await withTrackedServer(async (_req, res) => {
+  return await withTrackedServer(async (_req, res) => {
+    handlerInvoked = true;
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.flushHeaders();
     const src = new Readable({
@@ -5415,16 +5442,37 @@ async function runPrematureDisconnectProbe(usePipelineWithResClose) {
     });
     src.push('first-chunk\n');
 
-    if (!usePipelineWithResClose) {
+    if (mode === 'leaky-pipe') {
       src.pipe(res);
       res.once('close', () => {
         setImmediate(() => {
-          const snapshot = { sourceDestroyed, abortedOnDisconnect };
+          const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
           if (!src.destroyed) src.destroy();
-          settleServer(snapshot);
+          settleServer(observed);
         });
       });
-    } else {
+    } else if (mode === 'leaky-passthrough-mutant') {
+      // R2-01 negative control: src.pipe(middle) + pipeline(middle, res) leaves `src` alive!
+      const middle = new PassThrough();
+      src.pipe(middle);
+      const ac = new AbortController();
+      res.once('close', () => {
+        if (!res.writableFinished) {
+          abortedOnDisconnect = true;
+          ac.abort();
+        }
+      });
+      try {
+        await pipeline(middle, res, { signal: ac.signal });
+      } catch (err) {
+        expectedPipelineErr = err?.code || err?.name;
+      } finally {
+        const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
+        if (!src.destroyed) src.destroy();
+        if (!middle.destroyed) middle.destroy();
+        settleServer(observed);
+      }
+    } else if (mode === 'direct-pipeline') {
       const ac = new AbortController();
       res.once('close', () => {
         if (!res.writableFinished) {
@@ -5437,11 +5485,16 @@ async function runPrematureDisconnectProbe(usePipelineWithResClose) {
       } catch (err) {
         expectedPipelineErr = err?.code || err?.name;
       } finally {
+        const observed = { handlerInvoked, sourceDestroyed, abortedOnDisconnect, expectedPipelineErr };
         if (!src.destroyed) src.destroy();
-        settleServer({ sourceDestroyed, abortedOnDisconnect, expectedPipelineErr });
+        settleServer(observed);
       }
+    } else {
+      throw new Error(`unknown probe mode: ${mode}`);
     }
   }, async (port) => {
+    let clientOutcome = 'response';
+    let clientErrCode = null;
     await new Promise((resolve, reject) => {
       const clientReq = http.request({ host: '127.0.0.1', port, method: 'GET' }, (clientRes) => {
         clientRes.once('data', () => {
@@ -5450,26 +5503,59 @@ async function runPrematureDisconnectProbe(usePipelineWithResClose) {
         });
       });
       clientReq.on('error', (err) => {
-        if (err.code === 'ECONNRESET') resolve();
-        else reject(err);
+        clientErrCode = err.code || err.name;
+        if (err.code === 'ECONNRESET') {
+          clientOutcome = 'pre-response-econnreset';
+          resolve();
+        } else {
+          reject(err);
+        }
       });
+      if (clientAction === 'destroy-before-get') {
+        clientOutcome = 'destroyed-before-get';
+        clientReq.destroy();
+        resolve();
+        return;
+      }
+      if (clientAction === 'unexpected-error') {
+        clientReq.destroy(Object.assign(new Error('synthetic unexpected client failure'), { code: 'E_SYNTHETIC' }));
+        return;
+      }
       clientReq.end();
     });
+
+    // R2-01: Do NOT wait for serverDone when client failed/destroyed before any server handler ran.
+    if (!handlerInvoked && clientOutcome !== 'response') {
+      return { handlerInvoked: false, clientOutcome, clientErrCode, sourceDestroyed: false };
+    }
     return await serverDone;
   });
-
-  return await serverDone;
 }
-const leakyPipeDisconnect = await runPrematureDisconnectProbe(false);
-const cleanPipelineDisconnect = await runPrematureDisconnectProbe(true);
+
+const leakyPipeDisconnect = await runPrematureDisconnectProbe('leaky-pipe');
+const leakyPassthroughMutant = await runPrematureDisconnectProbe('leaky-passthrough-mutant');
+const cleanPipelineDisconnect = await runPrematureDisconnectProbe('direct-pipeline');
 assert.equal(leakyPipeDisconnect.sourceDestroyed, false, 'raw .pipe(res) leaves upstream Readable alive on client socket destroy');
+assert.equal(leakyPassthroughMutant.abortedOnDisconnect, true, 'mutant still triggers res.on(close) abort');
+assert.equal(leakyPassthroughMutant.sourceDestroyed, false, 'R2-01 negative control: src.pipe(middle)+pipeline(middle,res) leaves upstream Readable alive before fallback cleanup');
 assert.equal(cleanPipelineDisconnect.abortedOnDisconnect, true, 'res.on(close) + !res.writableFinished must detect premature client disconnect');
-assert.equal(cleanPipelineDisconnect.sourceDestroyed, true, 'stream/promises pipeline must destroy upstream Readable on premature client disconnect');
+assert.equal(cleanPipelineDisconnect.sourceDestroyed, true, 'direct stream/promises pipeline must destroy upstream Readable before fallback cleanup');
 assert.ok(
   cleanPipelineDisconnect.expectedPipelineErr === 'AbortError'
     || cleanPipelineDisconnect.expectedPipelineErr === 'ABORT_ERR'
     || cleanPipelineDisconnect.expectedPipelineErr === 'ERR_STREAM_PREMATURE_CLOSE',
   `unexpected disconnect error: ${cleanPipelineDisconnect.expectedPipelineErr}`
+);
+
+// R2-01: Client destroyed before GET reaches server must return immediately (no 10s deadline hang)
+const preGetDestroyed = await runPrematureDisconnectProbe('direct-pipeline', 'destroy-before-get');
+assert.equal(preGetDestroyed.handlerInvoked, false);
+assert.equal(preGetDestroyed.clientOutcome, 'destroyed-before-get');
+
+// R2-01: Unexpected non-ECONNRESET client errors must propagate (never swallowed)
+await assert.rejects(
+  runPrematureDisconnectProbe('direct-pipeline', 'unexpected-error'),
+  { code: 'E_SYNTHETIC' }
 );
 
 // 5. F06-D: Connection failure before server receives GET (clean ECONNREFUSED, zero hang)

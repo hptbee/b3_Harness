@@ -5,4 +5,4 @@ input: "Our 3D configurator has both a lagging 4,000-row HTML part-picker table 
 expected_bucket: should-trigger
 preferred_skill: react-performance
 composes_with: threejs
-notes: Case 15 — legitimate multi-skill composition: DOM table commit cost belongs to react-performance while R3F draw calls/useFrame belong to threejs
+notes: "Case 15 — legitimate multi-skill composition: DOM table commit cost belongs to react-performance while R3F draw calls/useFrame belong to threejs"
