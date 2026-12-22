@@ -6156,3 +6156,471 @@ fn v293_prb_r2_f05_cross_run_attempt_collision_blocked() {
         "DISPATCH_EXITED must include run_id: {epo}"
     );
 }
+
+struct DiffBaseFixture {
+    hs: RunHarness,
+    b0: String,
+    b1: String,
+    c_sha: String,
+    fps: BTreeMap<String, String>,
+    a1_copy: PathBuf,
+    rcpt: String,
+}
+
+fn setup_diff_base_reuse(label: &str, a2_reads: &str, record_a2: bool) -> DiffBaseFixture {
+    let hs = RunHarness::new(label, "ship");
+    for (rel, body) in [
+        ("src/f1.txt", "v1\n"),
+        ("src/f2.txt", "v1\n"),
+        ("src/dep.txt", "dep v1\n"),
+        ("src/unrelated.txt", "u1\n"),
+    ] {
+        write_lf(&hs.repo.join(rel), body);
+    }
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed diff-base B0"]);
+    let b0 = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &b0);
+    let r = hs.repo_str();
+
+    let wt = hs.tmp.path.join("wt-a1");
+    git_in(
+        &hs.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/a1",
+            wt.to_str().unwrap(),
+            &b0,
+        ],
+    );
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "agent-1",
+            "1",
+            &fps["T001"],
+            "ISOLATED_WRITES",
+            &wt,
+            "src/f1.txt",
+            "src/dep.txt",
+        )
+        .0,
+        0
+    );
+    let b1 = hs.commit_file("src/unrelated.txt", "u2\n", "unrelated B1");
+    git_in(&wt, &["merge", "--ff-only", &b1]);
+    write_lf(&wt.join("src/f1.txt"), "v2\n");
+    git_in(&wt, &["add", "src/f1.txt"]);
+    git_in(&wt, &["commit", "-qm", "impl T001 C"]);
+    let c_sha = git_in(&wt, &["rev-parse", "HEAD"]);
+    let wt_canon = fs::canonicalize(&wt).unwrap_or_else(|_| wt.clone());
+    let wt_s = wt_canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let hdr_wt = hs.progress_header(&b0, "1");
+    hs.write_progress(&format!(
+        "{hdr_wt}{}{}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "ISOLATED_WRITES",
+            &wt_s,
+            &b0,
+            "src/f1.txt",
+            "none",
+            "none",
+            "none",
+            "pending",
+            &fps["T001"],
+            "agent-1",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &r, &b0, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &r, &b0, "src/f3.txt", &fps["T003"]),
+    ));
+    let rcpt = hs.receipt_path("T001");
+    let (v1c, v1o, v1e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wt_s,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#1",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(v1c, 0, "wt1 verify-run failed: {v1o}\n{v1e}");
+    let a1_copy = hs.run_dir.join("evidence/T001_a1.verify");
+    fs::copy(&rcpt, &a1_copy).unwrap();
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "agent-1", "T001#1", true, "completed").0,
+        0
+    );
+    if record_a2 {
+        assert_eq!(
+            hs.dispatch_record(
+                "T001",
+                "agent-1",
+                "1",
+                &fps["T001"],
+                "SHARED_DISJOINT_WRITES",
+                &hs.repo,
+                "src/f1.txt",
+                a2_reads,
+            )
+            .0,
+            0
+        );
+        git_in(&hs.repo, &["merge", "--ff-only", &c_sha]);
+        let (v2c, v2o, v2e) = hs.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "T001",
+            "--attempt-id",
+            "T001#2",
+            "--verify-cmd",
+            "echo ok",
+            "--receipt-path",
+            &rcpt,
+            "--relevant-paths",
+            "src/f1.txt",
+            "--reuse-from",
+            a1_copy.to_str().unwrap(),
+        ]);
+        assert_eq!(v2c, 0, "#2 verify-run failed: {v2o}\n{v2e}");
+        assert!(
+            v2o.contains("VERIFY_REUSED"),
+            "#2 must reuse #1 receipt: {v2o}\n{v2e}"
+        );
+        assert_eq!(
+            dispatch_exit_attempt(&hs, "T001", "agent-1", "T001#2", true, "completed").0,
+            0
+        );
+    }
+    DiffBaseFixture {
+        hs,
+        b0,
+        b1,
+        c_sha,
+        fps,
+        a1_copy,
+        rcpt,
+    }
+}
+
+fn write_attempt_completed_progress(fx: &DiffBaseFixture, agent: &str, att_id: &str) {
+    let r = fx.hs.repo_str();
+    let hdr = fx.hs.progress_header(&fx.b0, "1");
+    let (pre, _) = hdr.split_once("## Tasks").unwrap();
+    let (att_col, att_sep, att_val) = if att_id.is_empty() {
+        ("", "", "")
+    } else {
+        (" dispatch_attempt_id |", " --- |", att_id)
+    };
+    let tail_cell = if att_id.is_empty() {
+        String::new()
+    } else {
+        format!(" {att_val} |")
+    };
+    let empty_tail = if att_id.is_empty() { "" } else { " |" };
+    fx.hs.write_progress(&format!(
+        "{pre}## Tasks\n\
+         | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |{att_col}\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |{att_sep}\n\
+         | T001 | completed | SHARED_DISJOINT_WRITES | {r} | {} | src/f1.txt | {} | {} | PASS | integrated | {agent} | 1 | {} |{tail_cell}\n\
+         | T002 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f2.txt | none | none | pending | pending | none | none | none |{empty_tail}\n\
+         | T003 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f3.txt | none | none | pending | pending | none | none | none |{empty_tail}\n",
+        fx.b1, fx.c_sha, fx.rcpt, fx.fps["T001"], fx.b0, fx.b0
+    ));
+}
+
+#[test]
+fn v293_prb_r4_01_source_pruning_preserves_reused_reads() {
+    let fx = setup_diff_base_reuse("v293-prb-r4-01", "", false);
+    let r = fx.hs.repo_str();
+    git_in(&fx.hs.repo, &["merge", "--ff-only", &fx.c_sha]);
+
+    let (r2_id, r2_dir) = RunHarness::create_run(&fx.hs.repo, &fx.hs.state_dir, "ship", "r41-r2");
+    write_lf(
+        &r2_dir.join("master-plan.md"),
+        &fs::read_to_string(fx.hs.plan_path()).unwrap(),
+    );
+    let r2_rcpt = r2_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let nested_src = fx.hs.run_dir.join("review-loop/nested/T001.verify");
+    fs::create_dir_all(nested_src.parent().unwrap()).unwrap();
+    fs::copy(&fx.a1_copy, &nested_src).unwrap();
+    let (rv_c, rv_o, rv_e) = fx.hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r2_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        nested_src.to_str().unwrap(),
+    ]);
+    assert_eq!(rv_c, 0, "r4-1 reuse verify-run failed: {rv_o}\n{rv_e}");
+    assert!(
+        rv_o.contains("VERIFY_REUSED"),
+        "expected VERIFY_REUSED for nested source receipt: {rv_o}\n{rv_e}"
+    );
+
+    let r2_hdr = fx.hs.progress_header(&fx.b1, "1").replace(
+        &format!("- run_id: {}", fx.hs.run_id),
+        &format!("- run_id: {r2_id}"),
+    );
+    let (pre, _) = r2_hdr.split_once("## Tasks").unwrap();
+    write_lf(
+        &r2_dir.join("progress.md"),
+        &format!(
+            "{pre}## Tasks\n\
+             | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | T001 | completed | SHARED_DISJOINT_WRITES | {r} | {} | src/f1.txt | {} | {r2_rcpt} | PASS | integrated | inline | 1 | {} |\n\
+             | T002 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f2.txt | none | none | pending | pending | none | none | none |\n\
+             | T003 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f3.txt | none | none | pending | pending | none | none | none |\n",
+            fx.b1, fx.c_sha, fx.fps["T001"], fx.b1, fx.b1
+        ),
+    );
+
+    let orig_body = fs::read_to_string(&r2_rcpt).unwrap();
+    assert!(
+        orig_body.contains("reused_read_paths=src/dep.txt")
+            && orig_body.contains(&format!("reused_base_sha={}", fx.b0)),
+        "nested source reuse dropped reused_read_paths/reused_base_sha:\n{orig_body}"
+    );
+    let bad_rcpt = r2_dir.join("evidence/T001.bad.verify");
+    let bad_cases = [
+        (
+            "orphan reused_base_sha",
+            orig_body
+                .lines()
+                .filter(|l| !l.starts_with("reused_read_paths="))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        ),
+        (
+            "trailing comma",
+            orig_body.replace(
+                "reused_read_paths=src/dep.txt",
+                "reused_read_paths=src/dep.txt,",
+            ),
+        ),
+        (
+            "dot-slash prefix",
+            orig_body.replace(
+                "reused_read_paths=src/dep.txt",
+                "reused_read_paths=./src/dep.txt",
+            ),
+        ),
+        (
+            "trailing slash",
+            orig_body.replace(
+                "reused_read_paths=src/dep.txt",
+                "reused_read_paths=src/dep.txt/",
+            ),
+        ),
+    ];
+    for (label, body) in bad_cases {
+        write_lf(&bad_rcpt, &body);
+        let (bc, bo, be) = fx.hs.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            bad_rcpt.to_str().unwrap(),
+            "--relevant-paths",
+            "src/f1.txt",
+        ]);
+        assert_ne!(bc, 0, "{label} unexpectedly accepted: {bo}\n{be}");
+        assert!(
+            format!("{bo}\n{be}").contains("VERIFY_CORRUPT"),
+            "{label} expected VERIFY_CORRUPT: {bo}\n{be}"
+        );
+    }
+    let _ = fs::remove_file(&bad_rcpt);
+
+    // Mutate source-only dependency src/dep.txt: must invalidate BOTH before AND after pruning run-1.
+    fx.hs
+        .commit_file("src/dep.txt", "dep v2\n", "mutate src/dep.txt");
+    for phase in ["before prune", "after prune"] {
+        if phase == "after prune" {
+            fs::remove_dir_all(&fx.hs.run_dir).unwrap();
+        }
+        let (rc, j_s, raw) = fx
+            .hs
+            .run_check_extra(&fx.hs.repo, &["--run-id", &r2_id, "--format", "json"]);
+        let j = parse_json(&j_s).unwrap();
+        assert_eq!(
+            rc, 2,
+            "R4-1 ({phase}): mutated src/dep.txt must invalidate reused run-2: {j_s}\n{raw}"
+        );
+        assert!(
+            !json_str_array(&j, "valid_completed_work").contains(&"T001".to_string())
+                && json_str_array(&j, "stale_or_unproven_work")
+                    .iter()
+                    .any(|s| s.contains("src/dep.txt")),
+            "R4-1 ({phase}): expected src/dep.txt stale violation: {j_s}\n{raw}"
+        );
+    }
+}
+
+#[test]
+fn v293_prb_r4_02_verify_run_rejects_stale_bound_dispatch() {
+    let hs = RunHarness::new("v293-prb-r4-02", "ship");
+    write_lf(&hs.repo.join("src/f1.txt"), "v1\n");
+    write_lf(&hs.repo.join("src/f2.txt"), "v1\n");
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed r4-2"]);
+    let base_sha = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &base_sha);
+    let r = hs.repo_str();
+    let saved_plan = fs::read_to_string(hs.plan_path()).unwrap();
+
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "w1",
+            "1",
+            &fps["T001"],
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/f1.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    let t1_rcpt = hs.receipt_path("T001");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T001", "echo ok", "src/f1.txt").0,
+        0
+    );
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "w1", "T001#1", true, "completed").0,
+        0
+    );
+
+    // Unrelated replan (T003 AC) preserves parent verify-run on T001.
+    hs.write_plan(&saved_plan.replace("AC1: f3", "AC1: f3 unrelated r42"));
+    let (ok_c, ok_o, ok_e) = hs.verify_task(&hs.repo, "T001", "echo ok", "src/f1.txt");
+    assert_eq!(
+        ok_c, 0,
+        "unrelated replan must allow T001 verify-run: {ok_o}\n{ok_e}"
+    );
+    assert_eq!(
+        hs.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            &t1_rcpt,
+            "--relevant-paths",
+            "src/f1.txt",
+        ])
+        .0,
+        0
+    );
+
+    // Changing T001 AC before redispatch: parent verify-run MUST fail instead of writing invalid receipt.
+    hs.write_plan(&saved_plan.replace("AC1: f1", "AC1: f1 changed r42"));
+    let (st_c, st_o, st_e) = hs.verify_task(&hs.repo, "T001", "echo ok", "src/f1.txt");
+    assert_ne!(
+        st_c, 0,
+        "R4-2: verify-run against contract-stale bound dispatch must fail: {st_o}\n{st_e}"
+    );
+    assert!(
+        format!("{st_o}\n{st_e}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R4-2: expected VERIFY_CONTRACT_MISMATCH: {st_o}\n{st_e}"
+    );
+
+    // Legitimate undispatched inline task T002 still succeeds and passes verify-check.
+    let (in_c, in_o, in_e) = hs.verify_task(&hs.repo, "T002", "echo ok", "src/f2.txt");
+    assert_eq!(
+        in_c, 0,
+        "inline T002 verify-run must succeed: {in_o}\n{in_e}"
+    );
+    let t2_rcpt = hs.receipt_path("T002");
+    let (ivc, ivo, ive) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t2_rcpt,
+        "--relevant-paths",
+        "src/f2.txt",
+    ]);
+    assert_eq!(ivc, 0, "inline T002 verify-check must pass: {ivo}\n{ive}");
+}
+
+#[test]
+fn v293_prb_r4_03_split_freshness_anchor_preserves_dest_reads() {
+    let fx = setup_diff_base_reuse("v293-prb-r4-03", "src/unrelated.txt", true);
+    write_attempt_completed_progress(&fx, "agent-1", "T001#2");
+
+    // Baseline must PASS: src/unrelated.txt changed in B0..B1 (before #2's base B1), not since B1.
+    let (ok_rc, ok_j, ok_raw) = fx.hs.run_check_json(&[]);
+    assert_eq!(
+        ok_rc, 0,
+        "R4-3: baseline must PASS when dest-only read changed before #2's base B1: {ok_raw}"
+    );
+    assert!(
+        json_str_array(&ok_j, "valid_completed_work").contains(&"T001".to_string()),
+        "R4-3: T001 must be valid at baseline: {ok_raw}"
+    );
+
+    // Later change to source-only read src/dep.txt invalidates from B0.
+    git_in(&fx.hs.repo, &["checkout", "-qb", "mut-dep", &fx.c_sha]);
+    fx.hs
+        .commit_file("src/dep.txt", "dep v2\n", "mutate src/dep.txt");
+    let (dep_rc, dep_j, dep_raw) = fx.hs.run_check_json(&[]);
+    assert_eq!(dep_rc, 2, "R4-3: dep.txt change must invalidate: {dep_raw}");
+    assert!(
+        json_str_array(&dep_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/dep.txt")),
+        "R4-3: expected src/dep.txt stale: {dep_raw}"
+    );
+
+    // Later change to dest-only read src/unrelated.txt invalidates from B1.
+    git_in(&fx.hs.repo, &["checkout", "-qb", "mut-unrel", &fx.c_sha]);
+    fx.hs
+        .commit_file("src/unrelated.txt", "u3\n", "mutate src/unrelated.txt");
+    let (un_rc, un_j, un_raw) = fx.hs.run_check_json(&[]);
+    assert_eq!(
+        un_rc, 2,
+        "R4-3: unrelated.txt change must invalidate: {un_raw}"
+    );
+    assert!(
+        json_str_array(&un_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/unrelated.txt")),
+        "R4-3: expected src/unrelated.txt stale: {un_raw}"
+    );
+}

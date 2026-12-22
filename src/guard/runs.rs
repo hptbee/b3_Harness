@@ -4793,11 +4793,27 @@ impl<'a> RunEvaluator<'a> {
         is_research: bool,
         checking_proof: bool,
         effective_watched: &mut Vec<String>,
-    ) -> Vec<String> {
-        let mut provenance_bases = Vec::new();
+    ) -> Vec<(String, Vec<String>)> {
+        let mut provenance_anchors: Vec<(String, Vec<String>)> = Vec::new();
         if !checking_proof {
-            return provenance_bases;
+            return provenance_anchors;
         }
+        let mut record_prov_reads = |base: &str, raw_reads: &[String]| {
+            if !is_hex40(base) {
+                return;
+            }
+            let safe = filter_safe_rel_paths(raw_reads);
+            if safe.is_empty() {
+                return;
+            }
+            if let Some((_, existing)) = provenance_anchors.iter_mut().find(|(b, _)| b == base) {
+                for p in safe {
+                    push_unique_str(existing, p);
+                }
+            } else {
+                provenance_anchors.push((base.to_string(), safe));
+            }
+        };
         let mut peeked_rcpt: Option<Option<crate::guard::verify::PeekedReceiptBinding>> = None;
         let mut get_peeked = || {
             peeked_rcpt
@@ -4811,6 +4827,9 @@ impl<'a> RunEvaluator<'a> {
                 .clone()
         };
         if let Some(b) = get_peeked().filter(|b| b.is_reused_receipt) {
+            if !b.reused_read_paths.is_empty() {
+                record_prov_reads(&b.reused_base_sha, &b.reused_read_paths);
+            }
             for (hop_run_id, hop_attempt_id, hop_receipt) in [
                 (
                     b.reused_from_run_id.as_str(),
@@ -4832,10 +4851,13 @@ impl<'a> RunEvaluator<'a> {
                         .iter()
                         .find(|d| d.attempt_id == hop_attempt_id)
                     {
-                        push_dispatch_reads(effective_watched, src_rec);
-                        if is_hex40(&src_rec.base_sha) {
-                            push_unique_str(&mut provenance_bases, src_rec.base_sha.clone());
-                        }
+                        record_prov_reads(
+                            &src_rec.base_sha,
+                            src_rec
+                                .read_snapshot
+                                .as_deref()
+                                .unwrap_or(&src_rec.read_paths),
+                        );
                     }
                 } else if let Ok(Some(hrdir)) =
                     resolve_sibling_run_dir(self.run_dir, hop_run_id, hop_receipt)
@@ -4844,17 +4866,20 @@ impl<'a> RunEvaluator<'a> {
                         if let Some(src_rec) =
                             hdisps.iter().find(|d| d.attempt_id == hop_attempt_id)
                         {
-                            push_dispatch_reads(effective_watched, src_rec);
-                            if is_hex40(&src_rec.base_sha) {
-                                push_unique_str(&mut provenance_bases, src_rec.base_sha.clone());
-                            }
+                            record_prov_reads(
+                                &src_rec.base_sha,
+                                src_rec
+                                    .read_snapshot
+                                    .as_deref()
+                                    .unwrap_or(&src_rec.read_paths),
+                            );
                         }
                     }
                 }
             }
         }
         let Some(rec) = rec else {
-            return provenance_bases;
+            return provenance_anchors;
         };
         if !is_research {
             if row.impl_agent.is_empty() {
@@ -4869,7 +4894,7 @@ impl<'a> RunEvaluator<'a> {
                 }) {
                     push_dispatch_reads(effective_watched, other);
                 }
-                return provenance_bases;
+                return provenance_anchors;
             }
             for other in self.dispatches.iter().filter(|other| {
                 let is_prior_attempt = match (other.attempt_seq, rec.attempt_seq) {
@@ -4904,7 +4929,7 @@ impl<'a> RunEvaluator<'a> {
                     push_dispatch_reads(effective_watched, other);
                 }
             }
-            return provenance_bases;
+            return provenance_anchors;
         }
         if row.commit_shas.is_empty() {
             if let Some(stage) = canonical_research_output_stage(&row.phase) {
@@ -4922,7 +4947,7 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
         }
-        provenance_bases
+        provenance_anchors
     }
 
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
@@ -5041,7 +5066,7 @@ impl<'a> RunEvaluator<'a> {
             if let Some(rec) = worker_rec {
                 push_dispatch_reads(&mut effective_watched, rec);
             }
-            let provenance_bases = self.collect_prior_peer_reads(
+            let provenance_anchors = self.collect_prior_peer_reads(
                 task,
                 row,
                 worker_rec,
@@ -5128,7 +5153,7 @@ impl<'a> RunEvaluator<'a> {
                     non_iso_dispatch_base = Some(rec.base_sha.as_str());
                 }
             }
-            let mut fresh_anchor = if !row.approach_at_sha.is_empty() {
+            let fresh_anchor = if !row.approach_at_sha.is_empty() {
                 if let Some(db) = non_iso_dispatch_base {
                     if db != row.approach_at_sha
                         && cached_is_ancestor(
@@ -5160,19 +5185,6 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 task_base
             };
-            for pbase in &provenance_bases {
-                if pbase.as_str() != fresh_anchor
-                    && cached_is_ancestor(
-                        self.wt_root,
-                        pbase,
-                        fresh_anchor,
-                        &mut self.ancestry_cache,
-                    )
-                    .unwrap_or(false)
-                {
-                    fresh_anchor = pbase.as_str();
-                }
-            }
             let check_fresh =
                 |anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {
@@ -5599,6 +5611,25 @@ impl<'a> RunEvaluator<'a> {
                             proof_reasons.push(e.message);
                         }
                     }
+                }
+            }
+            for (pbase, preads) in &provenance_anchors {
+                if let Err(e) = check_freshness_with_snapshot(
+                    self.wt_root,
+                    self.live_head,
+                    pbase,
+                    pbase,
+                    preads,
+                    &effective_owned,
+                    self.combined_ignore,
+                    &self.wt_maps.dirty_all,
+                    &mut self.ancestry_cache,
+                    &mut self.diff_cache,
+                ) {
+                    if e.code == 2 {
+                        out.changed_task_ids.insert(task.id.clone());
+                    }
+                    proof_reasons.push(e.message);
                 }
             }
 

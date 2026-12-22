@@ -84,6 +84,8 @@ pub(crate) struct PeekedReceiptBinding {
     pub(crate) origin_run_id: String,
     pub(crate) origin_receipt: String,
     pub(crate) origin_attempt_id: String,
+    pub(crate) reused_read_paths: Vec<String>,
+    pub(crate) reused_base_sha: String,
     pub(crate) is_fresh_nonzero: bool,
     pub(crate) fresh_timestamp_utc: Option<String>,
 }
@@ -118,9 +120,22 @@ pub(crate) fn peek_receipt_attempt_binding(
     let origin_run_id = kv.get("origin_run_id").cloned().unwrap_or_default();
     let origin_receipt = kv.get("origin_receipt").cloned().unwrap_or_default();
     let origin_attempt_id = kv.get("origin_attempt_id").cloned().unwrap_or_default();
+    let reused_base_sha = kv.get("reused_base_sha").cloned().unwrap_or_default();
+    let reused_read_paths = kv
+        .get("reused_read_paths")
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let is_reused_receipt = verifier_kind == "reused_receipt"
         || !reused_from_receipt.is_empty()
-        || !origin_receipt.is_empty();
+        || !origin_receipt.is_empty()
+        || !reused_read_paths.is_empty()
+        || !reused_base_sha.is_empty();
     let dur_raw = kv.get("duration_ms").map(|s| s.trim()).unwrap_or("");
     let canonical_dur = !dur_raw.is_empty()
         && dur_raw.bytes().all(|b| b.is_ascii_digit())
@@ -150,6 +165,8 @@ pub(crate) fn peek_receipt_attempt_binding(
         origin_run_id,
         origin_receipt,
         origin_attempt_id,
+        reused_read_paths,
+        reused_base_sha,
         is_fresh_nonzero,
         fresh_timestamp_utc,
     })
@@ -2264,6 +2281,146 @@ fn append_v2_receipt_identity_fields(
     fields.push(format!("verifier_kind={verifier_kind}"));
 }
 
+fn is_canonical_reused_read_path(p: &str) -> bool {
+    super::paths::is_safe_dispatch_csv_path(p) && !p.ends_with('/')
+}
+
+fn validate_bound_dispatch_live_fps(
+    live_fps: Option<&HashMap<String, String>>,
+    brec: &super::paths::BoundDispatchRecord,
+    explicit_attempt: bool,
+    is_worker: bool,
+) -> Result<(), B3Error> {
+    let Some(fps) = live_fps else {
+        return Ok(());
+    };
+    if (!brec.is_active || explicit_attempt || is_worker)
+        && fps.get(&brec.task_id).map(String::as_str) != Some(brec.dispatch_fingerprint.as_str())
+    {
+        return Err(fail(
+            format!(
+                "VERIFY_CONTRACT_MISMATCH: bound dispatch '{}' contract invalidated by live plan",
+                brec.attempt_id
+            ),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves `(base_sha, read_paths)` to embed on a `reused_receipt` so source pruning cannot
+/// lose read dependencies. Returns `None` to decline reuse when freshness cannot be encoded
+/// safely (unreadable live dispatch, invalid base SHA, comma/control chars, or conflicting bases).
+fn resolve_reuse_read_provenance(
+    repo_root: &Path,
+    cand_full: &Path,
+    kv: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let has_reused_base = kv.get("reused_base_sha").is_some_and(|s| !s.is_empty());
+    let has_reused_reads = kv.get("reused_read_paths").is_some_and(|s| !s.is_empty());
+    if has_reused_base != has_reused_reads {
+        return None;
+    }
+    let mut base_out = String::new();
+    let mut reads_out: Vec<String> = Vec::new();
+    let mut merge = |base: &str, raw_reads: &[String]| -> bool {
+        if raw_reads.is_empty() {
+            return true;
+        }
+        if !is_hex40(base) {
+            return false;
+        }
+        let mut clean = Vec::with_capacity(raw_reads.len());
+        for p in raw_reads {
+            if p.contains(',') || crate::fs::has_control_chars(p) {
+                return false;
+            }
+            let norm = p.trim().replace('\\', "/");
+            if !norm.is_empty() {
+                clean.push(norm);
+            }
+        }
+        let safe = super::paths::filter_safe_rel_paths(&clean);
+        if safe.is_empty()
+            || safe.len() != clean.len()
+            || !safe.iter().all(|p| is_canonical_reused_read_path(p))
+        {
+            return false;
+        }
+        if !base_out.is_empty() && base_out != base {
+            return false;
+        }
+        base_out = base.to_string();
+        for p in safe {
+            if !reads_out.iter().any(|e| e == &p) {
+                reads_out.push(p);
+            }
+        }
+        true
+    };
+    if let Some(csv) = kv.get("reused_read_paths").filter(|s| !s.is_empty()) {
+        let base = kv
+            .get("reused_base_sha")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let parts: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
+        if parts.is_empty()
+            || !parts.iter().all(|p| is_canonical_reused_read_path(p))
+            || !merge(base, &parts)
+        {
+            return None;
+        }
+    }
+    let cand_rdir = super::paths::run_dir_for_artifact(repo_root, cand_full);
+    if let (Some(src_rdir), Some(aid)) = (
+        cand_rdir.as_deref(),
+        kv.get("attempt_id").filter(|s| !s.is_empty()),
+    ) {
+        if super::paths::read_run_schema_mode(src_rdir).ok()?
+            == super::paths::RunSchemaMode::AttemptAwareV2
+        {
+            let disps = super::paths::load_dispatch_records(src_rdir).ok()?;
+            let src_rec = disps.iter().find(|d| d.attempt_id == *aid)?;
+            let src_reads = src_rec
+                .read_snapshot
+                .as_deref()
+                .unwrap_or(&src_rec.read_paths);
+            if !merge(&src_rec.base_sha, src_reads) {
+                return None;
+            }
+        }
+    }
+    if let (Some(src_rdir), Some(orig_rid), Some(orig_aid)) = (
+        cand_rdir.as_deref(),
+        kv.get("origin_run_id").filter(|s| !s.is_empty()),
+        kv.get("origin_attempt_id").filter(|s| !s.is_empty()),
+    ) {
+        let orig_hint = kv
+            .get("origin_receipt")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let hrdir = super::paths::resolve_sibling_run_dir(src_rdir, orig_rid, orig_hint).ok()?;
+        if let Some(hr) = hrdir {
+            if super::paths::read_run_schema_mode(&hr).ok()?
+                == super::paths::RunSchemaMode::AttemptAwareV2
+            {
+                let hdisps = super::paths::load_dispatch_records(&hr).ok()?;
+                if let Some(orig_rec) = hdisps.iter().find(|d| d.attempt_id == *orig_aid) {
+                    let orig_reads = orig_rec
+                        .read_snapshot
+                        .as_deref()
+                        .unwrap_or(&orig_rec.read_paths);
+                    if !merge(&orig_rec.base_sha, orig_reads) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    reads_out.sort();
+    Some((base_out, reads_out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_v2_receipt_attempt_and_provenance(
     root: &Path,
@@ -2994,6 +3151,8 @@ fn test_verify_receipt_inner(
     let rec_origin_receipt = kv.get("origin_receipt").cloned().unwrap_or_default();
     let rec_origin_run_id = kv.get("origin_run_id").cloned().unwrap_or_default();
     let rec_origin_attempt_id = kv.get("origin_attempt_id").cloned().unwrap_or_default();
+    let rec_reused_read_paths = kv.get("reused_read_paths").cloned().unwrap_or_default();
+    let rec_reused_base_sha = kv.get("reused_base_sha").cloned().unwrap_or_default();
     let has_reuse_meta = !rec_reused_from_receipt.is_empty()
         || !rec_reused_from_run_id.is_empty()
         || !rec_reused_from_task_id.is_empty()
@@ -3001,12 +3160,30 @@ fn test_verify_receipt_inner(
         || !rec_origin_receipt.is_empty()
         || !rec_origin_run_id.is_empty()
         || !rec_origin_attempt_id.is_empty()
+        || !rec_reused_read_paths.is_empty()
+        || !rec_reused_base_sha.is_empty()
         || kv.contains_key("reused_at_utc");
     if rec_verifier_kind == "fresh" && has_reuse_meta {
         return fail_res(
             1,
             "VERIFY_CORRUPT: fresh receipt cannot carry reuse provenance fields".to_string(),
         );
+    }
+    if rec_reused_base_sha.is_empty() != rec_reused_read_paths.is_empty() {
+        return fail_res(
+            1,
+            "VERIFY_CORRUPT: reused_base_sha and reused_read_paths must appear together"
+                .to_string(),
+        );
+    }
+    if !rec_reused_base_sha.is_empty() && !is_hex40(&rec_reused_base_sha) {
+        return fail_res(1, "VERIFY_CORRUPT: invalid reused_base_sha".to_string());
+    }
+    if !rec_reused_read_paths.is_empty() {
+        let raw_entries: Vec<&str> = rec_reused_read_paths.split(',').map(str::trim).collect();
+        if raw_entries.is_empty() || !raw_entries.iter().all(|p| is_canonical_reused_read_path(p)) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid reused_read_paths".to_string());
+        }
     }
     for (k, v) in [
         ("reused_from_receipt", &rec_reused_from_receipt),
@@ -6877,23 +7054,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         ));
     }
     let write_lease = log_lease;
-    let recheck_write_targets = || -> Result<(), B3Error> {
-        super::paths::authorize_verify_write_target_with_attempt(
-            &repo_root,
-            &full_receipt,
-            scoped_task,
-            explicit_attempt.as_ref(),
-            Some(&write_lease),
-        )?;
-        super::paths::authorize_verify_write_target_with_attempt(
-            &repo_root,
-            &full_log,
-            scoped_task,
-            explicit_attempt.as_ref(),
-            Some(&write_lease),
-        )?;
-        Ok(())
-    };
+    let is_worker_lease = matches!(write_lease, super::paths::VerifyWriteLease::Worker { .. });
     let dest_schema_mode = match receipt_run.as_deref() {
         Some(rr) => super::paths::read_run_schema_mode(rr)?,
         None => super::paths::RunSchemaMode::LegacyV1,
@@ -6945,12 +7106,16 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             .map(|b| b.dispatch_fingerprint.clone())
             .unwrap_or_default();
         if let Some(rr) = receipt_run.as_deref() {
-            let is_rs = rr
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                == Some("research-ship");
+            let is_rs = run_dir_is_research(rr);
+            let live_fps = super::paths::load_live_plan_task_fps(rr, is_rs)?;
+            if let Some(ref brec) = bound_dispatch_rec {
+                validate_bound_dispatch_live_fps(
+                    live_fps.as_ref(),
+                    brec,
+                    explicit_attempt.is_some(),
+                    is_worker_lease,
+                )?;
+            }
             if let Ok((Some(plan), _)) =
                 super::runs::load_optional_dispatch_context(rr, is_rs, None)
             {
@@ -6969,6 +7134,37 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         (plan_fp, contract_fp)
     } else {
         (String::new(), String::new())
+    };
+    let recheck_write_targets = || -> Result<(), B3Error> {
+        super::paths::authorize_verify_write_target_with_attempt(
+            &repo_root,
+            &full_receipt,
+            scoped_task,
+            explicit_attempt.as_ref(),
+            Some(&write_lease),
+        )?;
+        super::paths::authorize_verify_write_target_with_attempt(
+            &repo_root,
+            &full_log,
+            scoped_task,
+            explicit_attempt.as_ref(),
+            Some(&write_lease),
+        )?;
+        if emit_v2_identity {
+            if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
+                if !brec.is_active || explicit_attempt.is_some() || is_worker_lease {
+                    let live_fps =
+                        super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
+                    validate_bound_dispatch_live_fps(
+                        live_fps.as_ref(),
+                        brec,
+                        explicit_attempt.is_some(),
+                        is_worker_lease,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     };
     let acquire_verify_mutation_lock =
         || -> Result<Option<super::runs::StateLockGuard>, B3Error> {
@@ -7250,6 +7446,14 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         continue;
                     }
                     if !same_file || !same_file_identity_matches {
+                        let reuse_read_prov = if emit_v2_identity {
+                            match resolve_reuse_read_provenance(&repo_root, &cand_full, &kv) {
+                                Some(p) => Some(p),
+                                None => continue,
+                            }
+                        } else {
+                            None
+                        };
                         let reused_log_path = kv["log_path"].trim();
                         let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
                             .then(|| kv.get("log_sha256").cloned())
@@ -7501,6 +7705,13 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             }
                             if !orig_attempt_id.is_empty() {
                                 receipt_fields.push(format!("origin_attempt_id={orig_attempt_id}"));
+                            }
+                            if let Some((ref rbase, ref rreads)) = reuse_read_prov {
+                                if !rreads.is_empty() {
+                                    receipt_fields
+                                        .push(format!("reused_read_paths={}", rreads.join(",")));
+                                    receipt_fields.push(format!("reused_base_sha={rbase}"));
+                                }
                             }
                             receipt_fields
                                 .push(format!("reused_at_utc={}", format_utc_iso8601_now()));
