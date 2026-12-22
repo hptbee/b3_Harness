@@ -609,8 +609,8 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
 
     assert_eq!(
         yaml_files.len(),
-        436,
-        "expected 436 eval fixtures, found {}",
+        442,
+        "expected 442 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1428,15 +1428,15 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`436` YAML")
+        evals_readme.contains("`442` YAML")
             && evals_readme.contains("| `agents/` | 15 |")
-            && evals_readme.contains("| `workflows/ship/` | 68 |")
+            && evals_readme.contains("| `workflows/ship/` | 74 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 436 total / 15 agents / 68 workflows/ship"
+        "evals/README.md inventory out of sync with 442 total / 15 agents / 74 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1984,8 +1984,8 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         })
         .count();
     assert_eq!(
-        guard_module_count, 19,
-        "expected 19 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
+        guard_module_count, 20,
+        "expected 20 guard modules under src/guard/*.rs (excl. mod.rs), found {guard_module_count}"
     );
     let context_rs =
         normalize_lf(&fs::read_to_string(root.join("src/context.rs")).expect("context.rs"));
@@ -4618,4 +4618,190 @@ fn v291_planner_convergence_and_host_reachability_contracts() {
         bytes <= 13_658,
         "v2.9.1 must not increase always_on_total beyond 13658 B baseline; got {bytes} B"
     );
+}
+
+#[test]
+fn v292_build_method_required_case_and_paired_pilot_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // 1. Zero always-on context growth over origin/main v2.9.1 baseline (13,636 B LF) and 0 warnings.
+    let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
+    assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    let always_on: usize = report
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("parse always_on_total");
+    assert!(
+        always_on <= 13_636,
+        "v2.9.2 must add 0 always-on bytes over baseline 13636 B; got {always_on} B"
+    );
+
+    // 2. Optional b3-implementer (Arm C) is NOT added by default; canonical roles remain 6.
+    assert!(
+        !root.join("agents/b3-implementer.md").exists(),
+        "Arm C b3-implementer role must not be added by default without measured live incremental benefit"
+    );
+
+    // 3. One shared Build method behind problem-solving/SKILL.md (referenced once), keeping XS/S LOW fast path intact.
+    let prob = read_lf("skills/engineering/problem-solving/SKILL.md");
+    assert_eq!(
+        prob.matches("](references/build-method.md)").count(),
+        1,
+        "problem-solving/SKILL.md must link references/build-method.md exactly once"
+    );
+    assert!(
+        prob.contains("XS/S Low-Risk Fast Path")
+            && prob.contains("Separate command success, required-case execution, and AC proof"),
+        "problem-solving/SKILL.md missing fast path or command-vs-case-vs-AC separation"
+    );
+    let build_ref = read_lf("skills/engineering/problem-solving/references/build-method.md");
+    for tok in [
+        "what must change",
+        "what must remain true",
+        "authoritative write or decision point",
+        "trimmed hint must never remove a required check",
+        "product_defect",
+        "faulty_test",
+        "selection_mistake",
+        "infrastructure_failure",
+        "failing case plus the smallest related set",
+        "pending_shared_checks",
+        "cannot** issue an independent review verdict",
+    ] {
+        assert!(
+            build_ref.contains(tok),
+            "build-method.md missing required guidance '{tok}'"
+        );
+    }
+
+    // 4. Entry points and standalone boundaries: b3-implement direct path, Ship Build, Research Ship Phase G,
+    //    debugging, refactoring, b3-fixer, testing-strategy/test-quality, and verification.
+    let impl_cmd = read_lf("commands/b3-implement.md");
+    let impl_cs = read_lf("adapters/command-skills/b3-implement/SKILL.md");
+    for (lbl, body) in [("command", &impl_cmd), ("command-skill", &impl_cs)] {
+        assert!(
+            body.contains("skills/engineering/problem-solving/SKILL.md")
+                && body.contains("skips `workflows/feature-implementation.md`"),
+            "b3-implement {lbl} must retain direct problem-solving routing"
+        );
+    }
+    let ship = read_lf("workflows/ship.md");
+    assert!(
+        ship.contains("Apply `problem-solving` Build (`build-method.md` on consequential work) inline & in admitted workers")
+            && ship.contains("XS/S Low-Risk Fast Path"),
+        "workflows/ship.md must wire shared Build obligations inline + workers while keeping fast path"
+    );
+    let rs = read_lf("workflows/research-ship.md");
+    assert!(
+        rs.contains("skip in research-only; read-only product code")
+            && rs.contains("Build+pre-review convergence"),
+        "workflows/research-ship.md must keep research-only read-only and inherit Build at Phase G"
+    );
+    let dbg = read_lf("skills/engineering/debugging/SKILL.md");
+    assert!(
+        dbg.contains("expected failure signature")
+            && dbg.contains("missed selector != RED")
+            && dbg.contains("never nest Ship or start a review loop"),
+        "debugging/SKILL.md missing RED reason or standalone boundary"
+    );
+    let rfc = read_lf("skills/engineering/refactoring/SKILL.md");
+    assert!(
+        rfc.contains("unchanged consumers")
+            && rfc.contains("never self-certify review or nest Ship"),
+        "refactoring/SKILL.md missing unchanged-consumer or standalone boundary"
+    );
+    let fixer = read_lf("agents/b3-fixer.md");
+    assert!(
+        fixer.contains("product_defect")
+            && fixer.contains("smallest related preservation/valid control")
+            && fixer.contains("Never emit `PASS`/`STOP` or re-review PR"),
+        "agents/b3-fixer.md missing failure triage, preservation rerun, or review boundary"
+    );
+    let tq = read_lf("skills/engineering/testing-strategy/references/test-quality.md");
+    for tok in [
+        "Zero vs absent",
+        "threshold equality",
+        "Serialized API responses",
+        "A -> B -> A",
+        "Atomic DB rollback & idempotent retry",
+        "Cross-run state & ownership isolation",
+        "check surviving variants for equivalence",
+    ] {
+        assert!(tq.contains(tok), "test-quality.md missing control '{tok}'");
+    }
+    let ver = read_lf("skills/engineering/verification/SKILL.md");
+    for tok in [
+        "--required-case",
+        "node-test-events",
+        "b3-test-results-v1",
+        "synthetic file passes",
+        "unrelated skip stays valid",
+        "plain receipts stay valid",
+    ] {
+        assert!(ver.contains(tok), "verification/SKILL.md missing '{tok}'");
+    }
+
+    // 5. Reproducible 12-task paired pilot manifest + out-of-worker grader validation.
+    let manifest_raw = read_lf("tests/fixtures/v292/paired-pilot/manifest.json");
+    let manifest_json =
+        b3::json::parse_json_strict(&manifest_raw).expect("parse paired pilot manifest");
+    let tasks = manifest_json
+        .get("tasks")
+        .and_then(b3::json::JsonValue::as_array)
+        .expect("tasks array");
+    assert_eq!(tasks.len(), 12, "paired pilot must have exactly 12 tasks");
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for t in tasks {
+        let cat = t
+            .get("category")
+            .and_then(b3::json::JsonValue::as_str)
+            .expect("task category");
+        *cat_counts.entry(cat.to_string()).or_insert(0) += 1;
+    }
+    for (cat, exp) in [
+        ("small_edit", 2),
+        ("business_rule", 2),
+        ("async_ui", 2),
+        ("api_db", 2),
+        ("cli_state", 2),
+        ("refactor", 1),
+        ("integration", 1),
+    ] {
+        assert_eq!(
+            cat_counts.get(cat).copied().unwrap_or(0),
+            exp,
+            "paired pilot category {cat} count mismatch"
+        );
+    }
+
+    // Run deterministic out-of-worker grader if node is available (runtime evidence vs static wiring!)
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let out = std::process::Command::new("node")
+            .arg(root.join("tests/fixtures/v292/paired-pilot/grader/grade.mjs"))
+            .output()
+            .expect("run paired pilot grader");
+        assert!(
+            out.status.success(),
+            "paired pilot grader failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_s = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout_s.contains("\"manifest_valid\": true")
+                && stdout_s.contains("\"status\": \"DEFERRED_NOT_ADDED_BY_DEFAULT\"")
+                && stdout_s.contains("\"tokens_by_phase_through_merge_readiness\": \"UNKNOWN\""),
+            "unexpected paired pilot grader output:\n{stdout_s}"
+        );
+    }
 }

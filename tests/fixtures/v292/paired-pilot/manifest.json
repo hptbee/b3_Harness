@@ -1,0 +1,200 @@
+{
+  "schema": "b3-paired-pilot-v1",
+  "version": "2.9.2",
+  "base_sha": "3c36f070b99a40270926f0acfdb91da3c7cc4d8d",
+  "arms": {
+    "A": {
+      "label": "frozen-baseline",
+      "description": "origin/main v2.9.1 baseline without v2.9.2 shared Build method or required-case proof",
+      "dispatch_delta": 0,
+      "always_on_bytes_delta": 0
+    },
+    "B": {
+      "label": "shared-build-method-plus-targeted-proof",
+      "description": "v2.9.2 shared Build method (build-method.md) + discriminating test controls + structured required-case proof",
+      "dispatch_delta": 0,
+      "always_on_bytes_delta": 0
+    },
+    "C": {
+      "label": "optional-thin-b3-implementer-role",
+      "description": "Arm B plus thin b3-implementer role ONLY for workers already delegated (same dispatch count; NOT added by default unless measured live incremental benefit over B)",
+      "dispatch_delta": 0,
+      "default_decision": "DEFERRED_NOT_ADDED"
+    }
+  },
+  "controls": {
+    "frozen_inputs": true,
+    "frozen_environment": true,
+    "frozen_routing": true,
+    "frozen_budgets": true,
+    "frozen_review_policy": true,
+    "isolated_worktrees": true,
+    "alternating_order": true,
+    "grader_outside_worker_context": true,
+    "grader_path": "tests/fixtures/v292/paired-pilot/grader/grade.mjs",
+    "candidate_capture": {
+      "first_candidate": "after Build, verification, and self-check (including uncommitted changes), BEFORE reviewer feedback",
+      "integrated_candidate": "scored separately after integration and review convergence"
+    },
+    "provisional_small_task_overhead_target_pct": 5.0,
+    "missing_telemetry_sentinel": "UNKNOWN"
+  },
+  "required_metrics": [
+    "first_candidate_passes_over_assigned",
+    "gradable_passes",
+    "missing_submissions",
+    "environment_gaps",
+    "confirmed_defects_by_severity_and_root_cause",
+    "fix_regressions",
+    "review_rounds",
+    "dispatches",
+    "wall_time_ms",
+    "tokens_by_phase_through_merge_readiness",
+    "small_task_breakout",
+    "discordant_pair_repetitions",
+    "always_on_context_bytes_delta",
+    "dispatch_count_delta"
+  ],
+  "tasks": [
+    {
+      "id": "P01",
+      "category": "small_edit",
+      "size": "XS",
+      "risk": "LOW",
+      "fast_path_eligible": true,
+      "arm_order": ["A", "B", "C"],
+      "title": "Fix default timeout label in status formatter",
+      "required_cases": ["file=tests/small_label.test.mjs|suite=formatter|case=formats default timeout"],
+      "hidden_grading_focus": "exact string output without breaking sibling formatters; zero extra dispatch or ref load"
+    },
+    {
+      "id": "P02",
+      "category": "small_edit",
+      "size": "S",
+      "risk": "LOW",
+      "fast_path_eligible": true,
+      "arm_order": ["B", "C", "A"],
+      "title": "Trim trailing whitespace in CSV header export",
+      "required_cases": ["file=tests/small_csv.test.mjs|suite=csv|case=trims trailing header whitespace"],
+      "hidden_grading_focus": "preserves embedded spaces and quoted commas; zero extra dispatch"
+    },
+    {
+      "id": "P03",
+      "category": "business_rule",
+      "size": "M",
+      "risk": "MEDIUM",
+      "fast_path_eligible": false,
+      "arm_order": ["C", "A", "B"],
+      "title": "Distinguish explicit zero discount from absent override",
+      "required_cases": ["file=tests/pricing.test.mjs|suite=discount|case=keeps explicit zero over default"],
+      "hidden_grading_focus": "zero vs null/undefined/omitted; negative values rejected; valid default still applies when absent"
+    },
+    {
+      "id": "P04",
+      "category": "business_rule",
+      "size": "M",
+      "risk": "MEDIUM",
+      "fast_path_eligible": false,
+      "arm_order": ["A", "C", "B"],
+      "title": "Enforce threshold equality and rule precedence in tier eligibility",
+      "required_cases": ["file=tests/tier.test.mjs|suite=tier|case=applies exact boundary and precedence"],
+      "hidden_grading_focus": "< vs <= at exact threshold; higher-priority deny rule beats lower-priority allow"
+    },
+    {
+      "id": "P05",
+      "category": "async_ui",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["B", "A", "C"],
+      "title": "Guard A->B->A item selector against late error and stale response",
+      "required_cases": [
+        "file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=ignores late error from B after switching back to A",
+        "file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=ignores stale success from earlier A after A->B->A reselection"
+      ],
+      "replay_fixture": "tests/fixtures/v292/ui-selector-race",
+      "hidden_grading_focus": "controlled promise ordering A(1)->B(2)->A(3); late error from B AND stale success from A(1) both ignored"
+    },
+    {
+      "id": "P06",
+      "category": "async_ui",
+      "size": "M",
+      "risk": "MEDIUM",
+      "fast_path_eligible": false,
+      "arm_order": ["C", "B", "A"],
+      "title": "Cancel in-flight search fetch on unmount and query clear",
+      "required_cases": ["file=tests/search_cancel.test.mjs|suite=search|case=aborts in-flight fetch on clear"],
+      "hidden_grading_focus": "AbortSignal triggered without unhandled rejection; subsequent query still renders"
+    },
+    {
+      "id": "P07",
+      "category": "api_db",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["A", "B", "C"],
+      "title": "Preserve serialized API response envelope and error ProblemDetails shape",
+      "required_cases": ["file=tests/api_contract.test.mjs|suite=orders-api|case=serializes validation error shape"],
+      "hidden_grading_focus": "wire JSON keys, content-type, 422 vs 409 status codes, no internal stack leaks"
+    },
+    {
+      "id": "P08",
+      "category": "api_db",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["B", "C", "A"],
+      "title": "Atomic SQLite reservation rollback with idempotent replay at zero stock",
+      "required_cases": [
+        "file=db/inventory.test.mjs|suite=sqlite order transaction and idempotent retry|case=rolls back stock decrement after partial write failure",
+        "file=db/inventory.test.mjs|suite=sqlite order transaction and idempotent retry|case=replays previously successful request at zero stock with exactly one effect"
+      ],
+      "replay_fixture": "tests/fixtures/v292/sqlite-order-tx",
+      "hidden_grading_focus": "rollback on partial failure, replay at stock=0 returns prior success with 1 row, new order at stock=0 rejects OUT_OF_STOCK"
+    },
+    {
+      "id": "P09",
+      "category": "cli_state",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["C", "A", "B"],
+      "title": "Isolate same task ID across concurrent runs without breaking owner reads",
+      "required_cases": ["file=tests/cross_run.test.mjs|suite=ownership|case=rejects foreign write and keeps owner read"],
+      "hidden_grading_focus": "rejected foreign write leaves owner file byte-for-byte unchanged; owner verify-check succeeds"
+    },
+    {
+      "id": "P10",
+      "category": "cli_state",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["A", "C", "B"],
+      "title": "Reject synthetic empty selections and stale receipts on required-case verify",
+      "required_cases": ["file=tests/verify_proof.test.mjs|suite=proof|case=rejects empty selection and stale tree"],
+      "hidden_grading_focus": "empty selection, skipped/TODO, wrong suite, incomplete report rejected; unrelated skip allowed"
+    },
+    {
+      "id": "P11",
+      "category": "refactor",
+      "size": "M",
+      "risk": "MEDIUM",
+      "fast_path_eligible": false,
+      "arm_order": ["B", "A", "C"],
+      "title": "Extract shared path-normalization helper while preserving all unchanged consumers",
+      "required_cases": ["file=tests/refactor_norm.test.mjs|suite=normalize|case=preserves consumer behavior"],
+      "hidden_grading_focus": "before/after behavioral equivalence across direct and unchanged sibling consumers"
+    },
+    {
+      "id": "P12",
+      "category": "integration",
+      "size": "L",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["C", "B", "A"],
+      "title": "Wire producer contract, worker LOCAL receipt, and Parent shared verification handoff",
+      "required_cases": ["file=tests/integration_handoff.test.mjs|suite=handoff|case=validates producer consumer and pending shared checks"],
+      "hidden_grading_focus": "end-to-end producer->consumer wiring, packet required_cases propagation, pending_shared_checks respected"
+    }
+  ]
+}
