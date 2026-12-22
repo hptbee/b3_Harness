@@ -5536,11 +5536,17 @@ impl Drop for TempResultsFileGuard {
 /// verification jobs cannot delete, overwrite, or read each other's results file (R1-4).
 struct ExplicitResultsFileLock {
     lock_path: PathBuf,
+    token: String,
 }
 
 impl ExplicitResultsFileLock {
     fn acquire(target: &Path) -> Result<Self, B3Error> {
         let lock_path = PathBuf::from(format!("{}.b3-lock", target.to_string_lossy()));
+        let token = format!(
+            "pid={};nonce={}\n",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        );
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -5550,8 +5556,8 @@ impl ExplicitResultsFileLock {
         }
         match opts.open(&lock_path) {
             Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
-                Ok(Self { lock_path })
+                let _ = f.write_all(token.as_bytes());
+                Ok(Self { lock_path, token })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(fail(
                 "VERIFY_RUN_FAIL: --test-results-file is exclusively locked by another active verification run",
@@ -5567,7 +5573,15 @@ impl ExplicitResultsFileLock {
 
 impl Drop for ExplicitResultsFileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.lock_path) {
+            if meta.is_file()
+                && !is_reparse_or_symlink_meta(&meta)
+                && std::fs::read_to_string(&self.lock_path).ok().as_deref()
+                    == Some(self.token.as_str())
+            {
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+        }
     }
 }
 
@@ -5600,35 +5614,68 @@ fn resolve_safe_test_results_file(
     raw: &str,
 ) -> Result<PathBuf, B3Error> {
     let trimmed = raw.trim();
-    if crate::fs::has_control_chars(trimmed)
+    if trimmed.is_empty()
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || crate::fs::has_control_chars(trimmed)
         || crate::fs::is_unc_or_network_path(trimmed, Path::new(trimmed))
         || is_windows_drive_relative_str(trimmed)
     {
         return Err(fail(
-            "VERIFY_RUN_FAIL: invalid --test-results-file (control char, UNC, or drive-relative path)",
+            "VERIFY_RUN_FAIL: invalid --test-results-file (control char, UNC, trailing separator, or drive-relative path)",
             1,
         ));
     }
     let raw_path = Path::new(trimmed);
-    if raw_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(fail(
-            "VERIFY_RUN_FAIL: --test-results-file must not contain '..' segments",
-            1,
-        ));
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: --test-results-file must not contain '..' segments",
+                    1,
+                ));
+            }
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.ends_with('.') || s.ends_with(' ') || s.contains(':') {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --test-results-file contains unsafe segment (trailing dot/space or ':')",
+                        1,
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
-    let full = if raw_path.is_absolute() {
+    let joined = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else {
         repo_root.join(raw_path)
     };
+    // Expand Windows 8.3 short paths so short/long aliases share the exact same lock path.
+    let full = crate::fs::expand_windows_long_existing_prefix(&joined);
     if crate::fs::has_reparse_in_path_steps(repo_root, &full) {
         return Err(fail(
             "VERIFY_RUN_FAIL: --test-results-file traverses symlink or reparse point",
             1,
         ));
+    }
+    // Reject existing symlinks or non-files (e.g. directories) BEFORE acquiring lock or deleting receipts.
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target an existing symlink or non-file",
+                1,
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: cannot inspect --test-results-file: {e}"),
+                1,
+            ));
+        }
     }
     let case_ins = cfg!(windows)
         || cfg!(target_os = "macos")

@@ -87,7 +87,7 @@ test('v292_r1 opt-in local 3-snapshot run summary reads metadata only', t => {
   }
   writeFileSync(
     join(base, 'progress.md'),
-    '# Progress\n## Tasks\n| id | status |\n|---|---|\n|T001|completed|\n',
+    '# Progress\n## Tasks\n| id | status |\n| --- | --- |\n|T001|completed|\n\n## Active Dispatches\n| task | agent |\n| --- | --- |\n| T001 | w1 |\n',
   );
   writeFileSync(
     join(evDir, 'T001.verify'),
@@ -96,7 +96,7 @@ test('v292_r1 opt-in local 3-snapshot run summary reads metadata only', t => {
   writeFileSync(join(evDir, 'T001.verify.log'), 'SECRET_RAW_LOG_TOKEN=should_never_appear\n');
   writeFileSync(
     join(rlDir, 'ledger.md'),
-    'size_class=M\nrisk_level=MEDIUM\npasses_used=2\ncross_unit_status=REVIEWED\nfinal_review_status=REVIEWED\nreview_independence=INDEPENDENT\n',
+    'size_class=M\nrisk_level=INJECTED_SECRET\npasses_used=2\ncross_unit_status=REVIEWED\nfinal_review_status=REVIEWED\nreview_independence=INDEPENDENT\n',
   );
   writeFileSync(join(dispDir, 'T001__w1__20261222T000000Z.dispatch'), 'state=exited\n');
 
@@ -108,13 +108,18 @@ test('v292_r1 opt-in local 3-snapshot run summary reads metadata only', t => {
   assert.ifError(res.error);
   assert.equal(res.status, 0, res.stderr);
   assert.ok(!res.stdout.includes('SECRET_RAW_LOG_TOKEN'), 'raw logs must be excluded');
+  assert.ok(!res.stdout.includes('INJECTED_SECRET'), 'non-allowlisted ledger values must become UNKNOWN');
   const summary = JSON.parse(res.stdout);
   assert.equal(summary.schema, 'b3-local-run-summary-v1');
   assert.equal(summary.excludes_sensitive_content, true);
+  assert.equal(summary.task_counts.total, 1);
   assert.equal(summary.task_counts.completed, 1);
   assert.equal(summary.dispatches, 1);
-  assert.equal(summary.snapshots.A_after_build_before_review.required_case_proven_receipts, 1);
-  assert.equal(summary.snapshots.B_after_review_and_fixes.verification_elapsed_ms, 420);
+  assert.equal(summary.run_level_evidence.required_case_proven_receipts, 1);
+  assert.equal(summary.run_level_evidence.total_verify_duration_ms, 420);
+  assert.equal(summary.verification_reuse.hits, 'UNKNOWN');
+  assert.equal(summary.snapshots.A_after_build_before_review.first_pass_independent_acceptance, 'UNKNOWN');
+  assert.equal(summary.snapshots.B_after_review_and_fixes.ledgers[0].risk_level, 'UNKNOWN');
   assert.equal(summary.snapshots.C_final_independent_grading.verified_completion, true);
   assert.equal(summary.tokens_and_cost.complete_run, 'UNKNOWN');
 });

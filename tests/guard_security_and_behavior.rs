@@ -11481,6 +11481,46 @@ fn v292_review_security_hardening_results_file_replay_stray_flags_and_corrupt_fi
         "invalid --test-results-file must fail BEFORE deleting prior valid receipt or internal spool file"
     );
 
+    // SEC-R1-01: Windows trailing-dot/space, ADS `:`, and existing directory must be rejected
+    // BEFORE deleting prior valid destination receipt.
+    let existing_dir_target = tmp.path.join("results-dir");
+    fs::create_dir_all(&existing_dir_target).unwrap();
+    for bad_alias in [
+        format!("{results_file}."),
+        format!("{results_file}.b3-lock."),
+        format!("{results_file}:ads"),
+        existing_dir_target.to_string_lossy().replace('\\', "/"),
+    ] {
+        let (ca, oa, ea) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--task-id",
+                "T_FRESH",
+                "--verify-cmd",
+                ok_cmd,
+                "--required-case",
+                req,
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                &bad_alias,
+                "--receipt-path",
+                &rec_fresh,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(ca, 1, "unsafe alias '{bad_alias}' must fail: {oa}\n{ea}");
+    }
+    assert!(
+        Path::new(&rec_fresh).exists(),
+        "rejected trailing-dot/ADS/directory --test-results-file must preserve prior valid receipt"
+    );
+
     // SEC-01 + R2-1: --test-results-file inside repo checkout, UNC, drive-relative, '..', OR any B3 state
     // file outside .spool (progress.md, receipts, evidence/) is rejected fail-closed WITHOUT deleting target!
     let protected_progress = format!("{run_dir}/progress.md");

@@ -6070,7 +6070,7 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
     // R1-7 end-to-end: file containing `|` round-trips losslessly through plan -> fingerprint -> packet -> verify
     let pipe_spec = r#"{"file":"tests/input|suite=second","case":"target"}"#;
     let pipe_plan_md = format!(
-        "# Pipe Plan\n- plan_id: pipe-p\n- version: 1\n## Tasks\n\
+        "# Pipe Plan\n- plan_id: v292-handoff\n- version: 1\n## Tasks\n\
          ### T001\n- depends_on: []\n- scope: src/widget.js\n\
          - acceptance_criteria: AC1: pipe file\n\
          - verification: echo ok\n\
@@ -6098,6 +6098,52 @@ fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
         pfo.trim(),
         "plan and CLI fingerprints must agree for `|` in file field"
     );
+    // Also verify run-check --packet (compact + JSON) preserves `|` in file field losslessly (F3)
+    let saved_master_plan = std::fs::read_to_string(run_dir.join("master-plan.md")).unwrap();
+    write_lf(&run_dir.join("master-plan.md"), &pipe_plan_md);
+    write_lf(
+        &run_dir.join("progress.md"),
+        &progress.replace(&task_fp, &pipe_plan_fp),
+    );
+    let (pp_c, pp_o, pp_e) = run_b3_env(
+        &["guard", "run-check", "--repo-root", r, "--packet", "T001"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        pp_c, 0,
+        "pipe-file compact packet must pass: {pp_o}\n{pp_e}"
+    );
+    assert!(
+        pp_o.contains("tests/input|suite=second"),
+        "compact packet must preserve `|` in file: {pp_o}"
+    );
+    let (pp_jc, pp_jo, pp_je) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--packet",
+            "T001",
+            "--format",
+            "json",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        pp_jc, 0,
+        "pipe-file JSON packet must pass: {pp_jo}\n{pp_je}"
+    );
+    assert!(
+        pp_jo.contains("tests/input|suite=second"),
+        "JSON packet must preserve `|` in file: {pp_jo}"
+    );
+    write_lf(&run_dir.join("master-plan.md"), &saved_master_plan);
+    write_lf(&run_dir.join("progress.md"), &progress_done);
     let pipe_report = r#"{"schema":"b3-test-results-v1","runner":"pipe-pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/input|suite=second","case":"target","status":"pass"}]}"#;
     let pipe_cmd = if cfg!(windows) {
         format!("Write-Output '{}'; exit 0", pipe_report.replace('\'', "''"))

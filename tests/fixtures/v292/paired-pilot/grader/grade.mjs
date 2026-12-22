@@ -382,39 +382,104 @@ function parseKvLines(text) {
   return out;
 }
 
+const MAX_METADATA_FILE_BYTES = 2 * 1024 * 1024;
+
+const ALLOWED_SIZE_CLASSES = new Set(['NOISE_ONLY', 'XS', 'S', 'M', 'L', 'XL', 'XXL']);
+const ALLOWED_RISK_LEVELS = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
+const ALLOWED_REVIEW_STATES = new Set([
+  'PENDING',
+  'REVIEWED',
+  'N_A',
+  'INCOMPLETE',
+  'STALE',
+  'BLOCKED',
+]);
+const ALLOWED_INDEPENDENCE = new Set(['INDEPENDENT', 'SINGLE_AGENT_LIMIT', 'UNKNOWN']);
+
+function allowEnum(value, allowed) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  return allowed.has(s) ? s : 'UNKNOWN';
+}
+
+function lstatNonLinkDir(dirPath) {
+  let st;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return null;
+  return st;
+}
+
+function readSmallNonLinkFile(filePath) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_METADATA_FILE_BYTES) {
+    return null;
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+function parseProgressTaskRows(progressRaw) {
+  const rows = [];
+  let inTasksSection = false;
+  let sawHeader = false;
+  for (const line of String(progressRaw ?? '').split(/\r?\n/)) {
+    const t = line.trim();
+    if (/^##\s+/.test(t)) {
+      const heading = t.replace(/^##\s+/, '').trim().toLowerCase();
+      inTasksSection = heading === 'tasks' || heading === 'units';
+      sawHeader = false;
+      continue;
+    }
+    if (!inTasksSection || !t.startsWith('|')) continue;
+    // Skip GFM separator lines (`|---|---|`, `| --- | --- |`, `|:---:|`)
+    if (/^\|[\s|:-]+\|$/.test(t)) {
+      continue;
+    }
+    const cols = t
+      .split('|')
+      .slice(1, -1)
+      .map((c) => c.trim());
+    if (cols.length < 2 || !cols[0]) continue;
+    if (!sawHeader && cols[0].toLowerCase() === 'id') {
+      sawHeader = true;
+      continue;
+    }
+    rows.push({ id: cols[0], status: cols[1] });
+  }
+  return rows;
+}
+
 // Opt-in local 3-snapshot summary from existing B3 run evidence (docs/roadmap.md §v2.9.2).
-// Reads only structured run metadata (progress.md, evidence/*.verify, review-loop/*/ledger.md,
-// dispatches/*.dispatch); excludes source code, prompts, credentials, and raw logs.
+// Uses lstatSync non-link checks + 2 MiB size cap; reads only structured run metadata
+// (progress.md, evidence/*.verify|*.receipt, review-loop/*/ledger.md, dispatches/*.dispatch);
+// excludes source code, prompts, credentials, and raw logs.
 function summarizeRunDir(runDir) {
   const absDir = path.resolve(runDir);
-  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
-    throw new Error(`run directory not found: ${absDir}`);
+  if (!lstatNonLinkDir(absDir)) {
+    throw new Error(`run directory missing or symlink: ${absDir}`);
   }
-  const progressPath = path.join(absDir, 'progress.md');
-  const progressRaw = fs.existsSync(progressPath) ? fs.readFileSync(progressPath, 'utf8') : '';
-  const taskRows = [];
-  for (const line of progressRaw.split(/\r?\n/)) {
-    const t = line.trim();
-    if (t.startsWith('|') && !t.startsWith('| id') && !t.startsWith('|---')) {
-      const cols = t.split('|').slice(1, -1).map((c) => c.trim());
-      if (cols.length >= 2 && cols[0]) {
-        taskRows.push({ id: cols[0], status: cols[1] });
-      }
-    }
-  }
+  const progressRaw = readSmallNonLinkFile(path.join(absDir, 'progress.md')) ?? '';
+  const taskRows = parseProgressTaskRows(progressRaw);
 
   const evidenceDir = path.join(absDir, 'evidence');
   const verifyReceipts = [];
-  if (fs.existsSync(evidenceDir) && fs.statSync(evidenceDir).isDirectory()) {
+  if (lstatNonLinkDir(evidenceDir)) {
     for (const name of fs.readdirSync(evidenceDir).sort()) {
       if (!name.endsWith('.verify') && !name.endsWith('.receipt')) continue;
-      const kv = parseKvLines(fs.readFileSync(path.join(evidenceDir, name), 'utf8'));
+      const raw = readSmallNonLinkFile(path.join(evidenceDir, name));
+      if (raw === null) continue;
+      const kv = parseKvLines(raw);
+      const dur = kv.duration_ms && /^\d+$/.test(kv.duration_ms) ? Number(kv.duration_ms) : null;
       verifyReceipts.push({
-        task_id: kv.task_id ?? 'UNKNOWN',
-        scope: kv.scope ?? 'UNKNOWN',
-        status: kv.status ?? 'UNKNOWN',
-        duration_ms: kv.duration_ms ? Number(kv.duration_ms) : null,
-        reused_from: Boolean(kv.reused_from),
+        status: kv.status === 'PASS' || kv.status === 'FAIL' || kv.status === 'UNPROVEN' ? kv.status : 'UNKNOWN',
+        duration_ms: dur,
         has_required_case_proof: Boolean(kv.proven_cases),
       });
     }
@@ -422,35 +487,41 @@ function summarizeRunDir(runDir) {
 
   const dispatchesDir = path.join(absDir, 'dispatches');
   let dispatchCount = 0;
-  if (fs.existsSync(dispatchesDir) && fs.statSync(dispatchesDir).isDirectory()) {
-    dispatchCount = fs.readdirSync(dispatchesDir).filter((n) => n.endsWith('.dispatch')).length;
-  }
-
-  const reviewLoopDir = path.join(absDir, 'review-loop');
-  const ledgers = [];
-  if (fs.existsSync(reviewLoopDir) && fs.statSync(reviewLoopDir).isDirectory()) {
-    for (const sub of fs.readdirSync(reviewLoopDir).sort()) {
-      const lp = path.join(reviewLoopDir, sub, 'ledger.md');
-      if (fs.existsSync(lp)) {
-        const kv = parseKvLines(fs.readFileSync(lp, 'utf8'));
-        ledgers.push({
-          slug: sub,
-          size_class: kv.size_class ?? 'UNKNOWN',
-          risk_level: kv.risk_level ?? 'UNKNOWN',
-          passes_used: kv.passes_used ? Number(kv.passes_used) : 'UNKNOWN',
-          cross_unit_status: kv.cross_unit_status ?? 'UNKNOWN',
-          final_review_status: kv.final_review_status ?? 'UNKNOWN',
-          review_independence: kv.review_independence ?? 'UNKNOWN',
-        });
+  if (lstatNonLinkDir(dispatchesDir)) {
+    for (const name of fs.readdirSync(dispatchesDir)) {
+      if (!name.endsWith('.dispatch')) continue;
+      if (readSmallNonLinkFile(path.join(dispatchesDir, name)) !== null) {
+        dispatchCount += 1;
       }
     }
   }
 
+  const reviewLoopDir = path.join(absDir, 'review-loop');
+  const ledgers = [];
+  if (lstatNonLinkDir(reviewLoopDir)) {
+    for (const sub of fs.readdirSync(reviewLoopDir).sort()) {
+      const subDir = path.join(reviewLoopDir, sub);
+      if (!lstatNonLinkDir(subDir)) continue;
+      const raw = readSmallNonLinkFile(path.join(subDir, 'ledger.md'));
+      if (raw === null) continue;
+      const kv = parseKvLines(raw);
+      const passes = kv.passes_used && /^\d+$/.test(kv.passes_used) ? Number(kv.passes_used) : 'UNKNOWN';
+      ledgers.push({
+        slug: sub,
+        size_class: allowEnum(kv.size_class, ALLOWED_SIZE_CLASSES),
+        risk_level: allowEnum(kv.risk_level, ALLOWED_RISK_LEVELS),
+        passes_used: passes,
+        cross_unit_status: allowEnum(kv.cross_unit_status, ALLOWED_REVIEW_STATES),
+        final_review_status: allowEnum(kv.final_review_status, ALLOWED_REVIEW_STATES),
+        review_independence: allowEnum(kv.review_independence, ALLOWED_INDEPENDENCE),
+      });
+    }
+  }
+
   const verifyTotalMs = verifyReceipts.reduce(
-    (sum, r) => sum + (typeof r.duration_ms === 'number' && !Number.isNaN(r.duration_ms) ? r.duration_ms : 0),
+    (sum, r) => sum + (typeof r.duration_ms === 'number' ? r.duration_ms : 0),
     0,
   );
-  const reuseHits = verifyReceipts.filter((r) => r.reused_from).length;
 
   return {
     schema: 'b3-local-run-summary-v1',
@@ -459,24 +530,28 @@ function summarizeRunDir(runDir) {
       total: taskRows.length,
       completed: taskRows.filter((t) => t.status === 'completed').length,
     },
+    run_level_evidence: {
+      verify_receipts_recorded: verifyReceipts.length,
+      passing_receipts: verifyReceipts.filter((r) => r.status === 'PASS').length,
+      required_case_proven_receipts: verifyReceipts.filter((r) => r.has_required_case_proof).length,
+      total_verify_duration_ms: verifyReceipts.length > 0 ? verifyTotalMs : 'UNKNOWN',
+    },
     verification_reuse: {
-      hits: reuseHits,
-      eligible_checks: verifyReceipts.length,
+      hits: 'UNKNOWN',
+      eligible_checks: verifyReceipts.length > 0 ? verifyReceipts.length : 'UNKNOWN',
     },
     dispatches: dispatchCount,
     snapshots: {
       A_after_build_before_review: {
-        verify_receipts_recorded: verifyReceipts.length,
-        passing_receipts: verifyReceipts.filter((r) => r.status === 'PASS').length,
-        required_case_proven_receipts: verifyReceipts.filter((r) => r.has_required_case_proof).length,
         defects_caught_during_build: 'UNKNOWN',
+        confirmed_defects_present: 'UNKNOWN',
         first_pass_independent_acceptance: 'UNKNOWN',
       },
       B_after_review_and_fixes: {
         ledgers,
         confirmed_root_causes: 'UNKNOWN',
         fix_induced_regressions: 'UNKNOWN',
-        verification_elapsed_ms: verifyReceipts.length > 0 ? verifyTotalMs : 'UNKNOWN',
+        review_and_remediation_elapsed_ms: 'UNKNOWN',
       },
       C_final_independent_grading: {
         escaped_defects: 'UNKNOWN',
