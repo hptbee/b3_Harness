@@ -18,9 +18,9 @@ Define expected outcomes **independently from production logic** before coding m
 
 | Task Kind | Primary Test Design |
 | --- | --- |
-| Bug fix | Confirm root cause + repro; failing regression test first when reproducible (`RED -> GREEN`); keep positive controls |
-| New business logic | Input -> independent expected output examples; positive, negative, boundary, and interacting rule cases |
-| Refactoring | Characterize existing observable behavior first; prove consumer/contract equivalence after edit |
+| Bug fix | Confirm root cause + repro; capture input, target, expected failure signature; confirm RED for intended reason -> GREEN for same behavior (broken import, missing tool, timeout, or missed selector != RED; report unreproduced failures honestly); keep positive controls |
+| New business logic | Exercise one observable behavior through a real boundary; positive, negative, boundary, and interacting rule cases |
+| Refactoring | Characterize before and after, including unchanged consumers; prove consumer/contract equivalence after edit |
 | API / schema | Request/response contract, consumer compatibility, validation & error shapes (`400`/`401`/`403`/`404`/`409`/`422`) |
 | State machine | Valid & invalid transitions, recovery, repeated-op idempotency, invariants across op sequences |
 | Concurrency / ownership | Isolation, conflicting vs non-conflicting ops; deterministic sync barriers (avoid arbitrary `sleep`) |

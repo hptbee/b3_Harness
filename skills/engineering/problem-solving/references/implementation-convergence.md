@@ -16,7 +16,7 @@ Compare the **actual candidate** (and integrated cross-task behavior when indivi
 | `UNREQUESTED` | Additional behavior exceeds authorized scope | Verify necessity/authorization first; remove only unauthorized drift |
 | `UNVERIFIED` | Required behavior lacks fresh executed proof on current candidate | Run missing check or disclose `UNKNOWN / INCOMPLETE` (never reinterpret as `PASS`) |
 
-Resolve confirmed in-scope gaps and reverify the affected closure before handing off to independent review.
+Resolve confirmed in-scope gaps (classifying `product_defect`, `faulty_test`, `selection_mistake`, or `infrastructure_failure` per [`build-method.md`](build-method.md); never weaken tests or ACs) and reverify the failing case plus smallest regression/valid control before handing off to independent review.
 
 ## 2. Integrated 10-Point Implementer Self-Check
 
@@ -32,4 +32,4 @@ Check only applicable items inline (no separate per-task report required):
 9. No obsolete code, temporary scaffolding, or stray mutations left behind?
 10. Delivered candidate (`HEAD` + tree) matches the verified candidate?
 
-Return concise evidence, any resolved convergence fixes, remaining gaps, and unresolved risks.
+Return a compact criterion-mapped handoff: criteria -> observed outcomes, evidence refs, changed scope, resolved convergence fixes, remaining gaps, `pending_shared_checks`, and relevant failure delta + log ref.

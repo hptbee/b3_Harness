@@ -40,9 +40,9 @@ Use fresh `SHARED_READ_ONLY` verifiers (`researcher != verifier`) per [gates §1
 
 Choose `research-doc`|`structured-knowledge`|`executable-predicate`|`witness-fixture`|`internal-only`|`impl-spec`|`release-candidate`|`WITHHELD`|`BLOCKED`. Required authority pins and Owner decisions gate use. Keep `WITHHELD`/`internal-only` private.
 
-### G. Implementation (skip in research-only)
+### G. Implementation (skip in research-only; read-only product code)
 
-Apply [Ship gates](ship.md#execution), incl. pre-review convergence, after F and required outputs. Docs-only C/D allow `review: N_A` without a ledger. Engineering diffs use `review-quality.md` and [gates §2](references/research-ship-gates.md#2-independent-gates-phase-h). Reuse discovery and receipts per Ship. Batch compatible verification without delaying commits. Commit each verified, reviewed unit at the earliest safe opportunity. Pass Parent's `{RUN_DIR}` to isolated verify workers (`in_progress`+`worker_root`, `--task-id <unit-id>`, `<unit-id>.` prefix). Use `output_ready`+`--verified-dirty-paths` for shared writes (never commit while peer shared writers run). Integrate isolated writes (`integrated`) before dependents w/o mutating peer WTs; run `mechanical-check --worker-bases`/`--worker-roots` when Parent HEAD advanced (`UNVERIFIED_COMBINED_ONLY`/`CALLER_ATTRIBUTED`≠strict worker proof).
+Apply [Ship gates](ship.md#execution) (Build+pre-review convergence) after F & outputs. Docs-only C/D allow `review: N_A` without ledger. Engineering diffs use `review-quality.md` + [gates §2](references/research-ship-gates.md#2-independent-gates-phase-h). Reuse discovery & receipts per Ship. Batch verify without delaying commits; commit each verified, reviewed unit at the earliest safe opportunity. Pass Parent's `{RUN_DIR}` to isolated verify workers (`in_progress`+`worker_root`, `--task-id <unit-id>`, `<unit-id>.` prefix). Use `output_ready`+`--verified-dirty-paths` for shared writes (never commit while peer shared writers run). Integrate isolated writes (`integrated`) before dependents w/o mutating peer WTs; run `mechanical-check --worker-bases`/`--worker-roots` when Parent HEAD advanced (`UNVERIFIED_COMBINED_ONLY`/`CALLER_ATTRIBUTED`≠strict worker proof).
 
 ### H. Technical verification and independent review / editorial gates
 
