@@ -1,47 +1,48 @@
 ---
 name: react-performance
-description: "Slow React/Next UI: waterfalls, bundle, RSC payload, re-renders, lists. Not structure, Three.js, a11y, or blind memo."
+description: "Measured React perf: waterfalls, bundle, re-renders, lists, RSC payload. Not structure, 3D, a11y, or blind memo."
 ---
 
 # React performance
 
-Fix real cost. Measure before memo. Do not sprinkle memo by default.
+Fix measured bottlenecks in impact order. Isolate state structurally before memoizing. Never apply Next.js/RSC rules to non-RSC React apps.
 
 ## When to use
 
-- Slow page load, serial awaits, oversized JS bundles or RSC payloads
-- Re-render storms, janking large lists, expensive work in render
+- Slow load, client/server request waterfalls, oversized JS bundles, or bloated SSR/RSC payloads
+- Profiler-confirmed re-render storms, sluggish input during heavy updates, janking large lists, or expensive render work
 
 ## When not to use
 
-- Component hierarchy, state ownership, or hook identity with no measured perf issue → `react-components`
-- GPU/draw calls or R3F `useFrame` → `../../threejs/threejs/SKILL.md` (`threejs`)
-- Keyboard/focus/WCAG → `accessibility`
-- Copy/label PRs or "make it faster" with no symptom/profile → do not optimize
+- Component hierarchy, state/key identity, forms, or effect cleanup with no measured perf issue → `../react-components/SKILL.md`
+- WebGL draw calls, GPU memory, or R3F `useFrame` → `../../threejs/threejs/SKILL.md`
+- Keyboard/focus/WCAG → `../accessibility/SKILL.md`
+- Copy edits, healthy components, or unprofiled "wrap everything in `useMemo`/`useCallback`" → do not optimize
 
 ## Procedure
 
-Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after measurement discipline, then address React/Next hotspots in impact order:
+Follow `../../engineering/performance-engineering/SKILL.md` for baseline/after proof (profile production or CPU-throttled builds; dev Strict Mode double-renders distort timings), then fix by impact:
 
-1. **Waterfalls:** run independent async work in `Promise.all`; don't await unused branches; start fetches early.
-2. **Bundle:** avoid barrel imports of huge packages; dynamic-import heavy client UI.
-3. **Server:** don't serialize fat DB rows to client components; no request-scoped mutable module state; use framework per-request dedupe (`cache()`).
-4. **Client fetch:** dedupe and abort stale requests; avoid request stampedes.
-5. **Re-renders:** subscribe to narrow state slices (structural state/effect hygiene lives in `react-components`).
-6. **Lists:** virtualize/window only **measured** large lists that jank — not ten rows.
-7. **Expensive compute & memo:** move heavy work out of render or memo **only after** React Profiler shows commit cost; memoize last around proven expensive subtrees.
+1. **Waterfalls:** run independent fetches concurrently (`Promise.all`), start loads at route/boundary entry instead of nested child mounts, and skip awaiting unused branches.
+2. **Bundle & startup:** avoid barrel imports of heavy libraries, lazy-load heavy secondary views (`React.lazy` + `Suspense`), and keep server-only packages out of client bundles.
+3. **Structural isolation & store slices (before memo):** push high-churn state (typing, hover, scroll) to leaf components and pass slow subtrees via `children`. Subscribe to narrow store slices; `useSyncExternalStore` `getSnapshot` must return a cached immutable reference (`Object.is`-stable) plus `getServerSnapshot` on SSR.
+4. **Concurrent responsiveness (`React 18+`):** wrap heavy non-urgent updates in `startTransition` (never wrap controlled text-input state; re-wrap updates after `await`), or pass primitive/stable values to `useDeferredValue` (does not dedupe network fetches).
+5. **Client caching & dedupe:** reuse the repo's query cache or dedupe in-flight requests and abort superseded queries.
+6. **Large lists:** virtualize/window **only** measured large lists causing commit or scroll jank — never 20-row tables.
+7. **Compute, `memo` & React Compiler:** check `package.json`/build config first — if **React Compiler** is enabled, skip new boilerplate `memo`/`useMemo`/`useCallback` unless stabilizing effect deps or fixing a measured bailout. Otherwise memoize last around profiler-proven expensive subtrees (without inline object/callback props defeating `memo()`).
+8. **SSR / RSC boundaries (only when repo uses RSC/Next):** serialize minimal plain DTOs across `'use client'` module boundaries (never fat DB rows), avoid request-scoped module globals, and use framework per-request `cache()` where supported.
 
-Open `references/checklist.md` for profiler smells.
+Open [`references/checklist.md`](references/checklist.md) for diagnostic smells.
 
 ## Verification
 
-Before/after evidence from React Profiler, bundle analyzer, or Network waterfall. Without measurement → INCOMPLETE, not "optimized".
+Before/after evidence from React Profiler (commit duration / rendered fibers), bundle size output, or Network waterfall timing. Without measurement → `INCOMPLETE`, never `"optimized"`.
 
 ## Failure handling
 
-- Next.js-only APIs (`after()`, `cache()`) — **version-sensitive**; skip if not Next
-- No profiler available → qualitative notes only, labeled INCOMPLETE
+- Next.js / RSC APIs (`cache()`, `after()`, `'use client'`, `'use server'`) and React Compiler are **stack- and version-sensitive** — skip in generic SPA/Vite projects.
+- No Profiler/bundle metric available → report structural diagnosis only, labeled `INCOMPLETE`.
 
 ## Provenance
 
-ADAPT `vercel-labs/agent-skills` `react-best-practices` impact ranking (MIT; rewritten concisely).
+ADAPT `react.dev` (`3d9862bc`, CC-BY-4.0) and `vercel-labs/agent-skills` `react-best-practices` impact ordering (`18e8440f`, MIT; generalized for framework-neutral React).

@@ -1,50 +1,52 @@
 ---
 name: react-components
-description: "React components, state placement, composition, forms, hooks, useEffect deps, stale closures, async cleanup. Not for perf, a11y, or Three.js."
+description: "React tree, state/key identity, forms, hooks, useEffect cleanup & async races. Not perf, a11y, 3D, or trivial TSX edits."
 ---
 
 # React components and hooks
 
-Structure UI from data. Place state at the lowest common ancestor. Derive values in render; reserve effects for external systems.
+Structure UI from data. Keep minimal state at the lowest common ancestor, derive values in render, and reserve effects for external systems.
 
 ## When to use
 
-- Mockup → hierarchy, monolith splits, forms, lists, compound components
-- State ownership ("where should this state live?"), derived state vs copied props
-- `useEffect` loops, deps, stale closures, async fetch abort/races, hook identity
+- Hierarchy, splits, compound slots, forms, and `loading|empty|error|success` states
+- State ownership, selected-ID vs copied objects, `key` reset vs unstable keys
+- `useEffect` deps, Strict Mode cleanup, stale closures, async fetch/abort races, and DOM teardown
 
 ## When not to use
 
-- Waterfalls, bundle/RSC payload, profiler-proven re-renders → `react-performance`
-- Keyboard/focus/WCAG → `accessibility`; Canvas/WebGL/R3F `useFrame` → `threejs`
+- Trivial TSX renames, static copy edits, or CSS-only styling → edit directly
+- Waterfalls, bundles, RSC payloads, or measured re-renders → `../react-performance/SKILL.md`
+- Keyboard/focus/WCAG → `../accessibility/SKILL.md` (compose on forms/dialogs); WebGL/R3F `useFrame` → `../../threejs/threejs/SKILL.md`
 
 ## Procedure
 
-1. **Data-driven tree, static first:** break UI to match the data model (Thinking in React) with props only before adding state/effects.
-2. **Minimal state & derive in render:** store only what changes over time; compute derived values during render — **never** `useEffect` + `setState` to mirror props/state.
-3. **State ownership:** keep state at the lowest common ancestor with callbacks up; avoid duplicated state and Context for a single child.
-4. **Composition:** prefer children/slots over boolean-prop explosion (`isCompact && isHero && showBadge`); split files only for clear responsibilities ([`references/composition.md`](references/composition.md)).
-5. **No components defined inside components:** inner declarations remount state each render.
-6. **External-system effects only:** sync only with external systems (DOM, subscriptions, fetch) and pair setup with cleanup (unsubscribe/abort).
-7. **Honest effect deps:** list everything the effect reads — no linter lies; stabilize objects/functions only for a real retrigger reason.
-8. **Async effects:** abort on unmount, guard stale-response races (ignore outdated results), and handle promise rejections.
-9. **Memo (`useMemo`/`useCallback`):** use only when measured or for a real referential child contract; blanket memoization is noise.
+1. **Data-driven tree & immutability:** model props from data first; never mutate state objects/arrays in place.
+2. **Minimal state, derive in render:** store IDs (`selectedId`), not copied objects or derived fields — **never** `useEffect` + `setState` to mirror props/state.
+3. **Component & `key` identity:** never define inner components. Use stable IDs for list keys (never `Math.random()` or array index on reorderable/stateful items); pass `key={entityId}` to reset subtree state on selection change instead of an effect.
+4. **State placement & composition:** lift shared state only to the nearest common parent; prefer `children`/compound parts over boolean-prop matrices ([`references/composition.md`](references/composition.md)).
+5. **Existing conventions:** reuse repo query/router/form libraries before custom `useEffect` fetchers.
+6. **External effects & Strict Mode:** sync only external systems (`addEventListener(..., { signal })`, `ResizeObserver.disconnect()`, `URL.revokeObjectURL()`, timers, subscriptions). Keep `setup → cleanup → setup` idempotent — **never** mask remount leaks with a `useRef` run-once guard.
+7. **Honest deps & async races:** list every reactive value read (no lint lies). Per async run, pair `let ignore = false` + `AbortController`, abort in cleanup, ignore `AbortError`, and commit state only when `!ignore` ([`references/async-effects-and-forms.md`](references/async-effects-and-forms.md)).
+8. **Forms:** keep inputs controlled (`value ?? ''` + `onChange`, never flipping `undefined ↔ string`) or uncontrolled (`defaultValue` + `name`); set `type="button"` on non-submit `<form>` buttons, guard double-submit, and preserve input on error.
+9. **Memo (`useMemo`/`useCallback`):** use only for real referential contracts or measured cost (skip churn under React Compiler).
 
 ## Progressive disclosure
 
-- [`references/composition.md`](references/composition.md)
-- Official: https://react.dev/learn/thinking-in-react and https://react.dev/learn/you-might-not-need-an-effect
+- [`references/composition.md`](references/composition.md) — compound slots & React 18 vs 19 `ref`/`use()`
+- [`references/async-effects-and-forms.md`](references/async-effects-and-forms.md) — async race/`AbortError`, DOM cleanup, forms/Actions
 
 ## Verification
 
-Render static tree + interact across `loading|empty|error|success` states (verifying controls wire to real handlers/persistence), or reproduce the hook/effect bug (double-fetch, loop, stale UI) and show it fixed via component test or screenshot; else `INCOMPLETE`.
+Match proof to the behavior changed (else `INCOMPLETE`):
+- **Stateful UI / forms:** executed test across `loading|empty|error|success`, submit/error recovery, and handler wiring.
+- **Effects, races & cleanup:** executed test or trace reproducing rapid selection switches, unmount/Strict Mode remount, or abort teardown. **Never accept a static screenshot alone as proof for temporal, hook, race, or handler bugs.**
 
 ## Failure handling
 
-- Existing class components → follow project patterns; don't rewrite without mandate.
-- React 19 `use()` / compiler → **version-sensitive**; follow project docs.
-- Server vs Client Components → Server Components cannot run client hooks; move the client boundary per repo conventions.
+- Class components or custom stores → follow repo patterns; don't rewrite out of scope.
+- React 19 (`<form action>`, `useActionState`, `use()`, `ref`-as-prop, `useEffectEvent`, React Compiler) and RSC `'use client'` are **version- and stack-sensitive** — check `package.json`.
 
 ## Provenance
 
-ADOPT react.dev (Thinking in React; You Might Not Need an Effect). ADAPT Vercel composition-patterns (boolean props, compound components).
+ADOPT `react.dev` (`3d9862bc`, CC-BY-4.0). ADAPT `vercel-labs/agent-skills` (`18e8440f`, MIT) and WHATWG/ECMA lifecycle facts (`mdn/content` `c67af599`, original B3 prose).
