@@ -1,87 +1,107 @@
 # B3 Harness roadmap
 
-**Main includes v2.8.1.** The v2.9 audit and stabilization work is in progress.
+**[v2.9.0](../CHANGELOG.md) is the baseline for this plan.** Review Effectiveness and the audit fixes are on main. [PR #104](https://github.com/hptbee/b3_Harness/pull/104) tracks the v2.9.1 candidate. Later milestones describe planned work. Use the changelog for shipped versions and the [system lifecycle](system-lifecycle.md) for current maturity.
 
 ## North star
 
-Reduce the context, waiting time, retries and manual intervention needed to deliver verified work. Preserve correctness, permissions and independent review. B3 handles deterministic checks in Rust. The host runs the model and tools.
+Deliver more changes that pass independent checks on the first attempt. Count the **total cost per verified result**, including failed attempts, review, fixes, re-verification, integration and human intervention. A cheaper build that shifts work into review misses the goal.
 
-This is the canonical plan. The [architecture](architecture.md) describes how B3 works and the [system lifecycle](system-lifecycle.md) tracks current maturity. Future versions remain planning milestones. A milestone can be combined with another or closed without shipping a feature.
+Keep the [architecture](architecture.md) host-neutral. The model reasons about intent and implementation. Rust enforces deterministic contracts, permissions and evidence. The host runs tools and sessions. Preserve zero-Git paths, the dependency-free runtime and thin adapters. Reuse existing commands, roles and on-demand guidance before expanding the catalog.
 
 ## Delivery phases
 
 ```mermaid
 flowchart TD
-    R["v2.4.5 · Review intelligence"] --> S["v2.5 · Simplification"]
-    S --> A["v2.6 · Adaptive autonomy"]
-    S --> C["v2.7 · Context and recovery"]
-    S --> O["v2.8 · Task orchestration"]
-    A --> V["v2.9 · Audit and stabilization"]
-    C --> V
-    O --> V
-    V --> Q{"Ready to release?"}
-    Q -->|Yes| G["v3.0 · Stable harness"]
-    Q -->|No| F["Stay on 2.x and resolve gaps"]
+    R["v2.9.0 · Review effectiveness"] --> P["v2.9.1 · Plan and prevent defects"]
+    P --> A["v2.9.2 A · Implementation"]
+    P --> B["v2.9.2 B · Domain guidance"]
+    A --> I["Check both changes together"]
+    B --> I
+    I --> C["v2.9.3 · Core reliability"]
+    C --> E["v2.9.4 · Adaptive execution"]
+    E --> V["v2.9.5 · Stabilization and field validation"]
+    V --> Q{"Release evidence complete?"}
+    Q -->|Yes| S["v3.0 · Stable contracts"]
+    Q -->|No| F["Stay on 2.x and close the gaps"]
     F --> V
 ```
 
-The v2.6–v2.8 work can proceed in parallel from the same verified v2.5 revision. Coordinate changes to shared files and contracts. Evaluate each change separately, integrate only the changes worth keeping, then check their combined behavior in v2.9.
+### v2.9.1 — Plan and prevent defects
 
-### v2.5 — Simplification, optimization and cleanup
+Use the read-only planner for ambiguous requirements, cross-module work and material risk. Reuse a sound plan for clear tasks. The parent owns approval and writes. Map declared requirements and invariants to tasks, owners, dependencies and observable acceptance checks. Verify the wiring from the user's goal back to the implementation.
 
-Start with a small, low-risk fix in Cursor. Trace the instructions, files, dispatches and checks it actually needs. Audit rules, skills, commands, agents and workflows for duplicate decisions, especially where Rust already supplies a result and a reason.
+**Exit evidence.** Exercise Ship and Research Ship through retry, worker exit, changed inputs and resume. Check that an invalid producer blocks its dependents while independent tasks remain eligible. Confirm what each host actually enforces for read-only work. Prioritize restoring remote CI now. Close release blockers and record local and remote results separately against the final commit.
 
-- Keep one owner for each requirement. Move examples and infrequent procedures to on-demand references. Remove redundant reads, handoffs and artifacts where the remaining path preserves the same guarantees.
-- Check whether verification scope reflects the impact of a change. Compare ordinary documentation at the 800/801-line default size boundary with a one-line change to reviewer instructions. Preserve full checks for critical risk, manifest and configuration changes, shared contracts, cross-boundary changes, required CI and uncertain scope.
-- Exercise the review loop with a defect exposed by an earlier fix. Allow targeted inspection of unchanged code when new evidence warrants it. Preserve coverage, snapshot freshness, review budgets and the distinction between a late discovery and a regression.
+### v2.9.2 — First-pass implementation quality
 
-**Done when** a representative small change takes fewer steps, regression cases still catch missing evidence and high-risk changes retain the required review. Record what was removed and the checks that cover it.
+Run two PRs in parallel from the same verified baseline, with separate ownership and fixtures. PR A owns the implementation workflow and measurement definitions. PR B owns domain guidance and examples. Agree on the handoff before editing shared references. Reuse the same acceptance checks in Ship, Research Ship, Verify and Debug. Give Review and Review Loop the original intent and evidence so they can check the result independently. Evaluate each PR alone, then repeat the same checks on the integrated tree.
 
-### v2.6 — Adaptive autonomy
+| Track | Work and acceptance evidence |
+| --- | --- |
+| **A · Implementation effectiveness** | Turn acceptance criteria and likely failure modes into executable checks. Trace callers, consumers and shared state. For a defect, show the check failing before the fix and passing after it. For risky changes, exercise boundaries, recovery and an unaffected sibling. Verify real integration before independent review. |
+| **B · Domain engineering** | Refine existing JavaScript, TypeScript, React and Three.js guidance. Select patterns from the reference repositories only when a project case justifies them. Record provenance. Pair a trigger with a near miss and an executable example, such as a contract mismatch, stale React effect or missing GPU resource cleanup. Load references on demand and preserve the always-on budget. |
 
-The existing `inline`, `notes` and `detailed` modes set brief depth. Agents choose investigation order and permitted tools within acceptance criteria, authorization, verification and review gates. New evidence can promote a task to detailed guidance and specialist review. Routing and `--inherit` use the existing native configuration and evidence contracts.
+**Exit evidence.** Replay a small fix and a cross-module change. Show that a seeded defect is caught before independent review, the clean control passes, and unrelated tasks avoid extra guidance. Record regressions introduced by fixes separately from defects present in the initial candidate.
 
-See the [validation record](../research/validation/v2-6-adaptive-autonomy.md) for representative cases, local context measurements and confirmed Codex observations.
+#### Start measuring with v2.9.2
 
-### v2.7 — Context and memory management
+Offer an opt-in local summary from existing run evidence. Keep the data on the machine and out of the default prompt. Exclude code, prompts, credentials and raw logs. Use the [evaluation method](evaluation.md#optimization-measurement-proposed-methodology) and three observations of the same task.
 
-Use existing task packets, `run-check --resume-packet` and `context-cache` to carry decisions and references to long logs across sessions. Keep short tasks free of unnecessary summaries. Preserve original requirements, local instructions, source evidence, ownership and open findings independently of any summary.
+| Snapshot | What to record |
+| --- | --- |
+| A · After build and verification, before independent review | Pin the candidate tree or equivalent input/output snapshot. Count defects caught during implementation separately from confirmed defects still present. Record first-pass acceptance against independent checks. |
+| B · After internal review and fixes | Record review rounds, confirmed root causes, regressions introduced by fixes, retry counts and time spent on review, remediation and re-verification. |
+| C · Final independent grading | Check the original intent and held-out cases. Record escaped defects, verified completion, total elapsed time and human interventions. |
 
-**Done when** an interrupted task resumes with its constraints and outstanding work intact, changes to watched inputs invalidate stale evidence, and a short task can finish without an extra memory step.
+Keep task counts, risk and scope alongside the results. Track phase durations, dispatches, handoffs and verification reuse (hits / eligible checks). Report host-provided tokens and billed cost for implementation, review and fixes, and the complete run. Use `UNKNOWN` for missing observations. Keep failed attempts in the cost numerator and report completion rates alongside cost.
 
-### v2.8 — Intelligent orchestration
+### v2.9.3 — Core reliability and simplification
 
-Choose inline, sequential or parallel work based on dependencies, risk, available isolation and the cost of handing work off. Consider worker startup, waiting, retries and integration when deciding whether to dispatch. Keep independent reviewers where required.
+Start with evidence ownership and the boundaries where guards disagree. Move one responsibility at a time behind existing CLI contracts. Preserve behavior with regression fixtures before extracting modules from `runs.rs`, `plan.rs` or `verify.rs`.
 
-The existing guards now report the current admission from the first partition and recheck configured capacity under the dispatch lock. Recompute the queue as evidence and integrated outputs become available. Keep eligible trivial work inline and serialize only the operations that share a mutable resource.
+1. **Bind proof to an attempt.** Extend existing receipts with run, task and attempt identity, plan and input/output fingerprints, verifier and result. Define reuse and invalidation in one place. A timestamp alone cannot prove ownership. Revoke stale proof transitively and retain unaffected work. Keep one evidence history.
+2. **Make transitions explicit.** Give task, dispatch, review and verification separate typed states. Centralize the conditions for claiming work, accepting results, exiting, retrying and completing. Expired attempts lose write access. Completion requires fresh evidence and the applicable independent review.
+3. **Parse once.** Keep Markdown for intent and design. Define a strict grammar for control fields and extend the existing `CanonicalPlan` and `PlanTask` types. Validation, scheduling, packets, fingerprints, dispatch and verification must agree on identity and paths. Reject unsupported input before persisting state. Every accepted record must survive reload.
+4. **Test sequences and boundaries.** Extend seeded property tests to model retry, cancellation, replan, resume and concurrent claims. Fuzz parser boundaries and use targeted mutation checks to prove sensitive tests fail. Keep failing seeds as regression cases. Prefer existing tooling and justify any test-only dependency separately.
 
-See the [v2.8 validation record](../research/validation/v2-8-intelligent-orchestration.md) for baseline behavior, test coverage and the boundary between native and host evidence.
+**Exit evidence.** Replay same-second retries, input drift across a dependency chain, overlapping writers and path round trips across platforms. Show that no two workers hold conflicting exclusive claims, stale evidence cannot authorize completion, and a failed operation leaves a recoverable run. Check representative large plans for repeated parsing or repeated full-plan scans.
 
-### v2.8.1 — Daily command optimization
+### v2.9.4 — Adaptive execution and efficiency
 
-Tighten the six most-used commands (`b3-ship`, `b3-research-ship`, `b3-pr-resolve`, `b3-review`, `b3-refactor`, `b3-audit`) around reuse, read-only boundaries, and consistent stage/identity guards (`F07`, `F08`) without adding commands, configuration fields, or always-on context.
+Tune the existing fast path, guidance depth and dispatch policy. Choose the least expensive safe approach by uncertainty, risk, dependencies, isolation and integration cost. These internal levels reuse existing commands. Authorization, mandatory verification and independent review apply at every level.
 
-See the [v2.8.1 validation record](../research/validation/v2-8-1-daily-command-optimization.md) for root causes, static before/after measurements, test evidence, and remaining live-host limitations.
+| Situation | Execution choice |
+| --- | --- |
+| L0 · Direct · clear, bounded and low risk | Work inline, run focused checks and retain the existing lightweight review. |
+| L1 · Guided · a local behavior change | Use a short plan, executable acceptance checks and review appropriate to the risk. |
+| L2 · Coordinated · multiple owners or dependencies | Dispatch independent work only when it repays startup, waiting and integration costs. Verify the combined result. |
+| L3 · Critical · authentication, concurrency or data integrity | Analyze failure modes, isolate writes, exercise recovery and require independent review. |
 
-### v2.9 — Full system audit and stabilization
+Reassess when new evidence changes the risk. A one-file edit that touches shared state can require escalation. Reuse fresh decisions, receipts and review coverage. Send workers the objective, constraints, dependencies, open findings and pointers to relevant evidence. Keep the default handoff focused on the outcome, residual risks and decisions requiring the user. Leave detailed guard output available for diagnosis.
 
-Recheck historical failures and the combined v2.6–v2.8 changes. Exercise real workflows on Cursor first, then Codex, Antigravity and Claude Code. Record which capabilities were observed on each host and which remain unverified. Check installation, checksums, version selection, upgrades, rollback and preservation of user files on supported platforms.
+**Exit evidence.** Compare a routine fix, a task that escalates and an interrupted multi-worker run. Check repeated reads, dispatch overhead, wait time and total cost. Retain an optimization only when it preserves coverage, ownership and recovery.
 
-See the [v2.9 review effectiveness validation record](../research/validation/v2-9-review-effectiveness.md) for the shared `review-quality.md` standard, deterministic `derive_review_guidance` / `review-ledger` / `run-check` / `merge-policy-check` enforcement (`G1`–`G4`), `S01..S20` + `P1..P4` regression corpus, PR `#100`/`#101` replays, static context byte counts, and remaining live-host boundaries.
+### v2.9.5 — Stabilization and real-world validation
 
-**Done when** release blockers are resolved, the compatibility matrix distinguishes live runs from fixtures, and the release candidate has reproducible install, upgrade and rollback evidence for its advertised targets.
+Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Linux and macOS. Distinguish local results, remote checks and live host observations. Exercise permissions, discovery, dispatch, interruption and recovery in Cursor, Codex, Claude Code and Antigravity. Report unsupported or untested capabilities explicitly.
+
+Validate the workflow on representative tasks from multiple product repositories. Include a small fix, a UI change, an API or data contract and a retry or concurrency case. For any savings claim, match starting commits, host and model settings, budgets and independent acceptance checks. Use v2.9.0 to isolate the effect of later changes and the same host without the harness for claims about overall savings. Report sample sizes, variation and failed runs.
+
+**Evaluation goals, pending measurement.** Aim for at least 85% first-pass acceptance. Relative to the stated baseline, target 50% fewer pre-review defects, 70% fewer high or critical defects, 70% fewer missed requirements, 60% fewer missed edge cases, 40% fewer review and fix tokens and 30% fewer total tokens. For small low-risk tasks, aim for less than 5% extra elapsed time against the same host alone. These are hypotheses for paired comparisons. A missing measurement leaves that claim unverified.
+
+**Exit evidence.** Publish a compatibility matrix, unresolved limitations and reproducible install, upgrade, recovery and rollback checks for advertised targets. Separate measured improvements from expectations. A benchmark is optional. Evidence is required for every claimed saving.
 
 ### v3.0 — Stable adaptive engineering harness
 
-Document the supported CLI, configuration precedence, state and evidence formats, host limits and migration path from 2.x. Include recovery instructions for interrupted runs and a tested rollback path.
+Stabilize the CLI, configuration precedence, state and receipt formats, host capabilities and migration path from 2.x. Exercise clean installs, upgrades with existing user files, interrupted migration and rollback against the release artifacts.
 
-**Release when** the supported contracts are stable, required checks show no false `PASS` or unresolved blockers, and the migration and release artifacts have been verified. Continue on 2.x if those conditions are unmet.
+**Release when** supported contracts and migration paths are documented and tested, required checks pass on the exact candidate, and there are no known false `PASS` results or unresolved release blockers. Stay on 2.x while those conditions remain unmet.
 
 ## Checks across milestones
 
 - Keep `b3 context measure --strict`, relevant regression tests, platform checks and real workflow validation in the normal development cycle. A static byte count cannot establish runtime token use or cost.
 - Keep [Bugbot](../review-loop/convergence.md) optional. Prioritize the Cursor integration when available, including single dispatch and reuse on an unchanged target. The default stays `off`. Preserve the fallback for `auto` and the required evidence for `required`.
-- **Benchmarking is optional.** No milestone depends on a benchmark run. There is no planned benchmark release, command, framework or dashboard. Use the [evaluation method](evaluation.md#optimization-measurement-proposed-methodology) when a specific tradeoff warrants comparison. Report host usage when available, mark missing values `UNKNOWN` and make savings claims only with supporting measurements.
+- **Benchmarking is optional.** No milestone depends on a benchmark run. There is no planned benchmark release, command, framework or dashboard. Use the [evaluation method](evaluation.md#optimization-measurement-proposed-methodology) for small paired comparisons when a specific decision warrants one.
 - Prefer removing duplication before adding infrastructure. Keep proprietary specifications, credentials, endpoints, source code and usage logs out of public fixtures.
 
 ## Deferred work
@@ -95,7 +115,7 @@ The historical Phase 6 decision remains **DEFERRED** under [decision-021](../res
 
 ## Current baseline (implemented vs. planned / unverified)
 
-The [changelog](../CHANGELOG.md) covers shipped changes. The following baseline summarizes capabilities implemented through v2.5 (subsequent v2.6–v2.8.1 releases are tracked in `CHANGELOG.md`).
+This snapshot covers the v2.9.0 baseline. The [changelog](../CHANGELOG.md) tracks subsequent releases.
 
 | Area | Current behavior |
 | --- | --- |
@@ -106,6 +126,34 @@ The [changelog](../CHANGELOG.md) covers shipped changes. The following baseline 
 | Review | [Review intelligence and convergence](../review-loop/convergence.md) tracks the initial snapshot, targeted unchanged-code inspection when prior fixes unmask pre-existing defects, unchanged-target reuse, root causes, and optional Bugbot evidence (`off` default). v2.9 adds shared [`review-quality.md`](../skills/engineering/code-review/references/review-quality.md), deterministic review guidance (`recommended_perspectives`, `required_behavioral_dims`, `final_review_triggers`), positive review gates, and full-scope `cross_unit_tree_hash` invalidation ([validation record](../research/validation/v2-9-review-effectiveness.md)). |
 
 Live IDE hooks, cross-host behavior and Cursor Bugbot execution remain `NOT_VERIFIED` unless demonstrated on the relevant host. CLI tests and offline replay cannot establish billed usage or runtime savings.
+
+## Milestone records
+
+The entries below preserve design history and validation references. Consult the changelog for release status.
+
+### v2.5 — Simplification, optimization and cleanup
+
+Consolidated repeated guidance and introduced a small-change fast path. Preserve the 800/801-line documentation boundary, full checks for behavioral changes and targeted review when fixes reveal earlier defects.
+
+### v2.6 — Adaptive autonomy
+
+The existing `inline`, `notes` and `detailed` modes set brief depth. Agents choose permitted methods within authorization, verification and review gates. See the [v2.6 validation record](../research/validation/v2-6-adaptive-autonomy.md).
+
+### v2.7 — Context and memory management
+
+Task packets, `run-check --resume-packet` and `context-cache` carry constraints, evidence and open work across sessions. A change to a watched input invalidates affected evidence.
+
+### v2.8 — Intelligent orchestration
+
+Dispatch checks enforce capacity under the reservation lock. The queue changes as evidence and integrated outputs become available. The [v2.8 validation record](../research/validation/v2-8-intelligent-orchestration.md) distinguishes native checks from host behavior.
+
+### v2.8.1 — Daily command optimization
+
+The [v2.8.1 validation record](../research/validation/v2-8-1-daily-command-optimization.md) covers reuse, read-only boundaries and stage and identity checks for daily workflows.
+
+### v2.9 — Full system audit and stabilization
+
+The [v2.9 review effectiveness validation record](../research/validation/v2-9-review-effectiveness.md) covers the shared review standard, deterministic gates, regression cases, PR replays and live-host limitations.
 
 ### Implementation history through v2.5
 
