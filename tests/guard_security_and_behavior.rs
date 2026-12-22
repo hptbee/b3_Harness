@@ -5,6 +5,9 @@
 
 mod common;
 
+#[path = "reliability/parser_roundtrips.rs"]
+mod v293_parser_roundtrips;
+
 use common::{
     canonical_test_artifact, clone_seeded_git_repo, create_dir_link, ensure_test_run_dir, git_in,
     git_in_status, init_fresh_git_repo, prepend_path_env, run_b3 as raw_run_b3,

@@ -3,6 +3,9 @@
 
 mod common;
 
+#[path = "reliability/sequence_model.rs"]
+mod v293_sequence_model;
+
 use b3::json::{parse_json, JsonValue};
 use common::{
     clone_seeded_git_repo, create_dir_link, git_in, run_b3_env, run_b3_env_combined, write_lf,

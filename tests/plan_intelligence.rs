@@ -3,6 +3,9 @@
 
 mod common;
 
+#[path = "reliability/concurrency_and_sensitivity.rs"]
+mod v293_concurrency_and_sensitivity;
+
 use common::{
     create_dir_link, ensure_test_run_dir, init_fresh_git_repo, run_b3, run_b3_env, write_lf,
     TempDirGuard,

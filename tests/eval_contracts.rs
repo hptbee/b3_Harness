@@ -5881,3 +5881,201 @@ fn v292_build_method_required_case_and_paired_pilot_contracts() {
         );
     }
 }
+
+fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            collect_rs_files_recursive(&p, out);
+        } else if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+fn check_guard_recursive_import_boundaries(
+    guard_dir: &Path,
+    context_rs: &Path,
+) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    let ctx_text = normalize_lf(&fs::read_to_string(context_rs).expect("read context.rs"));
+    if ctx_text.contains("crate::adapters") {
+        violations.push("context.rs must not depend on crate::adapters".to_string());
+    }
+
+    let mut all_rs = Vec::new();
+    collect_rs_files_recursive(guard_dir, &mut all_rs);
+
+    let forbidden_paths_deps = [
+        "guard::runs",
+        "guard::packets",
+        "guard::cache",
+        "guard::evidence",
+        "guard::ledger",
+        "guard::verify",
+        "guard::merge_policy",
+    ];
+
+    for file in all_rs {
+        let rel = file
+            .strip_prefix(guard_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = normalize_lf(&fs::read_to_string(&file).expect("read guard rs"));
+        let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+
+        if (rel == "runs.rs" || rel.starts_with("runs/")) && text.contains("crate::adapters") {
+            violations.push(format!(
+                "src/guard/{rel} must not depend on crate::adapters"
+            ));
+        }
+        if rel == "paths.rs" || rel.starts_with("paths/") {
+            for dep in forbidden_paths_deps {
+                if text.contains(dep) {
+                    violations.push(format!("leaf src/guard/{rel} must not depend on {dep}"));
+                }
+            }
+        }
+        if (rel == "merge_policy.rs" || rel.starts_with("merge_policy/"))
+            && prod.contains("crate::pr::verify::run(")
+        {
+            violations.push(format!(
+                "src/guard/{rel} must consume structured verify_github_state, not stdout run()"
+            ));
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+#[test]
+fn v293_pra_fitness_recursive_guard_imports_and_zero_deps() {
+    let root = repo_root();
+
+    // 1. Recursive `src/guard/**/*.rs` architectural fitness passes on real repo (preparing for PR E
+    //    private submodule directories while preserving top-level `guard_module_count == 20`).
+    let guard_dir = root.join("src/guard");
+    let top_level_guard_modules = fs::read_dir(&guard_dir)
+        .expect("read src/guard")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension().and_then(|x| x.to_str()) == Some("rs")
+                && p.file_name().and_then(|n| n.to_str()) != Some("mod.rs")
+        })
+        .count();
+    assert_eq!(
+        top_level_guard_modules, 20,
+        "expected exactly 20 top-level src/guard/*.rs modules"
+    );
+    check_guard_recursive_import_boundaries(&guard_dir, &root.join("src/context.rs"))
+        .expect("repo guard recursive import boundaries must hold");
+
+    // 2. Prove-it-bites negative control: injecting forbidden imports inside nested submodules
+    //    `runs/sub.rs` and `paths/leaf.rs` MUST be caught by the recursive checker.
+    let tmp = common::TempDirGuard::new("v293-fitness-neg");
+    let fake_guard = tmp.path.join("guard");
+    let fake_ctx = tmp.path.join("context.rs");
+    common::write_lf(&fake_ctx, "pub fn clean() {}\n");
+    common::write_lf(
+        &fake_guard.join("runs/sub.rs"),
+        "use crate::adapters::cursor;\n",
+    );
+    common::write_lf(
+        &fake_guard.join("paths/leaf.rs"),
+        "use crate::guard::runs::foo;\n",
+    );
+    let errs = check_guard_recursive_import_boundaries(&fake_guard, &fake_ctx)
+        .expect_err("recursive fitness checker must catch nested submodule violations");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("runs/sub.rs") && e.contains("crate::adapters")),
+        "expected runs/sub.rs adapter violation, got: {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("paths/leaf.rs") && e.contains("guard::runs")),
+        "expected paths/leaf.rs leaf violation, got: {errs:?}"
+    );
+
+    // 3. Cargo.toml enforces zero `[dependencies]`, zero `[dev-dependencies]`, and Rust MSRV 1.75.
+    let cargo_toml =
+        normalize_lf(&fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml"));
+    assert!(
+        cargo_toml.contains(r#"rust-version = "1.75""#),
+        "Cargo.toml must retain rust-version = \"1.75\""
+    );
+    let mut section = "";
+    let mut deps = Vec::new();
+    let mut dev_deps = Vec::new();
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if section == "[dependencies]" {
+            deps.push(trimmed.to_string());
+        } else if section == "[dev-dependencies]" {
+            dev_deps.push(trimmed.to_string());
+        }
+    }
+    assert!(
+        deps.is_empty(),
+        "Cargo.toml [dependencies] must be empty: {deps:?}"
+    );
+    assert!(
+        dev_deps.is_empty(),
+        "Cargo.toml [dev-dependencies] must be empty: {dev_deps:?}"
+    );
+
+    // 4. D3 single-owner integration binary invariant: exactly 13 top-level tests/*.rs binaries,
+    //    and each reliability suite file is mounted by strictly ONE binary (zero duplicate mounts).
+    let top_test_files: Vec<_> = fs::read_dir(root.join("tests"))
+        .expect("read tests/")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("rs"))
+        .collect();
+    assert_eq!(
+        top_test_files.len(),
+        13,
+        "D3 invariant: must retain exactly 13 top-level integration test binaries"
+    );
+    for rel_suite in [
+        "reliability/parser_roundtrips.rs",
+        "reliability/sequence_model.rs",
+        "reliability/concurrency_and_sensitivity.rs",
+    ] {
+        let mount_pat = format!(r#"#[path = "{rel_suite}"]"#);
+        let mut owners = Vec::new();
+        for tf in &top_test_files {
+            let body = normalize_lf(&fs::read_to_string(tf).expect("read test binary"));
+            if body.contains(&mount_pat) {
+                owners.push(tf.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        assert_eq!(
+            owners.len(),
+            1,
+            "D3 invariant: {rel_suite} must have strictly 1 owning binary, found: {owners:?}"
+        );
+    }
+}
