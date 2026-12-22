@@ -10652,3 +10652,534 @@ describe('mixed', () => {
         "{vso}\n{vse}"
     );
 }
+
+fn node_sqlite_available() -> bool {
+    std::process::Command::new("node")
+        .args([
+            "-e",
+            "import('node:sqlite').then(()=>process.exit(0)).catch(()=>process.exit(1))",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression() {
+    if !node_available() {
+        eprintln!("SKIP: node binary not available in PATH");
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDirGuard::new("v292-3stage-replays");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+
+    for (src_rel, dst_rel) in [
+        (
+            "tests/fixtures/v292/ui-selector-race/selector.mjs",
+            "ui/selector.mjs",
+        ),
+        (
+            "tests/fixtures/v292/ui-selector-race/selector.test.mjs",
+            "ui/selector.test.mjs",
+        ),
+        (
+            "tests/fixtures/v292/sqlite-order-tx/inventory.mjs",
+            "db/inventory.mjs",
+        ),
+        (
+            "tests/fixtures/v292/sqlite-order-tx/inventory.test.mjs",
+            "db/inventory.test.mjs",
+        ),
+    ] {
+        let body = fs::read_to_string(manifest.join(src_rel)).expect("read replay fixture");
+        write_lf(&repo.join(dst_rel), &body);
+    }
+    git_in(&repo, &["add", "ui/", "db/"]);
+    git_in(
+        &repo,
+        &["commit", "-m", "add isolated 3-stage replay fixtures"],
+    );
+
+    let r = repo.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s)];
+    let (nc, _, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--slug",
+            "v292-replays",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nerr}");
+    let (rc, run_dir_raw, rerr) =
+        run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    assert_eq!(rc, 0, "{rerr}");
+    let run_dir = run_dir_raw.trim();
+
+    let stage_node_cmd = |stage: &str, pattern: Option<&str>, file: &str| -> String {
+        let pat_flag = match pattern {
+            Some(p) => format!(" '--test-name-pattern={p}'"),
+            None => String::new(),
+        };
+        if cfg!(windows) {
+            format!(
+                "$env:REPLAY_STAGE='{stage}'; node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}'{pat_flag} {file}"
+            )
+        } else {
+            format!(
+                "REPLAY_STAGE='{stage}' node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}'{pat_flag} {file}"
+            )
+        }
+    };
+
+    // === REPLAY 1: Async UI A->B->A ===
+    let ui_orig = "file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=ignores late error from B after switching back to A";
+    let ui_race = "file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=ignores stale success from earlier A after A->B->A reselection";
+    let ui_ctrl = "file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=valid control updates state for normal selection";
+
+    // Stage 0 (buggy): original late-error test FAILS (RED)
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "UI_S0",
+            "--verify-cmd",
+            &stage_node_cmd("stage0", Some("ignores late error"), "ui/selector.test.mjs"),
+            "--required-case",
+            ui_orig,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/UI_S0.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c, 1, "UI stage0 original bug must be RED: {o}\n{e}");
+    assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+
+    // Stage 1 (intermediate regression): rerunning ONLY original failure PASSES (misses stale A regression!)
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "UI_S1_NARROW",
+            "--verify-cmd",
+            &stage_node_cmd("stage1", Some("ignores late error"), "ui/selector.test.mjs"),
+            "--required-case",
+            ui_orig,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/UI_S1_NARROW.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c, 0,
+        "UI stage1 narrow rerun passes and misses stale A defect: {o}\n{e}"
+    );
+
+    // Stage 1 with related race preservation control CATCHES the intermediate regression!
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "UI_S1_PAIR",
+            "--verify-cmd",
+            &stage_node_cmd("stage1", None, "ui/selector.test.mjs"),
+            "--required-case",
+            ui_orig,
+            "--required-case",
+            ui_race,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/UI_S1_PAIR.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c, 1,
+        "UI stage1 with related race control must CATCH stale A regression: {o}\n{e}"
+    );
+    assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+
+    // Stage 2 (final): all 3 cases PASS & prove via verify-check!
+    let ui_s2_rcpt = format!("{run_dir}/evidence/UI_S2.verify");
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "UI_S2",
+            "--verify-cmd",
+            &stage_node_cmd("stage2", None, "ui/selector.test.mjs"),
+            "--required-case",
+            ui_orig,
+            "--required-case",
+            ui_race,
+            "--required-case",
+            ui_ctrl,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &ui_s2_rcpt,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c, 0, "UI stage2 final must PASS all 3 cases: {o}\n{e}");
+    assert!(o.contains("proven_cases=3"), "{o}");
+    let (vc, vo, ve) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &ui_s2_rcpt,
+            "--required-case",
+            ui_orig,
+            "--required-case",
+            ui_race,
+            "--required-case",
+            ui_ctrl,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vc, 0, "UI stage2 verify-check must pass: {vo}\n{ve}");
+
+    // === REPLAY 2: SQLite rollback + retry at zero stock ===
+    if !node_sqlite_available() {
+        eprintln!("SKIP: node:sqlite not available in this Node runtime");
+        return;
+    }
+    let db_orig = "file=db/inventory.test.mjs|suite=sqlite order transaction and idempotent retry|case=rolls back stock decrement after partial write failure";
+    let db_retry = "file=db/inventory.test.mjs|suite=sqlite order transaction and idempotent retry|case=replays previously successful request at zero stock with exactly one effect";
+    let db_ctrl = "file=db/inventory.test.mjs|suite=sqlite order transaction and idempotent retry|case=rejects brand-new request when stock is zero";
+
+    // Stage 0 (buggy): rollback test FAILS (RED)
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "DB_S0",
+            "--verify-cmd",
+            &stage_node_cmd(
+                "stage0",
+                Some("rolls back stock decrement"),
+                "db/inventory.test.mjs",
+            ),
+            "--required-case",
+            db_orig,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/DB_S0.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c, 1, "SQLite stage0 original bug must be RED: {o}\n{e}");
+    assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+
+    // Stage 1 (intermediate regression): rerunning ONLY rollback test PASSES (misses zero-stock retry rejection!)
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "DB_S1_NARROW",
+            "--verify-cmd",
+            &stage_node_cmd(
+                "stage1",
+                Some("rolls back stock decrement"),
+                "db/inventory.test.mjs",
+            ),
+            "--required-case",
+            db_orig,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/DB_S1_NARROW.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c, 0,
+        "SQLite stage1 narrow rerun passes and misses zero-stock retry defect: {o}\n{e}"
+    );
+
+    // Stage 1 with related idempotent-retry control CATCHES the intermediate regression!
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "DB_S1_PAIR",
+            "--verify-cmd",
+            &stage_node_cmd("stage1", None, "db/inventory.test.mjs"),
+            "--required-case",
+            db_orig,
+            "--required-case",
+            db_retry,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &format!("{run_dir}/evidence/DB_S1_PAIR.verify"),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c, 1,
+        "SQLite stage1 with retry control must CATCH zero-stock replay rejection: {o}\n{e}"
+    );
+    assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
+
+    // Stage 2 (final): all 3 cases PASS & validate via verify-check!
+    let db_s2_rcpt = format!("{run_dir}/evidence/DB_S2.verify");
+    let (c, o, e) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "DB_S2",
+            "--verify-cmd",
+            &stage_node_cmd("stage2", None, "db/inventory.test.mjs"),
+            "--required-case",
+            db_orig,
+            "--required-case",
+            db_retry,
+            "--required-case",
+            db_ctrl,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &db_s2_rcpt,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c, 0, "SQLite stage2 final must PASS all 3 cases: {o}\n{e}");
+    assert!(o.contains("proven_cases=3"), "{o}");
+    let (vc, vo, ve) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &db_s2_rcpt,
+            "--required-case",
+            db_orig,
+            "--required-case",
+            db_retry,
+            "--required-case",
+            db_ctrl,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vc, 0, "SQLite stage2 verify-check must pass: {vo}\n{ve}");
+}
+
+#[test]
+fn v292_same_task_id_across_runs_preserves_owner_state_and_legitimate_reads() {
+    let tmp = TempDirGuard::new("v292-cross-run-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    git_in(&repo, &["commit", "-m", "init a"]);
+
+    let r = repo.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s)];
+
+    // Create Run 1 (active) and write valid proven receipt for T001
+    let (c1, _, e1) = run_b3_env(
+        &["guard", "new-run", "--repo-root", r, "--slug", "run-a"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c1, 0, "{e1}");
+    let (_, run1_raw, _) = run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    let run1 = run1_raw.trim().to_string();
+
+    let report = r#"{"schema":"b3-test-results-v1","runner":"pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/a.test","case":"works","status":"pass"}]}"#;
+    let cmd = if cfg!(windows) {
+        format!("Write-Output '{}'", report.replace('\'', "''"))
+    } else {
+        format!("printf '%s\\n' '{}'", report)
+    };
+    let req = "file=tests/a.test|case=works";
+    let rcpt1 = format!("{run1}/evidence/T001.verify");
+    let (vr1, vo1, ve1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &rcpt1,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vr1, 0, "{vo1}\n{ve1}");
+    let before = fs::read_to_string(&rcpt1).unwrap();
+
+    // Now create Run 2 (active pointer moves to run-b) with the SAME task ID T001
+    let (c2, _, e2) = run_b3_env(
+        &["guard", "new-run", "--repo-root", r, "--slug", "run-b"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c2, 0, "{e2}");
+    let (_, run2_raw, _) = run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    let run2 = run2_raw.trim().to_string();
+    assert_ne!(run1, run2);
+
+    // Cross-run write attempt from Run 2 targeting Run 1's T001 receipt is REJECTED (#102 cross-run ownership!)
+    let (vbad, obad, ebad) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &rcpt1,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        vbad, 1,
+        "cross-run write to Run 1 T001 while Run 2 is active must fail closed: {obad}\n{ebad}"
+    );
+    assert!(
+        format!("{obad}\n{ebad}").contains("STATE_OWNERSHIP"),
+        "expected STATE_OWNERSHIP rejection: {obad}\n{ebad}"
+    );
+    let after = fs::read_to_string(&rcpt1).unwrap();
+    assert_eq!(
+        before, after,
+        "rejected foreign write must leave owner receipt byte-for-byte unchanged"
+    );
+
+    // Legitimate owner read (verify-check) on Run 1's T001 AND Run 2's independent T001 still work cleanly!
+    let (vc1, vco1, vce1) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rcpt1,
+            "--required-case",
+            req,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        vc1, 0,
+        "legitimate owner read must still succeed: {vco1}\n{vce1}"
+    );
+
+    let rcpt2 = format!("{run2}/evidence/T001.verify");
+    let (vr2, vo2, ve2) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &cmd,
+            "--required-case",
+            req,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--reuse-from",
+            &rcpt1,
+            "--receipt-path",
+            &rcpt2,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        vr2, 0,
+        "Run 2 T001 independent reuse must succeed: {vo2}\n{ve2}"
+    );
+    assert!(vo2.contains("VERIFY_REUSED:"), "{vo2}");
+}
