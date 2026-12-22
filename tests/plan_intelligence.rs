@@ -5172,3 +5172,194 @@ fn pr104_loop_iter2_empty_dispatch_writes_still_blocks_scope_overlap() {
         "expected empty write_paths active dispatch to fall back to task.scope and block T002: {out}\n{err}"
     );
 }
+
+#[test]
+fn pr104r12_2_validate_plan_rejects_comma_scope_and_keeps_readonly_comma() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let bad = parse_plan_markdown(
+        "# R12w\n- version: 1\n## Tasks\n### T001\n- scope: `docs/a, b.md`\n\
+         - acceptance_criteria: AC1: w\n- verification: echo ok\n",
+        None,
+    );
+    let err = validate_plan(&bad, "").unwrap_err();
+    assert!(
+        err.message.contains("MALFORMED_FIELD") && err.message.contains("comma"),
+        "{}",
+        err.message
+    );
+    let ok = parse_plan_markdown(
+        "# R12r\n- version: 1\n## Tasks\n### T001\n- scope: src/out.rs\n\
+         - watched_paths: none\n- consumed_outputs: `docs/a, b.md`\n\
+         - acceptance_criteria: AC1: r\n- verification: echo ok\n",
+        None,
+    );
+    validate_plan(&ok, "").unwrap();
+    assert!(ok.tasks[0].watched_paths.is_empty());
+    assert_eq!(
+        ok.tasks[0].consumed_outputs,
+        vec!["docs/a, b.md".to_string()]
+    );
+    // R12-F2/SEC-4: `scope: none` stays empty (fails MISSING_FIELD, never `["none"]`)
+    // and parenthesized `(src/a.rs, src/b.rs)` splits cleanly.
+    let scope_none = parse_plan_markdown(
+        "# R12n\n- version: 1\n## Tasks\n### T001\n- scope: none\n\
+         - acceptance_criteria: AC1: n\n- verification: echo ok\n",
+        None,
+    );
+    assert!(scope_none.tasks[0].scope.is_empty());
+    assert!(validate_plan(&scope_none, "").is_err());
+    let paren = parse_plan_markdown(
+        "# R12p\n- version: 1\n## Tasks\n### T001\n- scope: (src/a.rs, src/b.rs)\n\
+         - acceptance_criteria: AC1: p\n- verification: echo ok\n",
+        None,
+    );
+    validate_plan(&paren, "").unwrap();
+    assert_eq!(paren.tasks[0].scope, vec!["src/a.rs", "src/b.rs"]);
+
+    // R12-F1/SEC-1/SEC-2/R12-F3/R12-F4: multi-path CSV, bracketed CSV, non-existent known
+    // comma path, `..` inside filename, and `read_paths` comma are all rejected cleanly.
+    let tmp = TempDirGuard::new("r12-2-comma-matrix");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let repo_s = repo.to_string_lossy().replace('\\', "/");
+    let state_s = state.to_string_lossy().replace('\\', "/");
+    let env = [("B3_STATE_HOME", state_s.as_str())];
+    common::git_in(&repo, &["init"]);
+    common::git_in(&repo, &["config", "user.name", "Test"]);
+    common::git_in(&repo, &["config", "user.email", "test@example.com"]);
+    write_lf(&repo.join("src/ok.rs"), "pub fn ok() {}\n");
+    write_lf(&repo.join("docs/a, b.md"), "comma\n");
+    write_lf(&repo.join("docs/v1..2,notes.md"), "dotdot\n");
+    common::git_in(&repo, &["add", "."]);
+    common::git_in(&repo, &["commit", "-m", "seed"]);
+    let (rc, run_out, run_err) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--slug",
+            "r12m",
+            "--timestamp",
+            "20261222-0200",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc, 0, "{run_out}\n{run_err}");
+    let run_id = run_out.trim().to_string();
+    let (rr, rr_out, _) = run_b3_env(
+        &[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &repo_s,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rr, 0);
+    let run_dir = std::path::PathBuf::from(rr_out.trim());
+    write_lf(
+        &run_dir.join("master-plan.md"),
+        "# R12m\n- plan_id: p\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/ok.rs\n\
+         - consumed_outputs: `docs/missing, file.md`, T001:`docs/qual, miss.md`\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n",
+    );
+    let fp = "0".repeat(64);
+    let padded_write = format!("{}{}", ",".repeat(64), "docs/a, b.md");
+    for (label, writes, reads) in [
+        ("multi_write", "src/ok.rs,docs/a, b.md", ""),
+        ("bracket_write", "[docs/a, b.md]", ""),
+        ("dotdot_name_write", "docs/v1..2,notes.md", ""),
+        ("missing_known_write", "src/ok.rs,docs/missing, file.md", ""),
+        (
+            "qualified_missing_write",
+            "src/ok.rs,docs/qual, miss.md",
+            "",
+        ),
+        ("padded64_write", padded_write.as_str(), ""),
+        ("read_comma", "src/ok.rs", "docs/a, b.md"),
+    ] {
+        let (c, o, e) = run_b3_env(
+            &[
+                "guard",
+                "run-dispatch",
+                "--action",
+                "record",
+                "--repo-root",
+                &repo_s,
+                "--task-id",
+                "T001",
+                "--agent-id",
+                "w1",
+                "--plan-version",
+                "1",
+                "--fingerprint",
+                &fp,
+                "--mode",
+                "SHARED_DISJOINT_WRITES",
+                "--worker-root",
+                &repo_s,
+                "--write-paths",
+                writes,
+                "--read-paths",
+                reads,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(c, 1, "{label}: {o}\n{e}");
+        assert!(
+            format!("{o}\n{e}").contains("unsupported comma path"),
+            "{label}: {o}\n{e}"
+        );
+    }
+    for (label, rel) in [
+        ("multi_rel", "src/ok.rs,docs/a, b.md"),
+        ("bracket_rel", "[docs/a, b.md]"),
+        ("dotdot_rel", "docs/v1..2,notes.md"),
+        ("missing_known_rel", "src/ok.rs,docs/missing, file.md"),
+        ("padded64_rel", padded_write.as_str()),
+    ] {
+        let rcpt = run_dir.join("evidence/T001.verify");
+        let (c, o, e) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &repo_s,
+                "--task-id",
+                "T001",
+                "--scope",
+                "local",
+                "--relevant-paths",
+                rel,
+                "--verify-cmd",
+                "echo ok",
+                "--receipt-path",
+                rcpt.to_str().unwrap(),
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(c, 1, "{label}: {o}\n{e}");
+        assert!(
+            format!("{o}\n{e}").contains("unsupported comma path"),
+            "{label}: {o}\n{e}"
+        );
+    }
+}

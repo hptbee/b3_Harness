@@ -1563,7 +1563,29 @@ fn active_dispatch_read_inputs(
     reads
 }
 
-fn load_optional_dispatch_context(
+pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<String> {
+    let Some(p) = plan else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in &p.tasks {
+        for s in t
+            .scope
+            .iter()
+            .chain(t.watched_paths.iter())
+            .chain(t.consumed_outputs.iter())
+            .cloned()
+            .chain(collect_task_consumed_fs_paths(p, t))
+        {
+            if s.contains(',') {
+                push_unique_str(&mut out, s);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
     only_task: Option<&str>,
@@ -1783,6 +1805,13 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 &rec.write_paths,
                 case_insensitive,
             );
+            let plan_comma_paths = collect_plan_comma_paths(plan.as_ref());
+            crate::fs::reject_literal_comma_csv(
+                opts.read_paths,
+                &[Path::new(&rec.worker_root), wt_root.as_path()],
+                &plan_comma_paths,
+                "DISPATCH_FAIL",
+            )?;
             // The parent can carry forward discoveries no longer listed in the checkpoint.
             let observed = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
             for path in observed {
@@ -1909,6 +1938,32 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     let dispatches = load_dispatch_records(&run_dir)?;
     let (disp_plan_opt, disp_prog_opt) =
         load_optional_dispatch_context(&run_dir, is_research, None)?;
+    let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
+    let comma_bases = [Path::new(&wr_canon), wt_root.as_path()];
+    if mode != "SHARED_READ_ONLY" {
+        crate::fs::reject_literal_comma_csv(
+            opts.write_paths,
+            &comma_bases,
+            &plan_comma_paths,
+            "DISPATCH_FAIL",
+        )?;
+        if let Some(bad) = disp_plan_opt
+            .as_ref()
+            .and_then(|p| p.tasks.iter().find(|t| t.id == tid))
+            .and_then(|t| t.scope.iter().find(|s| s.contains(',')))
+        {
+            return Err(fail(
+                format!("DISPATCH_FAIL: unsupported comma in writer scope path '{bad}'"),
+                1,
+            ));
+        }
+    }
+    crate::fs::reject_literal_comma_csv(
+        opts.read_paths,
+        &comma_bases,
+        &plan_comma_paths,
+        "DISPATCH_FAIL",
+    )?;
     let eff_new_reads = {
         let row_opt = disp_prog_opt
             .as_ref()
@@ -4312,7 +4367,7 @@ impl<'a> RunEvaluator<'a> {
                     crate::fs::valid_timestamp_utc(&other.exited_at_utc)
                         && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
                         && ts > other.exited_at_utc.as_str()
-                        && ts >= rec.recorded_at_utc.as_str()
+                        && ts > rec.recorded_at_utc.as_str()
                 });
                 if !fresh_after_other {
                     push_dispatch_reads(effective_watched, other);

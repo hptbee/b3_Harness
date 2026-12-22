@@ -4195,6 +4195,53 @@ fn pr104r9_1_same_base_retry_evidence_attribution() {
             "T002 must unlock: {raw}"
         );
     }
+
+    // R12-1: same-second equality (receipt.timestamp_utc == w2.recorded_at_utc > w1.exited_at_utc)
+    // is ambiguous at 1s precision and must retain w1's runtime reads.
+    {
+        let (h, rule, out_f, down_f, indep_f, b) = r9_1_setup("pr104r12-1-same-sec");
+        let (root, fp1, fp2, fp3) = (
+            h.repo_str(),
+            h.task_fp("T001"),
+            h.task_fp("T002"),
+            h.task_fp("T003"),
+        );
+        assert_eq!(sdw_rec(&h, "T001", "w1", &fp1, out_f).0, 0);
+        write_lf(&h.repo.join(out_f), "v2-uncommitted\n");
+        assert_eq!(
+            h.dispatch_exit_with_reads("T001", "w1", true, "completed", rule)
+                .0,
+            0
+        );
+        r9_1_pin_times(&h, "w1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(h.verify_task(&h.repo, "T001", "echo ok", out_f).0, 0);
+        let rcpt_ts = fs::read_to_string(h.receipt_path("T001"))
+            .unwrap()
+            .lines()
+            .find_map(|ln| ln.strip_prefix("timestamp_utc=").map(str::to_string))
+            .unwrap();
+        assert_eq!(sdw_rec(&h, "T001", "w2", &fp1, out_f).0, 0);
+        assert_eq!(h.dispatch_exit("T001", "w2", true, "completed").0, 0);
+        r9_1_pin_times(&h, "w2", &rcpt_ts, &rcpt_ts);
+        h.commit_file(rule, "v2\n", "rule drift after same-second w2");
+        let (r1, r2, r3) = (
+            r9_1_verified_row(&h, &b, out_f, &fp1, "w2"),
+            pending_row("T002", &root, &b, down_f, &fp2),
+            pending_row("T003", &root, &b, indep_f, &fp3),
+        );
+        h.write_progress(&format!("{}{r1}{r2}{r3}", h.progress_header(&b, "1")));
+        let (_, j, raw) = h.run_check_json(&[]);
+        let elig = json_str_array(&j, "eligible_candidates");
+        assert!(
+            json_str_array(&j, "stale_or_unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T001:") && s.contains(rule))
+                && !is_awaiting(&j)
+                && !elig.iter().any(|id| id == "T002")
+                && elig.iter().any(|id| id == "T003"),
+            "R12-1: {raw}"
+        );
+    }
 }
 
 #[test]
@@ -4209,14 +4256,35 @@ fn pr104r11_adversarial_backtick_packet_and_overlap_symmetry() {
     h.commit_file(comma, "v1\n", "seed comma");
     h.commit_file("scripts/build", "v1\n", "seed unrelated build");
     let base = h.commit_file(output, "v1\n", "seed out");
-    h.write_plan(&format!(
+    let base_plan = format!(
         "# R11bt\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
          ### T001\n- depends_on: []\n- scope: {output}\n- consumed_outputs: `{dashed}`, `{comma}`\n- acceptance_criteria: AC1: report\n- verification: echo ok\n\
          ### T002\n- depends_on: []\n- scope: `{dashed}`\n- acceptance_criteria: AC2: dashed\n- verification: echo ok\n\
          ### T003\n- depends_on: []\n- scope: scripts/build\n- acceptance_criteria: AC3: unrelated\n- verification: echo ok\n"
-    ));
+    );
+    h.write_plan(&base_plan);
     let (fp1, fp2, fp3) = (h.task_fp("T001"), h.task_fp("T002"), h.task_fp("T003"));
+    let dummy_fp = "0".repeat(64);
     assert_eq!(sdw_rec(&h, "T001", "reader", &fp1, output).0, 0);
+    // R12-2: writer-after-reader + scoped verify reject comma filename across both CSV & backtick forms.
+    assert_eq!(sdw_rec(&h, "T004", "w-comma", &dummy_fp, comma).0, 1);
+    assert_ne!(h.verify_task(&h.repo, "T004", "echo ok", comma).0, 0);
+    assert_ne!(
+        h.verify_task(&h.repo, "T004", "echo ok", &format!("`{comma}`"))
+            .0,
+        0
+    );
+    // R12-2: reversed admission order (writer-first rejected; read-only consumer still allowed).
+    let h_rev = RunHarness::new("pr104r12-2-rev", "ship");
+    h_rev.commit_file(comma, "v1\n", "seed comma");
+    h_rev.commit_file(output, "v1\n", "seed out");
+    h_rev.write_plan(&format!(
+        "# R12rev\n- plan_id: test-plan\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: {output}\n- consumed_outputs: `{comma}`\n- acceptance_criteria: AC1: r\n- verification: echo ok\n"
+    ));
+    let rfp1 = h_rev.task_fp("T001");
+    assert_eq!(sdw_rec(&h_rev, "T004", "w-comma", &dummy_fp, comma).0, 1);
+    assert_eq!(sdw_rec(&h_rev, "T001", "reader", &rfp1, output).0, 0);
     let (s2, o2, e2) = sdw_rec(&h, "T002", "w-dashed", &fp2, dashed);
     assert_eq!(s2, 2, "{o2}\n{e2}"); // full backticked path collides (write-read)
     let (s3, o3, e3) = sdw_rec(&h, "T003", "w-build", &fp3, "scripts/build");

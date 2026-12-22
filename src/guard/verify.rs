@@ -5381,6 +5381,30 @@ fn verify_run_with_options_with_cfg_reader(
         }
     };
 
+    let known_comma_paths = if relevant_paths.contains(',') {
+        receipt_run
+            .as_deref()
+            .and_then(|rr| {
+                let is_rs = rr
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("research-ship");
+                super::runs::load_optional_dispatch_context(rr, is_rs, None)
+                    .ok()
+                    .map(|(plan, _)| super::runs::collect_plan_comma_paths(plan.as_ref()))
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    crate::fs::reject_literal_comma_csv(
+        relevant_paths,
+        &[repo_root.as_path()],
+        &known_comma_paths,
+        "VERIFY_RUN_FAIL",
+    )?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
     let rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
 

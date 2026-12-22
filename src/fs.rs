@@ -483,6 +483,59 @@ pub(crate) fn split_path_csv_checked_allow_abs(
     split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, true)
 }
 
+pub(crate) fn reject_literal_comma_csv(
+    raw: &str,
+    bases: &[&Path],
+    known_comma_paths: &[String],
+    err_prefix: &str,
+) -> Result<(), B3Error> {
+    let trimmed = raw.trim();
+    if !trimmed.contains(',') {
+        return Ok(());
+    }
+    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let segs: Vec<&str> = inner.split(',').collect();
+    if segs.len() < 2 {
+        return Ok(());
+    }
+    let known_norm: Vec<String> = known_comma_paths
+        .iter()
+        .map(|p| normalize_path_value(p))
+        .filter(|p| p.contains(','))
+        .collect();
+    let n = segs.len();
+    for i in 0..n {
+        if segs[i].trim().is_empty() {
+            continue;
+        }
+        let max_j = n.min(i + 16);
+        for j in (i + 1)..max_j {
+            let joined = segs[i..=j].join(",");
+            let norm = normalize_path_value(joined.trim().trim_matches('`').trim());
+            if norm.is_empty() || norm.starts_with('/') || has_dotdot_segment(&norm) {
+                continue;
+            }
+            let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
+            let matched_fs = bases
+                .iter()
+                .any(|b| b.join(&norm).symlink_metadata().is_ok());
+            if matched_known || matched_fs {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: unsupported comma path '{norm}' cannot be represented in CSV"
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn split_path_csv_inner(
     csv: &str,
     err_prefix: &str,
@@ -514,6 +567,12 @@ fn split_path_csv_inner(
         let tok = part.trim();
         if tok.is_empty() || tok == "none" {
             continue;
+        }
+        if tok.contains('`') {
+            return Err(fail(
+                format!("{err_prefix}: unsupported quoted/comma path '{tok}'"),
+                1,
+            ));
         }
         if tok.contains('*') || tok.contains('?') {
             return Err(fail(

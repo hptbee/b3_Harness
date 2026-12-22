@@ -1509,6 +1509,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             return Err(plan_err("MALFORMED_FIELD", &t.id, dep_err));
         }
         for p in &t.scope {
+            if p.contains(',') {
+                return Err(plan_err(
+                    "MALFORMED_FIELD",
+                    &t.id,
+                    &format!("unsupported comma in scope path '{p}'"),
+                ));
+            }
             if !is_safe_plan_rel_path(p) {
                 return Err(plan_err(
                     "MALFORMED_FIELD",
