@@ -5945,10 +5945,29 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
         retry_o.contains("attempt_seq=2") && retry_o.contains("attempt_id=T001#2"),
         "expected attempt_seq=2 attempt_id=T001#2: {retry_o}"
     );
-    assert_eq!(
-        h.dispatch_exit("T001", winner_agent, true, "cancelled").0,
-        0
-    );
+    let r_str = h.repo_str();
+    let (ex2_c, ex2_o, ex2_e) = h.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &r_str,
+        "--namespace",
+        "ship",
+        "--run-id",
+        &h.run_id,
+        "--action",
+        "exit",
+        "--task-id",
+        "T001",
+        "--agent-id",
+        winner_agent,
+        "--attempt-id",
+        "T001#2",
+        "--host-confirmed",
+        "--outcome",
+        "cancelled",
+    ]);
+    assert_eq!(ex2_c, 0, "close T001#2 failed: {ex2_o}\n{ex2_e}");
 
     // Concurrent disjoint dispatches T002 and T003 under .state.lock both succeed cleanly.
     let (r2, r3) = std::thread::scope(|s| {
@@ -6776,7 +6795,21 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
         0
     );
 
-    // Completed & integrated commit in wt_clean (verified while T002 is in_progress on wt_clean, then merged into parent main).
+    // Completed & integrated commit in wt_clean (dispatched and verified while T002 is in_progress on wt_clean, then merged into parent main).
+    assert_eq!(
+        h.dispatch_record(
+            "T002",
+            "a2",
+            "1",
+            &fp2,
+            "ISOLATED_WRITES",
+            &wt_clean,
+            "src/t2.rs",
+            "",
+        )
+        .0,
+        0
+    );
     let c2 = RunHarness::commit_file_in(&wt_clean, "src/t2.rs", "pub fn t2() {}\n", "T002");
     h.write_progress(&format!(
         "{header}| T001 | in_progress | execution | ISOLATED_WRITES | {wa} | {base_sha} | src/t1.rs | none | pending | pending | pending | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | in_progress | execution | ISOLATED_WRITES | {wc} | {base_sha} | src/t2.rs | {c2} | pending | pending | pending | {fp2} | none | a2 | 1 | {fp2} |\n",
@@ -6786,6 +6819,7 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
     ));
     let (v2c, v2o, v2e) = h.verify_task(&wt_clean, "T002", "echo ok", "src/t2.rs");
     assert_eq!(v2c, 0, "{v2o}\n{v2e}");
+    assert_eq!(h.dispatch_exit("T002", "a2", true, "completed").0, 0);
     git_in(&h.repo, &["merge", "--ff-only", "-q", "feat/cln"]);
 
     // Dirty uncommitted edit in wt_dirty.
@@ -20528,7 +20562,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                     "if ($LASTEXITCODE -ne 0) {{ exit 92 }}\n",
                     "{copy_prog}",
                     "$env:B3_SUBAGENT = '1'\n",
-                    "& $b3 guard verify-run --repo-root {root} --task-id T001 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} | Out-Null\n",
+                    "& $b3 guard verify-run --repo-root {root} --task-id T001 --attempt-id T001#2 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} | Out-Null\n",
                     "if ($LASTEXITCODE -ne 0) {{ exit 93 }}\n",
                     "1..45 | ForEach-Object {{ Write-Output \"stale-w1-$_\" }}\n"
                 ),
@@ -20566,7 +20600,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                     "\"$B3\" guard run-dispatch --repo-root {root} --namespace ship --run-id {run_id} --action exit --task-id T001 --agent-id w1 --host-confirmed --outcome cancelled >/dev/null\n",
                     "\"$B3\" guard run-dispatch --repo-root {root} --namespace ship --run-id {run_id} --action record --task-id T001 --agent-id w2 --plan-version {new_pv} --fingerprint {new_fp} --mode SHARED_DISJOINT_WRITES --worker-root {root} --write-paths {file_a} >/dev/null\n",
                     "{copy_prog}",
-                    "B3_SUBAGENT=1 \"$B3\" guard verify-run --repo-root {root} --task-id T001 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} >/dev/null\n",
+                    "B3_SUBAGENT=1 \"$B3\" guard verify-run --repo-root {root} --task-id T001 --attempt-id T001#2 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} >/dev/null\n",
                     "i=1; while [ $i -le 45 ]; do echo \"stale-w1-$i\"; i=$((i+1)); done\n"
                 ),
                 b3 = r4_shell_quote_posix(b3),
@@ -20692,7 +20726,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
             log_body.contains("line-40") && !log_body.contains("stale-w1-"),
             "changed-fp: stale w1 overwrote w2 log: {log_body}"
         );
-        // Valid retry by w2 succeeds.
+        // Valid retry by w2 succeeds (with explicit attempt identity on reused worktree).
         let (rc2, out2, err2) = h.b3_with_env(
             &[
                 "guard",
@@ -20701,6 +20735,8 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                 &root,
                 "--task-id",
                 "T001",
+                "--attempt-id",
+                "T001#2",
                 "--verify-cmd",
                 verbose_cmd,
                 "--relevant-paths",

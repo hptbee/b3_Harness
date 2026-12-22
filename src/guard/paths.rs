@@ -2892,20 +2892,31 @@ fn check_run_write_target_inner(
                         ));
                     }
                 } else if schema_mode == RunSchemaMode::AttemptAwareV2 {
-                    // SEC-02: On a retried task in AttemptAwareV2 (e.g. a reused worktree),
-                    // omitting `--attempt-id` / `B3_DISPATCH_ATTEMPT_ID` is ambiguous because a
-                    // superseded worker process could otherwise bind to the newer active attempt.
+                    // SEC-02: On a reused worker worktree in AttemptAwareV2 (multiple attempts for
+                    // this task sharing the same worker_root), omitting `--attempt-id` /
+                    // `B3_DISPATCH_ATTEMPT_ID` is ambiguous because a stale worker process from an
+                    // earlier attempt on that checkout could otherwise bind to the newer attempt.
                     if let BoundDispatchIdentity::Dispatch(ref rec) = bound_identity {
                         let dispatches = load_dispatch_records(&run_dir)?;
-                        if dispatches
+                        let cur_wt = exact_worker_root_path(&wt_root.to_string_lossy());
+                        let same_wt_attempts = dispatches
                             .iter()
-                            .filter(|d| d.task_id == rec.task_id)
-                            .count()
-                            > 1
-                        {
+                            .filter(|d| {
+                                if d.task_id != rec.task_id {
+                                    return false;
+                                }
+                                let d_wt = exact_worker_root_path(&d.worker_root);
+                                if case_ins {
+                                    d_wt.eq_ignore_ascii_case(&cur_wt)
+                                } else {
+                                    d_wt == cur_wt
+                                }
+                            })
+                            .count();
+                        if same_wt_attempts > 1 {
                             return Err(fail(
                                 format!(
-                                    "STATE_OWNERSHIP: multiple dispatch attempts exist for task '{}' in run '{run_id}'; --attempt-id or B3_DISPATCH_ATTEMPT_ID is required",
+                                    "STATE_OWNERSHIP: multiple dispatch attempts exist for task '{}' on reused worktree in run '{run_id}'; --attempt-id or B3_DISPATCH_ATTEMPT_ID is required",
                                     rec.task_id
                                 ),
                                 1,
