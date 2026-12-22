@@ -4789,27 +4789,74 @@ impl<'a> RunEvaluator<'a> {
         &mut self,
         task: &crate::guard::plan::PlanTask,
         row: &ParsedProgressRow,
-        rec: &DispatchRecord,
+        rec: Option<&DispatchRecord>,
         is_research: bool,
         checking_proof: bool,
         effective_watched: &mut Vec<String>,
-    ) {
+    ) -> Vec<String> {
+        let mut provenance_bases = Vec::new();
         if !checking_proof {
-            return;
+            return provenance_bases;
         }
+        let mut peeked_rcpt: Option<Option<crate::guard::verify::PeekedReceiptBinding>> = None;
+        let mut get_peeked = || {
+            peeked_rcpt
+                .get_or_insert_with(|| {
+                    self.evidence_index
+                        .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+                        .and_then(|p| {
+                            crate::guard::verify::peek_receipt_attempt_binding(&p, &task.id)
+                        })
+                })
+                .clone()
+        };
+        if let Some(b) = get_peeked().filter(|b| b.is_reused_receipt) {
+            for (hop_run_id, hop_attempt_id, hop_receipt) in [
+                (
+                    b.reused_from_run_id.as_str(),
+                    b.reused_from_attempt_id.as_str(),
+                    b.reused_from_receipt.as_str(),
+                ),
+                (
+                    b.origin_run_id.as_str(),
+                    b.origin_attempt_id.as_str(),
+                    b.origin_receipt.as_str(),
+                ),
+            ] {
+                if hop_attempt_id.is_empty() {
+                    continue;
+                }
+                if hop_run_id.is_empty() || run_id_eq(hop_run_id, self.target_run_id) {
+                    if let Some(src_rec) = self
+                        .dispatches
+                        .iter()
+                        .find(|d| d.attempt_id == hop_attempt_id)
+                    {
+                        push_dispatch_reads(effective_watched, src_rec);
+                        if is_hex40(&src_rec.base_sha) {
+                            push_unique_str(&mut provenance_bases, src_rec.base_sha.clone());
+                        }
+                    }
+                } else if let Ok(Some(hrdir)) =
+                    resolve_sibling_run_dir(self.run_dir, hop_run_id, hop_receipt)
+                {
+                    if let Ok(hdisps) = load_dispatch_records(&hrdir) {
+                        if let Some(src_rec) =
+                            hdisps.iter().find(|d| d.attempt_id == hop_attempt_id)
+                        {
+                            push_dispatch_reads(effective_watched, src_rec);
+                            if is_hex40(&src_rec.base_sha) {
+                                push_unique_str(&mut provenance_bases, src_rec.base_sha.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(rec) = rec else {
+            return provenance_bases;
+        };
         if !is_research {
-            let mut peeked_rcpt: Option<Option<crate::guard::verify::PeekedReceiptBinding>> = None;
-            let mut get_peeked = || {
-                peeked_rcpt
-                    .get_or_insert_with(|| {
-                        self.evidence_index
-                            .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
-                            .and_then(|p| {
-                                crate::guard::verify::peek_receipt_attempt_binding(&p, &task.id)
-                            })
-                    })
-                    .clone()
-            };
             if row.impl_agent.is_empty() {
                 for other in self.dispatches.iter().filter(|other| {
                     other.task_id == task.id
@@ -4822,7 +4869,7 @@ impl<'a> RunEvaluator<'a> {
                 }) {
                     push_dispatch_reads(effective_watched, other);
                 }
-                return;
+                return provenance_bases;
             }
             for other in self.dispatches.iter().filter(|other| {
                 let is_prior_attempt = match (other.attempt_seq, rec.attempt_seq) {
@@ -4840,9 +4887,10 @@ impl<'a> RunEvaluator<'a> {
                 let attempt_proven_fresh = rec.attempt_seq.is_some()
                     && binding_opt.as_ref().is_some_and(|b| {
                         b.is_fresh_nonzero
+                            && !b.is_reused_receipt
+                            && b.reused_from_attempt_id.is_empty()
+                            && b.origin_attempt_id.is_empty()
                             && b.attempt_seq == rec.attempt_seq
-                            && (b.origin_attempt_id.is_empty()
-                                || b.origin_attempt_id != other.attempt_id)
                     });
                 let ts_opt = binding_opt.and_then(|b| b.fresh_timestamp_utc);
                 let fresh_after_other = attempt_proven_fresh
@@ -4856,7 +4904,7 @@ impl<'a> RunEvaluator<'a> {
                     push_dispatch_reads(effective_watched, other);
                 }
             }
-            return;
+            return provenance_bases;
         }
         if row.commit_shas.is_empty() {
             if let Some(stage) = canonical_research_output_stage(&row.phase) {
@@ -4874,6 +4922,7 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
         }
+        provenance_bases
     }
 
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
@@ -4991,15 +5040,15 @@ impl<'a> RunEvaluator<'a> {
             };
             if let Some(rec) = worker_rec {
                 push_dispatch_reads(&mut effective_watched, rec);
-                self.collect_prior_peer_reads(
-                    task,
-                    row,
-                    rec,
-                    is_research,
-                    checking_proof,
-                    &mut effective_watched,
-                );
             }
+            let provenance_bases = self.collect_prior_peer_reads(
+                task,
+                row,
+                worker_rec,
+                is_research,
+                checking_proof,
+                &mut effective_watched,
+            );
             if let Some(at) = active_at {
                 for p in filter_safe_rel_paths(&at.read_paths) {
                     push_unique_str(&mut effective_watched, p);
@@ -5079,7 +5128,7 @@ impl<'a> RunEvaluator<'a> {
                     non_iso_dispatch_base = Some(rec.base_sha.as_str());
                 }
             }
-            let fresh_anchor = if !row.approach_at_sha.is_empty() {
+            let mut fresh_anchor = if !row.approach_at_sha.is_empty() {
                 if let Some(db) = non_iso_dispatch_base {
                     if db != row.approach_at_sha
                         && cached_is_ancestor(
@@ -5111,6 +5160,19 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 task_base
             };
+            for pbase in &provenance_bases {
+                if pbase.as_str() != fresh_anchor
+                    && cached_is_ancestor(
+                        self.wt_root,
+                        pbase,
+                        fresh_anchor,
+                        &mut self.ancestry_cache,
+                    )
+                    .unwrap_or(false)
+                {
+                    fresh_anchor = pbase.as_str();
+                }
+            }
             let check_fresh =
                 |anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {

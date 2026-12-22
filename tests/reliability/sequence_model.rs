@@ -2647,6 +2647,319 @@ fn v293_prb_review_security_hardening_regressions() {
         format!("{s3o}\n{s3e}").contains("RUN_SCHEMA_CORRUPT"),
         "expected RUN_SCHEMA_CORRUPT for nested attempt-aware receipt: {s3o}\n{s3e}"
     );
+
+    // --- R3-2: Same-agent retry across different base commits (B0 < B1 < C) reusing #1
+    // without redeclaring src/dep.txt must preserve #1's read dependency. ---
+    let hs_r32 = RunHarness::new("v293-prb-r3-2-diff-base", "ship");
+    write_lf(&hs_r32.repo.join("src/f1.txt"), "v1\n");
+    write_lf(&hs_r32.repo.join("src/f2.txt"), "v1\n");
+    write_lf(&hs_r32.repo.join("src/dep.txt"), "dep v1\n");
+    write_lf(&hs_r32.repo.join("src/unrelated.txt"), "u1\n");
+    git_in(&hs_r32.repo, &["add", "."]);
+    git_in(&hs_r32.repo, &["commit", "-qm", "seed r3-2 B0"]);
+    let b0 = hs_r32.head_sha();
+    let fps_r32 = write_three_task_plan(&hs_r32, &b0);
+    let r_r32 = hs_r32.repo_str();
+
+    let wt_r32 = hs_r32.tmp.path.join("wt-r32-a1");
+    git_in(
+        &hs_r32.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/r32-a1",
+            wt_r32.to_str().unwrap(),
+            &b0,
+        ],
+    );
+    assert_eq!(
+        hs_r32
+            .dispatch_record(
+                "T001",
+                "agent-1",
+                "1",
+                &fps_r32["T001"],
+                "ISOLATED_WRITES",
+                &wt_r32,
+                "src/f1.txt",
+                "src/dep.txt",
+            )
+            .0,
+        0
+    );
+    let b1 = hs_r32.commit_file("src/unrelated.txt", "u2\n", "unrelated B1");
+    git_in(&wt_r32, &["merge", "--ff-only", &b1]);
+    write_lf(&wt_r32.join("src/f1.txt"), "v2\n");
+    git_in(&wt_r32, &["add", "src/f1.txt"]);
+    git_in(&wt_r32, &["commit", "-qm", "impl T001 C"]);
+    let c_sha = git_in(&wt_r32, &["rev-parse", "HEAD"]);
+    let wt_r32_canon = fs::canonicalize(&wt_r32).unwrap_or_else(|_| wt_r32.clone());
+    let wt_r32_s = wt_r32_canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let hdr_r32_wt = hs_r32.progress_header(&b0, "1");
+    hs_r32.write_progress(&format!(
+        "{hdr_r32_wt}{}{}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "ISOLATED_WRITES",
+            &wt_r32_s,
+            &b0,
+            "src/f1.txt",
+            "none",
+            "none",
+            "none",
+            "pending",
+            &fps_r32["T001"],
+            "agent-1",
+            "1",
+            &fps_r32["T001"],
+        ),
+        pending_row("T002", &r_r32, &b0, "src/f2.txt", &fps_r32["T002"]),
+        pending_row("T003", &r_r32, &b0, "src/f3.txt", &fps_r32["T003"]),
+    ));
+    let r32_rcpt = hs_r32.receipt_path("T001");
+    let (rv1c, rv1o, rv1e) = hs_r32.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wt_r32_s,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#1",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r32_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(rv1c, 0, "r32 wt1 verify-run failed: {rv1o}\n{rv1e}");
+    let r32_a1_copy = hs_r32.run_dir.join("evidence/T001_a1.verify");
+    fs::copy(&r32_rcpt, &r32_a1_copy).unwrap();
+    assert_eq!(
+        dispatch_exit_attempt(&hs_r32, "T001", "agent-1", "T001#1", true, "completed").0,
+        0
+    );
+
+    // Attempt #2 starts at B1 (unrelated ancestor ahead of B0) WITHOUT redeclaring src/dep.txt.
+    assert_eq!(
+        hs_r32
+            .dispatch_record(
+                "T001",
+                "agent-1",
+                "1",
+                &fps_r32["T001"],
+                "SHARED_DISJOINT_WRITES",
+                &hs_r32.repo,
+                "src/f1.txt",
+                "",
+            )
+            .0,
+        0
+    );
+    git_in(&hs_r32.repo, &["merge", "--ff-only", &c_sha]);
+    let (rv2c, rv2o, rv2e) = hs_r32.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r_r32,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#2",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r32_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        r32_a1_copy.to_str().unwrap(),
+    ]);
+    assert_eq!(rv2c, 0, "r32 #2 verify-run failed: {rv2o}\n{rv2e}");
+    assert!(
+        rv2o.contains("VERIFY_REUSED"),
+        "r32 #2 must actually reuse #1 receipt: {rv2o}\n{rv2e}"
+    );
+    assert_eq!(
+        dispatch_exit_attempt(&hs_r32, "T001", "agent-1", "T001#2", true, "completed").0,
+        0
+    );
+    let hdr_r32 = hs_r32.progress_header(&b0, "1");
+    let (pre_t32, _) = hdr_r32.split_once("## Tasks").unwrap();
+    let write_r32_prog = |tbase: &str, cmt: &str, att_id: &str| {
+        hs_r32.write_progress(&format!(
+            "{pre_t32}## Tasks\n\
+             | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint | dispatch_attempt_id |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | T001 | completed | SHARED_DISJOINT_WRITES | {r_r32} | {tbase} | src/f1.txt | {cmt} | {r32_rcpt} | PASS | integrated | agent-1 | 1 | {} | {att_id} |\n\
+             | T002 | pending | SHARED_DISJOINT_WRITES | {r_r32} | {b0} | src/f2.txt | none | none | pending | pending | none | none | none | |\n\
+             | T003 | pending | SHARED_DISJOINT_WRITES | {r_r32} | {b0} | src/f3.txt | none | none | pending | pending | none | none | none | |\n",
+            fps_r32["T001"]
+        ));
+    };
+    write_r32_prog(&b1, &c_sha, "T001#2");
+    let (r32_ok, r32_ok_j, r32_ok_raw) = hs_r32.run_check_json(&[]);
+    assert_eq!(r32_ok, 0, "r32 baseline must PASS: {r32_ok_raw}");
+    assert!(
+        json_str_array(&r32_ok_j, "valid_completed_work").contains(&"T001".to_string()),
+        "r32 baseline must include T001: {r32_ok_raw}"
+    );
+
+    // Mutate src/dep.txt from #1 -> MUST invalidate reused #2 despite different base B1 != B0!
+    let d_sha = hs_r32.commit_file("src/dep.txt", "dep v2\n", "mutate dep D");
+    let (r32_bad, r32_bad_j, r32_bad_raw) = hs_r32.run_check_json(&[]);
+    assert_eq!(
+        r32_bad, 2,
+        "R3-2: mutating src/dep.txt from #1 must invalidate reused #2 across B0->B1: {r32_bad_raw}"
+    );
+    assert!(
+        !json_str_array(&r32_bad_j, "valid_completed_work").contains(&"T001".to_string()),
+        "R3-2: T001 must be evicted from valid_completed_work: {r32_bad_raw}"
+    );
+    assert!(
+        json_str_array(&r32_bad_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/dep.txt")),
+        "R3-2: expected src/dep.txt in stale_or_unproven_work: {r32_bad_raw}"
+    );
+
+    // R3-2 review follow-up: undispatched inline task in run-2 reusing dispatched T001#1 (which
+    // read src/dep.txt at B0) must still detect src/dep.txt mutation between B0 and HEAD (D).
+    let (r32_r2_id, r32_r2_dir) =
+        RunHarness::create_run(&hs_r32.repo, &hs_r32.state_dir, "ship", "r32-inline-r2");
+    write_lf(
+        &r32_r2_dir.join("master-plan.md"),
+        &fs::read_to_string(hs_r32.plan_path()).unwrap(),
+    );
+    let r32_r2_rcpt = r32_r2_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (ir_c, ir_o, ir_e) = hs_r32.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r_r32,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r32_r2_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        r32_a1_copy.to_str().unwrap(),
+    ]);
+    assert_eq!(ir_c, 0, "inline cross-run reuse failed: {ir_o}\n{ir_e}");
+    assert!(
+        ir_o.contains("VERIFY_REUSED"),
+        "expected VERIFY_REUSED for inline cross-run reuse: {ir_o}\n{ir_e}"
+    );
+    let r32_r2_hdr = hs_r32.progress_header(&b1, "1").replace(
+        &format!("- run_id: {}", hs_r32.run_id),
+        &format!("- run_id: {r32_r2_id}"),
+    );
+    let (r32_r2_pre, _) = r32_r2_hdr.split_once("## Tasks").unwrap();
+    write_lf(
+        &r32_r2_dir.join("progress.md"),
+        &format!(
+            "{r32_r2_pre}## Tasks\n\
+             | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | T001 | completed | SHARED_DISJOINT_WRITES | {r_r32} | {b1} | src/f1.txt | {c_sha} | {r32_r2_rcpt} | PASS | integrated | inline | 1 | {} |\n\
+             | T002 | pending | SHARED_DISJOINT_WRITES | {r_r32} | {b1} | src/f2.txt | none | none | pending | pending | none | none | none |\n\
+             | T003 | pending | SHARED_DISJOINT_WRITES | {r_r32} | {b1} | src/f3.txt | none | none | pending | pending | none | none | none |\n",
+            fps_r32["T001"]
+        ),
+    );
+    let (ir_rc, ir_j, ir_raw) =
+        hs_r32.run_check_extra(&hs_r32.repo, &["--run-id", &r32_r2_id, "--format", "json"]);
+    let ir_parsed = parse_json(&ir_j).unwrap();
+    assert_eq!(
+        ir_rc, 2,
+        "R3-2 inline cross-run reuse must detect mutated src/dep.txt from run-1 T001#1: {ir_j}\n{ir_raw}"
+    );
+    assert!(
+        json_str_array(&ir_parsed, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/dep.txt")),
+        "R3-2 inline cross-run reuse expected src/dep.txt violation: {ir_j}\n{ir_raw}"
+    );
+
+    // Restore current pointer to hs_r32 before recording fresh retry #3.
+    assert_eq!(
+        hs_r32
+            .b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &r_r32,
+                "--namespace",
+                "ship",
+                "--run-id",
+                &hs_r32.run_id,
+                "--set-current",
+            ])
+            .0,
+        0
+    );
+
+    // Positive control: genuinely fresh independent retry #3 at D without src/dep.txt survives later dep mutation.
+    assert_eq!(
+        hs_r32
+            .dispatch_record(
+                "T001",
+                "agent-1",
+                "1",
+                &fps_r32["T001"],
+                "SHARED_DISJOINT_WRITES",
+                &hs_r32.repo,
+                "src/f1.txt",
+                "",
+            )
+            .0,
+        0
+    );
+    let c2_sha = hs_r32.commit_file("src/f1.txt", "v3\n", "fresh retry T001#3");
+    let (rv3c, rv3o, rv3e) = hs_r32.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r_r32,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#3",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r32_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(rv3c, 0, "r32 #3 fresh verify-run failed: {rv3o}\n{rv3e}");
+    assert_eq!(
+        dispatch_exit_attempt(&hs_r32, "T001", "agent-1", "T001#3", true, "completed").0,
+        0
+    );
+    write_r32_prog(&d_sha, &c2_sha, "T001#3");
+    hs_r32.commit_file("src/dep.txt", "dep v3\n", "unrelated dep change after #3");
+    let (r32_f_rc, r32_f_j, r32_f_raw) = hs_r32.run_check_json(&[]);
+    assert_eq!(
+        r32_f_rc, 0,
+        "fresh independent retry #3 must remain valid after src/dep.txt changes: {r32_f_raw}"
+    );
+    assert!(
+        json_str_array(&r32_f_j, "valid_completed_work").contains(&"T001".to_string()),
+        "fresh #3 must be in valid_completed_work: {r32_f_raw}"
+    );
 }
 
 #[test]
@@ -3539,6 +3852,479 @@ fn v293_prb_r2_f01_cancelled_failed_and_invalidated_reuse_rejected() {
         opt_vc, 0,
         "preserved T001#9 receipt must pass verify-check: {opt_vo}\n{opt_ve}"
     );
+
+    // R3-4: Removing BOTH origin_run_id and origin_attempt_id (while keeping origin_receipt pointing
+    // at live dispatched V2 hs.run_dir) MUST fail closed in verify-check and --reuse-from.
+    let no_origin_pair: String = r4_raw
+        .lines()
+        .filter(|l| !l.starts_with("origin_run_id=") && !l.starts_with("origin_attempt_id="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let no_op_p = r4_dir.join("evidence/T001_no_origin_pair.verify");
+    write_lf(&no_op_p, &no_origin_pair);
+    let (nop_c, nop_o, nop_e) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        no_op_p.to_str().unwrap(),
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_ne!(
+        nop_c, 0,
+        "R3-4: stripped origin pair pointing at live V2 source must fail: {nop_o}\n{nop_e}"
+    );
+    assert!(
+        format!("{nop_o}\n{nop_e}").contains("VERIFY_CORRUPT"),
+        "R3-4: expected VERIFY_CORRUPT for stripped origin pair: {nop_o}\n{nop_e}"
+    );
+    let (_r_nop, r_nop_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-orig");
+    let r_nop_rcpt = r_nop_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let ctr_nop = read_counter(&ctr1);
+    let (nop_rr, nop_ro, nop_re) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &r_nop_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        no_op_p.to_str().unwrap(),
+    ]);
+    assert_eq!(nop_rr, 0, "{nop_ro}\n{nop_re}");
+    assert!(
+        nop_ro.contains("VERIFY_PASS") && !nop_ro.contains("VERIFY_REUSED"),
+        "R3-4: --reuse-from must reject stripped origin pair and run fresh: {nop_ro}\n{nop_re}"
+    );
+    assert_eq!(read_counter(&ctr1), ctr_nop + 1);
+
+    // R3-4: Same check for reused_from hop (1-hop receipt pointing at live dispatched V2 t1_rcpt).
+    let (_r_rf, r_rf_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-rf-src");
+    let r_rf_rcpt = r_rf_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (rf_src_c, rf_src_o, rf_src_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &r_rf_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        &t1_rcpt,
+    ]);
+    assert_eq!(rf_src_c, 0, "{rf_src_o}\n{rf_src_e}");
+    assert!(rf_src_o.contains("VERIFY_REUSED"), "{rf_src_o}\n{rf_src_e}");
+    let rf_raw = fs::read_to_string(&r_rf_rcpt).unwrap();
+    let no_rf_pair: String = rf_raw
+        .lines()
+        .filter(|l| {
+            !l.starts_with("reused_from_run_id=") && !l.starts_with("reused_from_attempt_id=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let no_rf_p = r_rf_dir.join("evidence/T001_no_rf_pair.verify");
+    write_lf(&no_rf_p, &no_rf_pair);
+    let (nrf_c, nrf_o, nrf_e) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        no_rf_p.to_str().unwrap(),
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_ne!(
+        nrf_c, 0,
+        "R3-4: stripped reused_from pair pointing at live V2 source must fail: {nrf_o}\n{nrf_e}"
+    );
+    assert!(
+        format!("{nrf_o}\n{nrf_e}").contains("VERIFY_CORRUPT"),
+        "R3-4: expected VERIFY_CORRUPT for stripped reused_from pair: {nrf_o}\n{nrf_e}"
+    );
+    let (_r_nrf, r_nrf_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-rf-dst");
+    let r_nrf_rcpt = r_nrf_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let ctr_nrf = read_counter(&ctr1);
+    let (nrf_rr, nrf_ro, nrf_re) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &r_nrf_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        no_rf_p.to_str().unwrap(),
+    ]);
+    assert_eq!(nrf_rr, 0, "{nrf_ro}\n{nrf_re}");
+    assert!(
+        nrf_ro.contains("VERIFY_PASS") && !nrf_ro.contains("VERIFY_REUSED"),
+        "R3-4: --reuse-from must reject stripped reused_from pair and run fresh: {nrf_ro}\n{nrf_re}"
+    );
+    assert_eq!(read_counter(&ctr1), ctr_nrf + 1);
+
+    // R3-4 positive control 1: unregistered standalone EXT receipt (no plan/dispatch) remains reusable and valid.
+    let (_r_st_dst, r_st_dir) =
+        RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-standalone");
+    let ext_rcpt = r_st_dir.join("evidence/ext_standalone.verify");
+    let ext_rcpt_s = ext_rcpt.to_string_lossy().replace('\\', "/");
+    let (ext_c, ext_o, ext_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "EXT",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &ext_rcpt_s,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(ext_c, 0, "{ext_o}\n{ext_e}");
+    let st_dst = r_st_dir
+        .join("evidence/EXT.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (str_c, str_o, str_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "EXT",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &st_dst,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        &ext_rcpt_s,
+    ]);
+    assert_eq!(str_c, 0, "{str_o}\n{str_e}");
+    assert!(str_o.contains("VERIFY_REUSED"), "{str_o}\n{str_e}");
+    let st_raw = fs::read_to_string(&st_dst).unwrap();
+    assert!(
+        !st_raw.contains("reused_from_attempt_id=") && !st_raw.contains("origin_attempt_id="),
+        "standalone EXT reuse should omit attempt_ids:\n{st_raw}"
+    );
+    let (st_vc, st_vo, st_ve) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &st_dst,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(
+        st_vc, 0,
+        "standalone reused receipt must pass verify-check: {st_vo}\n{st_ve}"
+    );
+
+    // R3-4 positive control 2: genuine LegacyV1 run receipt reused into V2 remains valid even with pair stripped.
+    let (_leg_id, leg_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-legacy");
+    fs::remove_file(leg_dir.join(".run-schema")).unwrap();
+    let leg_rcpt = leg_dir.join("evidence/T001.verify");
+    let leg_rcpt_s = leg_rcpt.to_string_lossy().replace('\\', "/");
+    let (lg_c, lg_o, lg_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &leg_rcpt_s,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(
+        lg_c, 0,
+        "genuine LegacyV1 verify-run failed: {lg_o}\n{lg_e}"
+    );
+    let leg_raw_check = fs::read_to_string(&leg_rcpt).unwrap();
+    assert!(
+        !leg_raw_check.contains("attempt_id=") && !leg_raw_check.contains("run_id="),
+        "expected LegacyV1 receipt without v2 identity:\n{leg_raw_check}"
+    );
+    let (_leg_dst_id, leg_dst_dir) =
+        RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r34-leg-dst");
+    let leg_dst = leg_dst_dir
+        .join("evidence/T001.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (lr_c, lr_o, lr_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &leg_dst,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        &leg_rcpt_s,
+    ]);
+    assert_eq!(lr_c, 0, "{lr_o}\n{lr_e}");
+    assert!(lr_o.contains("VERIFY_REUSED"), "{lr_o}\n{lr_e}");
+    let leg_dst_stripped: String = fs::read_to_string(&leg_dst)
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            !l.starts_with("reused_from_run_id=")
+                && !l.starts_with("reused_from_attempt_id=")
+                && !l.starts_with("origin_run_id=")
+                && !l.starts_with("origin_attempt_id=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let leg_dst_p = leg_dst_dir.join("evidence/T001_stripped.verify");
+    write_lf(&leg_dst_p, &leg_dst_stripped);
+    let (lvc, lvo, lve) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        leg_dst_p.to_str().unwrap(),
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(
+        lvc, 0,
+        "LegacyV1 source reuse with stripped pair must still pass verify-check: {lvo}\n{lve}"
+    );
+
+    // R3-3: Active self-reuse into another receipt path OR after an unrelated whole-plan
+    // fingerprint change must fall back to fresh verification and pass immediate verify-check
+    // BEFORE dispatch exit (while exact idempotent no-op self-reuse stays VERIFY_REUSED).
+    assert_eq!(
+        hs.b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &hs.run_id,
+            "--set-current",
+        ])
+        .0,
+        0
+    );
+    let (d11_c, d11_o, d11_e) = hs.dispatch_record(
+        "T001",
+        "w7",
+        "1",
+        &fps["T001"],
+        "SHARED_DISJOINT_WRITES",
+        &hs.repo,
+        "src/f1.txt",
+        "",
+    );
+    assert_eq!(d11_c, 0, "{d11_o}\n{d11_e}");
+    assert!(d11_o.contains("attempt_id=T001#11"), "{d11_o}");
+    let ctr_a11 = read_counter(&ctr1);
+    let (f11_c, f11_o, f11_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#11",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(f11_c, 0, "{f11_o}\n{f11_e}");
+    assert_eq!(read_counter(&ctr1), ctr_a11 + 1);
+    assert_eq!(
+        hs.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            &t1_rcpt,
+            "--relevant-paths",
+            "src/f1.txt",
+        ])
+        .0,
+        0
+    );
+
+    // Idempotent no-op self-reuse positive control.
+    let (noop_c, noop_o, noop_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#11",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        "self",
+    ]);
+    assert_eq!(noop_c, 0, "{noop_o}\n{noop_e}");
+    assert!(
+        noop_o.contains("VERIFY_REUSED"),
+        "exact idempotent active self-reuse should stay VERIFY_REUSED: {noop_o}\n{noop_e}"
+    );
+    assert_eq!(read_counter(&ctr1), ctr_a11 + 1);
+    assert!(fs::read_to_string(&t1_rcpt)
+        .unwrap()
+        .contains("verifier_kind=fresh\n"));
+
+    // Active self-reuse into a different receipt path -> must run fresh and verify-check PASS immediately.
+    let t1_alt = hs
+        .run_dir
+        .join("evidence/T001_alt.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (alt_c, alt_o, alt_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#11",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &t1_alt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        &t1_rcpt,
+    ]);
+    assert_eq!(alt_c, 0, "{alt_o}\n{alt_e}");
+    assert!(
+        alt_o.contains("VERIFY_PASS") && !alt_o.contains("VERIFY_REUSED"),
+        "R3-3: active self-reuse to different receipt path must fall back to fresh: {alt_o}\n{alt_e}"
+    );
+    assert_eq!(read_counter(&ctr1), ctr_a11 + 2);
+    assert!(fs::read_to_string(&t1_alt)
+        .unwrap()
+        .contains("verifier_kind=fresh\n"));
+    let (alt_vc, alt_vo, alt_ve) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t1_alt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(
+        alt_vc, 0,
+        "R3-3: verify-check on alternate active receipt must PASS before exit: {alt_vo}\n{alt_ve}"
+    );
+
+    // Unrelated whole-plan fingerprint change (edit T002 AC only) while T001#11 is active -> must run fresh and verify-check PASS.
+    let plan_before_r33 = fs::read_to_string(hs.plan_path()).unwrap();
+    hs.write_plan(&plan_before_r33.replace("AC1: f2", "AC1: f2 unrelated r33 edit"));
+    let (wp_c, wp_o, wp_e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#11",
+        "--verify-cmd",
+        &cmd1,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        "self",
+    ]);
+    let (wp_vc, wp_vo, wp_ve) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    hs.write_plan(&plan_before_r33);
+    assert_eq!(wp_c, 0, "{wp_o}\n{wp_e}");
+    assert!(
+        wp_o.contains("VERIFY_PASS") && !wp_o.contains("VERIFY_REUSED"),
+        "R3-3: active self-reuse after unrelated plan_fp change must fall back to fresh: {wp_o}\n{wp_e}"
+    );
+    assert_eq!(read_counter(&ctr1), ctr_a11 + 3);
+    assert!(fs::read_to_string(&t1_rcpt)
+        .unwrap()
+        .contains("verifier_kind=fresh\n"));
+    assert_eq!(
+        wp_vc, 0,
+        "R3-3: verify-check after unrelated plan_fp change must PASS before exit: {wp_vo}\n{wp_ve}"
+    );
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T001", "w7", "T001#11", true, "completed").0,
+        0
+    );
 }
 
 #[test]
@@ -4099,6 +4885,29 @@ fn v293_prb_r2_f03_consistent_attempt_validation_across_consumers() {
         pc_ok, 0,
         "positive precommit with valid T001 receipt failed: {pco_ok}\n{pce_ok}"
     );
+    // R3-1 (precommit): changing ONLY T001 AC before redispatch must fail precommit with VERIFY_CONTRACT_MISMATCH.
+    let saved_plan_r31_pre = fs::read_to_string(hs.plan_path()).unwrap();
+    hs.write_plan(&saved_plan_r31_pre.replace("AC1: f1", "AC1: f1 r31 contract change"));
+    let (pc_c1, pco_c1, pce_c1) = hs.b3(&[
+        "guard",
+        "precommit",
+        "--repo-root",
+        &r,
+        "--allowed-paths",
+        "src/f1.txt",
+        "--require-verify-receipt",
+        &t1_rcpt,
+    ]);
+    hs.write_plan(&saved_plan_r31_pre);
+    assert_ne!(
+        pc_c1, 0,
+        "R3-1 precommit must reject contract-stale T001 receipt: {pco_c1}\n{pce_c1}"
+    );
+    assert!(
+        format!("{pco_c1}\n{pce_c1}").contains("PRECOMMIT_FAIL")
+            && format!("{pco_c1}\n{pce_c1}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R3-1 expected PRECOMMIT_FAIL + VERIFY_CONTRACT_MISMATCH: {pco_c1}\n{pce_c1}"
+    );
     let staged_stripped: String = staged_valid
         .lines()
         .filter(|l| !l.starts_with("attempt_seq=") && !l.starts_with("attempt_id="))
@@ -4302,6 +5111,199 @@ fn v293_prb_r2_f03_consistent_attempt_validation_across_consumers() {
         format!("{apo_bad}\n{ape_bad}")
             .contains("VERIFY_ATTEMPT_MISMATCH: expected=T001#2 got=T001#1"),
         "expected VERIFY_ATTEMPT_MISMATCH: expected=T001#2 got=T001#1: {apo_bad}\n{ape_bad}"
+    );
+
+    // R3-1: Live contract validation consistency across ordinary receipt consumers before redispatch.
+    let saved_plan_r31 = fs::read_to_string(hs.plan_path()).unwrap();
+    // 1. Unrelated-task replan (T003 AC) preserves T001, inline T002, FULL aggregate, and standalone.
+    hs.write_plan(&saved_plan_r31.replace("AC1: f3", "AC1: f3 unrelated r31 edit"));
+    for (label, path, rel) in [
+        ("T001 valid", t1_rcpt.as_str(), "src/f1.txt"),
+        ("T002 inline", t2_rcpt.as_str(), "src/f2.txt"),
+        ("FULL aggregate", full_rcpt.as_str(), "ALL"),
+        ("standalone", standalone_s.as_str(), "src/f1.txt"),
+    ] {
+        let (vc, vo, ve) = hs.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            path,
+            "--relevant-paths",
+            rel,
+        ]);
+        assert_eq!(
+            vc, 0,
+            "R3-1 unrelated T003 replan must preserve {label}: {vo}\n{ve}"
+        );
+    }
+    // 2. Dispatched task T001 AC edit (before redispatch): verify-check, review-ledger,
+    //    merge-policy-check, and run-check must ALL fail closed; T002, FULL, standalone stay PASS.
+    hs.write_plan(&saved_plan_r31.replace("AC1: f1", "AC1: f1 changed contract r31"));
+    let (r31_vc, r31_vo, r31_ve) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_ne!(
+        r31_vc, 0,
+        "R3-1 verify-check must reject contract-stale T001 receipt: {r31_vo}\n{r31_ve}"
+    );
+    assert!(
+        format!("{r31_vo}\n{r31_ve}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R3-1 expected VERIFY_CONTRACT_MISMATCH in verify-check: {r31_vo}\n{r31_ve}"
+    );
+    let r31_ledger = hs
+        .run_dir
+        .join("evidence/r31-review-ledger.md")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_eq!(
+        hs.b3(&[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "init",
+            "--ledger-path",
+            &r31_ledger,
+            "--base-sha",
+            &base_sha,
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    let (r31_lu, r31_luo, r31_lue) = hs.b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        &r,
+        "--action",
+        "update",
+        "--ledger-path",
+        &r31_ledger,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--findings",
+        "none",
+        "--receipt-path",
+        &t1_rcpt,
+    ]);
+    let (r31_lc, r31_lco, r31_lce) = hs.b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        &r,
+        "--action",
+        "check",
+        "--ledger-path",
+        &r31_ledger,
+    ]);
+    assert!(
+        r31_lu != 0 || r31_lc != 0,
+        "R3-1 review-ledger must reject contract-stale T001 receipt: update=({r31_lu}:{r31_luo} {r31_lue}) check=({r31_lc}:{r31_lco} {r31_lce})"
+    );
+    assert!(
+        format!("{r31_luo}\n{r31_lue}\n{r31_lco}\n{r31_lce}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R3-1 expected VERIFY_CONTRACT_MISMATCH in review-ledger: {r31_luo}\n{r31_lue}\n{r31_lco}\n{r31_lce}"
+    );
+    let (r31_mp, r31_mpo, r31_mpe) = hs.b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        &r,
+        "--local-only",
+        "--base-sha",
+        &base_sha,
+        "--head-sha",
+        &head,
+        "--pr-state",
+        "OPEN",
+        "--review-status",
+        "PASS",
+        "--ci-status",
+        "PASS",
+        "--receipt-path",
+        &t1_rcpt,
+    ]);
+    assert_ne!(
+        r31_mp, 0,
+        "R3-1 merge-policy-check must reject contract-stale T001 receipt: {r31_mpo}\n{r31_mpe}"
+    );
+    assert!(
+        format!("{r31_mpo}\n{r31_mpe}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R3-1 expected VERIFY_CONTRACT_MISMATCH in merge-policy-check: {r31_mpo}\n{r31_mpe}"
+    );
+    let (r31_rc, _, r31_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        r31_rc, 2,
+        "R3-1 run-check must reject contract-stale T001: {r31_raw}"
+    );
+    for (label, path, rel) in [
+        ("T002 inline", t2_rcpt.as_str(), "src/f2.txt"),
+        ("FULL aggregate", full_rcpt.as_str(), "ALL"),
+        ("standalone", standalone_s.as_str(), "src/f1.txt"),
+    ] {
+        let (vc, vo, ve) = hs.b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            path,
+            "--relevant-paths",
+            rel,
+        ]);
+        assert_eq!(
+            vc, 0,
+            "R3-1 T001 contract change must preserve {label}: {vo}\n{ve}"
+        );
+    }
+    // 3. Inline task T002 AC edit: T002.verify must fail VERIFY_CONTRACT_MISMATCH; T001.verify stays PASS.
+    hs.write_plan(&saved_plan_r31.replace("AC1: f2", "AC1: f2 changed contract r31"));
+    let (r31_i2, r31_i2o, r31_i2e) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t2_rcpt,
+        "--relevant-paths",
+        "src/f2.txt",
+    ]);
+    assert_ne!(
+        r31_i2, 0,
+        "R3-1 verify-check must reject contract-stale inline T002 receipt: {r31_i2o}\n{r31_i2e}"
+    );
+    assert!(
+        format!("{r31_i2o}\n{r31_i2e}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "R3-1 expected VERIFY_CONTRACT_MISMATCH for inline T002: {r31_i2o}\n{r31_i2e}"
+    );
+    let (r31_t1ok, r31_t1oko, r31_t1oke) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    hs.write_plan(&saved_plan_r31);
+    assert_eq!(
+        r31_t1ok, 0,
+        "R3-1 inline T002 contract change must preserve T001: {r31_t1oko}\n{r31_t1oke}"
     );
 
     // Malformed receipt A: attempt_seq + attempt_id stripped on dispatched AttemptAwareV2 task T001.

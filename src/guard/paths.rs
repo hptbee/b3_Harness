@@ -437,6 +437,7 @@ pub(crate) struct BoundDispatchRecord {
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
     pub(crate) recorded_at_utc: String,
+    pub(crate) is_active: bool,
 }
 
 impl BoundDispatchRecord {
@@ -462,6 +463,7 @@ impl BoundDispatchRecord {
             write_paths: rec.write_paths.clone(),
             read_paths: rec.read_paths.clone(),
             recorded_at_utc: rec.recorded_at_utc.clone(),
+            is_active: rec.state == "active",
         }
     }
 
@@ -3953,6 +3955,20 @@ pub(crate) fn resolve_sibling_run_dir(
         return Ok(None);
     };
     check_dir(state_root.join(other_ns).join("runs").join(target_run_id))
+}
+
+/// Extracts a valid run_id from a `(ship|research-ship)/runs/<run_id>/...` receipt hint path.
+pub(crate) fn infer_run_id_from_receipt_hint(receipt_hint: &str) -> Option<String> {
+    let hint_norm = receipt_hint.replace('\\', "/");
+    let segs: Vec<&str> = hint_norm.split('/').filter(|s| !s.is_empty()).collect();
+    segs.windows(3).find_map(|w| {
+        if is_ship_namespace_icase(w[0]) && w[1].eq_ignore_ascii_case("runs") && valid_run_id(w[2])
+        {
+            Some(w[2].to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// Checks whether any peer run under `runs_dir` contains a dispatch record matching
