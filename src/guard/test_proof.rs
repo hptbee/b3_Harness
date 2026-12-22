@@ -744,6 +744,7 @@ fn incomplete_node_report(reason: &str, suite_failed: bool) -> StructuredTestRep
 pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestReport {
     let mut records = Vec::new();
     let mut raw_files: Vec<String> = Vec::new();
+    let mut summary_keys: Vec<String> = Vec::new();
     let mut meta_pos: Vec<(usize, Option<i64>, Option<i64>)> = Vec::new();
     let mut suite_stacks: HashMap<String, Vec<String>> = HashMap::new();
     let mut file_summary_tests: HashMap<String, u64> = HashMap::new();
@@ -782,9 +783,22 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
         } else {
             normalize_event_file(repo_root, raw_file)
         };
+        let raw_entry_file = match data.get("entryFile") {
+            None | Some(JsonValue::Null) => "",
+            Some(JsonValue::String(s)) => s.as_str(),
+            Some(_) => return incomplete_node_report("malformed_event_field", suite_failed),
+        };
         let stack_key = rel_file
             .clone()
             .unwrap_or_else(|| normalize_path_value(raw_file));
+        // R3-1: Reconcile suite stacks and per-file `test:summary` counts by `entryFile` when
+        // present, while preserving `rel_file` (from `data.file`) for required-case identity.
+        let summary_key = if !raw_entry_file.is_empty() {
+            normalize_event_file(repo_root, raw_entry_file)
+                .unwrap_or_else(|| normalize_path_value(raw_entry_file))
+        } else {
+            stack_key.clone()
+        };
 
         match ev_type {
             "test:start" => {
@@ -809,7 +823,8 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                         return incomplete_node_report("malformed_event_field", suite_failed)
                     }
                 };
-                if !suite_stacks.contains_key(&stack_key) && suite_stacks.len() >= MAX_SUITE_STACKS
+                if !suite_stacks.contains_key(&summary_key)
+                    && suite_stacks.len() >= MAX_SUITE_STACKS
                 {
                     return incomplete_node_report("results_stack_limit_exceeded", suite_failed);
                 }
@@ -817,7 +832,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 if stored_text_bytes > MAX_TEST_RESULTS_BYTES {
                     return incomplete_node_report("results_memory_limit_exceeded", suite_failed);
                 }
-                let stack = suite_stacks.entry(stack_key).or_default();
+                let stack = suite_stacks.entry(summary_key).or_default();
                 if stack.len() > nesting {
                     stack.truncate(nesting);
                 }
@@ -878,7 +893,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     if is_fail && (is_cancelled || (!is_todo && !is_skip)) {
                         suite_failed = true;
                     }
-                    if let Some(stack) = suite_stacks.get_mut(&stack_key) {
+                    if let Some(stack) = suite_stacks.get_mut(&summary_key) {
                         if stack.len() > nesting {
                             stack.truncate(nesting);
                         }
@@ -890,7 +905,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 }
 
                 let suite: Vec<String> = suite_stacks
-                    .get(&stack_key)
+                    .get(&summary_key)
                     .map(|s| s.iter().take(nesting).cloned().collect())
                     .unwrap_or_default();
                 let suite_bytes: usize = suite.iter().map(String::len).sum();
@@ -900,7 +915,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 if stored_text_bytes > MAX_TEST_RESULTS_BYTES {
                     return incomplete_node_report("results_memory_limit_exceeded", suite_failed);
                 }
-                if let Some(stack) = suite_stacks.get_mut(&stack_key) {
+                if let Some(stack) = suite_stacks.get_mut(&summary_key) {
                     if stack.len() > nesting {
                         stack.truncate(nesting);
                     }
@@ -968,6 +983,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                     attempt,
                 });
                 raw_files.push(raw_file.to_string());
+                summary_keys.push(summary_key);
                 meta_pos.push((nesting, line_no, col_no));
             }
             "test:summary" => {
@@ -1011,7 +1027,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 if !success || failed > 0 || cancelled > 0 {
                     suite_failed = true;
                 }
-                if raw_file.is_empty() {
+                if raw_file.is_empty() && raw_entry_file.is_empty() {
                     saw_terminal_summary = true;
                     root_summary_counts = Some(NodeSummaryCounts {
                         tests: tests_raw,
@@ -1024,7 +1040,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                 } else {
                     saw_terminal_summary = false;
                     root_summary_counts = None;
-                    if !file_summary_tests.contains_key(&stack_key)
+                    if !file_summary_tests.contains_key(&summary_key)
                         && file_summary_tests.len() >= MAX_SUITE_STACKS
                     {
                         return incomplete_node_report(
@@ -1032,7 +1048,7 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
                             suite_failed,
                         );
                     }
-                    file_summary_tests.insert(stack_key, tests_raw);
+                    file_summary_tests.insert(summary_key, tests_raw);
                 }
             }
             _ => {}
@@ -1055,12 +1071,9 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
     for (idx, rec) in records.iter_mut().enumerate() {
         let (nesting, line_no, col_no) = meta_pos[idx];
         let raw_file = &raw_files[idx];
-        let key = rec
-            .file
-            .clone()
-            .unwrap_or_else(|| normalize_path_value(raw_file));
+        let key = &summary_keys[idx];
         if nesting == 0 && rec.outcome == CaseOutcome::Passed {
-            let file_count = file_summary_tests.get(&key).copied();
+            let file_count = file_summary_tests.get(key).copied();
             let looks_like_file = is_file_name_match(&rec.case, raw_file, rec.file.as_deref());
             if looks_like_file
                 && (file_count == Some(0)
@@ -1127,11 +1140,9 @@ pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestRepo
         let mut per_file_counts: HashMap<String, u64> = HashMap::new();
         for (idx, r) in records.iter().enumerate() {
             if !r.synthetic_file_pass {
-                let key = r
-                    .file
-                    .clone()
-                    .unwrap_or_else(|| normalize_path_value(&raw_files[idx]));
-                *per_file_counts.entry(key).or_insert(0) += 1;
+                *per_file_counts
+                    .entry(summary_keys[idx].clone())
+                    .or_insert(0) += 1;
             }
         }
         let per_file_ok = file_summary_tests
@@ -2055,5 +2066,73 @@ mod tests {
                 Some("tests/a.test.mjs".to_string())
             );
         }
+    }
+
+    #[test]
+    fn v292_r3_1_reconciles_per_file_summary_by_entry_file_preserving_source_file() {
+        let root = fake_root();
+        let entry = abs_file("tests/entry.test.mjs");
+        let helper = abs_file("tests/helper.mjs");
+        let stream = format!(
+            concat!(
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":0,\"name\":\"Outer\",\"file\":{entry},\"entryFile\":{entry}}}}}\n",
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":1,\"name\":\"helper_case\",\"file\":{helper},\"entryFile\":{entry}}}}}\n",
+                "{{\"type\":\"test:pass\",\"data\":{{\"nesting\":1,\"name\":\"helper_case\",\"details\":{{\"type\":\"test\"}},\"file\":{helper},\"entryFile\":{entry}}}}}\n",
+                "{{\"type\":\"test:pass\",\"data\":{{\"nesting\":0,\"name\":\"Outer\",\"details\":{{\"type\":\"suite\"}},\"file\":{entry},\"entryFile\":{entry}}}}}\n",
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":1,\"failed\":0,\"passed\":1,\"skipped\":0,\"todo\":0,\"cancelled\":0}},\"file\":{entry}}}}}\n",
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":1,\"failed\":0,\"passed\":1,\"skipped\":0,\"todo\":0,\"cancelled\":0}}}}}}\n"
+            ),
+            entry = JsonValue::str(&entry).to_json_string(),
+            helper = JsonValue::str(&helper).to_json_string(),
+        );
+        let rep = parse_node_test_events(&root, &stream);
+        assert!(
+            rep.complete,
+            "unexpected incomplete: {:?}",
+            rep.incomplete_reason
+        );
+        assert_eq!(rep.total_real_tests, 1);
+
+        let helper_req =
+            RequiredTestCase::parse("file=tests/helper.mjs|suite=Outer|case=helper_case").unwrap();
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&helper_req), &rep, 0),
+            RequiredCaseProofOutcome::Proven { .. }
+        ));
+
+        let entry_req =
+            RequiredTestCase::parse("file=tests/entry.test.mjs|suite=Outer|case=helper_case")
+                .unwrap();
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&entry_req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("wrong_file")
+        ));
+
+        for bad_count in [0, 2] {
+            let bad = stream.replace(
+                &format!(
+                    r#""counts":{{"tests":1,"failed":0,"passed":1,"skipped":0,"todo":0,"cancelled":0}},"file":{}"#,
+                    JsonValue::str(&entry).to_json_string()
+                ),
+                &format!(
+                    r#""counts":{{"tests":{bad_count},"failed":0,"passed":{bad_count},"skipped":0,"todo":0,"cancelled":0}},"file":{}"#,
+                    JsonValue::str(&entry).to_json_string()
+                ),
+            );
+            let bad_rep = parse_node_test_events(&root, &bad);
+            assert!(!bad_rep.complete);
+            assert_eq!(
+                bad_rep.incomplete_reason.as_deref(),
+                Some("contradictory_summary_counts")
+            );
+        }
+
+        let bad_entry = r#"{"type":"test:start","data":{"nesting":0,"name":"x","file":"tests/helper.mjs","entryFile":123}}"#;
+        assert_eq!(
+            parse_node_test_events(&root, bad_entry)
+                .incomplete_reason
+                .as_deref(),
+            Some("malformed_event_field")
+        );
     }
 }

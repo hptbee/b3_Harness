@@ -6,6 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseNodeEventStream } from './grade.mjs';
 
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
@@ -318,4 +319,60 @@ test('v292_r2 grader rejects empty params qualifier and unsafe path in manifest'
     const res = run();
     assert.notEqual(res.status, 0, 'grader must reject invalid required_case spec');
   }
+});
+
+test('v292_r3_1 parseNodeEventStream reconciles per-file summary by entryFile while preserving file', () => {
+  const entry = '/repo/tests/entry.test.mjs';
+  const helper = '/repo/tests/helper.mjs';
+  const mkStream = (perFileTests) =>
+    [
+      { type: 'test:start', data: { nesting: 0, name: 'Outer', file: entry, entryFile: entry } },
+      { type: 'test:start', data: { nesting: 1, name: 'helper_case', file: helper, entryFile: entry } },
+      {
+        type: 'test:pass',
+        data: { nesting: 1, name: 'helper_case', details: { type: 'test' }, file: helper, entryFile: entry },
+      },
+      {
+        type: 'test:pass',
+        data: { nesting: 0, name: 'Outer', details: { type: 'suite' }, file: entry, entryFile: entry },
+      },
+      {
+        type: 'test:summary',
+        data: {
+          success: true,
+          file: entry,
+          counts: { tests: perFileTests, failed: 0, passed: perFileTests, skipped: 0, todo: 0, cancelled: 0 },
+        },
+      },
+      {
+        type: 'test:summary',
+        data: {
+          success: true,
+          counts: { tests: 1, failed: 0, passed: 1, skipped: 0, todo: 0, cancelled: 0 },
+        },
+      },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join('\n');
+
+  const ok = parseNodeEventStream(mkStream(1));
+  assert.equal(ok.malformed, false);
+  assert.equal(ok.summaryConsistent, true);
+  const recs = ok.cases.get(JSON.stringify([['Outer'], 'helper_case']));
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].file, helper);
+  assert.equal(recs[0].summaryFile, entry);
+
+  for (const badCount of [0, 2]) {
+    const bad = parseNodeEventStream(mkStream(badCount));
+    assert.equal(bad.summaryConsistent, false, `must reject per-file tests=${badCount}`);
+  }
+
+  const badType = parseNodeEventStream(
+    JSON.stringify({
+      type: 'test:start',
+      data: { nesting: 0, name: 'x', file: helper, entryFile: 123 },
+    }),
+  );
+  assert.equal(badType.malformed, true);
 });

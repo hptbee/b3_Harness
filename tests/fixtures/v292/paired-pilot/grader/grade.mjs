@@ -240,6 +240,16 @@ function parseNodeEventStream(rawStdout) {
       break;
     }
     const normFile = normalizePosix(rawFile);
+    const rawEntryFile =
+      data.entryFile === undefined || data.entryFile === null ? '' : data.entryFile;
+    if (typeof rawEntryFile !== 'string') {
+      malformed = true;
+      break;
+    }
+    const normEntryFile = rawEntryFile ? normalizePosix(rawEntryFile) : '';
+    // R3-1: Reconcile per-file `test:summary` counts by `entryFile` when present,
+    // while preserving `file` for required-case source identity.
+    const summaryFile = normEntryFile || normFile;
 
     if (type === 'test:start') {
       terminalSummary = null;
@@ -308,7 +318,7 @@ function parseNodeEventStream(rawStdout) {
         outcome = 'fail';
       }
       const key = JSON.stringify([suite, name]);
-      const rec = { outcome, file: normFile, error };
+      const rec = { outcome, file: normFile, summaryFile, error };
       observed.push(rec);
       const list = cases.get(key);
       if (list) list.push(rec);
@@ -334,15 +344,15 @@ function parseNodeEventStream(rawStdout) {
       if (!data.success || failed > 0 || cancelled > 0) {
         suiteFailed = true;
       }
-      if (!rawFile) {
+      if (!rawFile && !rawEntryFile) {
         terminalSummary = { success: data.success, counts: data.counts };
       } else {
         terminalSummary = null;
-        if (!fileSummaryTests.has(normFile) && fileSummaryTests.size >= MAX_SUITE_STACKS) {
+        if (!fileSummaryTests.has(summaryFile) && fileSummaryTests.size >= MAX_SUITE_STACKS) {
           malformed = true;
           break;
         }
-        fileSummaryTests.set(normFile, data.counts.tests);
+        fileSummaryTests.set(summaryFile, data.counts.tests);
       }
     }
   }
@@ -361,7 +371,7 @@ function parseNodeEventStream(rawStdout) {
       (!terminalSummary.success || !suiteFailed);
     let perFileMatch = true;
     for (const [f, ft] of fileSummaryTests.entries()) {
-      if (observed.filter((r) => r.file === f).length !== ft) {
+      if (observed.filter((r) => r.summaryFile === f).length !== ft) {
         perFileMatch = false;
         break;
       }
@@ -1109,27 +1119,31 @@ function summarizeRunDir(runDir) {
   };
 }
 
-const runDirFlagIdx = process.argv.indexOf('--run-dir');
-if (runDirFlagIdx !== -1) {
-  const runDirArg = process.argv[runDirFlagIdx + 1];
-  if (!runDirArg) {
-    console.error('USAGE: grade.mjs --run-dir <path>');
+export { parseNodeEventStream };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const runDirFlagIdx = process.argv.indexOf('--run-dir');
+  if (runDirFlagIdx !== -1) {
+    const runDirArg = process.argv[runDirFlagIdx + 1];
+    if (!runDirArg) {
+      console.error('USAGE: grade.mjs --run-dir <path>');
+      process.exit(1);
+    }
+    console.log(JSON.stringify(summarizeRunDir(runDirArg), null, 2));
+    process.exit(0);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  const errors = validateManifest(manifest);
+  if (errors.length > 0) {
+    console.error('PAIRED_PILOT_INVALID:', errors.join('; '));
     process.exit(1);
   }
-  console.log(JSON.stringify(summarizeRunDir(runDirArg), null, 2));
-  process.exit(0);
-}
 
-const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
-const errors = validateManifest(manifest);
-if (errors.length > 0) {
-  console.error('PAIRED_PILOT_INVALID:', errors.join('; '));
-  process.exit(1);
-}
-
-const report = runDeterministicPairedChecks(manifest);
-const failedDeterministic = report.deterministic_checks.filter((c) => !c.valid);
-console.log(JSON.stringify(report, null, 2));
-if (failedDeterministic.length > 0) {
-  process.exit(1);
+  const report = runDeterministicPairedChecks(manifest);
+  const failedDeterministic = report.deterministic_checks.filter((c) => !c.valid);
+  console.log(JSON.stringify(report, null, 2));
+  if (failedDeterministic.length > 0) {
+    process.exit(1);
+  }
 }
