@@ -265,6 +265,44 @@ test('v292_r2 adversarial summary guards reject forged sha, dup keys, blocked si
   });
   assert.equal(r3.run_status, 'UNKNOWN');
   assert.equal(r3.snapshots.C_final_independent_grading.verified_completion, false);
+
+  // 4. AUD-1: corrupt/duplicate-key sibling ledger must not be dropped to allow verified_completion=true
+  const r4 = runSummary('adv-dup-ledger', (base) => {
+    writeFileSync(join(base, 'progress.md'), goodProgress);
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    mkdirSync(join(base, 'review-loop/cur'), { recursive: true });
+    writeFileSync(
+      join(base, 'review-loop/cur/ledger.md'),
+      'final_review_status=BLOCKED\nfinal_review_status=REVIEWED\ncross_unit_status=REVIEWED\nreview_independence=INDEPENDENT\n',
+    );
+    writeFileSync(join(base, 'evidence/T001.verify'), 'schema=b3-verify-v1\nstatus=PASS\nexit_code=0\nduration_ms=10\n');
+  });
+  assert.equal(r4.snapshots.C_final_independent_grading.verified_completion, 'UNKNOWN');
+
+  // 5. AUD-2 + AUD-4: oversized receipt marks CORRUPT (verified_completion=false); wrong schema blocks true
+  const r5 = runSummary('adv-oversized-receipt', (base) => {
+    writeFileSync(join(base, 'progress.md'), goodProgress);
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    writeFileSync(join(base, 'evidence/T001.verify'), 'schema=b3-verify-v1\nstatus=PASS\nexit_code=0\nduration_ms=10\n');
+    writeFileSync(join(base, 'evidence/T002.verify'), 'x'.repeat(2 * 1024 * 1024 + 16));
+  });
+  assert.equal(r5.snapshots.C_final_independent_grading.verified_completion, false);
+
+  const r6 = runSummary('adv-wrong-schema', (base) => {
+    writeFileSync(join(base, 'progress.md'), goodProgress);
+    writeFileSync(join(base, 'review-loop/old/ledger.md'), goodLedger);
+    const badCase = { file: 'tests/a.mjs', case: 'c1', extra: 1 };
+    const badId = JSON.stringify({ file: 'tests/a.mjs', case: 'c1' });
+    const badSha = createHash('sha256')
+      .update(`b3-proven-cases-v1\n${Buffer.byteLength(badId, 'utf8')}:${badId}\n`, 'utf8')
+      .digest('hex');
+    writeFileSync(
+      join(base, 'evidence/T001.verify'),
+      `schema=other-v0\nstatus=PASS\nexit_code=0\nduration_ms=10\nproven_cases_format=node-test-events\nproven_cases=${JSON.stringify([badCase])}\nproven_cases_sha256=${badSha}\n`,
+    );
+  });
+  assert.equal(r6.run_level_evidence.required_case_proven_receipts, 0);
+  assert.equal(r6.snapshots.C_final_independent_grading.verified_completion, 'UNKNOWN');
 });
 
 test('v292_r2 grader rejects empty params qualifier and unsafe path in manifest', t => {

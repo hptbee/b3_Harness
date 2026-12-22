@@ -809,6 +809,9 @@ function parseProgressRunStatus(progressRaw) {
 
 function canonicalProvenCaseId(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  for (const k of Object.keys(item)) {
+    if (!ALLOWED_REQUIRED_CASE_KEYS.has(k)) return null;
+  }
   if (!isSafeRepoRelativeFile(item.file) || !isSafeCaseText(item.case)) return null;
   const entry = { file: item.file };
   if (item.suite !== undefined) {
@@ -835,7 +838,9 @@ function canonicalProvenCaseId(item) {
 }
 
 function computeProvenCasesSha256(ids) {
-  const uniq = [...new Set(ids)].sort();
+  const uniq = [...new Set(ids)].sort((a, b) =>
+    Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')),
+  );
   const parts = ['b3-proven-cases-v1\n'];
   for (const id of uniq) {
     parts.push(`${Buffer.byteLength(id, 'utf8')}:${id}\n`);
@@ -901,17 +906,30 @@ function summarizeRunDir(runDir) {
   const runStatus = parseProgressRunStatus(progressRaw);
   const taskRows = parseProgressTaskRows(progressRaw);
 
+  let dirTruncated = false;
   const evidenceDir = path.join(absDir, 'evidence');
   const verifyReceipts = [];
   if (lstatNonLinkDir(evidenceDir)) {
-    const entries = fs.readdirSync(evidenceDir).slice(0, MAX_DIR_ENTRIES).sort();
+    const rawEntries = fs.readdirSync(evidenceDir);
+    if (rawEntries.length > MAX_DIR_ENTRIES) dirTruncated = true;
+    const entries = rawEntries.sort().slice(0, MAX_DIR_ENTRIES);
     for (const name of entries) {
       if (!name.endsWith('.verify') && !name.endsWith('.receipt')) continue;
       const raw = readSmallNonLinkFile(path.join(evidenceDir, name));
-      if (raw === null) continue;
+      if (raw === null) {
+        verifyReceipts.push({
+          schema_valid: false,
+          status: 'CORRUPT',
+          exit_code: null,
+          duration_ms: null,
+          has_required_case_proof: false,
+        });
+        continue;
+      }
       const kv = parseKvLines(raw);
       if (kv === null) {
         verifyReceipts.push({
+          schema_valid: false,
           status: 'CORRUPT',
           exit_code: null,
           duration_ms: null,
@@ -930,6 +948,7 @@ function summarizeRunDir(runDir) {
           ? kv.status
           : 'UNKNOWN';
       verifyReceipts.push({
+        schema_valid: kv.schema === 'b3-verify-v1',
         status: knownStatus,
         exit_code: exitCode,
         duration_ms: dur,
@@ -941,7 +960,9 @@ function summarizeRunDir(runDir) {
   const dispatchesDir = path.join(absDir, 'dispatches');
   let dispatchCount = 0;
   if (lstatNonLinkDir(dispatchesDir)) {
-    const entries = fs.readdirSync(dispatchesDir).slice(0, MAX_DIR_ENTRIES);
+    const rawEntries = fs.readdirSync(dispatchesDir);
+    if (rawEntries.length > MAX_DIR_ENTRIES) dirTruncated = true;
+    const entries = rawEntries.sort().slice(0, MAX_DIR_ENTRIES);
     for (const name of entries) {
       if (!name.endsWith('.dispatch')) continue;
       if (isNonLinkRegularFile(path.join(dispatchesDir, name))) {
@@ -951,10 +972,27 @@ function summarizeRunDir(runDir) {
   }
 
   const parseLedgerEntry = (slug, ledgerPath) => {
+    let exists = false;
+    try {
+      fs.lstatSync(ledgerPath);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (!exists) return null;
+    const corrupt = {
+      slug,
+      size_class: 'UNKNOWN',
+      risk_level: 'UNKNOWN',
+      passes_used: 'UNKNOWN',
+      cross_unit_status: 'BLOCKED',
+      final_review_status: 'BLOCKED',
+      review_independence: 'UNKNOWN',
+    };
     const raw = readSmallNonLinkFile(ledgerPath);
-    if (raw === null) return null;
+    if (raw === null) return corrupt;
     const kv = parseKvLines(raw);
-    if (kv === null) return null;
+    if (kv === null) return corrupt;
     const passes = parseSafeNonNegInt(kv.passes_used) ?? 'UNKNOWN';
     return {
       slug,
@@ -972,7 +1010,9 @@ function summarizeRunDir(runDir) {
   if (lstatNonLinkDir(reviewLoopDir)) {
     const rootLedger = parseLedgerEntry('root', path.join(reviewLoopDir, 'ledger.md'));
     if (rootLedger) ledgers.push(rootLedger);
-    const entries = fs.readdirSync(reviewLoopDir).slice(0, MAX_DIR_ENTRIES).sort();
+    const rawEntries = fs.readdirSync(reviewLoopDir);
+    if (rawEntries.length > MAX_DIR_ENTRIES) dirTruncated = true;
+    const entries = rawEntries.sort().slice(0, MAX_DIR_ENTRIES);
     for (const sub of entries) {
       const subDir = path.join(reviewLoopDir, sub);
       if (!lstatNonLinkDir(subDir)) continue;
@@ -983,7 +1023,9 @@ function summarizeRunDir(runDir) {
 
   // Only report total_verify_duration_ms when EVERY receipt carries a valid duration_ms.
   const allTimed =
-    verifyReceipts.length > 0 && verifyReceipts.every((r) => typeof r.duration_ms === 'number');
+    !dirTruncated &&
+    verifyReceipts.length > 0 &&
+    verifyReceipts.every((r) => typeof r.duration_ms === 'number');
   const verifyTotalMs = allTimed
     ? verifyReceipts.reduce((sum, r) => sum + r.duration_ms, 0)
     : 'UNKNOWN';
@@ -1000,7 +1042,8 @@ function summarizeRunDir(runDir) {
   );
   const allTasksCompleted = taskRows.length > 0 && taskRows.every((t) => t.status === 'completed');
   const allReceiptsPassed =
-    verifyReceipts.length > 0 && verifyReceipts.every((r) => r.status === 'PASS' && r.exit_code === 0);
+    verifyReceipts.length > 0 &&
+    verifyReceipts.every((r) => r.schema_valid && r.status === 'PASS' && r.exit_code === 0);
   const hasIndependentFinalReview =
     ledgers.length > 0 &&
     ledgers.every(
@@ -1012,7 +1055,11 @@ function summarizeRunDir(runDir) {
   const verifiedCompletion =
     runStatus === 'FAIL' || anyReceiptFailed
       ? false
-      : runStatus === 'PASS' && allTasksCompleted && allReceiptsPassed && hasIndependentFinalReview
+      : !dirTruncated &&
+          runStatus === 'PASS' &&
+          allTasksCompleted &&
+          allReceiptsPassed &&
+          hasIndependentFinalReview
         ? true
         : 'UNKNOWN';
 
