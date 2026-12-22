@@ -857,7 +857,21 @@ fn s02_stale_verify_changed_contracts_and_failed_logs() {
 - verification: echo fail-details; exit 1
 "#;
     h.write_plan(plan_v1);
+    let fp1_v1 = h.task_fp("T001");
     let fp2_v1 = h.task_fp("T002");
+
+    // Register active dispatch for T001 before verify-run so T001.verify binds attempt_id=T001#1.
+    let (dc, do_out, do_err) = h.dispatch_record(
+        "T001",
+        "a1",
+        "2",
+        &fp1_v1,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_eq!(dc, 0, "{do_out}\n{do_err}");
 
     // T001: verify output_ready working tree, then mutate src/a.rs so receipt becomes stale.
     write_lf(&h.repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
@@ -895,18 +909,6 @@ fn s02_stale_verify_changed_contracts_and_failed_logs() {
         header = h.progress_header(&base_sha, "2"),
         fp1 = h.task_fp("T001")
     );
-    // Register active dispatch for T001 so in_progress row is valid.
-    let (dc, do_out, do_err) = h.dispatch_record(
-        "T001",
-        "a1",
-        "2",
-        &h.task_fp("T001"),
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/a.rs",
-        "",
-    );
-    assert_eq!(dc, 0, "{do_out}\n{do_err}");
     h.write_progress(&progress);
 
     // Default (--include-logs=false): compact output omits log body, includes log= path reference.
@@ -1673,7 +1675,17 @@ fn dispatch_snapshot_completed_dispatch_only_input_is_checked() {
         "",
     );
     assert_eq!(code, 0, "{out}\n{err}");
-    assert_stale();
+    let (_, after_retry, raw_retry) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&after_retry, "valid_completed_work").is_empty(),
+        "{raw_retry}"
+    );
+    assert!(
+        json_str_array(&after_retry, "stale_or_unproven_work")
+            .iter()
+            .any(|reason| reason == "T001:UNPROVEN_SHIP_DISPATCH"),
+        "{raw_retry}"
+    );
 }
 
 #[test]
@@ -2178,7 +2190,7 @@ fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
     assert!(
         json_str_array(&json, "stale_or_unproven_work")
             .iter()
-            .any(|reason| reason.contains(input)),
+            .any(|reason| reason == "T001:UNPROVEN_SHIP_DISPATCH"),
         "{raw}"
     );
     let (_, json, raw) = checkpoint("none");
@@ -3093,10 +3105,12 @@ fn pr104r8_sibling_proof_lifecycle_matrix() {
         h.write_progress(&format!("{hdr}{r1}"));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
-            json_str_array(&j, "stale_or_unproven_work")
-                .iter()
-                .any(|s| s.starts_with("T001:") && s.contains("receipt_predates_dispatch")),
-            "SEC-02a: pre-drift receipt must fail chronology check after retry at D: {raw}"
+            json_str_array(&j, "stale_or_unproven_work").iter().any(|s| {
+                s.starts_with("T001:")
+                    && (s.contains("receipt_predates_dispatch")
+                        || s.contains("VERIFY_ATTEMPT_MISMATCH"))
+            }),
+            "SEC-02a: pre-drift receipt must fail chronology or superseded attempt check after retry at D: {raw}"
         );
         let awaits_integration = |report: &JsonValue| {
             report
@@ -4535,7 +4549,7 @@ fn pr104r6_research_units_retain_reads_reported_only_at_exit() {
     assert!(
         json_str_array(&bound, "stale_or_unproven_work")
             .iter()
-            .any(|reason| reason.starts_with("U001:") && reason.contains(rule)),
+            .any(|reason| reason == "U001:UNPROVEN_RESEARCH_DISPATCH"),
         "{raw}"
     );
 

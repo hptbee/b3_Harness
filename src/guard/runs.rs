@@ -1840,7 +1840,9 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         "STATE_RUN_MISSING: run directory does not exist for",
     )?
     .expect("required run target");
-    let (wt_root, layout, run_dir) = (tgt.wt_root, tgt.layout, tgt.run_dir);
+    let explicit_run_id = !opts.run_id.trim().is_empty();
+    let (wt_root, layout, target_run_id, run_dir) =
+        (tgt.wt_root, tgt.layout, tgt.run_id, tgt.run_dir);
     let state_root = layout
         .ns_dir
         .parent()
@@ -1892,6 +1894,23 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         } else {
             None
         };
+        if explicit_attempt.is_some() && !explicit_run_id {
+            return Err(fail(
+                "RUN_ID_REQUIRED: --run-id is required when exiting by --attempt-id (attempt_id is run-scoped)",
+                2,
+            ));
+        }
+        if !explicit_run_id
+            && schema_mode == RunSchemaMode::AttemptAwareV2
+            && has_cross_run_dispatch_collision(&layout.runs_dir, &target_run_id, tid, aid, None)?
+        {
+            return Err(fail(
+                format!(
+                    "AMBIGUOUS_RUN_IDENTITY: ({tid}, {aid}) exists in another run under this namespace; pass --run-id"
+                ),
+                2,
+            ));
+        }
         let (target_path, mut rec) = if schema_mode == RunSchemaMode::AttemptAwareV2
             || explicit_attempt.is_some()
         {
@@ -2015,11 +2034,13 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         write_atomic_lf(&target_path, &record)?;
         let out_msg = if let Some(seq) = rec.attempt_seq {
             format!(
-                "DISPATCH_EXITED: task={tid} agent={aid} attempt_seq={seq} attempt_id={} outcome={outcome}",
+                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={} outcome={outcome}",
                 rec.attempt_id
             )
         } else {
-            format!("DISPATCH_EXITED: task={tid} agent={aid} outcome={outcome}")
+            format!(
+                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} outcome={outcome}"
+            )
         };
         return Ok((out_msg, 0));
     }
@@ -2378,7 +2399,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                         }
                     }
                     if other_ns.eq_ignore_ascii_case(cur_ns)
-                        && crate::guard::paths::run_id_eq(&ptr_rid, &tgt.run_id)
+                        && crate::guard::paths::run_id_eq(&ptr_rid, &target_run_id)
                     {
                         continue;
                     }
@@ -2465,7 +2486,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                     };
                     if !valid_run_id(other_rid)
                         || (other_ns.eq_ignore_ascii_case(cur_ns)
-                            && crate::guard::paths::run_id_eq(other_rid, &tgt.run_id))
+                            && crate::guard::paths::run_id_eq(other_rid, &target_run_id))
                     {
                         continue;
                     }
@@ -2545,7 +2566,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                     1,
                 ));
             }
-            (path, Some(next_seq), att_id, tgt.run_id.clone())
+            (path, Some(next_seq), att_id, target_run_id.clone())
         } else {
             (legacy_disp_path, None, String::new(), String::new())
         };
@@ -2592,10 +2613,10 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     write_atomic_lf(&disp_path, &record)?;
     let out_msg = if let Some(seq) = allocated_seq {
         format!(
-            "DISPATCH_RECORDED: task={tid} agent={aid} attempt_seq={seq} attempt_id={allocated_attempt_id} mode={mode} version={pv} fp={fp}"
+            "DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={allocated_attempt_id} mode={mode} version={pv} fp={fp}"
         )
     } else {
-        format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}")
+        format!("DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} mode={mode} version={pv} fp={fp}")
     };
     Ok((out_msg, 0))
 }
@@ -3039,6 +3060,7 @@ fn lookup_host_state(
 
 #[derive(Debug, Clone, Default)]
 struct AcceptResultSpec {
+    run_id: String,
     task_id: String,
     agent_id: String,
     attempt_id: String,
@@ -3073,6 +3095,7 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
             v.trim().to_string()
         };
         match key {
+            "run_id" | "run" => spec.run_id = val,
             "task" | "task_id" | "unit" => spec.task_id = val,
             "agent" | "agent_id" | "impl_agent" | "subagent_id" => spec.agent_id = val,
             "attempt_id" | "dispatch_attempt_id" => spec.attempt_id = val,
@@ -3097,6 +3120,15 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
                 ));
             }
         }
+    }
+    if !spec.run_id.is_empty() && !valid_run_id(&spec.run_id) {
+        return Err(fail(
+            format!(
+                "RUN_CHECK_FAIL: invalid --accept-result run_id '{}'",
+                spec.run_id
+            ),
+            1,
+        ));
     }
     if spec.task_id.is_empty()
         || spec.agent_id.is_empty()
@@ -3903,7 +3935,9 @@ struct RunEvaluator<'a> {
     wt_id: &'a WorktreeIdentity,
     parent_common_norm: &'a str,
     run_dir: &'a Path,
+    runs_dir: &'a Path,
     target_run_id: &'a str,
+    explicit_run_id: bool,
     schema_mode: RunSchemaMode,
     live_head: &'a str,
     ownership_status: &'a str,
@@ -4043,6 +4077,7 @@ fn row_has_dispatch_identity(row: &ParsedProgressRow) -> bool {
     !row.impl_agent.is_empty()
         || !row.dispatch_plan_version.is_empty()
         || !row.dispatch_fingerprint.is_empty()
+        || !row.dispatch_attempt_id.is_empty()
 }
 
 fn push_dispatch_reads(dest: &mut Vec<String>, rec: &DispatchRecord) {
@@ -4581,73 +4616,116 @@ impl<'a> RunEvaluator<'a> {
         let Some(stage) = canonical_research_output_stage(&row.phase) else {
             return Ok(None);
         };
-        let stage_history = self
+        let stage_all: Vec<&'a DispatchRecord> = self
             .dispatches
             .iter()
-            .filter(|rec| rec.task_id == row.id && research_stage_matches(&stage, &rec.stage));
+            .filter(|rec| rec.task_id == row.id && research_stage_matches(&stage, &rec.stage))
+            .collect();
+        let has_identity = row_has_dispatch_identity(row);
+        if has_identity
+            && (row.impl_agent.is_empty()
+                || row.dispatch_plan_version.is_empty()
+                || row.dispatch_fingerprint.is_empty())
+        {
+            return Err("INCOMPLETE_RESEARCH_DISPATCH_IDENTITY");
+        }
+        if stage_all.is_empty() {
+            return Ok(None);
+        }
+        let usable: Vec<&'a DispatchRecord> = stage_all
+            .iter()
+            .copied()
+            .filter(|rec| is_usable_dispatch(rec))
+            .collect();
+        if usable.is_empty() {
+            if has_identity && row.impl_agent.eq_ignore_ascii_case("inline") {
+                return Ok(None);
+            }
+            return Err("UNPROVEN_RESEARCH_DISPATCH");
+        }
+        let active_list: Vec<&'a DispatchRecord> = usable
+            .iter()
+            .copied()
+            .filter(|rec| rec.state == "active")
+            .collect();
+        if active_list.len() > 1 {
+            return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+        }
+        let latest_completed = select_latest_completed_dispatch(&usable)?;
+        let authoritative = match (active_list.first().copied(), latest_completed) {
+            (Some(active), Some(_)) => {
+                if !has_identity {
+                    return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+                }
+                if row.status == "completed" {
+                    return Err("UNPROVEN_RESEARCH_DISPATCH");
+                }
+                if (row.status == "verified" || row.integration.as_deref() == Some("output_ready"))
+                    && usable
+                        .iter()
+                        .any(|r| r.state == "exited" && r.agent_id == active.agent_id)
+                    && row.dispatch_attempt_id.is_empty()
+                {
+                    return Err("UNPROVEN_RESEARCH_DISPATCH");
+                }
+                active
+            }
+            (Some(active), None) => active,
+            (None, Some(comp)) => comp,
+            (None, None) => unreachable!("non-empty usable"),
+        };
         let matches_row = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, true, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
-                && (rec.state == "active"
-                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
+                && rec.dispatch_fingerprint == live_fp
         };
-        let has_identity = row_has_dispatch_identity(row);
         if has_identity {
-            if row.impl_agent.is_empty()
-                || row.dispatch_plan_version.is_empty()
-                || row.dispatch_fingerprint.is_empty()
+            if authoritative.attempt_seq.is_some()
+                && usable
+                    .iter()
+                    .filter(|r| r.agent_id == authoritative.agent_id)
+                    .count()
+                    > 1
+                && row.dispatch_attempt_id.is_empty()
             {
-                return Err("INCOMPLETE_RESEARCH_DISPATCH_IDENTITY");
-            }
-            let matching: Vec<&'a DispatchRecord> = stage_history
-                .filter(|rec| matches_row(rec) && rec.dispatch_fingerprint == live_fp)
-                .collect();
-            if matching.is_empty() {
                 return Err("UNPROVEN_RESEARCH_DISPATCH");
             }
-            if matching.iter().all(|rec| rec.attempt_seq.is_some()) {
-                return Ok(matching
-                    .into_iter()
-                    .max_by_key(|rec| rec.attempt_seq.unwrap_or(0)));
+            if matches_row(authoritative) {
+                Ok(Some(authoritative))
+            } else {
+                Err("UNPROVEN_RESEARCH_DISPATCH")
             }
-            return Ok(matching.into_iter().next());
+        } else {
+            // Older Units tables lack the identity tuple. Only recover a unique attempt
+            // corroborated by the checkpoint root/mode and the current stage contract.
+            if row.worker_root.is_empty() || row.mode.is_empty() {
+                return Err("UNPROVEN_RESEARCH_DISPATCH");
+            }
+            if usable.len() > 1 {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            if matches_row(authoritative)
+                && (row.plan_version.is_empty()
+                    || authoritative.dispatch_plan_version == row.plan_version)
+            {
+                Ok(Some(authoritative))
+            } else {
+                Err("UNPROVEN_RESEARCH_DISPATCH")
+            }
         }
-
-        // An undispatched stage can still prove its output through independent evidence.
-        if stage_history.clone().next().is_none() {
-            return Ok(None);
-        }
-        // Older Units tables lack the identity tuple. Only recover a unique attempt
-        // corroborated by the checkpoint root/mode and the current stage contract.
-        if row.worker_root.is_empty() || row.mode.is_empty() {
-            return Err("UNPROVEN_RESEARCH_DISPATCH");
-        }
-        let mut matching = stage_history.filter(|rec| {
-            matches_row(rec)
-                && rec.dispatch_fingerprint == live_fp
-                && (row.plan_version.is_empty() || rec.dispatch_plan_version == row.plan_version)
-        });
-        let Some(rec) = matching.next() else {
-            return Err("UNPROVEN_RESEARCH_DISPATCH");
-        };
-        if matching.next().is_some() {
-            return Err("AMBIGUOUS_COMPLETED_DISPATCH");
-        }
-        Ok(Some(rec))
     }
 
     fn ship_proof_dispatch(
         &self,
         row: &ParsedProgressRow,
-        active_rec: Option<&'a DispatchRecord>,
         live_fp: &str,
     ) -> Result<Option<&'a DispatchRecord>, &'static str> {
-        let task_history = self.dispatches.iter().filter(|rec| {
-            rec.task_id == row.id
-                && (rec.state == "active"
-                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
-        });
-        if task_history.clone().next().is_none() {
+        let usable: Vec<&'a DispatchRecord> = self
+            .dispatches
+            .iter()
+            .filter(|rec| rec.task_id == row.id && is_usable_dispatch(rec))
+            .collect();
+        if usable.is_empty() {
             let claims_worker_dispatch =
                 !row.impl_agent.eq_ignore_ascii_case("inline") && row_has_dispatch_identity(row);
             if claims_worker_dispatch && self.dispatches.iter().any(|rec| rec.task_id == row.id) {
@@ -4655,71 +4733,56 @@ impl<'a> RunEvaluator<'a> {
             }
             return Ok(None);
         }
+        let active_list: Vec<&'a DispatchRecord> = usable
+            .iter()
+            .copied()
+            .filter(|rec| rec.state == "active")
+            .collect();
+        if active_list.len() > 1 {
+            return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+        }
+        let latest_completed = select_latest_completed_dispatch(&usable)?;
+        let authoritative = match (active_list.first().copied(), latest_completed) {
+            (Some(active), Some(_)) => {
+                if row.impl_agent.is_empty() {
+                    return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+                }
+                if row.status == "completed" {
+                    return Err("UNPROVEN_SHIP_DISPATCH");
+                }
+                if (row.status == "verified" || row.integration.as_deref() == Some("output_ready"))
+                    && usable
+                        .iter()
+                        .any(|r| r.state == "exited" && r.agent_id == active.agent_id)
+                    && row.dispatch_attempt_id.is_empty()
+                {
+                    return Err("UNPROVEN_SHIP_DISPATCH");
+                }
+                active
+            }
+            (Some(active), None) => active,
+            (None, Some(comp)) => comp,
+            (None, None) => unreachable!("non-empty usable"),
+        };
         let matches_ship = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, false, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
                 && rec.dispatch_fingerprint == live_fp
         };
         if !row_has_dispatch_identity(row) {
-            let mut matching = task_history.filter(|rec| matches_ship(rec));
-            let Some(rec) = matching.next() else {
-                return Err("UNPROVEN_SHIP_DISPATCH");
-            };
-            if matching.next().is_some() {
+            if usable.len() > 1 {
                 return Err("AMBIGUOUS_COMPLETED_DISPATCH");
             }
-            return Ok(Some(rec));
-        }
-        let active_match = active_rec.filter(|rec| matches_ship(rec));
-        if active_match.is_some() && !row.impl_agent.is_empty() {
-            return Ok(active_match);
-        }
-        let matching_exited: Vec<&'a DispatchRecord> = self
-            .dispatches
-            .iter()
-            .filter(|rec| {
-                rec.state == "exited"
-                    && rec.exit_outcome == "completed"
-                    && rec.task_id == row.id
-                    && matches_ship(rec)
-            })
-            .collect();
-        if !matching_exited.is_empty() {
-            if active_match.is_some() {
-                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            if matches_ship(authoritative) {
+                return Ok(Some(authoritative));
             }
-            // PR B F03: Order attempt-aware completed dispatches strictly by monotonic `attempt_seq`,
-            // eliminating timestamp-only tie-break ambiguity in AttemptAwareV2 runs.
-            if matching_exited.iter().all(|rec| rec.attempt_seq.is_some()) {
-                let latest = matching_exited
-                    .iter()
-                    .copied()
-                    .max_by_key(|rec| rec.attempt_seq.unwrap_or(0))
-                    .expect("non-empty matching_exited");
-                return Ok(Some(latest));
-            }
-            let exit_order = |rec: &'a DispatchRecord| {
-                (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str())
-            };
-            let latest = matching_exited
-                .iter()
-                .copied()
-                .max_by_key(|rec| exit_order(rec))
-                .expect("non-empty matching_exited");
-            if matching_exited
-                .iter()
-                .filter(|rec| exit_order(rec) == exit_order(latest))
-                .nth(1)
-                .is_some()
-            {
-                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
-            }
-            return Ok(Some(latest));
+            return Err("UNPROVEN_SHIP_DISPATCH");
         }
-        if active_match.is_some() {
-            return Ok(active_match);
+        if matches_ship(authoritative) {
+            Ok(Some(authoritative))
+        } else {
+            Err("UNPROVEN_SHIP_DISPATCH")
         }
-        Err("UNPROVEN_SHIP_DISPATCH")
     }
 
     fn collect_prior_peer_reads(
@@ -4899,7 +4962,7 @@ impl<'a> RunEvaluator<'a> {
                     }
                 }
             } else if !is_research && checking_proof {
-                match self.ship_proof_dispatch(row, active_rec, &fp) {
+                match self.ship_proof_dispatch(row, &fp) {
                     Ok(rec) => worker_rec = rec,
                     Err(reason) => {
                         out.stale_or_unproven_work
@@ -6560,6 +6623,26 @@ impl<'a> RunEvaluator<'a> {
         let Some(task) = self.plan.tasks.iter().find(|t| t.id == spec.task_id) else {
             return Err("UNKNOWN_TASK".to_string());
         };
+        if !spec.run_id.is_empty() && !run_id_eq(&spec.run_id, self.target_run_id) {
+            return Err("RUN_ID_MISMATCH".to_string());
+        }
+        let has_run_binding = self.explicit_run_id || !spec.run_id.is_empty();
+        if !has_run_binding && (spec.attempt_seq.is_some() || !spec.attempt_id.is_empty()) {
+            return Err("RUN_ID_REQUIRED".to_string());
+        }
+        if !has_run_binding
+            && self.schema_mode == RunSchemaMode::AttemptAwareV2
+            && has_cross_run_dispatch_collision(
+                self.runs_dir,
+                self.target_run_id,
+                &spec.task_id,
+                &spec.agent_id,
+                spec.attempt_seq,
+            )
+            .unwrap_or(true)
+        {
+            return Err("AMBIGUOUS_RUN_IDENTITY".to_string());
+        }
         let norm_spec_wr = if spec.worker_root.is_empty() {
             String::new()
         } else {
@@ -6911,7 +6994,9 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         wt_id: &wt_id,
         parent_common_norm: &parent_common_norm,
         run_dir: &run_dir,
+        runs_dir: &layout.runs_dir,
         target_run_id: &target_run_id,
+        explicit_run_id: !opts.run_id.trim().is_empty(),
         schema_mode,
         live_head: &live_head,
         ownership_status: &ownership_status,
