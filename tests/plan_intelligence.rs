@@ -5728,3 +5728,252 @@ fn pr104r13_dispatch_path_validation_unified_roundtrip() {
     );
     assert!(after.contains("state=active\n"));
 }
+
+#[test]
+fn v292_plan_packet_fallback_and_required_cases_run_check_handoff() {
+    let tmp = TempDirGuard::new("v292-plan-packet-handoff");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/widget.js"), "export const ok = true;\n");
+    let head = {
+        let out = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "add", "src/widget.js"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "commit", "-m", "init widget"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let r = repo.to_str().unwrap();
+    let r_clean = r.replace('\\', "/");
+    let b3_home = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s), ("B3_HOME", b3_home.as_str())];
+
+    // 1. Legacy plan without required_cases keeps exact fingerprint & clean packet fallback
+    let legacy_plan = r#"# Legacy Plan
+- plan_id: v292-legacy
+- version: 1
+## Tasks
+### T001
+- depends_on: []
+- scope: src/widget.js
+- acceptance_criteria:
+  - AC1: widget works
+- verification: echo ok
+"#;
+    let legacy_p = b3::guard::plan::parse_plan_markdown(legacy_plan, None);
+    let legacy_fp = b3::guard::plan::compute_graph(&legacy_p, "", "", "")
+        .unwrap()
+        .tasks[0]
+        .fingerprint
+        .clone();
+    let direct_fp =
+        b3::guard::fingerprint::run_extended(&b3::guard::fingerprint::ContractFingerprintInput {
+            scope: vec!["src/widget.js".into()],
+            acceptance_criteria: vec!["AC1: widget works".into()],
+            verification: vec!["echo ok".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        legacy_fp, direct_fp,
+        "plans without required_cases must keep byte-for-byte identical fingerprints"
+    );
+
+    // 2. Plan with required_cases validates, surfaces required_cases in --packet, and enforces proof in run-check
+    let req_case = "file=tests/widget.test.mjs|suite=widget|case=renders state";
+    let report_json = r#"{"schema":"b3-test-results-v1","runner":"pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/widget.test.mjs","suite":["widget"],"case":"renders state","status":"pass"}]}"#;
+    let verify_cmd = if cfg!(windows) {
+        format!("Write-Output '{}'", report_json.replace('\'', "''"))
+    } else {
+        format!("printf '%s\\n' '{}'", report_json)
+    };
+    let (nc, _, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--slug",
+            "v292-handoff",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nerr}");
+    let (rc, run_dir_raw, rerr) =
+        run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    assert_eq!(rc, 0, "{rerr}");
+    let run_dir = std::path::PathBuf::from(run_dir_raw.trim());
+
+    let plan_with_cases = format!(
+        "# Plan With Required Cases\n- plan_id: v292-handoff\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/widget.js\n- acceptance_criteria:\n  - AC1: widget renders\n- verification: {verify_cmd}\n- required_cases:\n  - {req_case}\n"
+    );
+    write_lf(&run_dir.join("master-plan.md"), &plan_with_cases);
+    let parsed_plan = b3::guard::plan::parse_plan_markdown(&plan_with_cases, None);
+    let task_fp = b3::guard::plan::compute_graph(&parsed_plan, "", "", "")
+        .unwrap()
+        .tasks[0]
+        .fingerprint
+        .clone();
+    assert_ne!(
+        task_fp, legacy_fp,
+        "declaring required_cases must participate in contract fingerprint"
+    );
+
+    let branch = {
+        let out = std::process::Command::new("git")
+            .args(["-C", r, "branch", "--show-current"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let common_dir = repo.join(".git").to_string_lossy().replace('\\', "/");
+    let progress = format!(
+        "# Progress\n- run_id: {}\n- b3_home: {b3_home}\n- product_root: {r_clean}\n- repo_common_dir: {common_dir}\n- plan_id: v292-handoff\n- plan_version: 1\n- branch: {branch}\n- run_base_sha: {head}\n- run_status: running\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n|T001|pending|SEQUENTIAL|{r_clean}|{head}|src/widget.js||evidence/T001.verify|PASS|pending||||\n\n## Approach\n### T001\n- depth: inline\n- readiness: ready\n- plan_version: 1\n- approach_at_sha: {head}\n- task_spec_fingerprint: {task_fp}\n- watched_paths: none\n- read_only_deps: none\n- reuse: none\n- obsoletes: none\n- inspected: src/widget.js\n- files: src/widget.js\n- changes: widget\n- verification: {verify_cmd}\n",
+        run_dir.file_name().unwrap().to_string_lossy()
+    );
+    write_lf(&run_dir.join("progress.md"), &progress);
+
+    // Packet exposes required_cases cleanly in both compact and JSON formats
+    let (pc, po, pe) = run_b3_env(
+        &["guard", "run-check", "--repo-root", r, "--packet", "T001"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pc, 0, "packet failed: {po}\n{pe}");
+    assert!(
+        po.contains("PACKET_OK:") && po.contains(&format!("required_cases={req_case}")),
+        "{po}"
+    );
+    let (pcj, poj, pej) = run_b3_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            r,
+            "--packet",
+            "T001",
+            "--format",
+            "json",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pcj, 0, "json packet failed: {poj}\n{pej}");
+    assert!(
+        poj.contains("\"required_cases\"") && poj.contains(req_case),
+        "{poj}"
+    );
+
+    // Move task to completed/verified-check state to verify run-check rejects plain receipt without required_cases proof
+    let progress_done = progress
+        .replace("|T001|pending|", "|T001|completed|")
+        .replace(
+            "||evidence/T001.verify|PASS|pending|",
+            &format!("|{head}|evidence/T001.verify|PASS|integrated|"),
+        );
+    write_lf(&run_dir.join("progress.md"), &progress_done);
+
+    // Plain command receipt (matching command!) without required_cases proof is flagged as UNPROVEN by run-check
+    let rcpt = run_dir.join("evidence/T001.verify");
+    let (vc0, vo0, ve0) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &verify_cmd,
+            "--receipt-path",
+            rcpt.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vc0, 0, "{vo0}\n{ve0}");
+    let (_, rco1, _) = run_b3_env(
+        &["guard", "run-check", "--repo-root", r, "--format", "json"],
+        None,
+        &env,
+        &[],
+    );
+    assert!(
+        rco1.contains("VERIFY_CASE_UNPROVEN"),
+        "run-check must flag plain command receipt as VERIFY_CASE_UNPROVEN when task declares required_cases:\n{rco1}"
+    );
+
+    // Real verify-run proving required_cases satisfies run-check into valid evidence!
+    let (vc1, vo1, ve1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &verify_cmd,
+            "--required-case",
+            req_case,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            rcpt.to_str().unwrap(),
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(vc1, 0, "{vo1}\n{ve1}");
+    let (_, rco2, _) = run_b3_env(
+        &["guard", "run-check", "--repo-root", r, "--format", "json"],
+        None,
+        &env,
+        &[],
+    );
+    assert!(
+        rco2.contains("T001:verify:") && !rco2.contains("VERIFY_CASE_UNPROVEN"),
+        "proven required-case receipt must be accepted as valid by run-check:\n{rco2}"
+    );
+
+    // Malformed required_cases in plan fails plan-check
+    let bad_plan = repo.join("bad-req-case.md");
+    write_lf(
+        &bad_plan,
+        "# Bad Plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/widget.js\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n- required_cases:\n  - file=../escape.js|case=bad\n",
+    );
+    let (bc, bo, be) = run_b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        r,
+        "--plan-path",
+        bad_plan.to_str().unwrap(),
+    ]);
+    assert_ne!(
+        bc, 0,
+        "malformed required_cases must fail plan-check: {bo}\n{be}"
+    );
+    assert!(
+        format!("{bo}\n{be}").contains("required_cases"),
+        "{bo}\n{be}"
+    );
+}

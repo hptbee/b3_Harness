@@ -1,0 +1,1315 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use crate::fs::{
+    expand_windows_long_existing_prefix, has_control_chars, is_hex64_lower, is_unc_or_network_path,
+    normalize_path_value, paths_equal_fs, sha256_bytes_hex, sort_ordinal,
+    strip_windows_verbatim_prefix,
+};
+use crate::json::{parse_json_strict, JsonValue};
+
+/// Maximum bytes read from an in-band structured test results stream or temp file (16 MiB).
+pub(crate) const MAX_TEST_RESULTS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Supported structured test result formats. Plain stdout guessing is intentionally unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestResultsFormat {
+    NodeTestEvents,
+    B3TestResultsV1,
+}
+
+impl TestResultsFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "node-test-events" => Some(Self::NodeTestEvents),
+            "b3-test-results-v1" => Some(Self::B3TestResultsV1),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeTestEvents => "node-test-events",
+            Self::B3TestResultsV1 => "b3-test-results-v1",
+        }
+    }
+}
+
+/// Unambiguous identity of an explicitly required test case.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RequiredTestCase {
+    pub file: String,
+    pub suite: Vec<String>,
+    pub case: String,
+    pub params: Option<String>,
+    pub shard: Option<String>,
+    pub attempt: Option<u32>,
+}
+
+fn validate_repo_rel_file(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || is_unc_or_network_path(trimmed, Path::new(trimmed))
+    {
+        return Err("invalid file path".to_string());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!("file must be repo-relative, got '{trimmed}'"));
+    }
+    let norm = normalize_path_value(trimmed);
+    if norm.is_empty()
+        || norm == "."
+        || norm.starts_with('/')
+        || norm.split('/').any(|seg| seg.is_empty() || seg == "..")
+    {
+        return Err(format!("unsafe repo-relative file '{trimmed}'"));
+    }
+    Ok(norm)
+}
+
+fn validate_non_empty_text(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return Err(format!("invalid {field}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+impl RequiredTestCase {
+    /// Parses either compact KV syntax (`file=...|suite=A::B|case=...[|params=...][|shard=...][|attempt=1]`)
+    /// or a strict JSON object (`{"file":"...","suite":[...],"case":"..."}`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || has_control_chars(trimmed) {
+            return Err("empty or control-char required case spec".to_string());
+        }
+        if trimmed.starts_with('{') {
+            let val = parse_json_strict(trimmed).map_err(|e| format!("invalid JSON spec: {e}"))?;
+            return Self::from_json_value(&val);
+        }
+
+        let mut file: Option<String> = None;
+        let mut suite: Option<Vec<String>> = None;
+        let mut case: Option<String> = None;
+        let mut params: Option<String> = None;
+        let mut shard: Option<String> = None;
+        let mut attempt: Option<u32> = None;
+
+        for part in trimmed.split('|') {
+            let p = part.trim();
+            if p.is_empty() {
+                return Err("empty segment in required case spec".to_string());
+            }
+            let Some((k, v)) = p.split_once('=') else {
+                return Err(format!("expected key=value segment, got '{p}'"));
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "file" => {
+                    if file.is_some() {
+                        return Err("duplicate 'file' key".to_string());
+                    }
+                    file = Some(validate_repo_rel_file(val)?);
+                }
+                "suite" => {
+                    if suite.is_some() {
+                        return Err("duplicate 'suite' key".to_string());
+                    }
+                    let mut segs = Vec::new();
+                    if !val.is_empty() {
+                        for s in val.split("::") {
+                            segs.push(validate_non_empty_text(s, "suite")?);
+                        }
+                    }
+                    suite = Some(segs);
+                }
+                "case" => {
+                    if case.is_some() {
+                        return Err("duplicate 'case' key".to_string());
+                    }
+                    case = Some(validate_non_empty_text(val, "case")?);
+                }
+                "params" => {
+                    if params.is_some() {
+                        return Err("duplicate 'params' key".to_string());
+                    }
+                    params = Some(validate_non_empty_text(val, "params")?);
+                }
+                "shard" => {
+                    if shard.is_some() {
+                        return Err("duplicate 'shard' key".to_string());
+                    }
+                    shard = Some(validate_non_empty_text(val, "shard")?);
+                }
+                "attempt" => {
+                    if attempt.is_some() {
+                        return Err("duplicate 'attempt' key".to_string());
+                    }
+                    let n = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid attempt '{val}'"))?;
+                    if n == 0 {
+                        return Err("attempt must be >= 1".to_string());
+                    }
+                    attempt = Some(n);
+                }
+                other => return Err(format!("unknown required case key '{other}'")),
+            }
+        }
+
+        let file = file.ok_or_else(|| "missing required 'file' field".to_string())?;
+        let case = case.ok_or_else(|| "missing required 'case' field".to_string())?;
+        Ok(Self {
+            file,
+            suite: suite.unwrap_or_default(),
+            case,
+            params,
+            shard,
+            attempt,
+        })
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, String> {
+        let JsonValue::Object(entries) = val else {
+            return Err("required case JSON must be an object".to_string());
+        };
+        let mut seen = HashSet::new();
+        for (k, _) in entries {
+            if !matches!(
+                k.as_str(),
+                "file" | "suite" | "case" | "params" | "shard" | "attempt"
+            ) {
+                return Err(format!("unknown required case JSON key '{k}'"));
+            }
+            if !seen.insert(k.as_str()) {
+                return Err(format!("duplicate required case JSON key '{k}'"));
+            }
+        }
+        let file_raw = val
+            .get("file")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing string 'file'".to_string())?;
+        let case_raw = val
+            .get("case")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing string 'case'".to_string())?;
+        let file = validate_repo_rel_file(file_raw)?;
+        let case = validate_non_empty_text(case_raw, "case")?;
+
+        let suite = match val.get("suite") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(JsonValue::String(s)) => {
+                if s.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![validate_non_empty_text(s, "suite")?]
+                }
+            }
+            Some(JsonValue::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "suite array elements must be strings".to_string())?;
+                    out.push(validate_non_empty_text(s, "suite")?);
+                }
+                out
+            }
+            Some(_) => return Err("suite must be string or array of strings".to_string()),
+        };
+
+        let params = match val.get("params") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(validate_non_empty_text(s, "params")?),
+            Some(_) => return Err("params must be string".to_string()),
+        };
+        let shard = match val.get("shard") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(validate_non_empty_text(s, "shard")?),
+            Some(_) => return Err("shard must be string".to_string()),
+        };
+        let attempt = match val.get("attempt") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .and_then(|i| u32::try_from(i).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "attempt must be positive integer".to_string())?;
+                Some(n)
+            }
+        };
+
+        Ok(Self {
+            file,
+            suite,
+            case,
+            params,
+            shard,
+            attempt,
+        })
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut entries = vec![("file".to_string(), JsonValue::str(&self.file))];
+        if !self.suite.is_empty() {
+            entries.push((
+                "suite".to_string(),
+                JsonValue::Array(self.suite.iter().map(JsonValue::str).collect()),
+            ));
+        }
+        entries.push(("case".to_string(), JsonValue::str(&self.case)));
+        if let Some(ref p) = self.params {
+            entries.push(("params".to_string(), JsonValue::str(p)));
+        }
+        if let Some(ref s) = self.shard {
+            entries.push(("shard".to_string(), JsonValue::str(s)));
+        }
+        if let Some(a) = self.attempt {
+            entries.push(("attempt".to_string(), JsonValue::num_u64(u64::from(a))));
+        }
+        JsonValue::Object(entries)
+    }
+
+    pub fn canonical_id(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub fn display_compact(&self) -> String {
+        let mut parts = vec![format!("file={}", self.file)];
+        if !self.suite.is_empty() {
+            parts.push(format!("suite={}", self.suite.join("::")));
+        }
+        parts.push(format!("case={}", self.case));
+        if let Some(ref p) = self.params {
+            parts.push(format!("params={p}"));
+        }
+        if let Some(ref s) = self.shard {
+            parts.push(format!("shard={s}"));
+        }
+        if let Some(a) = self.attempt {
+            parts.push(format!("attempt={a}"));
+        }
+        parts.join("|")
+    }
+}
+
+pub fn parse_required_cases(raw_specs: &[String]) -> Result<Vec<RequiredTestCase>, String> {
+    let mut parsed = Vec::with_capacity(raw_specs.len());
+    for raw in raw_specs {
+        parsed.push(RequiredTestCase::parse(raw)?);
+    }
+    Ok(dedup_sorted_cases(parsed))
+}
+
+pub fn dedup_sorted_cases(cases: Vec<RequiredTestCase>) -> Vec<RequiredTestCase> {
+    let mut by_id: BTreeMap<String, RequiredTestCase> = BTreeMap::new();
+    for c in cases {
+        by_id.insert(c.canonical_id(), c);
+    }
+    by_id.into_values().collect()
+}
+
+pub fn encode_proven_cases_field(cases: &[RequiredTestCase]) -> String {
+    let sorted = dedup_sorted_cases(cases.to_vec());
+    JsonValue::Array(sorted.iter().map(RequiredTestCase::to_json_value).collect()).to_json_string()
+}
+
+pub fn hash_proven_cases(cases: &[RequiredTestCase]) -> String {
+    let ids = sort_ordinal(cases.iter().map(RequiredTestCase::canonical_id), false);
+    let mut deduped = ids;
+    deduped.dedup();
+    let mut buf = String::from("b3-proven-cases-v1\n");
+    for id in &deduped {
+        buf.push_str(&format!("{}:{}\n", id.len(), id));
+    }
+    sha256_bytes_hex(buf.as_bytes())
+}
+
+pub fn parse_and_verify_proven_cases_field(
+    raw_cases: &str,
+    expected_sha256: &str,
+) -> Result<Vec<RequiredTestCase>, String> {
+    if !is_hex64_lower(expected_sha256) {
+        return Err("invalid proven_cases_sha256".to_string());
+    }
+    let val =
+        parse_json_strict(raw_cases).map_err(|e| format!("invalid proven_cases JSON: {e}"))?;
+    let JsonValue::Array(items) = val else {
+        return Err("proven_cases must be a JSON array".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        out.push(RequiredTestCase::from_json_value(item)?);
+    }
+    let sorted = dedup_sorted_cases(out);
+    if hash_proven_cases(&sorted) != expected_sha256 {
+        return Err("proven_cases_sha256 mismatch".to_string());
+    }
+    Ok(sorted)
+}
+
+pub fn receipt_proves_all_required_cases(
+    proven: &[RequiredTestCase],
+    required: &[RequiredTestCase],
+) -> Result<(), Vec<String>> {
+    let proven_ids: HashSet<String> = proven.iter().map(RequiredTestCase::canonical_id).collect();
+    let mut missing = Vec::new();
+    for req in required {
+        if !proven_ids.contains(&req.canonical_id()) {
+            missing.push(req.display_compact());
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    Todo,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredTestRecord {
+    pub file: Option<String>,
+    pub suite: Vec<String>,
+    pub case: String,
+    pub outcome: CaseOutcome,
+    pub synthetic_file_pass: bool,
+    pub params: Option<String>,
+    pub shard: Option<String>,
+    pub attempt: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuredTestReport {
+    pub runner: String,
+    pub complete: bool,
+    pub incomplete_reason: Option<String>,
+    pub suite_failed: bool,
+    pub total_real_tests: usize,
+    pub records: Vec<StructuredTestRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequiredCaseProofOutcome {
+    Proven {
+        runner: String,
+        proven_cases: Vec<RequiredTestCase>,
+    },
+    Unproven {
+        reason: String,
+    },
+    SuiteFailed {
+        reason: String,
+    },
+}
+
+fn normalize_event_file(repo_root: &Path, raw_file: &str) -> Option<String> {
+    let trimmed = raw_file.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let candidate = Path::new(stripped);
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+
+    if candidate.is_absolute()
+        || (stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':')
+    {
+        let root_exp = strip_windows_verbatim_prefix(
+            &expand_windows_long_existing_prefix(repo_root).to_string_lossy(),
+        );
+        let root_norm = normalize_path_value(&root_exp);
+        let file_exp = strip_windows_verbatim_prefix(
+            &expand_windows_long_existing_prefix(candidate).to_string_lossy(),
+        );
+        let file_norm = normalize_path_value(&file_exp);
+
+        let root_prefix = format!("{}/", root_norm.trim_end_matches('/'));
+        let rel = if case_ins {
+            if file_norm.len() > root_prefix.len()
+                && file_norm[..root_prefix.len()].eq_ignore_ascii_case(&root_prefix)
+            {
+                &file_norm[root_prefix.len()..]
+            } else {
+                return None;
+            }
+        } else {
+            file_norm.strip_prefix(&root_prefix)?
+        };
+        return validate_repo_rel_file(rel).ok();
+    }
+
+    validate_repo_rel_file(stripped).ok()
+}
+
+fn is_file_name_match(name: &str, raw_file: &str, rel_file: Option<&str>) -> bool {
+    let name_norm = normalize_path_value(name.trim());
+    let raw_norm = normalize_path_value(raw_file.trim());
+    let case_ins = cfg!(any(windows, target_os = "macos"));
+    if paths_equal_fs(&name_norm, &raw_norm, case_ins) {
+        return true;
+    }
+    if let Some(rel) = rel_file {
+        if paths_equal_fs(&name_norm, rel, case_ins) {
+            return true;
+        }
+        if let Some(base) = rel.rsplit('/').next() {
+            if paths_equal_fs(&name_norm, base, case_ins) {
+                return true;
+            }
+        }
+    }
+    if let Some(base) = raw_norm.rsplit('/').next() {
+        if paths_equal_fs(&name_norm, base, case_ins) {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_truthy_flag(val: Option<&JsonValue>) -> bool {
+    match val {
+        Some(JsonValue::Bool(b)) => *b,
+        Some(JsonValue::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Parses Node.js native `node:test` JSONL event streams (`test:start`, `test:pass`,
+/// `test:fail`, `test:summary`, etc.). Rejects malformed/truncated streams without guessing.
+pub fn parse_node_test_events(repo_root: &Path, raw: &str) -> StructuredTestReport {
+    let mut records = Vec::new();
+    let mut raw_files: Vec<String> = Vec::new();
+    let mut meta_pos: Vec<(usize, Option<i64>, Option<i64>)> = Vec::new();
+    let mut suite_stacks: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_summary_tests: HashMap<String, u64> = HashMap::new();
+    let mut saw_terminal_summary = false;
+    let mut suite_failed = false;
+    let mut non_empty_lines = 0usize;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        non_empty_lines += 1;
+        let Ok(ev) = parse_json_strict(line) else {
+            return StructuredTestReport {
+                runner: "node-test-events".to_string(),
+                complete: false,
+                incomplete_reason: Some("malformed_event_line".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        };
+        let Some(ev_type) = ev.get("type").and_then(JsonValue::as_str) else {
+            return StructuredTestReport {
+                runner: "node-test-events".to_string(),
+                complete: false,
+                incomplete_reason: Some("missing_event_type".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        };
+        if !ev_type.starts_with("test:") {
+            return StructuredTestReport {
+                runner: "node-test-events".to_string(),
+                complete: false,
+                incomplete_reason: Some("unexpected_event_type".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        }
+        let Some(data) = ev.get("data").filter(|d| d.is_object()) else {
+            return StructuredTestReport {
+                runner: "node-test-events".to_string(),
+                complete: false,
+                incomplete_reason: Some("missing_event_data".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        };
+
+        let raw_file = data.get("file").and_then(JsonValue::as_str).unwrap_or("");
+        let rel_file = if raw_file.is_empty() {
+            None
+        } else {
+            normalize_event_file(repo_root, raw_file)
+        };
+        let stack_key = rel_file
+            .clone()
+            .unwrap_or_else(|| normalize_path_value(raw_file));
+
+        match ev_type {
+            "test:start" => {
+                let nesting = data
+                    .get("nesting")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let name = data
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let stack = suite_stacks.entry(stack_key).or_default();
+                if stack.len() > nesting {
+                    stack.truncate(nesting);
+                }
+                while stack.len() < nesting {
+                    stack.push(String::new());
+                }
+                stack.push(name);
+            }
+            "test:pass" | "test:fail" => {
+                let nesting = data
+                    .get("nesting")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let name = data
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let details_type = data
+                    .get("details")
+                    .and_then(|d| d.get("type"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let is_fail = ev_type == "test:fail";
+                if is_fail {
+                    suite_failed = true;
+                }
+                if details_type == "suite" {
+                    if let Some(stack) = suite_stacks.get_mut(&stack_key) {
+                        if stack.len() > nesting {
+                            stack.truncate(nesting);
+                        }
+                    }
+                    continue;
+                }
+
+                let suite: Vec<String> = suite_stacks
+                    .get(&stack_key)
+                    .map(|s| s.iter().take(nesting).cloned().collect())
+                    .unwrap_or_default();
+                if let Some(stack) = suite_stacks.get_mut(&stack_key) {
+                    if stack.len() > nesting {
+                        stack.truncate(nesting);
+                    }
+                }
+
+                let outcome = if is_fail {
+                    let failure_type = data
+                        .get("details")
+                        .and_then(|d| d.get("error"))
+                        .and_then(|e| e.get("failureType"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    if failure_type == "cancelledByParent" || failure_type == "testCancelled" {
+                        CaseOutcome::Cancelled
+                    } else {
+                        CaseOutcome::Failed
+                    }
+                } else if json_truthy_flag(data.get("todo")) {
+                    CaseOutcome::Todo
+                } else if json_truthy_flag(data.get("skip")) {
+                    CaseOutcome::Skipped
+                } else {
+                    CaseOutcome::Passed
+                };
+
+                let params = data
+                    .get("params")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let shard = data
+                    .get("shard")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let attempt = data
+                    .get("attempt")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 1);
+
+                let line_no = data.get("line").and_then(JsonValue::as_i64);
+                let col_no = data.get("column").and_then(JsonValue::as_i64);
+
+                records.push(StructuredTestRecord {
+                    file: rel_file,
+                    suite,
+                    case: name,
+                    outcome,
+                    synthetic_file_pass: false,
+                    params,
+                    shard,
+                    attempt,
+                });
+                raw_files.push(raw_file.to_string());
+                meta_pos.push((nesting, line_no, col_no));
+            }
+            "test:summary" => {
+                let success = data.get("success").and_then(JsonValue::as_bool);
+                let counts = data.get("counts");
+                let failed = counts
+                    .and_then(|c| c.get("failed"))
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0);
+                let cancelled = counts
+                    .and_then(|c| c.get("cancelled"))
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0);
+                if success == Some(false) || failed > 0 || cancelled > 0 {
+                    suite_failed = true;
+                }
+                if raw_file.is_empty() {
+                    saw_terminal_summary = true;
+                } else if let Some(tests_count) = counts
+                    .and_then(|c| c.get("tests"))
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| u64::try_from(n).ok())
+                {
+                    file_summary_tests.insert(stack_key, tests_count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if non_empty_lines == 0 {
+        return StructuredTestReport {
+            runner: "node-test-events".to_string(),
+            complete: false,
+            incomplete_reason: Some("empty_results_stream".to_string()),
+            suite_failed,
+            total_real_tests: 0,
+            records: Vec::new(),
+        };
+    }
+
+    // Identify Node synthetic file passes (empty files or `--test-name-pattern` with 0 matches).
+    for (idx, rec) in records.iter_mut().enumerate() {
+        let (nesting, line_no, col_no) = meta_pos[idx];
+        let raw_file = &raw_files[idx];
+        let key = rec
+            .file
+            .clone()
+            .unwrap_or_else(|| normalize_path_value(raw_file));
+        if nesting == 0 {
+            let file_count = file_summary_tests.get(&key).copied();
+            let looks_like_file = is_file_name_match(&rec.case, raw_file, rec.file.as_deref());
+            if file_count == Some(0)
+                || (file_count.is_none()
+                    && line_no == Some(1)
+                    && col_no == Some(1)
+                    && looks_like_file)
+            {
+                rec.synthetic_file_pass = true;
+            }
+        }
+    }
+
+    let total_real_tests = records.iter().filter(|r| !r.synthetic_file_pass).count();
+    StructuredTestReport {
+        runner: "node-test-events".to_string(),
+        complete: saw_terminal_summary,
+        incomplete_reason: (!saw_terminal_summary).then(|| "incomplete_test_report".to_string()),
+        suite_failed,
+        total_real_tests,
+        records,
+    }
+}
+
+fn parse_outcome_str(raw: &str) -> Option<CaseOutcome> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pass" | "passed" => Some(CaseOutcome::Passed),
+        "fail" | "failed" => Some(CaseOutcome::Failed),
+        "skip" | "skipped" => Some(CaseOutcome::Skipped),
+        "todo" => Some(CaseOutcome::Todo),
+        "cancel" | "cancelled" | "canceled" => Some(CaseOutcome::Cancelled),
+        _ => None,
+    }
+}
+
+fn parse_b3_case_obj(repo_root: &Path, obj: &JsonValue) -> Result<StructuredTestRecord, String> {
+    let raw_file = obj
+        .get("file")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "case missing string 'file'".to_string())?;
+    let case_name = obj
+        .get("case")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "case missing string 'case'".to_string())?;
+    let status_raw = obj
+        .get("status")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "case missing string 'status'".to_string())?;
+    let outcome = parse_outcome_str(status_raw)
+        .ok_or_else(|| format!("invalid case status '{status_raw}'"))?;
+    let suite = match obj.get("suite") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::String(s)) if s.trim().is_empty() => Vec::new(),
+        Some(JsonValue::String(s)) => vec![s.trim().to_string()],
+        Some(JsonValue::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| "suite element must be string".to_string())?
+                        .trim()
+                        .to_string(),
+                );
+            }
+            out
+        }
+        Some(_) => return Err("suite must be string or array".to_string()),
+    };
+    let synthetic = obj
+        .get("synthetic")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let params = obj
+        .get("params")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let shard = obj
+        .get("shard")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let attempt = obj
+        .get("attempt")
+        .and_then(JsonValue::as_i64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n >= 1);
+
+    Ok(StructuredTestRecord {
+        file: normalize_event_file(repo_root, raw_file),
+        suite,
+        case: case_name.trim().to_string(),
+        outcome,
+        synthetic_file_pass: synthetic,
+        params,
+        shard,
+        attempt,
+    })
+}
+
+/// Parses portable runner-neutral `b3-test-results-v1` JSON document or NDJSON stream.
+pub fn parse_b3_test_results_v1(repo_root: &Path, raw: &str) -> StructuredTestReport {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return StructuredTestReport {
+            runner: "b3-test-results-v1".to_string(),
+            complete: false,
+            incomplete_reason: Some("empty_results_stream".to_string()),
+            suite_failed: false,
+            total_real_tests: 0,
+            records: Vec::new(),
+        };
+    }
+
+    // Try single JSON document first if it parses cleanly as one object with `"cases"`.
+    if let Ok(doc) = parse_json_strict(trimmed) {
+        if doc.is_object() && doc.get("cases").is_some() {
+            if doc.get("schema").and_then(JsonValue::as_str) != Some("b3-test-results-v1") {
+                return StructuredTestReport {
+                    runner: "b3-test-results-v1".to_string(),
+                    complete: false,
+                    incomplete_reason: Some("invalid_results_schema".to_string()),
+                    suite_failed: false,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            }
+            let runner = doc
+                .get("runner")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("b3-test-results-v1")
+                .to_string();
+            let complete = doc
+                .get("complete")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let mut suite_failed = doc
+                .get("suite_failed")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let Some(cases_arr) = doc.get("cases").and_then(JsonValue::as_array) else {
+                return StructuredTestReport {
+                    runner,
+                    complete: false,
+                    incomplete_reason: Some("malformed_cases_array".to_string()),
+                    suite_failed,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            };
+            let mut records = Vec::with_capacity(cases_arr.len());
+            for c in cases_arr {
+                match parse_b3_case_obj(repo_root, c) {
+                    Ok(rec) => {
+                        if matches!(rec.outcome, CaseOutcome::Failed | CaseOutcome::Cancelled) {
+                            suite_failed = true;
+                        }
+                        records.push(rec);
+                    }
+                    Err(_) => {
+                        return StructuredTestReport {
+                            runner,
+                            complete: false,
+                            incomplete_reason: Some("malformed_case_record".to_string()),
+                            suite_failed,
+                            total_real_tests: 0,
+                            records: Vec::new(),
+                        };
+                    }
+                }
+            }
+            let total_real_tests = records.iter().filter(|r| !r.synthetic_file_pass).count();
+            return StructuredTestReport {
+                runner,
+                complete,
+                incomplete_reason: (!complete).then(|| "incomplete_test_report".to_string()),
+                suite_failed,
+                total_real_tests,
+                records,
+            };
+        }
+    }
+
+    // Otherwise parse as NDJSON (`event: "case"` and terminal `event: "summary"`).
+    let mut runner = "b3-test-results-v1".to_string();
+    let mut records = Vec::new();
+    let mut suite_failed = false;
+    let mut saw_complete_summary = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(ev) = parse_json_strict(line) else {
+            return StructuredTestReport {
+                runner,
+                complete: false,
+                incomplete_reason: Some("malformed_event_line".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        };
+        if ev.get("schema").and_then(JsonValue::as_str) != Some("b3-test-results-v1") {
+            return StructuredTestReport {
+                runner,
+                complete: false,
+                incomplete_reason: Some("invalid_results_schema".to_string()),
+                suite_failed,
+                total_real_tests: 0,
+                records: Vec::new(),
+            };
+        }
+        match ev.get("event").and_then(JsonValue::as_str) {
+            Some("case") => match parse_b3_case_obj(repo_root, &ev) {
+                Ok(rec) => {
+                    if matches!(rec.outcome, CaseOutcome::Failed | CaseOutcome::Cancelled) {
+                        suite_failed = true;
+                    }
+                    records.push(rec);
+                }
+                Err(_) => {
+                    return StructuredTestReport {
+                        runner,
+                        complete: false,
+                        incomplete_reason: Some("malformed_case_record".to_string()),
+                        suite_failed,
+                        total_real_tests: 0,
+                        records: Vec::new(),
+                    };
+                }
+            },
+            Some("summary") => {
+                if let Some(r) = ev.get("runner").and_then(JsonValue::as_str) {
+                    if !r.trim().is_empty() {
+                        runner = r.trim().to_string();
+                    }
+                }
+                if ev
+                    .get("suite_failed")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
+                    suite_failed = true;
+                }
+                if ev
+                    .get("complete")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
+                    saw_complete_summary = true;
+                }
+            }
+            _ => {
+                return StructuredTestReport {
+                    runner,
+                    complete: false,
+                    incomplete_reason: Some("unexpected_event_type".to_string()),
+                    suite_failed,
+                    total_real_tests: 0,
+                    records: Vec::new(),
+                };
+            }
+        }
+    }
+
+    let total_real_tests = records.iter().filter(|r| !r.synthetic_file_pass).count();
+    StructuredTestReport {
+        runner,
+        complete: saw_complete_summary,
+        incomplete_reason: (!saw_complete_summary).then(|| "incomplete_test_report".to_string()),
+        suite_failed,
+        total_real_tests,
+        records,
+    }
+}
+
+pub fn parse_structured_results(
+    format: TestResultsFormat,
+    repo_root: &Path,
+    raw: &str,
+) -> StructuredTestReport {
+    match format {
+        TestResultsFormat::NodeTestEvents => parse_node_test_events(repo_root, raw),
+        TestResultsFormat::B3TestResultsV1 => parse_b3_test_results_v1(repo_root, raw),
+    }
+}
+
+fn record_matches_required(rec: &StructuredTestRecord, req: &RequiredTestCase) -> bool {
+    if rec.synthetic_file_pass {
+        return false;
+    }
+    if rec.file.as_deref() != Some(req.file.as_str()) {
+        return false;
+    }
+    if rec.suite != req.suite || rec.case != req.case {
+        return false;
+    }
+    if let Some(ref p) = req.params {
+        if rec.params.as_deref() != Some(p.as_str()) {
+            return false;
+        }
+    }
+    if let Some(ref s) = req.shard {
+        if rec.shard.as_deref() != Some(s.as_str()) {
+            return false;
+        }
+    }
+    if let Some(a) = req.attempt {
+        if rec.attempt != Some(a) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluates whether a structured test report unambiguously proves every required test case.
+pub fn evaluate_required_cases(
+    required: &[RequiredTestCase],
+    report: &StructuredTestReport,
+    cmd_exit: i32,
+) -> RequiredCaseProofOutcome {
+    if cmd_exit != 0 || report.suite_failed {
+        return RequiredCaseProofOutcome::SuiteFailed {
+            reason: if cmd_exit != 0 {
+                format!("failing_required_suite(exit={cmd_exit})")
+            } else {
+                "failing_required_suite".to_string()
+            },
+        };
+    }
+    if !report.complete {
+        return RequiredCaseProofOutcome::Unproven {
+            reason: report
+                .incomplete_reason
+                .clone()
+                .unwrap_or_else(|| "incomplete_test_report".to_string()),
+        };
+    }
+    if report.total_real_tests == 0 {
+        let has_synth = report.records.iter().any(|r| r.synthetic_file_pass);
+        return RequiredCaseProofOutcome::Unproven {
+            reason: if has_synth {
+                "synthetic_file_pass".to_string()
+            } else {
+                "empty_selection".to_string()
+            },
+        };
+    }
+
+    let mut proven = Vec::with_capacity(required.len());
+    for req in required {
+        let matches: Vec<&StructuredTestRecord> = report
+            .records
+            .iter()
+            .filter(|r| record_matches_required(r, req))
+            .collect();
+        match matches.len() {
+            0 => {
+                let synth_file = report
+                    .records
+                    .iter()
+                    .any(|r| r.synthetic_file_pass && r.file.as_deref() == Some(req.file.as_str()));
+                let same_file_same_case_diff_suite = report.records.iter().any(|r| {
+                    !r.synthetic_file_pass
+                        && r.file.as_deref() == Some(req.file.as_str())
+                        && r.case == req.case
+                        && r.suite != req.suite
+                });
+                let diff_file_same_case = report.records.iter().any(|r| {
+                    !r.synthetic_file_pass
+                        && r.file.as_deref() != Some(req.file.as_str())
+                        && r.case == req.case
+                });
+                let has_green_sibling = report
+                    .records
+                    .iter()
+                    .any(|r| !r.synthetic_file_pass && r.outcome == CaseOutcome::Passed);
+                let reason = if synth_file {
+                    "synthetic_file_pass"
+                } else if same_file_same_case_diff_suite {
+                    "wrong_suite"
+                } else if diff_file_same_case {
+                    "wrong_file"
+                } else if has_green_sibling {
+                    "target_not_executed_green_sibling"
+                } else {
+                    "target_not_executed"
+                };
+                return RequiredCaseProofOutcome::Unproven {
+                    reason: format!("{reason}({})", req.display_compact()),
+                };
+            }
+            1 => match matches[0].outcome {
+                CaseOutcome::Passed => proven.push(req.clone()),
+                CaseOutcome::Skipped => {
+                    return RequiredCaseProofOutcome::Unproven {
+                        reason: format!("target_skipped({})", req.display_compact()),
+                    };
+                }
+                CaseOutcome::Todo => {
+                    return RequiredCaseProofOutcome::Unproven {
+                        reason: format!("target_todo({})", req.display_compact()),
+                    };
+                }
+                CaseOutcome::Failed | CaseOutcome::Cancelled => {
+                    return RequiredCaseProofOutcome::SuiteFailed {
+                        reason: format!("target_failed({})", req.display_compact()),
+                    };
+                }
+            },
+            _ => {
+                return RequiredCaseProofOutcome::Unproven {
+                    reason: format!("ambiguous_duplicate_target({})", req.display_compact()),
+                };
+            }
+        }
+    }
+
+    RequiredCaseProofOutcome::Proven {
+        runner: report.runner.clone(),
+        proven_cases: dedup_sorted_cases(proven),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fake_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\repo")
+        } else {
+            PathBuf::from("/repo")
+        }
+    }
+
+    fn abs_file(rel: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\repo\{}", rel.replace('/', r"\"))
+        } else {
+            format!("/repo/{rel}")
+        }
+    }
+
+    #[test]
+    fn required_case_parse_kv_and_json_roundtrip_and_rejects_unsafe() {
+        let kv = RequiredTestCase::parse(
+            "file=tests/ui.test.mjs|suite=Selector::Race|case=ignores stale response|params=mode=fast|shard=1/2|attempt=1",
+        )
+        .unwrap();
+        let js = RequiredTestCase::parse(
+            r#"{"file":"tests/ui.test.mjs","suite":["Selector","Race"],"case":"ignores stale response","params":"mode=fast","shard":"1/2","attempt":1}"#,
+        )
+        .unwrap();
+        assert_eq!(kv, js);
+        assert_eq!(kv.canonical_id(), js.canonical_id());
+
+        let enc = encode_proven_cases_field(std::slice::from_ref(&kv));
+        let sha = hash_proven_cases(std::slice::from_ref(&kv));
+        let round = parse_and_verify_proven_cases_field(&enc, &sha).unwrap();
+        assert_eq!(round, vec![kv]);
+
+        assert!(RequiredTestCase::parse("file=../escape.js|case=x").is_err());
+        assert!(RequiredTestCase::parse("file=/abs/a.js|case=x").is_err());
+        assert!(RequiredTestCase::parse("file=C:\\abs\\a.js|case=x").is_err());
+        assert!(RequiredTestCase::parse("file=tests/a.js").is_err());
+        assert!(RequiredTestCase::parse("case=only_case").is_err());
+        assert!(RequiredTestCase::parse("file=tests/a.js|case=x|attempt=0").is_err());
+    }
+
+    #[test]
+    fn node_test_events_rejects_all_negative_controls_and_allows_unrelated_skip() {
+        let root = fake_root();
+        let req = RequiredTestCase::parse("file=tests/a.test.js|suite=S1::S2|case=target").unwrap();
+        let f_a = abs_file("tests/a.test.js");
+        let f_b = abs_file("tests/b.test.js");
+
+        // 1. Proven target alongside unrelated skipped sibling -> PROVEN.
+        let ok_stream = format!(
+            concat!(
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":0,\"name\":\"S1\",\"line\":3,\"column\":1,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":1,\"name\":\"S2\",\"line\":4,\"column\":3,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":2,\"name\":\"target\",\"line\":5,\"column\":5,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:pass\",\"data\":{{\"nesting\":2,\"name\":\"target\",\"details\":{{\"type\":\"test\"}},\"line\":5,\"column\":5,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":2,\"name\":\"unrelated skip\",\"line\":6,\"column\":5,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:pass\",\"data\":{{\"nesting\":2,\"name\":\"unrelated skip\",\"details\":{{\"type\":\"test\"}},\"skip\":true,\"line\":6,\"column\":5,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":2,\"failed\":0,\"passed\":1,\"skipped\":1,\"todo\":0,\"cancelled\":0}},\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":2,\"failed\":0,\"passed\":1,\"skipped\":1,\"todo\":0,\"cancelled\":0}}}}}}\n"
+            ),
+            fa = JsonValue::str(&f_a).to_json_string()
+        );
+        let rep = parse_node_test_events(&root, &ok_stream);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Proven { .. }
+        ));
+
+        // 2. Empty selection with synthetic file pass -> UNPROVEN(synthetic_file_pass).
+        let synth_stream = format!(
+            concat!(
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":0,\"failed\":0,\"passed\":0}},\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:start\",\"data\":{{\"nesting\":0,\"name\":\"a.test.js\",\"line\":1,\"column\":1,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:pass\",\"data\":{{\"nesting\":0,\"name\":\"a.test.js\",\"details\":{{\"type\":\"test\"}},\"line\":1,\"column\":1,\"file\":{fa}}}}}\n",
+                "{{\"type\":\"test:summary\",\"data\":{{\"success\":true,\"counts\":{{\"tests\":1,\"failed\":0,\"passed\":1}}}}}}\n"
+            ),
+            fa = JsonValue::str(&f_a).to_json_string()
+        );
+        let rep = parse_node_test_events(&root, &synth_stream);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("synthetic_file_pass")
+        ));
+
+        // 3. Skipped target -> UNPROVEN(target_skipped).
+        let skip_stream = ok_stream.replace(
+            r#""name":"target","details":{"type":"test"},"line":5"#,
+            r#""name":"target","details":{"type":"test"},"skip":true,"line":5"#,
+        );
+        let rep = parse_node_test_events(&root, &skip_stream);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("target_skipped")
+        ));
+
+        // 4. TODO target -> UNPROVEN(target_todo).
+        let todo_stream = ok_stream.replace(
+            r#""name":"target","details":{"type":"test"},"line":5"#,
+            r#""name":"target","details":{"type":"test"},"todo":"later","line":5"#,
+        );
+        let rep = parse_node_test_events(&root, &todo_stream);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("target_todo")
+        ));
+
+        // 5. Wrong file -> UNPROVEN(wrong_file).
+        let wrong_file = ok_stream.replace(
+            &JsonValue::str(&f_a).to_json_string(),
+            &JsonValue::str(&f_b).to_json_string(),
+        );
+        let rep = parse_node_test_events(&root, &wrong_file);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("wrong_file")
+        ));
+
+        // 6. Wrong suite -> UNPROVEN(wrong_suite).
+        let wrong_suite = ok_stream.replace(r#""name":"S2""#, r#""name":"S_OTHER""#);
+        let rep = parse_node_test_events(&root, &wrong_suite);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("wrong_suite")
+        ));
+
+        // 7. Ambiguous duplicates -> UNPROVEN(ambiguous_duplicate_target).
+        let dup_stream = ok_stream.replace(
+            r#""name":"unrelated skip","details":{"type":"test"},"skip":true,"line":6"#,
+            r#""name":"target","details":{"type":"test"},"line":6"#,
+        );
+        let rep = parse_node_test_events(&root, &dup_stream);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("ambiguous_duplicate_target")
+        ));
+
+        // 8. Incomplete/truncated report -> UNPROVEN(incomplete_test_report).
+        let truncated: String = ok_stream.lines().take(5).collect::<Vec<_>>().join("\n");
+        let rep = parse_node_test_events(&root, &truncated);
+        assert!(matches!(
+            evaluate_required_cases(std::slice::from_ref(&req), &rep, 0),
+            RequiredCaseProofOutcome::Unproven { ref reason } if reason.contains("incomplete_test_report")
+        ));
+
+        // 9. Failing required suite when target passes -> SuiteFailed.
+        assert!(matches!(
+            evaluate_required_cases(&[req], &parse_node_test_events(&root, &ok_stream), 1),
+            RequiredCaseProofOutcome::SuiteFailed { .. }
+        ));
+    }
+}

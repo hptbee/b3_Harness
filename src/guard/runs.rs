@@ -27,9 +27,10 @@ use crate::guard::plan::{
     validate_plan, CanonicalPlan, PlanCheckOptions, PlanKind,
 };
 use crate::guard::push_unique_str;
+use crate::guard::test_proof::parse_required_cases;
 use crate::guard::verify::{
     collect_tree_fingerprint_maps, read_compact_log_excerpt, scope_satisfies,
-    test_verify_receipt_with_maps, TreeFingerprintMaps,
+    test_verify_receipt_with_maps_and_cases, TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, inspect_worktrees_health_scoped,
@@ -5201,7 +5202,15 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
+            let parsed_task_req_cases = match parse_required_cases(&task.required_cases) {
+                Ok(v) => v,
+                Err(e) => {
+                    proof_reasons.push(format!("INVALID_REQUIRED_CASE({e})"));
+                    Vec::new()
+                }
+            };
             let need_verify_receipt = self.plan.kind == PlanKind::Ship
+                || !parsed_task_req_cases.is_empty()
                 || matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K" | "");
             if let Some(rcpt_path) =
                 self.evidence_index
@@ -5210,7 +5219,7 @@ impl<'a> RunEvaluator<'a> {
                 let rcpt_str = display_clean(&rcpt_path);
                 let target_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
                 let rel_csv = task.scope.join(",");
-                let (vr, sum_opt) = test_verify_receipt_with_maps(
+                let (vr, sum_opt) = test_verify_receipt_with_maps_and_cases(
                     self.wt_root,
                     &rcpt_str,
                     self.combined_ignore,
@@ -5219,11 +5228,12 @@ impl<'a> RunEvaluator<'a> {
                     target_sha,
                     "",
                     // Pre-commit task receipts retain their pre-commit `head_sha` (an ancestor of `target_sha`);
-                    // `test_verify_receipt_with_maps` validates ancestry plus exact scoped/config `tree_hash` at `target_sha`,
+                    // `test_verify_receipt_with_maps_and_cases` validates ancestry plus exact scoped/config `tree_hash` at `target_sha`,
                     // while exact-commit CI and merge gates remain strictly exact-head.
                     true,
                     target_sha.is_empty().then_some(self.wt_maps),
                     Some(self.live_head),
+                    &parsed_task_req_cases,
                 );
                 if vr.code == 0 {
                     let task_ok = sum_opt.as_ref().is_some_and(|s| {
@@ -5307,13 +5317,18 @@ impl<'a> RunEvaluator<'a> {
             } else if need_verify_receipt {
                 proof_reasons.push("MISSING_VERIFY_RECEIPT".to_string());
                 self.ev.missing.push(format!("{}:verify:missing", task.id));
+                let req_flags: String = parsed_task_req_cases
+                    .iter()
+                    .map(|c| format!(" --required-case \"{}\"", c.display_compact()))
+                    .collect();
                 out.next_checks.push(format!(
-                    "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify",
+                    "b3 guard verify-run --repo-root {} --task-id {} --verify-cmd \"{}\" --receipt-path {}/evidence/{}.verify{}",
                     self.wt_root.display(),
                     task.id,
                     task.verification,
                     self.run_dir.display(),
-                    task.id
+                    task.id,
+                    req_flags
                 ));
             }
 

@@ -21,6 +21,12 @@ use crate::guard::paths::{
     authorize_verify_write_target, exact_worker_root_path, resolve_artifact_path,
     verify_run_lock_dir, ArtifactPurpose,
 };
+use crate::guard::test_proof::{
+    encode_proven_cases_field, evaluate_required_cases, hash_proven_cases,
+    parse_and_verify_proven_cases_field, parse_required_cases, parse_structured_results,
+    receipt_proves_all_required_cases, RequiredCaseProofOutcome, RequiredTestCase,
+    TestResultsFormat, MAX_TEST_RESULTS_BYTES,
+};
 use crate::process::run_command_streaming;
 use crate::toml_lite::{format_toml_value, parse_toml_strict, TomlDocument, MAX_TOML_BYTES};
 
@@ -1924,6 +1930,36 @@ pub(crate) fn test_verify_receipt_checked(
         false,
         None,
         None,
+        &[],
+    )
+    .0
+}
+
+/// Validates a `b3-verify-v1` receipt with optional `--expected-scope` and explicit required test cases.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_checked_with_cases(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    required_cases: &[RequiredTestCase],
+) -> VerifyReceiptResult {
+    test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        false,
+        false,
+        None,
+        None,
+        required_cases,
     )
     .0
 }
@@ -1944,6 +1980,37 @@ pub(crate) fn test_verify_receipt_with_maps(
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
 ) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
+    test_verify_receipt_with_maps_and_cases(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        allow_ancestor_head,
+        wt_maps,
+        live_head_sha,
+        &[],
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt against working-tree `wt_maps` or `target_commit_sha`,
+/// also verifying optional required test case proofs when `required_cases` is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_with_maps_and_cases(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    allow_ancestor_head: bool,
+    wt_maps: Option<&TreeFingerprintMaps>,
+    live_head_sha: Option<&str>,
+    required_cases: &[RequiredTestCase],
+) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
     let (res, _, summary) = test_verify_receipt_inner(
         root,
         receipt_arg,
@@ -1956,6 +2023,7 @@ pub(crate) fn test_verify_receipt_with_maps(
         allow_ancestor_head,
         wt_maps,
         live_head_sha,
+        required_cases,
     );
     (res, summary)
 }
@@ -1981,6 +2049,7 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         true,
         None,
         None,
+        &[],
     );
     let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
     (res, exact)
@@ -2031,6 +2100,7 @@ fn test_verify_receipt_inner(
     allow_ancestor_head: bool,
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
+    required_cases: &[RequiredTestCase],
 ) -> (
     VerifyReceiptResult,
     Option<ParsedVerifyReceipt>,
@@ -2122,7 +2192,7 @@ fn test_verify_receipt_inner(
     }
     if !matches!(
         kv["status"].as_str(),
-        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED"
+        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED" | "UNPROVEN"
     ) {
         return fail_res(
             1,
@@ -2132,7 +2202,7 @@ fn test_verify_receipt_inner(
     if let Some(fk) = kv.get("failure_kind") {
         if !matches!(
             fk.as_str(),
-            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated"
+            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated" | "case_unproven"
         ) {
             return fail_res(1, format!("VERIFY_CORRUPT: invalid failure_kind '{fk}'"));
         }
@@ -2143,6 +2213,31 @@ fn test_verify_receipt_inner(
             );
         }
     }
+    let parsed_proven_cases: Option<Vec<RequiredTestCase>> =
+        match (kv.get("proven_cases"), kv.get("proven_cases_sha256")) {
+            (None, None) => {
+                if kv.contains_key("proven_cases_format") {
+                    return fail_res(
+                        1,
+                        "VERIFY_CORRUPT: proven_cases_format requires proven_cases".to_string(),
+                    );
+                }
+                None
+            }
+            (Some(raw_cases), Some(raw_sha)) => {
+                match parse_and_verify_proven_cases_field(raw_cases, raw_sha) {
+                    Ok(v) => Some(v),
+                    Err(msg) => return fail_res(1, format!("VERIFY_CORRUPT: {msg}")),
+                }
+            }
+            _ => {
+                return fail_res(
+                    1,
+                    "VERIFY_CORRUPT: proven_cases and proven_cases_sha256 must appear together"
+                        .to_string(),
+                );
+            }
+        };
     if !valid_timestamp_utc(&kv["timestamp_utc"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid timestamp_utc".to_string());
     }
@@ -2224,6 +2319,20 @@ fn test_verify_receipt_inner(
         head_sha: kv["head_sha"].clone(),
     };
     let fail_sum = |code: i32, msg: String| fail_res_with_summary(code, msg, Some(summary.clone()));
+    if kv["status"] == "UNPROVEN" {
+        let reason = kv
+            .get("unproven_reason")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("required_case_unproven");
+        return fail_sum(
+            1,
+            format!(
+                "VERIFY_CASE_UNPROVEN: exit={} status=UNPROVEN reason={reason}",
+                kv["exit_code"]
+            ),
+        );
+    }
     if exit_int != 0 || kv["status"] != "PASS" {
         return fail_sum(
             1,
@@ -2232,6 +2341,30 @@ fn test_verify_receipt_inner(
                 kv["exit_code"], kv["status"]
             ),
         );
+    }
+    if !required_cases.is_empty() {
+        let Some(ref proven) = parsed_proven_cases else {
+            let missing: Vec<String> = required_cases
+                .iter()
+                .map(RequiredTestCase::display_compact)
+                .collect();
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_CASE_UNPROVEN: missing required case proof ({})",
+                    missing.join("; ")
+                ),
+            );
+        };
+        if let Err(missing) = receipt_proves_all_required_cases(proven, required_cases) {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_CASE_UNPROVEN: missing required case proof ({})",
+                    missing.join("; ")
+                ),
+            );
+        }
     }
 
     if let Some((log_full, lp_slash)) = verified_log_full {
@@ -4483,7 +4616,7 @@ pub fn verify_run(
 
 /// Cheap pure-FS metadata prefilter for `--reuse-from` candidates (`0` Git calls).
 /// Returns `Some(rel_spec)` (empty = `ALL`) only when the candidate receipt passes schema,
-/// PASS/exit=0, `command_sha256`, `env_hash`, scope, and path-coverage checks.
+/// PASS/exit=0, `command_sha256`, `env_hash`, scope, path-coverage, and required-case checks.
 fn prefilter_reuse_candidate(
     root: &Path,
     cand_arg: &str,
@@ -4491,6 +4624,7 @@ fn prefilter_reuse_candidate(
     cur_env_hash: &str,
     req_rel_paths_arg: &str,
     expected_scope: &str,
+    required_cases: &[RequiredTestCase],
 ) -> Option<Vec<String>> {
     let trim_arg = cand_arg.trim();
     if trim_arg.is_empty() {
@@ -4520,6 +4654,12 @@ fn prefilter_reuse_candidate(
         || (!get("log_path").eq_ignore_ascii_case("none") && !is_hex64_lower(get("log_sha256")))
     {
         return None;
+    }
+    if !required_cases.is_empty() {
+        let proven =
+            parse_and_verify_proven_cases_field(get("proven_cases"), get("proven_cases_sha256"))
+                .ok()?;
+        receipt_proves_all_required_cases(&proven, required_cases).ok()?;
     }
     let rec_is_all =
         rel_paths == "ALL" || split_csv_list_as_paths(rel_paths).iter().any(|p| p == ".");
@@ -4627,6 +4767,46 @@ fn probe_shell_supports_pipefail(shell: &Path) -> bool {
     )
 }
 
+/// Optional required-case proof settings for `verify-run`.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyCaseOptions<'a> {
+    pub required_cases: &'a [String],
+    pub test_results_format: &'a str,
+    pub test_results_file: &'a str,
+}
+
+/// Executes `verify_cmd` with optional receipt reuse, explicit timeout, and required-case proof.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_run_with_case_options(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    case_opts: VerifyCaseOptions<'_>,
+) -> Result<(String, i32), B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
+    verify_run_with_options_with_cfg_reader_and_cases(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        case_opts,
+        &mut read_cfg,
+    )
+}
+
 /// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run_with_options(
@@ -4641,8 +4821,7 @@ pub fn verify_run_with_options(
     reuse_from: &str,
     timeout_ms: Option<u64>,
 ) -> Result<(String, i32), B3Error> {
-    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
-    verify_run_with_options_with_cfg_reader(
+    verify_run_with_case_options(
         repo_root_raw,
         verify_cmd,
         receipt_path,
@@ -4653,7 +4832,7 @@ pub fn verify_run_with_options(
         log_path,
         reuse_from,
         timeout_ms,
-        &mut read_cfg,
+        VerifyCaseOptions::default(),
     )
 }
 
@@ -5243,7 +5422,70 @@ fn rollback_created_log_if_safe(full_log: &Path, full_receipt: &Path, written_sh
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TempResultsFileGuard {
+    path: PathBuf,
+}
+
+impl TempResultsFileGuard {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "b3-test-results-{}-{}.jsonl",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        ));
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+}
+
+impl Drop for TempResultsFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "missing_results_file".to_string())?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return Err("unsafe_results_file".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err("results_stream_too_large".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "unreadable_results_file".to_string())?;
+    if bytes.len() > max_bytes {
+        return Err("results_stream_too_large".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "non_utf8_results_stream".to_string())
+}
+
+fn read_captured_stdout_bounded(
+    out_buf: &[u8],
+    out_file: &mut Option<std::fs::File>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(f) = out_file.as_mut() {
+        f.seek(SeekFrom::Start(0))
+            .map_err(|_| "unreadable_stdout_spool".to_string())?;
+        let mut buf = Vec::new();
+        let mut limited = f.take((max_bytes + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|_| "unreadable_stdout_spool".to_string())?;
+        let _ = f.seek(SeekFrom::Start(0));
+        if buf.len() > max_bytes {
+            return Err("results_stream_too_large".to_string());
+        }
+        String::from_utf8(buf).map_err(|_| "non_utf8_results_stream".to_string())
+    } else {
+        if out_buf.len() > max_bytes {
+            return Err("results_stream_too_large".to_string());
+        }
+        String::from_utf8(out_buf.to_vec()).map_err(|_| "non_utf8_results_stream".to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 fn verify_run_with_options_with_cfg_reader(
     repo_root_raw: &str,
     verify_cmd: &str,
@@ -5257,12 +5499,45 @@ fn verify_run_with_options_with_cfg_reader(
     timeout_ms: Option<u64>,
     read_ign_cfg: IgnoredConfigReader<'_>,
 ) -> Result<(String, i32), B3Error> {
+    verify_run_with_options_with_cfg_reader_and_cases(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        VerifyCaseOptions::default(),
+        read_ign_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_run_with_options_with_cfg_reader_and_cases(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    case_opts: VerifyCaseOptions<'_>,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
     }
     if receipt_path.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --receipt-path", 1));
     }
+    let parsed_required_cases = parse_required_cases(case_opts.required_cases)
+        .map_err(|e| fail(format!("VERIFY_RUN_FAIL: invalid --required-case: {e}"), 1))?;
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
     let Some((full_receipt, receipt_rel)) =
@@ -5488,6 +5763,7 @@ fn verify_run_with_options_with_cfg_reader(
                     &cur_env_hash,
                     &req_paths_str,
                     &eff_scope,
+                    &parsed_required_cases,
                 )
                 .map(|rel_spec| (cand.as_str(), rel_spec))
             })
@@ -5524,6 +5800,7 @@ fn verify_run_with_options_with_cfg_reader(
                 false,
                 shared_maps.as_ref(),
                 shared_head,
+                &parsed_required_cases,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -5742,6 +6019,15 @@ fn verify_run_with_options_with_cfg_reader(
                         if let Some(owner) = dest_log_owner {
                             receipt_fields.push(format!("log_owner={owner}"));
                         }
+                        if let Some(fmt) = kv.get("proven_cases_format") {
+                            receipt_fields.push(format!("proven_cases_format={fmt}"));
+                        }
+                        if let (Some(pc), Some(psha)) =
+                            (kv.get("proven_cases"), kv.get("proven_cases_sha256"))
+                        {
+                            receipt_fields.push(format!("proven_cases={pc}"));
+                            receipt_fields.push(format!("proven_cases_sha256={psha}"));
+                        }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
                         if reuse_ns_lock.is_none() {
@@ -5884,6 +6170,11 @@ fn verify_run_with_options_with_cfg_reader(
     let out_cb_sink = Arc::clone(&out_sink);
     let err_cb_sink = Arc::clone(&err_sink);
 
+    let temp_results_guard = (!parsed_required_cases.is_empty()).then(TempResultsFileGuard::new);
+    let temp_results_path_str = temp_results_guard
+        .as_ref()
+        .map(|g| g.path.to_string_lossy().into_owned());
+
     let sw = Instant::now();
     let spawn_res = {
         #[cfg(windows)]
@@ -5892,13 +6183,16 @@ fn verify_run_with_options_with_cfg_reader(
             // mask a failing `$?`/`$LASTEXITCODE`. Never set `$ErrorActionPreference = 'Stop'`
             // globally, because native stderr output (e.g. `cargo test`) becomes a terminating
             // NativeCommandError when redirected under PowerShell 5.1.
-            let ps_env_owned = resolve_powershell_temp_overrides(
+            let mut ps_env_owned = resolve_powershell_temp_overrides(
                 &repo_root,
                 &spool_source,
                 std::env::var_os("TMP").as_deref(),
                 std::env::var_os("TEMP").as_deref(),
                 std::env::var_os("USERPROFILE").as_deref(),
             );
+            if let Some(ref p) = temp_results_path_str {
+                ps_env_owned.push(("B3_VERIFY_RESULTS_PATH", p.clone()));
+            }
             let ps_env: Vec<(&str, &str)> =
                 ps_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let wrapper = format!(
@@ -5942,7 +6236,10 @@ fn verify_run_with_options_with_cfg_reader(
         {
             // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
             // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
-            let no_env: [(&str, &str); 0] = [];
+            let mut unix_env: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref p) = temp_results_path_str {
+                unix_env.push(("B3_VERIFY_RESULTS_PATH", p.as_str()));
+            }
             let candidates = collect_unix_pipefail_shell_candidates();
             resolve_unix_pipefail_shell(&candidates, probe_shell_supports_pipefail).and_then(
                 |shell_prog| {
@@ -5950,7 +6247,7 @@ fn verify_run_with_options_with_cfg_reader(
                         shell_prog.as_os_str(),
                         &["-e", "-o", "pipefail", "-c", verify_cmd],
                         Some(&repo_root),
-                        &no_env,
+                        &unix_env,
                         &[],
                         None,
                         eff_timeout_ms,
@@ -6018,17 +6315,83 @@ fn verify_run_with_options_with_cfg_reader(
     let input_mutated = head_changed || tree_changed || env_changed;
 
     let tool_unavailable = summary.tool_unavailable;
+    let mut proven_cases_meta: Option<(String, String, String, usize)> = None;
+    let mut unproven_reason: Option<String> = None;
+
     let (status_val, failure_kind): (&str, Option<&str>) = if timed_out {
         ("TIMEOUT", Some("timeout"))
     } else if input_mutated {
         ("INPUT_MUTATED", Some("input_mutated"))
-    } else if cmd_exit == 0 {
-        ("PASS", None)
-    } else if tool_unavailable {
-        ("FAIL", Some("tool_unavailable"))
+    } else if cmd_exit != 0 {
+        if tool_unavailable {
+            ("FAIL", Some("tool_unavailable"))
+        } else {
+            ("FAIL", Some("command_failed"))
+        }
+    } else if !parsed_required_cases.is_empty() {
+        let fmt_trim = case_opts.test_results_format.trim();
+        if fmt_trim.is_empty() {
+            unproven_reason = Some("missing_structured_results".to_string());
+            ("UNPROVEN", Some("case_unproven"))
+        } else if let Some(fmt) = TestResultsFormat::parse(fmt_trim) {
+            let raw_results = if !case_opts.test_results_file.trim().is_empty() {
+                let fpath = Path::new(case_opts.test_results_file.trim());
+                let resolved = if fpath.is_absolute() {
+                    fpath.to_path_buf()
+                } else {
+                    repo_root.join(fpath)
+                };
+                read_bounded_utf8_file(&resolved, MAX_TEST_RESULTS_BYTES)
+            } else if let Some(ref guard) = temp_results_guard {
+                if std::fs::symlink_metadata(&guard.path)
+                    .is_ok_and(|m| m.is_file() && !is_reparse_or_symlink_meta(&m) && m.len() > 0)
+                {
+                    read_bounded_utf8_file(&guard.path, MAX_TEST_RESULTS_BYTES)
+                } else {
+                    read_captured_stdout_bounded(&out_buf, &mut out_file, MAX_TEST_RESULTS_BYTES)
+                }
+            } else {
+                read_captured_stdout_bounded(&out_buf, &mut out_file, MAX_TEST_RESULTS_BYTES)
+            };
+            match raw_results {
+                Ok(raw_text) => {
+                    let report = parse_structured_results(fmt, &repo_root, &raw_text);
+                    match evaluate_required_cases(&parsed_required_cases, &report, cmd_exit) {
+                        RequiredCaseProofOutcome::Proven {
+                            runner,
+                            proven_cases,
+                        } => {
+                            let enc = encode_proven_cases_field(&proven_cases);
+                            let sha = hash_proven_cases(&proven_cases);
+                            proven_cases_meta = Some((runner, enc, sha, proven_cases.len()));
+                            ("PASS", None)
+                        }
+                        RequiredCaseProofOutcome::Unproven { reason } => {
+                            unproven_reason = Some(reason);
+                            ("UNPROVEN", Some("case_unproven"))
+                        }
+                        RequiredCaseProofOutcome::SuiteFailed { reason } => {
+                            unproven_reason = Some(reason);
+                            ("FAIL", Some("command_failed"))
+                        }
+                    }
+                }
+                Err(reason) => {
+                    unproven_reason = Some(reason);
+                    ("UNPROVEN", Some("case_unproven"))
+                }
+            }
+        } else {
+            unproven_reason = Some(format!(
+                "unsupported_results_format({})",
+                normalize_single_line_ws(fmt_trim)
+            ));
+            ("UNPROVEN", Some("case_unproven"))
+        }
     } else {
-        ("FAIL", Some("command_failed"))
+        ("PASS", None)
     };
+    drop(temp_results_guard);
 
     let Some((post_receipt, _)) =
         resolve_artifact_path(&repo_root, receipt_path, ArtifactPurpose::VerifyReceipt)
@@ -6133,6 +6496,20 @@ fn verify_run_with_options_with_cfg_reader(
         if let Some(fk) = failure_kind {
             receipt_fields.push(format!("failure_kind={fk}"));
         }
+        if let Some(ref reason) = unproven_reason {
+            receipt_fields.push(format!(
+                "unproven_reason={}",
+                normalize_single_line_ws(reason)
+            ));
+        }
+        if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+            receipt_fields.push(format!(
+                "proven_cases_format={}",
+                normalize_single_line_ws(runner)
+            ));
+            receipt_fields.push(format!("proven_cases={enc}"));
+            receipt_fields.push(format!("proven_cases_sha256={sha}"));
+        }
         if let Some(ms) = eff_timeout_ms {
             receipt_fields.push(format!("timeout_ms={ms}"));
         }
@@ -6187,13 +6564,28 @@ fn verify_run_with_options_with_cfg_reader(
 
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
+        let extra = match proven_cases_meta {
+            Some((_, _, _, n)) => format!(" proven_cases={n}"),
+            None => String::new(),
+        };
         return Ok((
-            format!("VERIFY_PASS: exit=0 tree={short_tree} receipt={receipt_rel} duration_ms={duration_ms}"),
+            format!(
+                "VERIFY_PASS: exit=0 tree={short_tree} receipt={receipt_rel} duration_ms={duration_ms}{extra}"
+            ),
             0,
         ));
     }
 
     let mut header = match status_val {
+        "UNPROVEN" => {
+            let reason_disp = unproven_reason
+                .as_deref()
+                .map(normalize_single_line_ws)
+                .unwrap_or_else(|| "required_case_unproven".to_string());
+            format!(
+                "VERIFY_CASE_UNPROVEN: reason={reason_disp} command_exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
+            )
+        }
         "TIMEOUT" => {
             let tmo_disp = eff_timeout_ms
                 .map(|m| m.to_string())
@@ -6275,12 +6667,45 @@ pub fn verify_check_with_scope(
     has_target_commit_sha: bool,
     expected_scope: &str,
 ) -> Result<(String, i32), B3Error> {
+    verify_check_with_case_options(
+        repo_root_raw,
+        receipt_path,
+        expected_cmd,
+        relevant_paths,
+        ignore_dirty_paths,
+        target_commit_sha,
+        has_target_commit_sha,
+        expected_scope,
+        &[],
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt for `verify-check` with optional `--expected-scope`
+/// and repeatable `--required-case` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_check_with_case_options(
+    repo_root_raw: &str,
+    receipt_path: &str,
+    expected_cmd: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    target_commit_sha: &str,
+    has_target_commit_sha: bool,
+    expected_scope: &str,
+    required_cases_raw: &[String],
+) -> Result<(String, i32), B3Error> {
     if has_target_commit_sha && target_commit_sha.trim().is_empty() {
         return Err(fail("VERIFY_CHECK_FAIL: empty --target-commit-sha", 1));
     }
+    let parsed_required_cases = parse_required_cases(required_cases_raw).map_err(|e| {
+        fail(
+            format!("VERIFY_CHECK_FAIL: invalid --required-case: {e}"),
+            1,
+        )
+    })?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_CHECK_FAIL", true, None)?;
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let res = test_verify_receipt_checked(
+    let res = test_verify_receipt_checked_with_cases(
         &repo_root,
         receipt_path,
         &ignored,
@@ -6288,6 +6713,7 @@ pub fn verify_check_with_scope(
         relevant_paths,
         target_commit_sha,
         expected_scope,
+        &parsed_required_cases,
     );
     Ok((res.message, res.code))
 }
@@ -9048,28 +9474,55 @@ mod tests {
 
         // Wrong cmd, FAIL status, uncovered path, and scope upgrade are all rejected cheaply (0 Git calls).
         assert!(prefilter_reuse_candidate(
-            &repo, &wrong_cmd, &cmd_sha, &env_h, "src/a.rs", "scoped"
+            &repo,
+            &wrong_cmd,
+            &cmd_sha,
+            &env_h,
+            "src/a.rs",
+            "scoped",
+            &[]
         )
         .is_none());
-        assert!(
-            prefilter_reuse_candidate(&repo, &failed, &cmd_sha, &env_h, "src/a.rs", "scoped")
-                .is_none()
-        );
         assert!(prefilter_reuse_candidate(
-            &repo, &scoped_ok, &cmd_sha, &env_h, "src/c.rs", "scoped"
+            &repo,
+            &failed,
+            &cmd_sha,
+            &env_h,
+            "src/a.rs",
+            "scoped",
+            &[]
+        )
+        .is_none());
+        assert!(prefilter_reuse_candidate(
+            &repo,
+            &scoped_ok,
+            &cmd_sha,
+            &env_h,
+            "src/c.rs",
+            "scoped",
+            &[]
         )
         .is_none());
         assert!(
-            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "ALL", "full").is_none()
+            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "ALL", "full", &[])
+                .is_none()
         );
 
         // Matching scoped receipt returns its exact rel_spec (not repo-wide ALL); full returns empty (= ALL).
         assert_eq!(
-            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            prefilter_reuse_candidate(
+                &repo,
+                &scoped_ok,
+                &cmd_sha,
+                &env_h,
+                "src/a.rs",
+                "scoped",
+                &[]
+            ),
             Some(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
         );
         assert_eq!(
-            prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped", &[]),
             Some(Vec::new())
         );
 

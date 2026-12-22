@@ -10083,3 +10083,572 @@ fn f08_unix_literal_tab_filename_rejected_by_control_char_validation() {
         );
     }
 }
+
+const NODE_EVENTS_REPORTER_DATA_URL: &str = "data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgYXN5bmMgZnVuY3Rpb24qKHMpe2ZvciBhd2FpdChjb25zdCBlIG9mIHMpaWYoZS50eXBlPT09J3Rlc3Q6c3RhcnQnfHxlLnR5cGU9PT0ndGVzdDpwYXNzJ3x8ZS50eXBlPT09J3Rlc3Q6ZmFpbCd8fGUudHlwZT09PSd0ZXN0OnN1bW1hcnknKXlpZWxkIEpTT04uc3RyaW5naWZ5KGUpKydcbid9";
+
+fn node_available() -> bool {
+    std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn v292_required_case_proof_portable_b3_schema_and_disambiguation() {
+    let tmp = TempDirGuard::new("v292-portable-proof");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(
+        &repo.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    git_in(&repo, &["add", "src/calc.rs"]);
+    git_in(&repo, &["commit", "-m", "add calc"]);
+
+    let r = repo.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s)];
+    let (nc, _, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            r,
+            "--slug",
+            "v292-portable",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nerr}");
+    let (rc, run_dir_raw, rerr) =
+        run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    assert_eq!(rc, 0, "{rerr}");
+    let run_dir = run_dir_raw.trim();
+
+    // Portable b3-test-results-v1 report written via B3_VERIFY_RESULTS_PATH (outside repo, auto-cleaned)
+    let report_json = r#"{"schema":"b3-test-results-v1","runner":"custom-pilot","complete":true,"suite_failed":false,"cases":[{"file":"tests/calc.test","suite":["math"],"case":"handles zero","status":"pass","params":"x=0","shard":"1/2","attempt":1},{"file":"tests/calc.test","suite":["math"],"case":"handles zero","status":"pass","params":"x=1","shard":"2/2","attempt":1},{"file":"tests/calc.test","suite":["math"],"case":"unrelated skipped","status":"skip"}]}"#;
+    let write_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -Path $env:B3_VERIFY_RESULTS_PATH -Value '{}'; Write-Output 'ok'",
+            report_json.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"; echo ok",
+            report_json
+        )
+    };
+
+    // 1. Ambiguous without params/shard -> UNPROVEN(ambiguous_duplicate_target)
+    let rec_ambig = format!("{run_dir}/evidence/T_AMBIG.verify");
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_AMBIG",
+            "--verify-cmd",
+            &write_cmd,
+            "--required-case",
+            "file=tests/calc.test|suite=math|case=handles zero",
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &rec_ambig,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c1, 1, "ambiguous duplicate must fail closed: {o1}\n{e1}");
+    assert!(
+        format!("{o1}\n{e1}").contains("VERIFY_CASE_UNPROVEN")
+            && format!("{o1}\n{e1}").contains("ambiguous_duplicate_target"),
+        "expected ambiguous_duplicate_target: {o1}\n{e1}"
+    );
+
+    // 2. Disambiguated with params + shard + attempt -> PASS, log_path=none (short output discarded)
+    let rec_ok = format!("{run_dir}/evidence/T_OK.verify");
+    let req_spec =
+        "file=tests/calc.test|suite=math|case=handles zero|params=x=0|shard=1/2|attempt=1";
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_OK",
+            "--verify-cmd",
+            &write_cmd,
+            "--required-case",
+            req_spec,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--receipt-path",
+            &rec_ok,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c2, 0, "disambiguated required case must pass: {o2}\n{e2}");
+    assert!(
+        o2.contains("VERIFY_PASS:") && o2.contains("proven_cases=1"),
+        "{o2}"
+    );
+    let rcpt_body = fs::read_to_string(&rec_ok).unwrap();
+    assert!(
+        rcpt_body.contains("log_path=none"),
+        "no permanent raw log for short pass:\n{rcpt_body}"
+    );
+    assert!(
+        rcpt_body.contains("proven_cases_format=custom-pilot"),
+        "{rcpt_body}"
+    );
+    assert!(rcpt_body.contains("proven_cases_sha256="), "{rcpt_body}");
+
+    // 3. Receipt reuse works for matching required case and skips reuse for an unproven case
+    let rec_reuse = format!("{run_dir}/evidence/T_REUSE.verify");
+    let (c3, o3, e3) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_REUSE",
+            "--verify-cmd",
+            &write_cmd,
+            "--required-case",
+            req_spec,
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--reuse-from",
+            &rec_ok,
+            "--receipt-path",
+            &rec_reuse,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c3, 0,
+        "matching required-case receipt should reuse: {o3}\n{e3}"
+    );
+    assert!(o3.contains("VERIFY_REUSED:"), "{o3}");
+    let (vc_ok, vo_ok, ve_ok) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_reuse,
+            "--required-case",
+            req_spec,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        vc_ok, 0,
+        "reused receipt must pass verify-check: {vo_ok}\n{ve_ok}"
+    );
+
+    // 4. Unsupported results format / missing format leaves criterion unproven (never PASS)
+    let rec_unsup = format!("{run_dir}/evidence/T_UNSUP.verify");
+    let plain_cmd = if cfg!(windows) {
+        "Write-Output 'all green'; exit 0"
+    } else {
+        "echo 'all green'"
+    };
+    let (c4, o4, e4) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_UNSUP",
+            "--verify-cmd",
+            plain_cmd,
+            "--required-case",
+            req_spec,
+            "--test-results-format",
+            "unsupported-runner",
+            "--receipt-path",
+            &rec_unsup,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c4, 1, "unsupported runner must fail closed: {o4}\n{e4}");
+    assert!(
+        format!("{o4}\n{e4}").contains("unsupported_results_format"),
+        "{o4}\n{e4}"
+    );
+
+    // 5. Plain command receipt remains valid for command-only checks, but rejected when required-case is demanded
+    let rec_plain = format!("{run_dir}/evidence/T_PLAIN.verify");
+    let (c5, o5, e5) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_PLAIN",
+            "--verify-cmd",
+            plain_cmd,
+            "--receipt-path",
+            &rec_plain,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c5, 0, "plain command receipt stays valid: {o5}\n{e5}");
+    let (c5a, o5a, e5a) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_plain,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c5a, 0,
+        "plain verify-check passes on plain command receipt: {o5a}\n{e5a}"
+    );
+    let (c5b, o5b, e5b) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_plain,
+            "--required-case",
+            req_spec,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c5b, 1,
+        "plain receipt cannot satisfy required-case check: {o5b}\n{e5b}"
+    );
+    assert!(
+        format!("{o5b}\n{e5b}").contains("VERIFY_CASE_UNPROVEN"),
+        "{o5b}\n{e5b}"
+    );
+
+    // 6. Tampered proven_cases without matching sha256 fails as VERIFY_CORRUPT
+    let tampered = rcpt_body.replace("handles zero", "forged case");
+    let rec_tampered = format!("{run_dir}/evidence/T_TAMPER.verify");
+    write_lf(Path::new(&rec_tampered), &tampered);
+    let (c6, o6, e6) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_tampered,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(c6, 1, "tampered proven_cases must fail: {o6}\n{e6}");
+    assert!(
+        format!("{o6}\n{e6}").contains("VERIFY_CORRUPT"),
+        "{o6}\n{e6}"
+    );
+}
+
+#[test]
+fn v292_node_native_test_runner_pilot_positive_and_negative_controls() {
+    if !node_available() {
+        eprintln!("SKIP: node binary not available in PATH");
+        return;
+    }
+    let tmp = TempDirGuard::new("v292-node-pilot");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+
+    write_lf(
+        &repo.join("tests/controls.test.mjs"),
+        r#"import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+describe('alpha', () => {
+  it('proven target', () => { assert.equal(2 + 2, 4); });
+  it.skip('skipped target', () => { assert.equal(1, 2); });
+  it.todo('todo target');
+});
+
+describe('beta', () => {
+  it('proven target', () => { assert.equal(3 + 3, 6); });
+});
+
+describe('dups', () => {
+  it('dup case', () => { assert.equal(1, 1); });
+  it('dup case', () => { assert.equal(1, 1); });
+});
+"#,
+    );
+    write_lf(
+        &repo.join("tests/empty.test.mjs"),
+        "// synthetic empty file\n",
+    );
+    write_lf(
+        &repo.join("tests/failing_suite.test.mjs"),
+        r#"import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+describe('mixed', () => {
+  it('passing target', () => { assert.equal(1, 1); });
+  it('failing sibling', () => { assert.equal(1, 2); });
+});
+"#,
+    );
+    git_in(&repo, &["add", "tests/"]);
+    git_in(&repo, &["commit", "-m", "add node test fixtures"]);
+
+    let r = repo.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let env = [("B3_STATE_DIR", state_s)];
+    let (nc, _, nerr) = run_b3_env(
+        &["guard", "new-run", "--repo-root", r, "--slug", "v292-node"],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nerr}");
+    let (rc, run_dir_raw, rerr) =
+        run_b3_env(&["guard", "resolve-run", "--repo-root", r], None, &env, &[]);
+    assert_eq!(rc, 0, "{rerr}");
+    let run_dir = run_dir_raw.trim();
+
+    let node_cmd = |extra: &str| -> String {
+        format!("node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' {extra}")
+    };
+
+    // Positive: proven target + unrelated skip/todo in same suite -> PASS with log_path=none
+    let rec_pass = format!("{run_dir}/evidence/T_PASS.verify");
+    let target_alpha = "file=tests/controls.test.mjs|suite=alpha|case=proven target";
+    let (c_pass, o_pass, e_pass) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_PASS",
+            "--verify-cmd",
+            &node_cmd("tests/controls.test.mjs"),
+            "--required-case",
+            target_alpha,
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &rec_pass,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        c_pass, 0,
+        "proven target with unrelated skip must PASS: {o_pass}\n{e_pass}"
+    );
+    assert!(
+        o_pass.contains("VERIFY_PASS:") && o_pass.contains("proven_cases=1"),
+        "{o_pass}"
+    );
+    let pass_body = fs::read_to_string(&rec_pass).unwrap();
+    assert!(
+        pass_body.contains("log_path=none"),
+        "short pass output discarded without permanent log:\n{pass_body}"
+    );
+
+    // Negative controls via real Node native test runner:
+    let neg_cases = [
+        (
+            "T_EMPTY_SEL",
+            node_cmd("--test-name-pattern=no_such_test tests/controls.test.mjs"),
+            target_alpha,
+            "synthetic_file_pass",
+        ),
+        (
+            "T_SYNTH_FILE",
+            node_cmd("tests/empty.test.mjs"),
+            "file=tests/empty.test.mjs|case=empty.test.mjs",
+            "synthetic_file_pass",
+        ),
+        (
+            "T_SKIPPED",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/controls.test.mjs|suite=alpha|case=skipped target",
+            "target_skipped",
+        ),
+        (
+            "T_TODO",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/controls.test.mjs|suite=alpha|case=todo target",
+            "target_todo",
+        ),
+        (
+            "T_GREEN_SIB",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/controls.test.mjs|suite=alpha|case=never existed",
+            "target_not_executed_green_sibling",
+        ),
+        (
+            "T_WRONG_FILE",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/other.test.mjs|suite=alpha|case=proven target",
+            "wrong_file",
+        ),
+        (
+            "T_WRONG_SUITE",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/controls.test.mjs|suite=gamma|case=proven target",
+            "wrong_suite",
+        ),
+        (
+            "T_AMBIG_DUP",
+            node_cmd("tests/controls.test.mjs"),
+            "file=tests/controls.test.mjs|suite=dups|case=dup case",
+            "ambiguous_duplicate_target",
+        ),
+    ];
+
+    for (tid, cmd, req, expect_tok) in neg_cases {
+        let rcpt = format!("{run_dir}/evidence/{tid}.verify");
+        let (code, out, err) = run_b3_env(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                r,
+                "--task-id",
+                tid,
+                "--verify-cmd",
+                &cmd,
+                "--required-case",
+                req,
+                "--test-results-format",
+                "node-test-events",
+                "--receipt-path",
+                &rcpt,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        let comb = format!("{out}\n{err}");
+        assert_eq!(code, 1, "{tid}: expected exit 1, got {code}: {comb}");
+        assert!(
+            comb.contains("VERIFY_CASE_UNPROVEN") && comb.contains(expect_tok),
+            "{tid}: expected VERIFY_CASE_UNPROVEN + '{expect_tok}', got: {comb}"
+        );
+        // verify-check must also reject the UNPROVEN receipt
+        let (vc, vo, ve) = run_b3_env(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                r,
+                "--receipt-path",
+                &rcpt,
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(
+            vc, 1,
+            "{tid}: verify-check must reject UNPROVEN receipt: {vo}\n{ve}"
+        );
+        assert!(
+            format!("{vo}\n{ve}").contains("VERIFY_CASE_UNPROVEN"),
+            "{vo}\n{ve}"
+        );
+    }
+
+    // Failing required suite still FAILS (VERIFY_FAIL) even when the required target case itself passed
+    let rec_fail_suite = format!("{run_dir}/evidence/T_FAIL_SUITE.verify");
+    let (cf, of, ef) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--task-id",
+            "T_FAIL_SUITE",
+            "--verify-cmd",
+            &node_cmd("tests/failing_suite.test.mjs"),
+            "--required-case",
+            "file=tests/failing_suite.test.mjs|suite=mixed|case=passing target",
+            "--test-results-format",
+            "node-test-events",
+            "--receipt-path",
+            &rec_fail_suite,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        cf, 1,
+        "failing suite must fail even when target passed: {of}\n{ef}"
+    );
+    assert!(format!("{of}\n{ef}").contains("VERIFY_FAIL:"), "{of}\n{ef}");
+
+    // Stale evidence invalidation + precommit integration
+    write_lf(
+        &repo.join("tests/controls.test.mjs"),
+        "// modified after verify\n",
+    );
+    let (vs, vso, vse) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            &rec_pass,
+            "--required-case",
+            target_alpha,
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(
+        vs, 2,
+        "edited file must invalidate required-case receipt as VERIFY_STALE: {vso}\n{vse}"
+    );
+    assert!(
+        format!("{vso}\n{vse}").contains("VERIFY_STALE"),
+        "{vso}\n{vse}"
+    );
+}

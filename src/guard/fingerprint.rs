@@ -18,6 +18,7 @@ pub struct ContractFingerprintInput {
     pub sources: Vec<String>,
     pub evidence_conditions: Vec<String>,
     pub verification: Vec<String>,
+    pub required_cases: Vec<String>,
 }
 
 fn push_unique_sorted(items: &[String], path_mode: bool, drop_none_sentinel: bool) -> Vec<String> {
@@ -73,6 +74,7 @@ struct NormalizedContractFields {
     sources: Vec<String>,
     evidence_conditions: Vec<String>,
     verification: Vec<String>,
+    required_cases: Vec<String>,
 }
 
 fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedContractFields {
@@ -88,6 +90,7 @@ fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedCont
         sources: push_unique_sorted(&input.sources, false, true),
         evidence_conditions: push_unique_sorted(&input.evidence_conditions, false, true),
         verification: push_ordered_items(&input.verification),
+        required_cases: push_unique_sorted(&input.required_cases, false, true),
     }
 }
 
@@ -105,6 +108,9 @@ fn encode_normalized_contract(fields: &NormalizedContractFields) -> Vec<u8> {
     write_framed_field(&mut buf, "sources", &fields.sources);
     write_framed_field(&mut buf, "evidence_conditions", &fields.evidence_conditions);
     write_framed_field(&mut buf, "verification", &fields.verification);
+    if !fields.required_cases.is_empty() {
+        write_framed_field(&mut buf, "required_cases", &fields.required_cases);
+    }
     buf
 }
 
@@ -212,6 +218,7 @@ mod tests {
             sources: vec!["S001@abc".into()],
             evidence_conditions: vec!["OS=linux".into()],
             verification: vec!["cargo test".into()],
+            required_cases: Vec::new(),
         };
         let fp_base = run_extended(&base).unwrap();
 

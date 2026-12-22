@@ -7,7 +7,8 @@ use crate::git::{
     run_git_name_status_z, run_git_paths_z, test_git_mid_operation, test_repo_case_insensitive,
     GitZMode,
 };
-use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
+use crate::guard::test_proof::parse_required_cases;
+use crate::guard::verify::{test_verify_receipt_checked_with_cases, validate_receipt_covers_paths};
 
 #[derive(Clone, Copy)]
 enum AllowedScope<'a> {
@@ -34,6 +35,28 @@ pub fn run(
     expected_cmd: &str,
     relevant_paths: &str,
 ) -> Result<String, B3Error> {
+    run_with_cases(
+        repo_root_raw,
+        allowed_paths,
+        require_verify_receipt,
+        ignore_dirty_paths,
+        expected_cmd,
+        relevant_paths,
+        &[],
+    )
+}
+
+/// Validates staged index state, allowed paths, secrets, checkpoint exclusion,
+/// and optional verification receipt binding including required test cases prior to commit.
+pub fn run_with_cases(
+    repo_root_raw: &str,
+    allowed_paths: &str,
+    require_verify_receipt: &str,
+    ignore_dirty_paths: &str,
+    expected_cmd: &str,
+    relevant_paths: &str,
+    required_cases: &[String],
+) -> Result<String, B3Error> {
     run_inner(
         repo_root_raw,
         AllowedScope::ExplicitCli(allowed_paths),
@@ -41,6 +64,7 @@ pub fn run(
         ignore_dirty_paths,
         expected_cmd,
         relevant_paths,
+        required_cases,
     )
 }
 
@@ -55,7 +79,15 @@ pub(crate) fn run_for_hook(
         Some(csv) => AllowedScope::HookExplicit(csv),
         None => AllowedScope::HookImplicit,
     };
-    run_inner(repo_root_raw, scope, require_verify_receipt, "", "", "")
+    run_inner(
+        repo_root_raw,
+        scope,
+        require_verify_receipt,
+        "",
+        "",
+        "",
+        &[],
+    )
 }
 
 fn run_inner(
@@ -65,16 +97,21 @@ fn run_inner(
     ignore_dirty_paths: &str,
     expected_cmd: &str,
     relevant_paths: &str,
+    required_cases_raw: &[String],
 ) -> Result<String, B3Error> {
     let req_receipt = require_verify_receipt.trim();
     if req_receipt.is_empty()
-        && (!expected_cmd.trim().is_empty() || !relevant_paths.trim().is_empty())
+        && (!expected_cmd.trim().is_empty()
+            || !relevant_paths.trim().is_empty()
+            || !required_cases_raw.is_empty())
     {
         return Err(fail(
-            "PRECOMMIT_FAIL: --expected-cmd and --relevant-paths require --require-verify-receipt",
+            "PRECOMMIT_FAIL: --expected-cmd, --relevant-paths, and --required-case require --require-verify-receipt",
             1,
         ));
     }
+    let parsed_required_cases = parse_required_cases(required_cases_raw)
+        .map_err(|e| fail(format!("PRECOMMIT_FAIL: invalid --required-case: {e}"), 1))?;
 
     let no_env: [(&str, &str); 0] = [];
     let repo_root = normalize_repo_root(repo_root_raw)?;
@@ -373,13 +410,15 @@ fn run_inner(
             }
         }
 
-        let vr = test_verify_receipt(
+        let vr = test_verify_receipt_checked_with_cases(
             &repo_root,
             req_receipt,
             &ignored,
             expected_cmd,
             relevant_paths,
             "",
+            "",
+            &parsed_required_cases,
         );
         if vr.code != 0 {
             return Err(fail(
