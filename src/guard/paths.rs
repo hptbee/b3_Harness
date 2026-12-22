@@ -135,15 +135,116 @@ pub(crate) fn write_run_schema_v2(run_dir: &Path) -> Result<(), B3Error> {
     write_atomic_lf(&run_dir.join(RUN_SCHEMA_FILENAME), &body)
 }
 
+fn is_verify_receipt_candidate_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".verify")
+        || low.ends_with(".receipt")
+        || low.contains(".verify.tmp.")
+        || low.contains(".receipt.tmp.")
+}
+
+fn scan_receipts_for_attempt_markers(dir: &Path, depth: usize) -> Result<bool, B3Error> {
+    const MAX_SCAN_DEPTH: usize = 8;
+    if depth > MAX_SCAN_DEPTH {
+        return Err(fail(
+            "RUN_SCHEMA_CORRUPT: excessive directory nesting while scanning run evidence",
+            1,
+        ));
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(fail(
+                format!("RUN_SCHEMA_CORRUPT: cannot inspect {}: {e}", dir.display()),
+                1,
+            ));
+        }
+    };
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+        return Err(fail(
+            format!(
+                "RUN_SCHEMA_CORRUPT: unsafe or non-directory evidence path {}",
+                dir.display()
+            ),
+            1,
+        ));
+    }
+    for ent in fs::read_dir(dir).map_err(|e| {
+        fail(
+            format!("RUN_SCHEMA_CORRUPT: cannot read {}: {e}", dir.display()),
+            1,
+        )
+    })? {
+        let p = ent
+            .map_err(|e| {
+                fail(
+                    format!("RUN_SCHEMA_CORRUPT: cannot iterate {}: {e}", dir.display()),
+                    1,
+                )
+            })?
+            .path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let em = fs::symlink_metadata(&p).map_err(|e| {
+            fail(
+                format!("RUN_SCHEMA_CORRUPT: cannot inspect {}: {e}", p.display()),
+                1,
+            )
+        })?;
+        if is_reparse_or_symlink_meta(&em) {
+            return Err(fail(
+                format!("RUN_SCHEMA_CORRUPT: symlinked entry '{fname}' in run evidence"),
+                1,
+            ));
+        }
+        if em.is_dir() {
+            if scan_receipts_for_attempt_markers(&p, depth + 1)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        if !em.is_file() || !is_verify_receipt_candidate_name(fname) {
+            continue;
+        }
+        let raw = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT")?;
+        if raw.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("attempt_seq=")
+                || t.starts_with("attempt_id=")
+                || t.starts_with("fp_version=")
+                || t.starts_with("verifier_kind=")
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn dir_has_attempt_aware_artifacts(run_dir: &Path) -> Result<bool, B3Error> {
-    if fs::symlink_metadata(run_dir.join(ATTEMPT_SEQ_FILENAME)).is_ok() {
-        return Ok(true);
+    match fs::symlink_metadata(run_dir.join(ATTEMPT_SEQ_FILENAME)) {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("RUN_SCHEMA_CORRUPT: cannot inspect .attempt-seq: {e}"),
+                1,
+            ));
+        }
     }
     let disp_dir = run_dir.join("dispatches");
     match fs::symlink_metadata(&disp_dir) {
         Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {
-            if fs::symlink_metadata(disp_dir.join(ATTEMPT_SEQ_FILENAME)).is_ok() {
-                return Ok(true);
+            match fs::symlink_metadata(disp_dir.join(ATTEMPT_SEQ_FILENAME)) {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(fail(
+                        format!("RUN_SCHEMA_CORRUPT: cannot inspect dispatches/.attempt-seq: {e}"),
+                        1,
+                    ));
+                }
             }
             for ent in fs::read_dir(&disp_dir).map_err(|e| {
                 fail(
@@ -162,10 +263,23 @@ fn dir_has_attempt_aware_artifacts(run_dir: &Path) -> Result<bool, B3Error> {
                 let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if fname.starts_with('.')
-                    || fname.contains(".tmp.")
-                    || !fname.ends_with(".dispatch")
-                {
+                let em = fs::symlink_metadata(&p).map_err(|e| {
+                    fail(
+                        format!("RUN_SCHEMA_CORRUPT: cannot inspect dispatch entry '{fname}': {e}"),
+                        1,
+                    )
+                })?;
+                if is_reparse_or_symlink_meta(&em) {
+                    return Err(fail(
+                        format!("RUN_SCHEMA_CORRUPT: symlinked dispatch entry '{fname}'"),
+                        1,
+                    ));
+                }
+                if !em.is_file() {
+                    continue;
+                }
+                let low = fname.to_ascii_lowercase();
+                if !(low.ends_with(".dispatch") || low.contains(".dispatch.tmp.")) {
                     continue;
                 }
                 let raw = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT")?;
@@ -191,38 +305,47 @@ fn dir_has_attempt_aware_artifacts(run_dir: &Path) -> Result<bool, B3Error> {
             ));
         }
     }
-    for ev_dir in [run_dir.to_path_buf(), run_dir.join("evidence")] {
-        let Ok(m) = fs::symlink_metadata(&ev_dir) else {
+    for ent in fs::read_dir(run_dir)
+        .map_err(|e| fail(format!("RUN_SCHEMA_CORRUPT: cannot scan run_dir: {e}"), 1))?
+    {
+        let p = ent
+            .map_err(|e| fail(format!("RUN_SCHEMA_CORRUPT: cannot read run_dir: {e}"), 1))?
+            .path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+        if !is_verify_receipt_candidate_name(fname) {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&ev_dir) else {
+        let em = fs::symlink_metadata(&p).map_err(|e| {
+            fail(
+                format!("RUN_SCHEMA_CORRUPT: cannot inspect '{fname}': {e}"),
+                1,
+            )
+        })?;
+        if is_reparse_or_symlink_meta(&em) {
+            return Err(fail(
+                format!("RUN_SCHEMA_CORRUPT: symlinked receipt '{fname}'"),
+                1,
+            ));
+        }
+        if !em.is_file() {
             continue;
-        };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let low = fname.to_ascii_lowercase();
-            if fname.starts_with('.')
-                || fname.contains(".tmp.")
-                || !(low.ends_with(".verify") || low.ends_with(".receipt"))
-            {
-                continue;
-            }
-            if let Ok(raw) = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT") {
-                if raw.lines().any(|l| {
-                    let t = l.trim_start();
-                    t.starts_with("attempt_seq=")
-                        || t.starts_with("attempt_id=")
-                        || t.starts_with("fp_version=")
-                }) {
-                    return Ok(true);
-                }
-            }
+        }
+        let raw = read_nonlink_file_checked(&p, fname, "RUN_SCHEMA_CORRUPT")?;
+        if raw.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("attempt_seq=")
+                || t.starts_with("attempt_id=")
+                || t.starts_with("fp_version=")
+                || t.starts_with("verifier_kind=")
+        }) {
+            return Ok(true);
+        }
+    }
+    for sub in ["evidence", "review-loop"] {
+        if scan_receipts_for_attempt_markers(&run_dir.join(sub), 0)? {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1851,6 +1974,7 @@ pub(crate) fn progress_matches_dispatch_ci(
     row.id == rec.task_id
         && phase_ok
         && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
+        && (row.dispatch_attempt_id.is_empty() || row.dispatch_attempt_id == rec.attempt_id)
         && (row.mode.is_empty() || row.mode.eq_ignore_ascii_case(&rec.mode))
         && worker_roots_match_if_present_ci(&row.worker_root, &rec.worker_root, case_ins)
         && (row.dispatch_plan_version.is_empty()
@@ -2509,16 +2633,6 @@ pub(crate) fn authorize_verify_write_target_with_attempt(
         }
     }
     Ok(lease)
-}
-
-#[allow(dead_code)]
-pub(crate) fn authorize_verify_write_target(
-    repo_root: &Path,
-    full_path: &Path,
-    task_id: Option<&str>,
-    expected: Option<&VerifyWriteLease>,
-) -> Result<VerifyWriteLease, B3Error> {
-    authorize_verify_write_target_with_attempt(repo_root, full_path, task_id, None, expected)
 }
 
 /// Ensures native writes target an existing run directory and obey ownership policy.
@@ -4217,7 +4331,9 @@ mod progress_identity_tests {
 
     #[test]
     fn pr102_r4_authorize_verify_write_target_binds_and_revalidates_leases() {
-        use super::{authorize_verify_write_target, resolve_repo_state_root, worktree_key};
+        use super::{
+            authorize_verify_write_target_with_attempt, resolve_repo_state_root, worktree_key,
+        };
         use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
         use std::fs;
 
@@ -4269,36 +4385,64 @@ mod progress_identity_tests {
         // Bind lease for peer worker w1.
         write_disp("t001__w1.dispatch", "active", "w1", "1", &fp1);
         let lease_w1 =
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), None).expect("bind w1");
+            authorize_verify_write_target_with_attempt(&peer, &receipt, Some("T001"), None, None)
+                .expect("bind w1");
         // Valid unchanged revalidation succeeds.
-        assert!(
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), Some(&lease_w1)).is_ok()
-        );
+        assert!(authorize_verify_write_target_with_attempt(
+            &peer,
+            &receipt,
+            Some("T001"),
+            None,
+            Some(&lease_w1)
+        )
+        .is_ok());
 
         // Identical-fingerprint reassignment (w1 -> w2) fails bound revalidation.
         write_disp("t001__w1.dispatch", "exited", "w1", "1", &fp1);
         write_disp("t001__w2.dispatch", "active", "w2", "1", &fp1);
         assert!(
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), Some(&lease_w1)).is_err(),
+            authorize_verify_write_target_with_attempt(
+                &peer,
+                &receipt,
+                Some("T001"),
+                None,
+                Some(&lease_w1)
+            )
+            .is_err(),
             "same-fp worker reassignment must fail bound lease"
         );
 
         // Bind w2, then changed-fingerprint reassignment (w2 -> w3) fails bound revalidation.
         let lease_w2 =
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), None).expect("bind w2");
+            authorize_verify_write_target_with_attempt(&peer, &receipt, Some("T001"), None, None)
+                .expect("bind w2");
         write_disp("t001__w2.dispatch", "exited", "w2", "1", &fp1);
         write_disp("t001__w3.dispatch", "active", "w3", "2", &fp2);
         assert!(
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), Some(&lease_w2)).is_err(),
+            authorize_verify_write_target_with_attempt(
+                &peer,
+                &receipt,
+                Some("T001"),
+                None,
+                Some(&lease_w2)
+            )
+            .is_err(),
             "changed-fp worker reassignment must fail bound lease"
         );
 
         // Parent lease cannot be revalidated as peer lease.
         let parent_lease =
-            authorize_verify_write_target(&owner, &receipt, Some("T001"), None).expect("parent");
+            authorize_verify_write_target_with_attempt(&owner, &receipt, Some("T001"), None, None)
+                .expect("parent");
         assert!(
-            authorize_verify_write_target(&peer, &receipt, Some("T001"), Some(&parent_lease))
-                .is_err(),
+            authorize_verify_write_target_with_attempt(
+                &peer,
+                &receipt,
+                Some("T001"),
+                None,
+                Some(&parent_lease)
+            )
+            .is_err(),
             "parent->peer lease transition must fail"
         );
 
@@ -4314,19 +4458,32 @@ mod progress_identity_tests {
             .unwrap();
         };
         write_legacy("lw1", &fp1);
-        let legacy_lease = authorize_verify_write_target(&peer, &t2_receipt, Some("T002"), None)
-            .expect("legacy bind lw1");
-        assert!(authorize_verify_write_target(
+        let legacy_lease = authorize_verify_write_target_with_attempt(
             &peer,
             &t2_receipt,
             Some("T002"),
+            None,
+            None,
+        )
+        .expect("legacy bind lw1");
+        assert!(authorize_verify_write_target_with_attempt(
+            &peer,
+            &t2_receipt,
+            Some("T002"),
+            None,
             Some(&legacy_lease)
         )
         .is_ok());
         write_legacy("lw2", &fp1);
         assert!(
-            authorize_verify_write_target(&peer, &t2_receipt, Some("T002"), Some(&legacy_lease))
-                .is_err(),
+            authorize_verify_write_target_with_attempt(
+                &peer,
+                &t2_receipt,
+                Some("T002"),
+                None,
+                Some(&legacy_lease)
+            )
+            .is_err(),
             "legacy progress reassignment with identical fp must fail bound lease"
         );
     }

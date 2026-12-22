@@ -1426,44 +1426,101 @@ fn v293_prb_wrong_attempt_receipt_late_exit_and_superseded_worker() {
         "expected DISPATCH_ALREADY_EXITED: {le_o}\n{le_e}"
     );
 
-    // Superseded worker attempting verify-run with --attempt-id T001#1 MUST fail STATE_OWNERSHIP
-    // and leave attempt #3's receipt and log byte-identical.
-    let (sw_c, sw_o, sw_e) = hs.b3(&[
+    // Superseded worker attempting verify-run with --attempt-id T001#1 (cancelled) OR T001#2
+    // (completed, then superseded by #3) MUST fail STATE_OWNERSHIP and leave attempt #3's
+    // receipt and log byte-identical. (T001#2 specifically guards against accepting completed-but-superseded writes.)
+    for stale_aid in ["T001#1", "T001#2"] {
+        let (sw_c, sw_o, sw_e) = hs.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "T001",
+            "--attempt-id",
+            stale_aid,
+            "--verify-cmd",
+            "echo superseded",
+            "--receipt-path",
+            &t1_rcpt,
+            "--log-path",
+            &t1_log,
+            "--relevant-paths",
+            "src/f1.txt",
+        ]);
+        assert_ne!(
+            sw_c, 0,
+            "superseded {stale_aid} verify-run must be rejected: {sw_o}\n{sw_e}"
+        );
+        assert!(
+            format!("{sw_o}\n{sw_e}").contains("STATE_OWNERSHIP"),
+            "expected STATE_OWNERSHIP for superseded {stale_aid} write: {sw_o}\n{sw_e}"
+        );
+        assert_eq!(
+            fs::read(&t1_rcpt).unwrap(),
+            protected_rcpt,
+            "superseded {stale_aid} must not alter attempt #3 receipt"
+        );
+        assert_eq!(
+            fs::read(&t1_log).unwrap(),
+            protected_log,
+            "superseded {stale_aid} must not alter attempt #3 log"
+        );
+    }
+
+    // SEC-02: Env B3_DISPATCH_ATTEMPT_ID=T001#1 conflicting with CLI --attempt-id T001#3 MUST fail closed.
+    let (env_c, env_o, env_e) = hs.b3_with_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "T001",
+            "--attempt-id",
+            "T001#3",
+            "--verify-cmd",
+            "echo env_conflict",
+            "--receipt-path",
+            &t1_rcpt,
+            "--log-path",
+            &t1_log,
+            "--relevant-paths",
+            "src/f1.txt",
+        ],
+        &[("B3_DISPATCH_ATTEMPT_ID", "T001#1")],
+        &[],
+    );
+    assert_ne!(
+        env_c, 0,
+        "conflicting B3_DISPATCH_ATTEMPT_ID vs --attempt-id must fail closed: {env_o}\n{env_e}"
+    );
+    assert!(
+        format!("{env_o}\n{env_e}").contains("STATE_OWNERSHIP"),
+        "expected STATE_OWNERSHIP on env/CLI attempt mismatch: {env_o}\n{env_e}"
+    );
+    assert_eq!(fs::read(&t1_rcpt).unwrap(), protected_rcpt);
+
+    // P2 #5: --attempt-id without --task-id must fail closed.
+    let (nt_c, nt_o, nt_e) = hs.b3(&[
         "guard",
         "verify-run",
         "--repo-root",
         &r,
-        "--task-id",
-        "T001",
         "--attempt-id",
-        "T001#1",
+        "T001#3",
         "--verify-cmd",
-        "echo superseded",
+        "echo no_task",
         "--receipt-path",
         &t1_rcpt,
-        "--log-path",
-        &t1_log,
         "--relevant-paths",
         "src/f1.txt",
     ]);
     assert_ne!(
-        sw_c, 0,
-        "superseded T001#1 verify-run must be rejected: {sw_o}\n{sw_e}"
+        nt_c, 0,
+        "--attempt-id without --task-id must fail closed: {nt_o}\n{nt_e}"
     );
-    assert!(
-        format!("{sw_o}\n{sw_e}").contains("STATE_OWNERSHIP"),
-        "expected STATE_OWNERSHIP for superseded attempt write: {sw_o}\n{sw_e}"
-    );
-    assert_eq!(
-        fs::read(&t1_rcpt).unwrap(),
-        protected_rcpt,
-        "superseded worker must not alter attempt #3 receipt"
-    );
-    assert_eq!(
-        fs::read(&t1_log).unwrap(),
-        protected_log,
-        "superseded worker must not alter attempt #3 log"
-    );
+    assert_eq!(fs::read(&t1_rcpt).unwrap(), protected_rcpt);
 
     // Accept-result targeting stale attempt_id=T001#1 while T001#3 is active MUST reject (never infer #3).
     let stale_accept = format!(
@@ -1484,6 +1541,28 @@ fn v293_prb_wrong_attempt_receipt_late_exit_and_superseded_worker() {
         res_acc.contains("RESULT_REJECT") && res_acc.contains("DISPATCH_ALREADY_EXITED"),
         "stale attempt_id=T001#1 must reject via DISPATCH_ALREADY_EXITED (never infer T001#3): '{res_acc}'\n{ac_raw}"
     );
+
+    // SEC-05: Accept-result omitting attempt_id on a retried (T001, agent-1) pair in AttemptAwareV2
+    // MUST reject via AMBIGUOUS_ATTEMPT_IDENTITY rather than silently binding to the newest attempt.
+    let ambig_accept = format!(
+        "task=T001,agent=agent-1,version=1,fp={},mode=SHARED_DISJOINT_WRITES,worker_root={r}",
+        fps["T001"]
+    );
+    let (_amb_c, amb_j, amb_raw) = hs.run_check_json(&[
+        "--accept-result",
+        &ambig_accept,
+        "--host-workers",
+        "agent-1=running",
+    ]);
+    let amb_res = amb_j
+        .get("result_acceptance")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        amb_res.contains("RESULT_REJECT") && amb_res.contains("AMBIGUOUS_ATTEMPT_IDENTITY"),
+        "retried (T001, agent-1) omitting attempt_id must reject via AMBIGUOUS_ATTEMPT_IDENTITY: '{amb_res}'\n{amb_raw}"
+    );
+
     // Confirm T001#3 is still active.
     assert_eq!(
         actual_active_reservations(&ac_j)
@@ -2019,5 +2098,438 @@ fn v293_prb_research_ship_attempt_identity_and_claim_invalidation() {
             .iter()
             .any(|s| s.starts_with("U001:VERIFY_ATTEMPT_MISMATCH")),
         "expected U001:VERIFY_ATTEMPT_MISMATCH: {bad_raw}"
+    );
+}
+
+#[test]
+fn v293_prb_review_security_hardening_regressions() {
+    // Regressions covering PR B independent correctness & security review findings:
+    // SEC-01 (CR/control-char KV injection), SEC-03 (recursive schema-downgrade scan),
+    // P1 #1 / SEC-04 (inline fallback with attempt-bound receipt + mandatory contract_fingerprint),
+    // P1 #2 (2-hop origin_attempt_id propagation when Run 1 had no dispatch attempt),
+    // P1 #3 / SEC-06 (same-agent retry preserves prior read freshness on same base_sha).
+    let hs = RunHarness::new("v293-prb-sec-hardening", "ship");
+    write_lf(&hs.repo.join("src/f1.txt"), "v1\n");
+    write_lf(&hs.repo.join("src/f2.txt"), "v1\n");
+    write_lf(&hs.repo.join("src/dep.txt"), "dep v1\n");
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed sec hardening"]);
+    let base_sha = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &base_sha);
+    let r = hs.repo_str();
+
+    // --- P1 #3 / SEC-06: Same-agent retry preserves prior completed attempt's reads on same base_sha ---
+    // Run attempt #1 in a linked worktree at base_sha so hs.repo stays at base_sha when attempt #2 starts.
+    let wt1 = hs.tmp.path.join("wt-a1");
+    git_in(
+        &hs.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/a1",
+            wt1.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "agent-1",
+            "1",
+            &fps["T001"],
+            "ISOLATED_WRITES",
+            &wt1,
+            "src/f1.txt",
+            "src/dep.txt",
+        )
+        .0,
+        0
+    );
+    write_lf(&wt1.join("src/f1.txt"), "v2\n");
+    git_in(&wt1, &["add", "src/f1.txt"]);
+    git_in(&wt1, &["commit", "-qm", "impl T001 #1"]);
+    let impl_sha = git_in(&wt1, &["rev-parse", "HEAD"]);
+    let wt1_canon = fs::canonicalize(&wt1).unwrap_or_else(|_| wt1.clone());
+    let wt1_s = wt1_canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let hdr_wt1 = hs.progress_header(&base_sha, "1");
+    hs.write_progress(&format!(
+        "{hdr_wt1}{}{}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "ISOLATED_WRITES",
+            &wt1_s,
+            &base_sha,
+            "src/f1.txt",
+            "none",
+            "none",
+            "none",
+            "pending",
+            &fps["T001"],
+            "agent-1",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &r, &base_sha, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &r, &base_sha, "src/f3.txt", &fps["T003"]),
+    ));
+    let (v1c, v1o, v1e) = hs.verify_task(&wt1, "T001", "echo ok", "src/f1.txt");
+    assert_eq!(v1c, 0, "wt1 verify_task failed: {v1o}\n{v1e}");
+    let (e1c, e1o, e1e) = hs.dispatch_exit("T001", "agent-1", true, "completed");
+    assert_eq!(e1c, 0, "wt1 dispatch_exit failed: {e1o}\n{e1e}");
+
+    // Same agent (`agent-1`) starts retry #2 on hs.repo (same base_sha) WITHOUT declaring src/dep.txt,
+    // fast-forwards the integrated commit, reuses #1's receipt (via --reuse-from) and completes.
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "agent-1",
+            "1",
+            &fps["T001"],
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/f1.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    git_in(&hs.repo, &["merge", "--ff-only", "feat/a1"]);
+    let t1_rcpt = hs.receipt_path("T001");
+    let t1_rcpt_copy = hs.run_dir.join("evidence/T001_a1.verify");
+    fs::copy(&t1_rcpt, &t1_rcpt_copy).unwrap();
+    let (v2c, v2o, v2e) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T001",
+        "--attempt-id",
+        "T001#2",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &t1_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        t1_rcpt_copy.to_str().unwrap(),
+    ]);
+    assert_eq!(v2c, 0, "attempt #2 reuse failed: {v2o}\n{v2e}");
+    assert_eq!(hs.dispatch_exit("T001", "agent-1", true, "completed").0, 0);
+
+    let hdr = hs.progress_header(&base_sha, "1");
+    let rows_agent = format!(
+        "{}{}{}",
+        done_row(
+            "T001",
+            &r,
+            &base_sha,
+            "src/f1.txt",
+            &impl_sha,
+            &t1_rcpt,
+            &fps["T001"],
+            "agent-1",
+        ),
+        pending_row("T002", &r, &base_sha, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &r, &base_sha, "src/f3.txt", &fps["T003"]),
+    );
+    hs.write_progress(&format!("{hdr}{rows_agent}"));
+    let (ok_rc, _, ok_raw) = hs.run_check_json(&[]);
+    assert_eq!(ok_rc, 0, "same-agent retry baseline must PASS: {ok_raw}");
+
+    // --- P1 #1 / SEC-04: cancelled attempt T003#1 receipt cannot be laundered via an inline progress row ---
+    write_lf(&hs.repo.join("src/f3.txt"), "f3 v1\n");
+    assert_eq!(
+        hs.dispatch_record(
+            "T003",
+            "agent-3",
+            "1",
+            &fps["T003"],
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/f3.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    let t3_sha = hs.commit_file("src/f3.txt", "f3 v2\n", "impl T003 cancelled attempt");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T003", "echo ok", "src/f3.txt").0,
+        0
+    );
+    assert_eq!(hs.dispatch_exit("T003", "agent-3", true, "cancelled").0, 0);
+    let t3_rcpt = hs.receipt_path("T003");
+    let rows_inline = format!(
+        "{}{}{}",
+        done_row(
+            "T001",
+            &r,
+            &base_sha,
+            "src/f1.txt",
+            &impl_sha,
+            &t1_rcpt,
+            &fps["T001"],
+            "agent-1",
+        ),
+        pending_row("T002", &r, &base_sha, "src/f2.txt", &fps["T002"]),
+        progress_row(
+            "T003",
+            "completed",
+            "SHARED_DISJOINT_WRITES",
+            &r,
+            &base_sha,
+            "src/f3.txt",
+            &t3_sha,
+            &t3_rcpt,
+            "PASS",
+            "integrated",
+            &fps["T003"],
+            "none",
+            "none",
+            "none",
+        ),
+    );
+    hs.write_progress(&format!("{hdr}{rows_inline}"));
+    let (inl_rc, inl_json, inl_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        inl_rc, 2,
+        "inline progress row must reject cancelled attempt-bound receipt: {inl_raw}"
+    );
+    assert!(
+        json_str_array(&inl_json, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T003:VERIFY_ATTEMPT_MISMATCH")),
+        "expected T003:VERIFY_ATTEMPT_MISMATCH for inline row with cancelled attempt receipt: {inl_raw}"
+    );
+    hs.write_progress(&format!("{hdr}{rows_agent}"));
+
+    // --- P1 #1 / SEC-04: stripping contract_fingerprint from a dispatched AttemptAwareV2 receipt fails ---
+    let orig_t1 = fs::read_to_string(&t1_rcpt).unwrap();
+    let stripped_cfp: String = orig_t1
+        .lines()
+        .filter(|l| !l.starts_with("contract_fingerprint="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(&PathBuf::from(&t1_rcpt), &stripped_cfp);
+    let (cfp_rc, cfp_json, cfp_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        cfp_rc, 2,
+        "missing contract_fingerprint on AttemptAwareV2 dispatched receipt must fail: {cfp_raw}"
+    );
+    assert!(
+        json_str_array(&cfp_json, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:VERIFY_CONTRACT_MISMATCH")),
+        "expected T001:VERIFY_CONTRACT_MISMATCH: {cfp_raw}"
+    );
+    write_lf(&PathBuf::from(&t1_rcpt), &orig_t1);
+
+    // --- SEC-01: bare CR inside receipt KV value must fail closed as VERIFY_CORRUPT ---
+    let injected_cr = orig_t1.replacen("command=echo ok\n", "command=echo ok\rattempt_seq=99\n", 1);
+    let cr_rcpt = hs.run_dir.join("evidence/cr_inject.verify");
+    fs::write(&cr_rcpt, injected_cr.as_bytes()).unwrap();
+    let (cr_c, cr_o, cr_e) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        cr_rcpt.to_str().unwrap(),
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_ne!(
+        cr_c, 0,
+        "receipt containing bare CR must fail verify-check: {cr_o}\n{cr_e}"
+    );
+    assert!(
+        format!("{cr_o}\n{cr_e}").contains("VERIFY_CORRUPT"),
+        "expected VERIFY_CORRUPT for bare CR receipt: {cr_o}\n{cr_e}"
+    );
+    let _ = fs::remove_file(&cr_rcpt);
+
+    // --- P1 #3 / SEC-06 (verify invalidation): mutating src/dep.txt from #1 MUST invalidate #2 ---
+    hs.commit_file("src/dep.txt", "dep v2\n", "mutate prior attempt #1 read");
+    let (dep_rc, dep_json, dep_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        dep_rc, 2,
+        "mutating same-agent prior attempt #1 read on same base_sha must invalidate T001 #2: {dep_raw}"
+    );
+    assert!(
+        json_str_array(&dep_json, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/dep.txt")),
+        "expected src/dep.txt freshness violation on same-agent retry: {dep_raw}"
+    );
+
+    // --- P1 #2: 2-hop reuse from undispatched Run 1 -> dispatched Run 2 -> Run 3 ---
+    // Run 1 verifies T002 inline (no attempt_id). Run 2 dispatches T002#1 and reuses Run 1.
+    // Run 3 reuses Run 2 -> origin_attempt_id MUST remain absent (not falsely set to T002#1).
+    let (r1_id, r1_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "p12-r1");
+    let r1_rcpt = r1_dir
+        .join("evidence/T002.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (rv1, rvo1, rve1) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T002",
+        "--verify-cmd",
+        "echo ok_t2",
+        "--receipt-path",
+        &r1_rcpt,
+        "--relevant-paths",
+        "src/f2.txt",
+    ]);
+    assert_eq!(rv1, 0, "p12 run1 verify failed: {rvo1}\n{rve1}");
+    assert!(
+        !fs::read_to_string(&r1_rcpt)
+            .unwrap()
+            .contains("attempt_id="),
+        "undispatched run1 receipt must not carry attempt_id"
+    );
+
+    let (r2_id, r2_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "p12-r2");
+    let r2_plan = r2_dir.join("master-plan.md");
+    fs::copy(hs.plan_path(), &r2_plan).unwrap();
+    let r2_fp2 = hs.plan_fp_for(&r2_plan, None, "T002");
+    let (d2c, d2o, d2e) = hs.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &r,
+        "--namespace",
+        "ship",
+        "--run-id",
+        &r2_id,
+        "--action",
+        "record",
+        "--task-id",
+        "T002",
+        "--agent-id",
+        "w2",
+        "--plan-version",
+        "1",
+        "--fingerprint",
+        &r2_fp2,
+        "--mode",
+        "SHARED_DISJOINT_WRITES",
+        "--worker-root",
+        &r,
+        "--write-paths",
+        "src/f2.txt",
+    ]);
+    assert_eq!(d2c, 0, "p12 run2 dispatch failed: {d2o}\n{d2e}");
+    let r2_rcpt = r2_dir
+        .join("evidence/T002.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (rv2, rvo2, rve2) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T002",
+        "--attempt-id",
+        "T002#1",
+        "--verify-cmd",
+        "echo ok_t2",
+        "--receipt-path",
+        &r2_rcpt,
+        "--relevant-paths",
+        "src/f2.txt",
+        "--reuse-from",
+        &r1_rcpt,
+    ]);
+    assert_eq!(rv2, 0, "p12 run2 reuse failed: {rvo2}\n{rve2}");
+    let (ex2c, ex2o, ex2e) = hs.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &r,
+        "--namespace",
+        "ship",
+        "--run-id",
+        &r2_id,
+        "--action",
+        "exit",
+        "--task-id",
+        "T002",
+        "--agent-id",
+        "w2",
+        "--host-confirmed",
+        "--outcome",
+        "completed",
+    ]);
+    assert_eq!(ex2c, 0, "p12 run2 exit failed: {ex2o}\n{ex2e}");
+
+    let (_r3_id, r3_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "p12-r3");
+    let r3_rcpt = r3_dir
+        .join("evidence/T002.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (rv3, rvo3, rve3) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r,
+        "--task-id",
+        "T002",
+        "--verify-cmd",
+        "echo ok_t2",
+        "--receipt-path",
+        &r3_rcpt,
+        "--relevant-paths",
+        "src/f2.txt",
+        "--reuse-from",
+        &r2_rcpt,
+    ]);
+    assert_eq!(rv3, 0, "p12 run3 2-hop reuse failed: {rvo3}\n{rve3}");
+    let r3_raw = fs::read_to_string(&r3_rcpt).unwrap();
+    assert!(
+        r3_raw.contains(&format!("origin_run_id={r1_id}\n"))
+            && r3_raw.contains(&format!("reused_from_run_id={r2_id}\n"))
+            && r3_raw.contains("reused_from_attempt_id=T002#1\n")
+            && !r3_raw.contains("origin_attempt_id="),
+        "2-hop reuse from undispatched Run 1 must preserve origin_run_id={r1_id} and NOT invent origin_attempt_id=T002#1:\n{r3_raw}"
+    );
+
+    // --- SEC-03: nested evidence/sub/*.verify blocks .run-schema deletion ---
+    let (_sec3_id, sec3_dir) =
+        RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "sec03-nest");
+    let nested_dir = sec3_dir.join("evidence/nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let nested_rcpt = nested_dir.join("T002.verify");
+    fs::copy(&r2_rcpt, &nested_rcpt).unwrap();
+    fs::remove_file(sec3_dir.join(".run-schema")).unwrap();
+    let (s3c, s3o, s3e) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &r,
+        "--receipt-path",
+        nested_rcpt.to_str().unwrap(),
+        "--relevant-paths",
+        "src/f2.txt",
+    ]);
+    assert_ne!(
+        s3c, 0,
+        "deleting .run-schema with nested attempt-aware receipt must fail closed: {s3o}\n{s3e}"
+    );
+    assert!(
+        format!("{s3o}\n{s3e}").contains("RUN_SCHEMA_CORRUPT"),
+        "expected RUN_SCHEMA_CORRUPT for nested attempt-aware receipt: {s3o}\n{s3e}"
     );
 }

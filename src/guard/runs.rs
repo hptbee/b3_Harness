@@ -2723,6 +2723,14 @@ fn capture_run_snapshot_stamp_with_head(
         stat_file_stamp("plan".into(), plan_file)?,
         stat_file_stamp("evidence-index.md".into(), ev_index_file)?,
         stat_file_stamp("findings.md".into(), &run_dir.join("findings.md"))?,
+        stat_file_stamp(
+            RUN_SCHEMA_FILENAME.into(),
+            &run_dir.join(RUN_SCHEMA_FILENAME),
+        )?,
+        stat_file_stamp(
+            ATTEMPT_SEQ_FILENAME.into(),
+            &run_dir.join(ATTEMPT_SEQ_FILENAME),
+        )?,
     ];
     collect_review_loop_stamps(run_dir, &mut stamps)?;
     for dir in ["dispatches", "evidence", "approach"] {
@@ -3845,24 +3853,43 @@ fn evaluate_receipt_binding(
             };
         }
         if !is_aggregate {
-            if let Some(rec) = worker_rec {
-                if let Some(exp_seq) = rec.attempt_seq {
-                    let Some(got_seq) = s.attempt_seq else {
-                        return ReceiptBindingVerdict::AttemptMissing(rec.attempt_id.clone());
-                    };
-                    if got_seq != exp_seq || s.attempt_id != rec.attempt_id {
-                        return ReceiptBindingVerdict::AttemptMismatch {
-                            got: s.attempt_id.clone(),
-                            expected: rec.attempt_id.clone(),
+            match worker_rec {
+                Some(rec) => {
+                    if let Some(exp_seq) = rec.attempt_seq {
+                        let Some(got_seq) = s.attempt_seq else {
+                            return ReceiptBindingVerdict::AttemptMissing(rec.attempt_id.clone());
                         };
+                        if got_seq != exp_seq || s.attempt_id != rec.attempt_id {
+                            return ReceiptBindingVerdict::AttemptMismatch {
+                                got: s.attempt_id.clone(),
+                                expected: rec.attempt_id.clone(),
+                            };
+                        }
+                    }
+                    // SEC-04: Dispatched tasks in AttemptAwareV2 always bind contract_fingerprint;
+                    // missing or mismatched contract_fingerprint fails closed.
+                    if !expected_contract_fp.is_empty()
+                        && s.contract_fingerprint != expected_contract_fp
+                    {
+                        return ReceiptBindingVerdict::ContractMismatch;
                     }
                 }
-            }
-            if !s.contract_fingerprint.is_empty()
-                && !expected_contract_fp.is_empty()
-                && s.contract_fingerprint != expected_contract_fp
-            {
-                return ReceiptBindingVerdict::ContractMismatch;
+                None => {
+                    // P1 #1 / SEC-04: Reject receipts bound to any cancelled/failed/rejected
+                    // dispatch attempt when `worker_rec` is None (e.g. `impl_agent=inline`).
+                    if s.attempt_seq.is_some() || !s.attempt_id.is_empty() {
+                        return ReceiptBindingVerdict::AttemptMismatch {
+                            got: s.attempt_id.clone(),
+                            expected: "none".to_string(),
+                        };
+                    }
+                    if !s.contract_fingerprint.is_empty()
+                        && !expected_contract_fp.is_empty()
+                        && s.contract_fingerprint != expected_contract_fp
+                    {
+                        return ReceiptBindingVerdict::ContractMismatch;
+                    }
+                }
             }
         }
     }
@@ -4559,7 +4586,6 @@ impl<'a> RunEvaluator<'a> {
         let matches_row = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, true, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
-                && (row.dispatch_attempt_id.is_empty() || rec.attempt_id == row.dispatch_attempt_id)
                 && (rec.state == "active"
                     || (rec.state == "exited" && rec.exit_outcome == "completed"))
         };
@@ -4630,7 +4656,6 @@ impl<'a> RunEvaluator<'a> {
         let matches_ship = |rec: &DispatchRecord| {
             progress_matches_dispatch_ci(row, rec, false, self.case_insensitive)
                 && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
-                && (row.dispatch_attempt_id.is_empty() || rec.attempt_id == row.dispatch_attempt_id)
                 && rec.dispatch_fingerprint == live_fp
         };
         if !row_has_dispatch_identity(row) {
@@ -4735,8 +4760,12 @@ impl<'a> RunEvaluator<'a> {
                 return;
             }
             for other in self.dispatches.iter().filter(|other| {
+                let is_prior_attempt = match (other.attempt_seq, rec.attempt_seq) {
+                    (Some(oseq), Some(rseq)) => oseq != rseq,
+                    _ => other.agent_id != rec.agent_id,
+                };
                 other.task_id == task.id
-                    && other.agent_id != rec.agent_id
+                    && is_prior_attempt
                     && other.state == "exited"
                     && other.exit_outcome == "completed"
                     && other.dispatch_fingerprint == rec.dispatch_fingerprint
@@ -6555,25 +6584,34 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 return Err("NO_DISPATCH_RECORD".to_string());
             }
-        } else if let Some(r) = self.dispatches.iter().find(|r| {
-            r.state == "active" && r.task_id == spec.task_id && r.agent_id == spec.agent_id
-        }) {
-            r
-        } else if let Some(r) = self
-            .dispatches
-            .iter()
-            .filter(|r| r.task_id == spec.task_id && r.agent_id == spec.agent_id)
-            .max_by_key(|r| r.attempt_seq.unwrap_or(0))
-        {
-            r
-        } else if self
-            .dispatches
-            .iter()
-            .any(|r| r.state == "active" && r.task_id == spec.task_id)
-        {
-            return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         } else {
-            return Err("NO_DISPATCH_RECORD".to_string());
+            let matching_pair: Vec<&DispatchRecord> = self
+                .dispatches
+                .iter()
+                .filter(|r| r.task_id == spec.task_id && r.agent_id == spec.agent_id)
+                .collect();
+            // SEC-05: Once `(task_id, agent_id)` has been retried in an AttemptAwareV2 run,
+            // omitting `attempt_id` in `--accept-result` is ambiguous and fails closed so a stale
+            // earlier attempt handoff can never match a newer active attempt.
+            if self.schema_mode == RunSchemaMode::AttemptAwareV2 && matching_pair.len() > 1 {
+                return Err("AMBIGUOUS_ATTEMPT_IDENTITY".to_string());
+            }
+            if let Some(&r) = matching_pair.iter().find(|r| r.state == "active") {
+                r
+            } else if let Some(&r) = matching_pair
+                .iter()
+                .max_by_key(|r| r.attempt_seq.unwrap_or(0))
+            {
+                r
+            } else if self
+                .dispatches
+                .iter()
+                .any(|r| r.state == "active" && r.task_id == spec.task_id)
+            {
+                return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
+            } else {
+                return Err("NO_DISPATCH_RECORD".to_string());
+            }
         };
         if rec.state != "active" {
             return Err("DISPATCH_ALREADY_EXITED".to_string());

@@ -109,15 +109,25 @@ pub(crate) fn peek_receipt_attempt_binding(
         .or_else(|| kv.get("reused_from_attempt_id").filter(|s| !s.is_empty()))
         .cloned()
         .unwrap_or_default();
-    let nonzero_dur = kv
-        .get("duration_ms")
-        .and_then(|s| s.parse::<u128>().ok())
-        .is_some_and(|d| d > 0);
+    let dur_raw = kv.get("duration_ms").map(|s| s.trim()).unwrap_or("");
+    let canonical_dur = !dur_raw.is_empty()
+        && dur_raw.bytes().all(|b| b.is_ascii_digit())
+        && !(dur_raw.len() > 1 && dur_raw.starts_with('0'))
+        && dur_raw.parse::<u128>().is_ok();
+    let nonzero_dur = canonical_dur && dur_raw.parse::<u128>().is_ok_and(|d| d > 0);
     let valid_ts = kv
         .get("timestamp_utc")
         .filter(|ts| valid_timestamp_utc(ts))
         .cloned();
-    let is_fresh_nonzero = verifier_kind != "reused_receipt" && nonzero_dur && valid_ts.is_some();
+    // P2 #7: Trust explicit `verifier_kind=fresh` even on sub-millisecond (`duration_ms=0`) runs,
+    // while still rejecting non-canonical/missing/tampered duration_ms (`00`, empty, non-numeric)
+    // and falling back to `duration_ms > 0` for legacy receipts lacking `verifier_kind`.
+    let is_fresh_nonzero = valid_ts.is_some()
+        && match verifier_kind.as_str() {
+            "fresh" => canonical_dur,
+            "reused_receipt" => false,
+            _ => nonzero_dur,
+        };
     let fresh_timestamp_utc = if is_fresh_nonzero { valid_ts } else { None };
     Some(PeekedReceiptBinding {
         attempt_seq,
@@ -125,38 +135,6 @@ pub(crate) fn peek_receipt_attempt_binding(
         is_fresh_nonzero,
         fresh_timestamp_utc,
     })
-}
-
-/// Reads a receipt's `timestamp_utc` only when the receipt is a non-reused
-/// (`duration_ms > 0`), passing, exit-0 verification receipt owned by `expected_task_id`,
-/// and not symlinked, oversized, duplicate-key, or malformed.
-#[allow(dead_code)]
-pub(crate) fn peek_receipt_fresh_timestamp_utc(
-    receipt_path: &Path,
-    expected_task_id: &str,
-) -> Option<String> {
-    let raw =
-        super::paths::read_nonlink_file_checked(receipt_path, "verify_receipt", "VERIFY_CORRUPT")
-            .ok()?;
-    let kv = parse_receipt_kv(&raw).ok()?;
-    if kv.get("schema").map(String::as_str) != Some("b3-verify-v1") {
-        return None;
-    }
-    if kv.get("status").map(String::as_str) != Some("PASS") {
-        return None;
-    }
-    if kv.get("exit_code").map(String::as_str) != Some("0") {
-        return None;
-    }
-    if kv.get("task_id").map(String::as_str) != Some(expected_task_id) {
-        return None;
-    }
-    let duration_ms = kv.get("duration_ms")?.parse::<u128>().ok()?;
-    if duration_ms == 0 {
-        return None;
-    }
-    let ts = kv.get("timestamp_utc")?;
-    valid_timestamp_utc(ts).then(|| ts.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -2195,6 +2173,11 @@ fn parse_receipt_kv(raw_text: &str) -> Result<HashMap<String, String>, String> {
         }
         let k = ln[..eq_idx].trim().to_string();
         let v = ln[eq_idx + 1..].trim().to_string();
+        // SEC-01: Reject bare `\r` or any control character inside receipt keys/values so
+        // `write_atomic_lf` during `--reuse-from` can never split injected `key=value` lines.
+        if crate::fs::has_control_chars(&k) || crate::fs::has_control_chars(&v) {
+            return Err(format!("control characters in field '{k}'"));
+        }
         if kv.contains_key(&k) {
             return Err(format!("duplicate field '{k}'"));
         }
@@ -2518,6 +2501,7 @@ fn test_verify_receipt_inner(
     }
     let rec_reused_from_receipt = kv.get("reused_from_receipt").cloned().unwrap_or_default();
     let rec_reused_from_run_id = kv.get("reused_from_run_id").cloned().unwrap_or_default();
+    let rec_reused_from_task_id = kv.get("reused_from_task_id").cloned().unwrap_or_default();
     let rec_reused_from_attempt_id = kv
         .get("reused_from_attempt_id")
         .cloned()
@@ -2525,8 +2509,23 @@ fn test_verify_receipt_inner(
     let rec_origin_receipt = kv.get("origin_receipt").cloned().unwrap_or_default();
     let rec_origin_run_id = kv.get("origin_run_id").cloned().unwrap_or_default();
     let rec_origin_attempt_id = kv.get("origin_attempt_id").cloned().unwrap_or_default();
+    let has_reuse_meta = !rec_reused_from_receipt.is_empty()
+        || !rec_reused_from_run_id.is_empty()
+        || !rec_reused_from_task_id.is_empty()
+        || !rec_reused_from_attempt_id.is_empty()
+        || !rec_origin_receipt.is_empty()
+        || !rec_origin_run_id.is_empty()
+        || !rec_origin_attempt_id.is_empty()
+        || kv.contains_key("reused_at_utc");
+    if rec_verifier_kind == "fresh" && has_reuse_meta {
+        return fail_res(
+            1,
+            "VERIFY_CORRUPT: fresh receipt cannot carry reuse provenance fields".to_string(),
+        );
+    }
     for (k, v) in [
         ("reused_from_receipt", &rec_reused_from_receipt),
+        ("reused_from_task_id", &rec_reused_from_task_id),
         ("origin_receipt", &rec_origin_receipt),
     ] {
         if crate::fs::has_control_chars(v) {
@@ -6246,23 +6245,62 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             }
         }
     }
-    let env_attempt_raw = if case_opts.attempt_id.trim().is_empty() {
-        std::env::var("B3_DISPATCH_ATTEMPT_ID").unwrap_or_default()
-    } else {
-        case_opts.attempt_id.trim().to_string()
+    // SEC-02 / P2 #5 / P3 #12: Validate B3_DISPATCH_ATTEMPT_ID strictly (fail closed on
+    // non-UTF-8 or conflict with --attempt-id, and require --task-id whenever attempt_id is set).
+    let env_attempt_opt = match std::env::var("B3_DISPATCH_ATTEMPT_ID") {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: B3_DISPATCH_ATTEMPT_ID contains non-UTF-8 data",
+                1,
+            ));
+        }
     };
-    let explicit_attempt = if !env_attempt_raw.trim().is_empty() {
-        let parsed = super::paths::DispatchAttemptId::parse(&env_attempt_raw).map_err(|_| {
+    let cli_attempt_opt =
+        (!case_opts.attempt_id.trim().is_empty()).then(|| case_opts.attempt_id.trim().to_string());
+    let explicit_attempt = match (cli_attempt_opt, env_attempt_opt) {
+        (Some(cli_raw), Some(env_raw)) => {
+            let cli_p = super::paths::DispatchAttemptId::parse(&cli_raw).map_err(|_| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: invalid --attempt-id '{cli_raw}'"),
+                    1,
+                )
+            })?;
+            let env_p = super::paths::DispatchAttemptId::parse(&env_raw).map_err(|_| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: invalid B3_DISPATCH_ATTEMPT_ID '{env_raw}'"),
+                    1,
+                )
+            })?;
+            if cli_p != env_p {
+                return Err(fail(
+                    format!(
+                        "STATE_OWNERSHIP: --attempt-id '{}' conflicts with B3_DISPATCH_ATTEMPT_ID '{}'",
+                        cli_p.as_string(),
+                        env_p.as_string()
+                    ),
+                    1,
+                ));
+            }
+            Some(cli_p)
+        }
+        (Some(raw), None) => Some(
+            super::paths::DispatchAttemptId::parse(&raw)
+                .map_err(|_| fail(format!("VERIFY_RUN_FAIL: invalid --attempt-id '{raw}'"), 1))?,
+        ),
+        (None, Some(raw)) => Some(super::paths::DispatchAttemptId::parse(&raw).map_err(|_| {
             fail(
-                format!(
-                    "VERIFY_RUN_FAIL: invalid --attempt-id '{}'",
-                    env_attempt_raw.trim()
-                ),
+                format!("VERIFY_RUN_FAIL: invalid B3_DISPATCH_ATTEMPT_ID '{raw}'"),
                 1,
             )
-        })?;
-        if let Some(tid) = scoped_task {
-            if parsed.task_id != tid {
+        })?),
+        (None, None) => None,
+    };
+    if let Some(ref parsed) = explicit_attempt {
+        match scoped_task {
+            Some(tid) if parsed.task_id == tid => {}
+            Some(tid) => {
                 return Err(fail(
                     format!(
                         "VERIFY_RUN_FAIL: --attempt-id '{}' does not match --task-id '{tid}'",
@@ -6271,11 +6309,14 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     1,
                 ));
             }
+            None => {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: --attempt-id / B3_DISPATCH_ATTEMPT_ID requires --task-id",
+                    1,
+                ));
+            }
         }
-        Some(parsed)
-    } else {
-        None
-    };
+    }
     let receipt_lease = super::paths::authorize_verify_write_target_with_attempt(
         &repo_root,
         &full_receipt,
@@ -6619,16 +6660,26 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     // Recheck destination non-link status and ownership unconditionally (even when
                     // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-                    let same_file_attempt_matches = !emit_v2_identity
-                        || match bound_dispatch_rec.as_ref().and_then(|b| b.attempt_seq) {
+                    let same_file_identity_matches = !emit_v2_identity
+                        || (match bound_dispatch_rec.as_ref().and_then(|b| b.attempt_seq) {
                             Some(seq) => {
                                 kv.get("attempt_seq")
                                     .and_then(|s| super::paths::parse_canonical_attempt_seq(s))
                                     == Some(seq)
                             }
                             None => true,
-                        };
-                    if !same_file || !same_file_attempt_matches {
+                        } && (dest_run_id.is_empty()
+                            || kv.get("run_id").map(String::as_str) == Some(dest_run_id.as_str()))
+                            && (dest_contract_fp.is_empty()
+                                || kv.get("contract_fingerprint").map(String::as_str)
+                                    == Some(dest_contract_fp.as_str()))
+                            && (dest_plan_fp.is_empty()
+                                || kv.get("plan_fingerprint").map(String::as_str)
+                                    == Some(dest_plan_fp.as_str()))
+                            && kv.get("fp_version").map(String::as_str)
+                                == Some(super::paths::FINGERPRINT_CONTRACT_V1)
+                            && kv.get("verifier_kind").is_some_and(|v| !v.is_empty()));
+                    if !same_file || !same_file_identity_matches {
                         let reused_log_path = kv["log_path"].trim();
                         let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
                             .then(|| kv.get("log_sha256").cloned())
@@ -6857,21 +6908,27 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 })
                                 .unwrap_or_default();
                             let src_attempt_id = kv.get("attempt_id").cloned().unwrap_or_default();
-                            let orig_receipt = kv
-                                .get("origin_receipt")
-                                .filter(|s| !s.is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| cand_disp.clone());
-                            let orig_run_id = kv
-                                .get("origin_run_id")
-                                .filter(|s| !s.is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| src_run_id.clone());
-                            let orig_attempt_id = kv
-                                .get("origin_attempt_id")
-                                .filter(|s| !s.is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| src_attempt_id.clone());
+                            // P1 #2: When candidate is already a reused receipt, propagate origin_*
+                            // verbatim without mixing intermediate hop's run_id/attempt_id into origin.
+                            let cand_is_reused = kv.get("verifier_kind").map(String::as_str)
+                                == Some("reused_receipt")
+                                || kv.get("origin_receipt").is_some_and(|s| !s.is_empty());
+                            let (orig_receipt, orig_run_id, orig_attempt_id) = if cand_is_reused {
+                                (
+                                    kv.get("origin_receipt")
+                                        .filter(|s| !s.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| cand_disp.clone()),
+                                    kv.get("origin_run_id").cloned().unwrap_or_default(),
+                                    kv.get("origin_attempt_id").cloned().unwrap_or_default(),
+                                )
+                            } else {
+                                (
+                                    cand_disp.clone(),
+                                    src_run_id.clone(),
+                                    src_attempt_id.clone(),
+                                )
+                            };
                             receipt_fields.push(format!("reused_from_receipt={cand_disp}"));
                             if !src_run_id.is_empty() {
                                 receipt_fields.push(format!("reused_from_run_id={src_run_id}"));
