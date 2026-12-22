@@ -1,0 +1,1010 @@
+//! B3 Harness v2.9.3 PR A (`T002`): Persisted schema characterization, seeded boundary fuzzing,
+//! dynamic-route bracket matrix (`D1`), golden v2.9.2 fixtures, dispatch CSV/JSON round-trips,
+//! `test_proof` Node summary consistency & `RequiredTestCase.attempt` separation (`S10`, `S11`,
+//! `S12`, `S14`).
+//!
+//! Single-owner integration binary (`D3`, `F01`): mounted exclusively in
+//! `tests/guard_security_and_behavior.rs` as `mod v293_parser_roundtrips;`.
+//! Zero production behavior or public API changes (`F02`).
+
+use std::fs;
+use std::path::Path;
+
+use b3::guard::plan::{
+    compute_graph, compute_invalidation, compute_task_contract_fp, parse_evidence_index,
+    parse_plan_markdown, validate_plan, PlanCheckOptions,
+};
+use b3::guard::test_proof::{
+    encode_proven_cases_field, evaluate_required_cases, hash_proven_cases,
+    parse_and_verify_proven_cases_field, parse_b3_test_results_v1, parse_node_test_events,
+    RequiredCaseProofOutcome, RequiredTestCase,
+};
+
+use super::common::prop::{run_regression_seeds, run_seeded_trials, ScenarioClass, SeededRng};
+use super::common::{
+    clone_seeded_git_repo, ensure_test_run_dir, git_in, run_b3_env, run_b3_env_combined, write_lf,
+    TempDirGuard,
+};
+
+fn ok_cmd() -> &'static str {
+    if cfg!(windows) {
+        "Write-Output 'ok'; exit 0"
+    } else {
+        "echo ok"
+    }
+}
+
+fn make_minimal_plan(scope: &str, task_count: usize, rng: &mut SeededRng) -> String {
+    let dag = rng.gen_dag(task_count);
+    let mut md = String::from(
+        "# Seeded Plan\n- plan_id: seeded-plan\n- version: 1\n- risk: LOW\n- size: S\n\n## Scope\n- `src/**`\n\n## Original requirements\n- REQ1: Deterministic test requirement\n\n## Tasks\n",
+    );
+    for (i, deps) in dag.iter().enumerate() {
+        let tid = format!("T{:03}", i + 1);
+        let dep_csv = if deps.is_empty() {
+            "[]".to_string()
+        } else {
+            let items: Vec<String> = deps
+                .iter()
+                .map(|d| format!("T{:03}@integrated", d + 1))
+                .collect();
+            format!("[{}]", items.join(", "))
+        };
+        let task_scope = if i == 0 {
+            scope.to_string()
+        } else {
+            format!("src/task_{}.rs", i + 1)
+        };
+        md.push_str(&format!(
+            "### {tid}\n- depends_on: {dep_csv}\n- reqs: REQ1\n- scope: {task_scope}\n- acceptance_criteria:\n  - AC1: verified for {tid}\n- verification: cargo test {tid}\n\n"
+        ));
+    }
+    md
+}
+
+#[test]
+fn v293_pra_parser_plan_and_evidence_index_boundary_fuzz() {
+    // Classification: CURRENT_BEHAVIOR (zero-panic boundary fuzzing + deterministic DAG validation).
+    assert_eq!(ScenarioClass::CurrentBehavior.as_str(), "CURRENT_BEHAVIOR");
+
+    // 1. >= 250 seeded malformed & boundary plan/evidence-index inputs must never panic.
+    let executed = run_seeded_trials("v293_plan_boundary_fuzz", 250, |idx, _seed, rng| {
+        let mut plan_md = String::new();
+        let lines = rng.gen_inclusive(1, 14);
+        for _ in 0..lines {
+            let fragment = rng.gen_boundary_input();
+            let prefix = *rng.choose(&[
+                "# ",
+                "## ",
+                "### ",
+                "- version: ",
+                "- plan_id: ",
+                "- depends_on: ",
+                "- scope: ",
+                "- watched_paths: ",
+                "- reqs: ",
+                "- verification: ",
+                "- required_cases: ",
+                "  - AC1: ",
+                "| ",
+                "",
+            ]);
+            plan_md.push_str(prefix);
+            plan_md.push_str(&fragment);
+            plan_md.push('\n');
+        }
+        let ev_md = format!(
+            "# Evidence Index\n| source_id | ref | local_path | manifest_ref | freshness |\n| --- | --- | --- | --- | --- |\n| S1 | {} | {} | {} | exact |\n",
+            rng.gen_boundary_input(),
+            rng.gen_boundary_input(),
+            rng.gen_boundary_input(),
+        );
+        let plan = parse_plan_markdown(&plan_md, Some(&ev_md));
+        let _ = parse_evidence_index(&ev_md);
+        let _ = validate_plan(&plan, "ship");
+        let _ = compute_graph(&plan, "", "", "");
+
+        // 2. Valid seeded DAG plans parse, validate, fingerprint deterministically, and compute invalidation.
+        if idx % 5 == 0 {
+            let task_count = rng.gen_inclusive(2, 6);
+            let valid_md = make_minimal_plan("src/app.txt", task_count, rng);
+            let p1 = parse_plan_markdown(&valid_md, None);
+            let p2 = parse_plan_markdown(&valid_md, None);
+            validate_plan(&p1, "ship").expect("valid seeded DAG must pass validate_plan");
+            assert_eq!(p1.plan_fingerprint, p2.plan_fingerprint);
+            assert_eq!(p1.tasks.len(), task_count);
+            for t in &p1.tasks {
+                let fp1 = compute_task_contract_fp(&p1, t).expect("task fp1");
+                let fp2 = compute_task_contract_fp(&p2, t).expect("task fp2");
+                assert_eq!(fp1, fp2, "task contract fp must be deterministic");
+            }
+            let graph = compute_graph(&p1, "", "", "").expect("compute_graph");
+            assert_eq!(graph.tasks.len(), task_count);
+            assert!(
+                !graph.eligible_ids.is_empty(),
+                "acyclic DAG must have >=1 eligible task"
+            );
+            assert!(
+                !graph.critical_path.is_empty(),
+                "acyclic DAG must have non-empty critical path"
+            );
+
+            let opts = PlanCheckOptions {
+                changed_tasks_csv: &p1.tasks[0].id,
+                ..Default::default()
+            };
+            let inv = compute_invalidation(&p1, &graph, None, &opts).expect("compute_invalidation");
+            assert!(
+                inv.items.iter().any(|item| item.id == p1.tasks[0].id),
+                "changed root task must appear in invalidation set"
+            );
+        }
+    });
+    assert!(executed >= 1, "seeded plan fuzz must execute >= 1 trial");
+
+    // 3. Pinned regression seeds guarantee cyclic & placeholder plans fail closed.
+    run_regression_seeds(
+        "v293_plan_invalid_regression",
+        &[0x11, 0x22, 0x33],
+        |_idx, _seed, _rng| {
+            let cyclic = concat!(
+                "# Cyclic\n- version: 1\n## Tasks\n",
+                "### T001\n- depends_on: [T002@integrated]\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+                "### T002\n- depends_on: [T001@integrated]\n- scope: src/b.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            );
+            let parsed = parse_plan_markdown(cyclic, None);
+            assert!(
+                validate_plan(&parsed, "ship").is_err(),
+                "cyclic plan must fail validation"
+            );
+
+            let placeholder = concat!(
+                "# Placeholder\n- version: 1\n## Tasks\n",
+                "### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: TBD\n- verification: echo ok\n",
+            );
+            let parsed_ph = parse_plan_markdown(placeholder, None);
+            assert!(
+                validate_plan(&parsed_ph, "ship").is_err(),
+                "placeholder AC must fail validation"
+            );
+        },
+    );
+}
+
+#[test]
+fn v293_pra_parser_dispatch_paths_csv_vs_json_roundtrip() {
+    // S10 — Classification: CURRENT_BEHAVIOR (CSV vs JSON read_snapshot path round-trip boundaries).
+    let tmp = TempDirGuard::new("v293-dispatch-paths");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Create legitimate files: spaces, dynamic-route brackets, and Unicode.
+    write_lf(&repo.join("src/with space/item.txt"), "space v1\n");
+    write_lf(&repo.join("src/app/[id]/page.tsx"), "export default 1;\n");
+    write_lf(&repo.join("src/unicode_tệp/note.txt"), "xin chao\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "add test files"]);
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let run_id = run_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+
+    let plan_md = concat!(
+        "# Dispatch Path Roundtrip\n- plan_id: dispatch-paths\n- version: 1\n- risk: LOW\n- size: S\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/with space/item.txt, src/unicode_tệp/note.txt\n- acceptance_criteria:\n  - AC1: space and unicode paths roundtrip\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: []\n- scope: src/app/[id]/page.tsx\n- acceptance_criteria:\n  - AC1: dynamic route bracket path\n- verification: echo ok\n",
+    );
+    write_lf(&run_dir.join("master-plan.md"), plan_md);
+    let (pc, po, pe) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &r,
+            "--plan-path",
+            run_dir.join("master-plan.md").to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(pc, 0, "plan-check failed: {po}\n{pe}");
+    let fp_for = |tid: &str| -> String {
+        let prefix = format!("task|{tid}|fp=");
+        po.lines()
+            .find_map(|l| l.strip_prefix(&prefix)?.split('|').next())
+            .expect("task fp")
+            .to_string()
+    };
+    let fp1 = fp_for("T001");
+    let fp2 = fp_for("T002");
+
+    // 1. Space + Unicode write/read paths round-trip cleanly through dispatch record & list.
+    let (dc1, do1, de1) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--action",
+            "record",
+            "--task-id",
+            "T001",
+            "--agent-id",
+            "agent-1",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp1,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            "src/with space/item.txt",
+            "--read-paths",
+            "src/unicode_tệp/note.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(dc1, 0, "record T001 failed: {do1}\n{de1}");
+    assert!(do1.contains("DISPATCH_RECORDED:"), "got: {do1}");
+
+    // Read persisted .dispatch file and verify both CSV write/read fields and JSON read_snapshot reload cleanly.
+    let dispatch_files: Vec<_> = fs::read_dir(run_dir.join("dispatches"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dispatch"))
+        .collect();
+    assert_eq!(dispatch_files.len(), 1);
+    let raw_dispatch = fs::read_to_string(&dispatch_files[0]).unwrap();
+    assert!(raw_dispatch.contains("schema=b3-dispatch-v1"));
+    assert!(raw_dispatch.contains("write_paths=src/with space/item.txt"));
+    assert!(raw_dispatch.contains("read_paths=src/unicode_tệp/note.txt"));
+    assert!(
+        raw_dispatch.contains(r#"read_snapshot=["src/unicode_tệp/note.txt"]"#),
+        "expected structured JSON array read_snapshot: {raw_dispatch}"
+    );
+
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(
+        &run_dir.join("progress.md"),
+        &format!(
+            "# Progress\n- run_id: {run_id}\n- plan_id: dispatch-paths\n- plan_version: 1\n- run_base_sha: {base_sha}\n\n| Task | Status | Notes |\n| --- | --- | --- |\n| T001 | in_progress | - |\n| T002 | in_progress | - |\n"
+        ),
+    );
+
+    let (lc, lo, le) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--format",
+            "json",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert!(
+        lc == 0 || lc == 2,
+        "run-check dispatch reload failed: code={lc}\n{lo}\n{le}"
+    );
+    assert!(
+        !lo.contains("DISPATCH_CORRUPT"),
+        "reloading T001 dispatch must not report DISPATCH_CORRUPT: {lo}"
+    );
+    assert!(lo.contains("T001"), "expected T001 in run-check json: {lo}");
+
+    // 2. Bracketed dynamic-route path `src/app/[id]/page.tsx` in run-dispatch (CURRENT_BEHAVIOR).
+    let (dc2, do2, de2) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--action",
+            "record",
+            "--task-id",
+            "T002",
+            "--agent-id",
+            "agent-2",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp2,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            "src/app/[id]/page.tsx",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        dc2, 0,
+        "run-dispatch accepts src/app/[id]/page.tsx in v2.9.2: {do2}\n{de2}"
+    );
+    // Reload via run-check must succeed without DISPATCH_CORRUPT.
+    let (lc2, lo2, le2) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--format",
+            "json",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert!(
+        lc2 == 0 || lc2 == 2,
+        "run-check reload after bracket path failed: code={lc2}\n{lo2}\n{le2}"
+    );
+    assert!(
+        !lo2.contains("DISPATCH_CORRUPT"),
+        "bracketed path must not trigger DISPATCH_CORRUPT: {lo2}"
+    );
+    assert!(
+        lo2.contains("T002"),
+        "expected T002 in run-check json: {lo2}"
+    );
+
+    // 3. Traversal / absolute paths in --write-paths fail closed before writing a corrupt record.
+    let (bad_c, _bad_o, _bad_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--action",
+            "record",
+            "--task-id",
+            "T003",
+            "--agent-id",
+            "agent-3",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp2,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            "../outside.rs",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(bad_c, 0, "traversal path in --write-paths must be rejected");
+}
+
+#[test]
+fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
+    // D1 / S11 — Classification: CONFIRMED_DEFECT (owned by PR D).
+    // `plan-check` and `verify-run` accept legitimate Next.js/SvelteKit dynamic route path
+    // `src/app/[id]/page.tsx`, whereas `context-cache` (`cache.rs:203`) currently rejects `[` `]`.
+    assert_eq!(ScenarioClass::ConfirmedDefect.as_str(), "CONFIRMED_DEFECT");
+
+    let tmp = TempDirGuard::new("v293-dynamic-brackets");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    write_lf(
+        &repo.join("src/app/[id]/page.tsx"),
+        "export const id = 1;\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "add dynamic route file"]);
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+
+    // 1. plan-check accepts src/app/[id]/page.tsx
+    let plan_path = run_dir.join("master-plan.md");
+    write_lf(
+        &plan_path,
+        "# Route Plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/app/[id]/page.tsx\n- acceptance_criteria:\n  - AC1: route handled\n- verification: echo ok\n",
+    );
+    let (pc, po, pe) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &r,
+            "--plan-path",
+            plan_path.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(pc, 0, "plan-check must accept [id] route: {po}\n{pe}");
+
+    // 2. verify-run accepts --relevant-paths src/app/[id]/page.tsx
+    let rcpt = run_dir.join("evidence/T001.verify");
+    let (vc, vo, ve) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            ok_cmd(),
+            "--receipt-path",
+            rcpt.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app/[id]/page.tsx",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(vc, 0, "verify-run must accept [id] route: {vo}\n{ve}");
+
+    // 3. CONFIRMED_DEFECT (PR D): context-cache rejects `[` and `]` in split_strict_paths.
+    let cache_path = run_dir.join("context-cache-route.ctx");
+    let summary_path = run_dir.join("summary.md");
+    write_lf(&summary_path, "# Summary\n");
+    let (cc, co, ce) = run_b3_env_combined(
+        &[
+            "guard",
+            "context-cache",
+            "--repo-root",
+            &r,
+            "--action",
+            "write",
+            "--cache-path",
+            cache_path.to_str().unwrap(),
+            "--scope-id",
+            "route_scope",
+            "--anchor-paths",
+            "src/app/[id]/page.tsx",
+            "--scope-paths",
+            "src/app/[id]/page.tsx",
+            "--summary-ref",
+            summary_path.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cc, 0,
+        "v2.9.2 CONFIRMED_DEFECT baseline: context-cache currently rejects [id] route (PR D will flip to exit 0): {co}\n{ce}"
+    );
+}
+
+#[test]
+fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
+    // S11 — Classification: CONFIRMED_DEFECT (owned by PR D).
+    // Verifies how `review-ledger` handles `|` in unit rationale/findings and unknown `meta` keys.
+    let tmp = TempDirGuard::new("v293-ledger-roundtrip");
+    let repo = tmp.path.join("repo");
+    let base_sha = clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    write_lf(&repo.join("src/app.txt"), "v2 change\n");
+    git_in(&repo, &["add", "src/app.txt"]);
+    git_in(&repo, &["commit", "-qm", "candidate change"]);
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+
+    let ledger_path = run_dir.join("review-loop/ledger.md");
+    let ledger_s = ledger_path.to_string_lossy().into_owned();
+    let (ic, io, ie) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ic, 0, "review-ledger init failed: {io}\n{ie}");
+
+    let raw_ledger = fs::read_to_string(&ledger_path).unwrap();
+    let unit_id = raw_ledger
+        .lines()
+        .find_map(|l| {
+            let t = l.trim();
+            if t.starts_with("| U") {
+                t.split('|').nth(1).map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .expect("at least one unit row in ledger");
+
+    // 1. Unknown metadata key preservation seam (`ledger.rs` fixed KEYS whitelist drops extra keys).
+    let with_extra_meta = raw_ledger.replace(
+        "schema=b3-review-ledger-v1\n",
+        "schema=b3-review-ledger-v1\nfuture_v293_key=keep_me\n",
+    );
+    write_lf(&ledger_path, &with_extra_meta);
+
+    let rcpt = run_dir.join("evidence/U001.verify");
+    let (vc, vo, ve) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "U001",
+            "--verify-cmd",
+            ok_cmd(),
+            "--receipt-path",
+            rcpt.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(vc, 0, "verify-run failed: {vo}\n{ve}");
+
+    let (uc, uo, ue) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+            "--unit-id",
+            &unit_id,
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--rationale",
+            "checked a | b invariant",
+            "--receipt-path",
+            rcpt.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(uc, 0, "review-ledger update failed: {uo}\n{ue}");
+    let updated = fs::read_to_string(&ledger_path).unwrap();
+    // CONFIRMED_DEFECT (PR D): serialize_review_ledger drops unknown meta keys on rewrite.
+    assert!(
+        !updated.contains("future_v293_key=keep_me"),
+        "v2.9.2 CONFIRMED_DEFECT baseline: serialize_review_ledger drops unknown meta keys"
+    );
+    // CURRENT_BEHAVIOR: ledger.rs lossily rewrites `|` in rationale to space so reload still passes
+    // (lossless `\\|` escaping is PROPOSED_INVARIANT for PR D).
+    assert!(
+        updated.contains("checked a b invariant") || !updated.contains("checked a | b invariant"),
+        "v2.9.2 CURRENT_BEHAVIOR: `|` in rationale is sanitized on write: {updated}"
+    );
+    let (ck_c, ck_o, ck_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        ck_c, 0,
+        "sanitized ledger must reload cleanly in v2.9.2: {ck_o}\n{ck_e}"
+    );
+}
+
+#[test]
+fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
+    // S11 / F04 — Classification: CURRENT_BEHAVIOR (golden v2.9.2 reload & fail-closed tamper checks).
+    let tmp = TempDirGuard::new("v293-golden-v292");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+
+    // 1. Golden v2.9.2 evidence manifest write -> check -> tamper -> unknown-key characterization.
+    let manifest_path = run_dir.join("evidence/sources.manifest");
+    let m_str = manifest_path.to_string_lossy().into_owned();
+    let (wc, wo, we) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/app.txt,docs/guide.md",
+            "--manifest-path",
+            &m_str,
+            "--write-manifest",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(wc, 0, "evidence-check --write failed: {wo}\n{we}");
+    let golden_manifest = fs::read_to_string(&manifest_path).unwrap();
+    assert!(golden_manifest.contains("schema=b3-evidence-v1"));
+
+    let (cc, co, ce) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/app.txt,docs/guide.md",
+            "--manifest-path",
+            &m_str,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(cc, 0, "golden v2.9.2 manifest check failed: {co}\n{ce}");
+    assert!(co.contains("EVIDENCE_FRESH:"), "got: {co}");
+
+    // Unknown metadata line in b3-evidence-v1 currently fails closed (CURRENT_BEHAVIOR, PR D opens optional keys).
+    let with_unknown = format!("{golden_manifest}future_key=v293\n");
+    write_lf(&manifest_path, &with_unknown);
+    let (uk_c, _uk_o, _uk_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/app.txt,docs/guide.md",
+            "--manifest-path",
+            &m_str,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        uk_c, 0,
+        "v2.9.2 CURRENT_BEHAVIOR: b3-evidence-v1 rejects unknown metadata lines"
+    );
+
+    // Restore valid manifest, then mutate source bytes -> must report stale.
+    write_lf(&manifest_path, &golden_manifest);
+    write_lf(&repo.join("src/app.txt"), "mutated content\n");
+    let (st_c, st_o, _st_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/app.txt,docs/guide.md",
+            "--manifest-path",
+            &m_str,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(st_c, 0, "mutated source must fail evidence-check");
+    assert!(st_o.contains("EVIDENCE_STALE"), "got: {st_o}");
+
+    // 2. Golden v2.9.2 b3-verify-v1 receipt (no attempt_seq field) reloads via verify-check & fails on tamper.
+    let rcpt = run_dir.join("evidence/T001.verify");
+    let rcpt_s = rcpt.to_string_lossy().into_owned();
+    let (vc, vo, ve) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            ok_cmd(),
+            "--receipt-path",
+            &rcpt_s,
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(vc, 0, "verify-run failed: {vo}\n{ve}");
+    let golden_rcpt = fs::read_to_string(&rcpt).unwrap();
+    assert!(golden_rcpt.contains("schema=b3-verify-v1"));
+    assert!(
+        !golden_rcpt.contains("attempt_seq="),
+        "v2.9.2 golden receipt baseline has no attempt_seq field (F04 legacy reference)"
+    );
+
+    let (vk_c, vk_o, vk_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            &rcpt_s,
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(vk_c, 0, "golden verify-check failed: {vk_o}\n{vk_e}");
+
+    // Tamper tree_hash -> verify-check must fail closed.
+    let tampered = golden_rcpt
+        .lines()
+        .map(|l| {
+            if l.starts_with("tree_hash=") {
+                "tree_hash=0000000000000000000000000000000000000000000000000000000000000000"
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(&rcpt, &tampered);
+    let (tc, to, _te) = run_b3_env_combined(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            &r,
+            "--receipt-path",
+            &rcpt_s,
+            "--relevant-paths",
+            "src/app.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(tc, 0, "tampered tree_hash must fail verify-check: {to}");
+}
+
+#[test]
+fn v293_pra_parser_test_proof_node_summary_and_attempt_separation() {
+    // S12 — Classification: CURRENT_BEHAVIOR (Node summary parity + RequiredTestCase.attempt
+    // strictly orthogonal to dispatch attempt identity).
+    let tmp = TempDirGuard::new("v293-test-proof");
+    let root = &tmp.path;
+
+    // 1. RequiredTestCase.attempt (test runner retry) parses, encodes, hashes, and evaluates cleanly.
+    let spec_attempt_2 =
+        "file=tests/auth.test.mjs|suite=Auth::Token|case=rejects expired|params=v1|shard=1/2|attempt=2";
+    let parsed_case = RequiredTestCase::parse(spec_attempt_2).expect("parse required case");
+    assert_eq!(parsed_case.attempt, Some(2));
+    assert_eq!(parsed_case.file, "tests/auth.test.mjs");
+    assert_eq!(parsed_case.suite, vec!["Auth", "Token"]);
+
+    let encoded = encode_proven_cases_field(&[parsed_case.clone()]);
+    let digest = hash_proven_cases(&[parsed_case.clone()]);
+    let decoded = parse_and_verify_proven_cases_field(&encoded, &digest)
+        .expect("proven_cases field round-trip");
+    assert_eq!(decoded, vec![parsed_case.clone()]);
+
+    // Tampered hash must fail closed.
+    let bad_digest = "f".repeat(64);
+    assert!(
+        parse_and_verify_proven_cases_field(&encoded, &bad_digest).is_err(),
+        "tampered proven_cases_sha256 must fail closed"
+    );
+
+    // 2. Consistent Node test:summary (entryFile + root) proves RequiredTestCase(attempt=2).
+    let valid_ndjson = concat!(
+        r#"{"type":"test:start","data":{"name":"Auth","nesting":0,"file":"tests/auth.test.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:start","data":{"name":"Token","nesting":1,"file":"tests/auth.test.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:start","data":{"name":"rejects expired","nesting":2,"file":"tests/auth.test.mjs"}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"rejects expired","nesting":2,"file":"tests/auth.test.mjs","params":"v1","shard":"1/2","attempt":2,"details":{"type":"test"}}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"Token","nesting":1,"file":"tests/auth.test.mjs","details":{"type":"suite"}}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"Auth","nesting":0,"file":"tests/auth.test.mjs","details":{"type":"suite"}}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"file":"tests/auth.test.mjs","counts":{"tests":1,"passed":1,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":1,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#,
+        "\n",
+    );
+    let rep = parse_node_test_events(root, valid_ndjson);
+    assert!(rep.complete, "valid stream must be complete: {rep:?}");
+    assert!(!rep.suite_failed);
+    match evaluate_required_cases(&[parsed_case.clone()], &rep, 0) {
+        RequiredCaseProofOutcome::Proven { proven_cases, .. } => {
+            assert_eq!(proven_cases, vec![parsed_case.clone()]);
+        }
+        other => panic!("expected Proven for attempt=2 case, got: {other:?}"),
+    }
+
+    // Wrong runner attempt (attempt=1 instead of attempt=2) must NOT prove attempt=2.
+    let wrong_attempt_ndjson = valid_ndjson.replace(r#""attempt":2"#, r#""attempt":1"#);
+    let rep_wrong = parse_node_test_events(root, &wrong_attempt_ndjson);
+    assert!(
+        matches!(
+            evaluate_required_cases(&[parsed_case.clone()], &rep_wrong, 0),
+            RequiredCaseProofOutcome::Unproven { .. }
+        ),
+        "attempt=1 record must not prove RequiredTestCase(attempt=2)"
+    );
+
+    // 3. Contradictory root summary count (`tests: 2` when only 1 leaf passed) fails closed.
+    let bad_summary_ndjson = valid_ndjson.replace(
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":1,"passed":1,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#,
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":2,"passed":2,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#,
+    );
+    let rep_bad = parse_node_test_events(root, &bad_summary_ndjson);
+    assert!(
+        !rep_bad.complete,
+        "contradictory root summary counts must mark report incomplete"
+    );
+
+    // 4. Zero-test summary and skipped/todo required case fail closed.
+    let zero_tests = r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":0,"passed":0,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#;
+    let rep_zero = parse_node_test_events(root, zero_tests);
+    assert!(
+        !matches!(
+            evaluate_required_cases(&[parsed_case.clone()], &rep_zero, 0),
+            RequiredCaseProofOutcome::Proven { .. }
+        ),
+        "0-test summary must never prove required cases"
+    );
+
+    // 5. >= 250 seeded malformed NDJSON / b3-test-results-v1 payloads never panic and fail closed.
+    let fuzz_cases = run_seeded_trials("v293_test_proof_fuzz", 250, |_idx, _seed, rng| {
+        let noise = format!(
+            "{{\"type\":\"{}\",\"data\":{{\"name\":\"{}\",\"file\":\"{}\"}}}}\n{}",
+            rng.gen_ascii_ident(2, 8),
+            rng.gen_boundary_input().replace('"', "'"),
+            rng.gen_boundary_input().replace('"', "'"),
+            rng.gen_boundary_input(),
+        );
+        let r1 = parse_node_test_events(root, &noise);
+        assert!(
+            !r1.complete || r1.records.is_empty(),
+            "malformed node events must not fabricate proven records"
+        );
+        let r2 = parse_b3_test_results_v1(root, &noise);
+        assert!(
+            !r2.complete,
+            "malformed b3-test-results-v1 must fail closed"
+        );
+    });
+    assert!(fuzz_cases >= 1);
+}
+
+#[test]
+fn v293_pra_parser_cross_platform_path_shapes_and_unicode() {
+    // S14 — Classification: CURRENT_BEHAVIOR (native host execution) + NOT_VERIFIED (non-host OS
+    // native kernel behaviors: e.g. Linux case-sensitivity & macOS /private symlinks on Windows).
+    assert_eq!(ScenarioClass::NotVerified.as_str(), "NOT_VERIFIED");
+
+    let tmp = TempDirGuard::new("v293-cross-platform-paths");
+    let root: &Path = &tmp.path;
+
+    // 1. Unsafe absolute / UNC / drive-relative / traversal / control-char paths rejected in RequiredTestCase::parse.
+    for bad in [
+        "file=/abs/unix/test.mjs|case=a",
+        r"file=\\server\share\test.mjs|case=a",
+        r"file=\\?\C:\repo\test.mjs|case=a",
+        r"file=C:relative\test.mjs|case=a",
+        r"file=C:\abs\test.mjs|case=a",
+        "file=../escape/test.mjs|case=a",
+        "file=tests/nul\0test.mjs|case=a",
+        "file=tests/crlf\r\ntest.mjs|case=a",
+    ] {
+        assert!(
+            RequiredTestCase::parse(bad).is_err(),
+            "unsafe cross-platform path spec must fail closed: {bad:?}"
+        );
+    }
+
+    // 2. Valid Unicode & dynamic-route bracket paths accepted in RequiredTestCase::parse.
+    for good in [
+        "file=tests/unicode_tệp/模块.test.mjs|case=handles UTF-8",
+        "file=src/app/[id]/page.test.tsx|suite=Route|case=renders id",
+    ] {
+        let parsed = RequiredTestCase::parse(good)
+            .unwrap_or_else(|e| panic!("expected valid spec {good:?}, got err: {e}"));
+        assert!(!parsed.file.is_empty());
+    }
+
+    // 3. file:// remote UNC URL and drive-relative file:///C:rel URL are stripped to `file: None`
+    // so they can never prove any required repo-relative test case (`CURRENT_BEHAVIOR`).
+    let bad_url_events = concat!(
+        r#"{"type":"test:pass","data":{"name":"c1","nesting":0,"file":"file://evil-host/share/t.mjs","details":{"type":"test"}}}"#,
+        "\n",
+        r#"{"type":"test:pass","data":{"name":"c2","nesting":0,"file":"file:///C:rel/t.mjs","details":{"type":"test"}}}"#,
+        "\n",
+        r#"{"type":"test:summary","data":{"success":true,"counts":{"tests":2,"passed":2,"failed":0,"cancelled":0,"skipped":0,"todo":0}}}"#,
+        "\n",
+    );
+    let rep = parse_node_test_events(root, bad_url_events);
+    assert!(
+        rep.records.iter().all(|rec| rec.file.is_none()),
+        "remote file:// host and drive-relative file:///C:rel URL must never normalize to a repo file: {rep:?}"
+    );
+    let req_c1 = RequiredTestCase::parse("file=t.mjs|case=c1").unwrap();
+    assert!(
+        matches!(
+            evaluate_required_cases(&[req_c1], &rep, 0),
+            RequiredCaseProofOutcome::Unproven { .. }
+        ),
+        "unsafe file:// URLs must never prove a required test case"
+    );
+}
