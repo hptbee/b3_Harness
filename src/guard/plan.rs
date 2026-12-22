@@ -47,6 +47,7 @@ pub struct PlanTask {
     pub(crate) consumed_outputs_normalized: bool,
     pub acceptance_criteria: Vec<String>,
     pub verification: String,
+    pub required_cases: Vec<String>,
     pub claims: Vec<String>,
     pub sources: Vec<String>,
     pub evidence_conditions: Vec<String>,
@@ -669,6 +670,40 @@ fn push_consumed_raw_entry(dest: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// Splits an inline `required_cases:` value on top-level `;` while respecting JSON `{...}` nesting
+/// and double-quoted strings with backslash escapes.
+fn split_required_cases_semicolons(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, c) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match c {
+            '"' if brace_depth > 0 => in_quotes = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ';' if brace_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 fn split_top_level_semicolons(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut paren = 0usize;
@@ -817,6 +852,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         Interfaces,
         ConsumedOutputs,
         EvidenceConditions,
+        RequiredCases,
     }
 
     let mut section = Section::Header;
@@ -1053,6 +1089,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                     NestedTarget::EvidenceConditions => {
                         task.evidence_conditions.push(item.to_string());
                     }
+                    NestedTarget::RequiredCases => {
+                        match crate::guard::test_proof::RequiredTestCase::parse(item) {
+                            Ok(parsed) => task.required_cases.push(parsed.cli_selector()),
+                            Err(e) => task
+                                .malformed_fields
+                                .push(format!("required_cases:{item}({e})")),
+                        }
+                    }
                     NestedTarget::None => {}
                 }
             }
@@ -1178,6 +1222,23 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             nested = NestedTarget::AcceptanceCriteria;
         } else if let Some(val) = is_bullet_key(trim, "verification") {
             task.verification = val;
+        } else if let Some(val) = is_bullet_key(trim, "required_cases") {
+            let vtrim = val.trim();
+            if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
+                for pt in split_required_cases_semicolons(vtrim) {
+                    let pt = pt.trim();
+                    if pt.is_empty() {
+                        continue;
+                    }
+                    match crate::guard::test_proof::RequiredTestCase::parse(pt) {
+                        Ok(parsed) => task.required_cases.push(parsed.cli_selector()),
+                        Err(e) => task
+                            .malformed_fields
+                            .push(format!("required_cases:{pt}({e})")),
+                    }
+                }
+            }
+            nested = NestedTarget::RequiredCases;
         } else if let Some(val) = is_bullet_key(trim, "implication") {
             is_research = true;
             task.implication = val;
@@ -3079,6 +3140,7 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
         sources,
         evidence_conditions: conditions,
         verification: vec![task.verification.clone()],
+        required_cases: task.required_cases.clone(),
     };
     hash_contract(&input)
 }

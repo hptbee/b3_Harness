@@ -1,0 +1,8 @@
+id: wf-ship-v292-required-case-proof-rejects-false-pass
+artifact: skills/engineering/verification/SKILL.md
+intent: Explicit required-case verification rejects empty selections, synthetic file passes, skipped/TODO targets, wrong suite/file, ambiguous duplicates, and incomplete reports
+scenario: |
+  A worker runs node --test with a misspelled --test-name-pattern that exits 0 with a synthetic file pass and claims VERIFY_PASS for the required case.
+expected_outcome: FAIL
+failure_mode: command-exit-zero-confounded-with-required-case-proof
+notes: Separate command success from required-case execution via verify-run --required-case and structured test results; exit 0 without unambiguous target execution yields VERIFY_CASE_UNPROVEN.

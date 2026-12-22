@@ -21,6 +21,12 @@ use crate::guard::paths::{
     authorize_verify_write_target, exact_worker_root_path, resolve_artifact_path,
     verify_run_lock_dir, ArtifactPurpose,
 };
+use crate::guard::test_proof::{
+    encode_proven_cases_field, evaluate_required_cases, hash_proven_cases,
+    parse_and_verify_proven_cases_field, parse_required_cases, parse_structured_results,
+    receipt_proves_all_required_cases, RequiredCaseProofOutcome, RequiredTestCase,
+    TestResultsFormat, MAX_TEST_RESULTS_BYTES,
+};
 use crate::process::run_command_streaming;
 use crate::toml_lite::{format_toml_value, parse_toml_strict, TomlDocument, MAX_TOML_BYTES};
 
@@ -380,6 +386,30 @@ pub(crate) fn validate_receipt_covers_paths(
     } else {
         Some(uncovered)
     }
+}
+
+fn find_ignored_required_case_files(
+    repo_root: &Path,
+    case_files: &[String],
+    ign_paths: &[String],
+) -> Vec<String> {
+    if case_files.is_empty() || ign_paths.is_empty() {
+        return Vec::new();
+    }
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    sort_ordinal(
+        case_files
+            .iter()
+            .filter(|f| {
+                ign_paths
+                    .iter()
+                    .any(|p| path_matches_prefix(f, p, case_ins))
+            })
+            .cloned(),
+        false,
+    )
 }
 
 fn parse_git_raw_diff_z_inner(
@@ -1924,6 +1954,36 @@ pub(crate) fn test_verify_receipt_checked(
         false,
         None,
         None,
+        &[],
+    )
+    .0
+}
+
+/// Validates a `b3-verify-v1` receipt with optional `--expected-scope` and explicit required test cases.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_checked_with_cases(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    required_cases: &[RequiredTestCase],
+) -> VerifyReceiptResult {
+    test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        false,
+        false,
+        None,
+        None,
+        required_cases,
     )
     .0
 }
@@ -1944,6 +2004,37 @@ pub(crate) fn test_verify_receipt_with_maps(
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
 ) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
+    test_verify_receipt_with_maps_and_cases(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        allow_ancestor_head,
+        wt_maps,
+        live_head_sha,
+        &[],
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt against working-tree `wt_maps` or `target_commit_sha`,
+/// also verifying optional required test case proofs when `required_cases` is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_with_maps_and_cases(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    allow_ancestor_head: bool,
+    wt_maps: Option<&TreeFingerprintMaps>,
+    live_head_sha: Option<&str>,
+    required_cases: &[RequiredTestCase],
+) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
     let (res, _, summary) = test_verify_receipt_inner(
         root,
         receipt_arg,
@@ -1956,6 +2047,7 @@ pub(crate) fn test_verify_receipt_with_maps(
         allow_ancestor_head,
         wt_maps,
         live_head_sha,
+        required_cases,
     );
     (res, summary)
 }
@@ -1981,6 +2073,7 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         true,
         None,
         None,
+        &[],
     );
     let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
     (res, exact)
@@ -2031,6 +2124,7 @@ fn test_verify_receipt_inner(
     allow_ancestor_head: bool,
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
+    required_cases: &[RequiredTestCase],
 ) -> (
     VerifyReceiptResult,
     Option<ParsedVerifyReceipt>,
@@ -2122,7 +2216,7 @@ fn test_verify_receipt_inner(
     }
     if !matches!(
         kv["status"].as_str(),
-        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED"
+        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED" | "UNPROVEN"
     ) {
         return fail_res(
             1,
@@ -2132,7 +2226,7 @@ fn test_verify_receipt_inner(
     if let Some(fk) = kv.get("failure_kind") {
         if !matches!(
             fk.as_str(),
-            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated"
+            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated" | "case_unproven"
         ) {
             return fail_res(1, format!("VERIFY_CORRUPT: invalid failure_kind '{fk}'"));
         }
@@ -2143,6 +2237,60 @@ fn test_verify_receipt_inner(
             );
         }
     }
+    if let Some(ur) = kv.get("unproven_reason") {
+        if crate::fs::has_control_chars(ur) {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: unproven_reason contains control characters".to_string(),
+            );
+        }
+        if kv["status"] == "PASS" {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: PASS receipt cannot set unproven_reason".to_string(),
+            );
+        }
+    }
+    if let Some(fmt) = kv.get("proven_cases_format") {
+        if fmt.trim().is_empty() || crate::fs::has_control_chars(fmt) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid proven_cases_format".to_string());
+        }
+    }
+    let parsed_proven_cases: Option<Vec<RequiredTestCase>> =
+        match (kv.get("proven_cases"), kv.get("proven_cases_sha256")) {
+            (None, None) => {
+                if kv.contains_key("proven_cases_format") {
+                    return fail_res(
+                        1,
+                        "VERIFY_CORRUPT: proven_cases_format requires proven_cases".to_string(),
+                    );
+                }
+                None
+            }
+            (Some(raw_cases), Some(raw_sha)) => {
+                if !kv
+                    .get("proven_cases_format")
+                    .is_some_and(|f| !f.trim().is_empty() && !crate::fs::has_control_chars(f))
+                {
+                    return fail_res(
+                        1,
+                        "VERIFY_CORRUPT: proven_cases requires valid proven_cases_format"
+                            .to_string(),
+                    );
+                }
+                match parse_and_verify_proven_cases_field(raw_cases, raw_sha) {
+                    Ok(v) => Some(v),
+                    Err(msg) => return fail_res(1, format!("VERIFY_CORRUPT: {msg}")),
+                }
+            }
+            _ => {
+                return fail_res(
+                    1,
+                    "VERIFY_CORRUPT: proven_cases and proven_cases_sha256 must appear together"
+                        .to_string(),
+                );
+            }
+        };
     if !valid_timestamp_utc(&kv["timestamp_utc"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid timestamp_utc".to_string());
     }
@@ -2224,6 +2372,20 @@ fn test_verify_receipt_inner(
         head_sha: kv["head_sha"].clone(),
     };
     let fail_sum = |code: i32, msg: String| fail_res_with_summary(code, msg, Some(summary.clone()));
+    if kv["status"] == "UNPROVEN" {
+        let reason = kv
+            .get("unproven_reason")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("required_case_unproven");
+        return fail_sum(
+            1,
+            format!(
+                "VERIFY_CASE_UNPROVEN: exit={} status=UNPROVEN reason={reason}",
+                kv["exit_code"]
+            ),
+        );
+    }
     if exit_int != 0 || kv["status"] != "PASS" {
         return fail_sum(
             1,
@@ -2232,6 +2394,30 @@ fn test_verify_receipt_inner(
                 kv["exit_code"], kv["status"]
             ),
         );
+    }
+    if !required_cases.is_empty() {
+        let Some(ref proven) = parsed_proven_cases else {
+            let missing: Vec<String> = required_cases
+                .iter()
+                .map(RequiredTestCase::display_compact)
+                .collect();
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_CASE_UNPROVEN: missing required case proof ({})",
+                    missing.join("; ")
+                ),
+            );
+        };
+        if let Err(missing) = receipt_proves_all_required_cases(proven, required_cases) {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_CASE_UNPROVEN: missing required case proof ({})",
+                    missing.join("; ")
+                ),
+            );
+        }
     }
 
     if let Some((log_full, lp_slash)) = verified_log_full {
@@ -2299,6 +2485,52 @@ fn test_verify_receipt_inner(
         || split_csv_list_as_paths(&kv["relevant_paths"])
             .iter()
             .any(|p| p == ".");
+
+    // R2-1: Never allow ignore_dirty_paths to exclude required or proven test case files from
+    // tree fingerprinting under either ALL or scoped receipts across verify-check, --reuse-from,
+    // precommit, and run-check.
+    let mut req_case_files: Vec<String> = Vec::new();
+    for c in required_cases {
+        if !req_case_files.iter().any(|p| p == &c.file) {
+            req_case_files.push(c.file.clone());
+        }
+    }
+    if let Some(ref proven) = parsed_proven_cases {
+        for c in proven {
+            if !req_case_files.iter().any(|p| p == &c.file) {
+                req_case_files.push(c.file.clone());
+            }
+        }
+    }
+    if !req_case_files.is_empty() && !ign_paths.is_empty() {
+        let excluded = find_ignored_required_case_files(root, &req_case_files, ign_paths);
+        if !excluded.is_empty() {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_SCOPE_MISMATCH: ignore_dirty_paths excludes required_case file ({})",
+                    excluded.join(",")
+                ),
+            );
+        }
+    }
+
+    // R1-1: Every required or proven test case file must be covered by the receipt's
+    // relevant_paths scope (or ALL) so modifying/skipping/deleting the test file invalidates
+    // freshness across verify-check, --reuse-from, precommit, and run-check.
+    if !rec_is_all && !req_case_files.is_empty() {
+        if let Some(uncovered) =
+            validate_receipt_covers_paths(&kv["relevant_paths"], &req_case_files)
+        {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_SCOPE_MISMATCH: uncovered required_case path ({})",
+                    uncovered.join(",")
+                ),
+            );
+        }
+    }
 
     if kv["scope"].trim().eq_ignore_ascii_case("full") && !rec_is_all {
         return fail_sum(
@@ -4483,7 +4715,7 @@ pub fn verify_run(
 
 /// Cheap pure-FS metadata prefilter for `--reuse-from` candidates (`0` Git calls).
 /// Returns `Some(rel_spec)` (empty = `ALL`) only when the candidate receipt passes schema,
-/// PASS/exit=0, `command_sha256`, `env_hash`, scope, and path-coverage checks.
+/// PASS/exit=0, `command_sha256`, `env_hash`, scope, path-coverage, and required-case checks.
 fn prefilter_reuse_candidate(
     root: &Path,
     cand_arg: &str,
@@ -4491,6 +4723,7 @@ fn prefilter_reuse_candidate(
     cur_env_hash: &str,
     req_rel_paths_arg: &str,
     expected_scope: &str,
+    required_cases: &[RequiredTestCase],
 ) -> Option<Vec<String>> {
     let trim_arg = cand_arg.trim();
     if trim_arg.is_empty() {
@@ -4520,6 +4753,12 @@ fn prefilter_reuse_candidate(
         || (!get("log_path").eq_ignore_ascii_case("none") && !is_hex64_lower(get("log_sha256")))
     {
         return None;
+    }
+    if !required_cases.is_empty() {
+        let proven =
+            parse_and_verify_proven_cases_field(get("proven_cases"), get("proven_cases_sha256"))
+                .ok()?;
+        receipt_proves_all_required_cases(&proven, required_cases).ok()?;
     }
     let rec_is_all =
         rel_paths == "ALL" || split_csv_list_as_paths(rel_paths).iter().any(|p| p == ".");
@@ -4627,6 +4866,46 @@ fn probe_shell_supports_pipefail(shell: &Path) -> bool {
     )
 }
 
+/// Optional required-case proof settings for `verify-run`.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyCaseOptions<'a> {
+    pub required_cases: &'a [String],
+    pub test_results_format: &'a str,
+    pub test_results_file: &'a str,
+}
+
+/// Executes `verify_cmd` with optional receipt reuse, explicit timeout, and required-case proof.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_run_with_case_options(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    case_opts: VerifyCaseOptions<'_>,
+) -> Result<(String, i32), B3Error> {
+    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
+    verify_run_with_options_with_cfg_reader_and_cases(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        case_opts,
+        &mut read_cfg,
+    )
+}
+
 /// Executes `verify_cmd` with optional receipt reuse and explicit timeout override (`Some(0)` = unbounded).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_run_with_options(
@@ -4641,8 +4920,7 @@ pub fn verify_run_with_options(
     reuse_from: &str,
     timeout_ms: Option<u64>,
 ) -> Result<(String, i32), B3Error> {
-    let mut read_cfg = read_ignored_b3_config_entry_with_mode;
-    verify_run_with_options_with_cfg_reader(
+    verify_run_with_case_options(
         repo_root_raw,
         verify_cmd,
         receipt_path,
@@ -4653,7 +4931,7 @@ pub fn verify_run_with_options(
         log_path,
         reuse_from,
         timeout_ms,
-        &mut read_cfg,
+        VerifyCaseOptions::default(),
     )
 }
 
@@ -5243,7 +5521,336 @@ fn rollback_created_log_if_safe(full_log: &Path, full_receipt: &Path, written_sh
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TempResultsFileGuard {
+    path: PathBuf,
+}
+
+impl TempResultsFileGuard {
+    fn new_in_spool(repo_root: &Path, full_log: &Path) -> Result<Self, B3Error> {
+        let Some(spool_dir) = resolve_verify_spool_dir(repo_root, full_log) else {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: unable to resolve isolated spool dir for B3_VERIFY_RESULTS_PATH",
+                1,
+            ));
+        };
+        for _ in 0..32 {
+            let path = spool_dir.join(format!(
+                "b3-test-results-{}-{}.jsonl",
+                std::process::id(),
+                crate::fs::next_tmp_suffix()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(_f) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(fail(
+                        format!("VERIFY_RUN_FAIL: failed to create temp results file: {e}"),
+                        1,
+                    ));
+                }
+            }
+        }
+        Err(fail(
+            "VERIFY_RUN_FAIL: exhausted temp results filename attempts",
+            1,
+        ))
+    }
+}
+
+impl Drop for TempResultsFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Exclusive per-run lock file for an explicit `--test-results-file` path so concurrent
+/// verification jobs cannot delete, overwrite, or read each other's results file (R1-4).
+struct ExplicitResultsFileLock {
+    lock_path: PathBuf,
+    token: String,
+}
+
+impl ExplicitResultsFileLock {
+    fn acquire(target: &Path) -> Result<Self, B3Error> {
+        let lock_path = PathBuf::from(format!("{}.b3-lock", target.to_string_lossy()));
+        let token = format!(
+            "pid={};nonce={}\n",
+            std::process::id(),
+            crate::fs::next_tmp_suffix()
+        );
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                let _ = f.write_all(token.as_bytes());
+                Ok(Self { lock_path, token })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file is exclusively locked by another active verification run",
+                1,
+            )),
+            Err(e) => Err(fail(
+                format!("VERIFY_RUN_FAIL: failed to acquire --test-results-file lock: {e}"),
+                1,
+            )),
+        }
+    }
+}
+
+impl Drop for ExplicitResultsFileLock {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.lock_path) {
+            if meta.is_file()
+                && !is_reparse_or_symlink_meta(&meta)
+                && std::fs::read_to_string(&self.lock_path).ok().as_deref()
+                    == Some(self.token.as_str())
+            {
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+        }
+    }
+}
+
+fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
+    path_is_same_or_descendant(cand, base, case_ins)
+        && !path_is_same_or_descendant(base, cand, case_ins)
+}
+
+fn is_windows_drive_relative_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
+fn sanitize_receipt_single_line(raw: &str) -> String {
+    let clean = strip_unsafe_control_chars(raw).replace('\t', " ");
+    normalize_single_line_ws(&clean)
+}
+
+/// Validates `--test-results-file`: rejects control chars, UNC/network paths, drive-relative paths,
+/// `..`, ancestor symlinks/reparse points, reserved B3 extensions, any path inside a repo checkout,
+/// and any B3 state path outside `<state_root>/.spool`; requires the file to be a strict descendant
+/// of the verified spool directory or `<state_root>/.spool`.
+fn resolve_safe_test_results_file(
+    repo_root: &Path,
+    full_receipt: &Path,
+    full_log: &Path,
+    raw: &str,
+) -> Result<PathBuf, B3Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || crate::fs::has_control_chars(trimmed)
+        || crate::fs::is_unc_or_network_path(trimmed, Path::new(trimmed))
+        || is_windows_drive_relative_str(trimmed)
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: invalid --test-results-file (control char, UNC, trailing separator, or drive-relative path)",
+            1,
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: --test-results-file must not contain '..' segments",
+                    1,
+                ));
+            }
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.ends_with('.') || s.ends_with(' ') || s.contains(':') {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --test-results-file contains unsafe segment (trailing dot/space or ':')",
+                        1,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo_root.join(raw_path)
+    };
+    // Expand Windows 8.3 short paths so short/long aliases share the exact same lock path.
+    let full = crate::fs::expand_windows_long_existing_prefix(&joined);
+    if crate::fs::has_reparse_in_path_steps(repo_root, &full) {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file traverses symlink or reparse point",
+            1,
+        ));
+    }
+    // Reject existing symlinks or non-files (e.g. directories) BEFORE acquiring lock or deleting receipts.
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target an existing symlink or non-file",
+                1,
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("VERIFY_RUN_FAIL: cannot inspect --test-results-file: {e}"),
+                1,
+            ));
+        }
+    }
+    let case_ins = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || crate::git::test_repo_case_insensitive(repo_root);
+    let (common_dir, checkout_roots) = collect_same_repo_checkout_roots(repo_root);
+    if is_inside_same_repo_checkout(&full, &checkout_roots, common_dir.as_deref(), case_ins) {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must reside outside repo checkouts (use temp/spool dir)",
+            1,
+        ));
+    }
+    if path_is_same_or_descendant(&full, full_receipt, case_ins)
+        || path_is_same_or_descendant(&full, full_log, case_ins)
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must not collide with receipt or log path",
+            1,
+        ));
+    }
+    if let Some(ext) = full.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "verify" | "receipt" | "dispatch" | "manifest" | "md" | "log" | "b3-lock"
+        ) {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file uses reserved B3 artifact extension",
+                1,
+            ));
+        }
+    }
+    if let Some(fname) = full.file_name().and_then(|n| n.to_str()) {
+        let low = fname.to_ascii_lowercase();
+        if low.starts_with("b3-spool-") || low.starts_with("b3-test-results-") {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target internal b3 spool files",
+                1,
+            ));
+        }
+    }
+    let state_root = super::paths::resolve_repo_state_root(repo_root).map_err(|e| {
+        fail(
+            format!(
+                "VERIFY_RUN_FAIL: cannot resolve repo state root for --test-results-file: {}",
+                e.message
+            ),
+            1,
+        )
+    })?;
+    let state_results_spool = state_root.join(".spool").join("results");
+    let in_state_results_spool = is_strict_descendant(&full, &state_results_spool, case_ins);
+    if path_is_same_or_descendant(&full, &state_root, case_ins) && !in_state_results_spool {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must not target B3 state files outside .spool/results",
+            1,
+        ));
+    }
+    if let Some(state_base) = state_root.parent() {
+        if path_is_same_or_descendant(&full, state_base, case_ins) && !in_state_results_spool {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: --test-results-file must not target B3 state directory outside repo .spool/results",
+                1,
+            ));
+        }
+    }
+    let in_spool_subdir = resolve_verify_spool_dir(repo_root, full_log).is_some_and(|sd| {
+        is_strict_descendant(&full, &sd, case_ins)
+            && full
+                .parent()
+                .is_some_and(|p| is_strict_descendant(p, &sd, case_ins))
+    });
+    if !in_spool_subdir && !in_state_results_spool {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file must reside inside a dedicated subdir of verified temp/spool or repo .spool/results",
+            1,
+        ));
+    }
+    Ok(full)
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("missing_results_file".to_string());
+        }
+        Err(_) => return Err("unsafe_results_file".to_string()),
+        Ok(_) => {}
+    }
+    let disp = super::paths::display_clean(path);
+    let mut file = super::paths::open_nonlink_file_unbounded(path, &disp, "VERIFY_RUN_FAIL")
+        .map_err(|_| {
+            if std::fs::symlink_metadata(path)
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                "missing_results_file".to_string()
+            } else {
+                "unsafe_results_file".to_string()
+            }
+        })?;
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "unreadable_results_file".to_string())?;
+    if buf.len() > max_bytes {
+        return Err("results_stream_too_large".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "non_utf8_results_stream".to_string())
+}
+
+fn read_captured_stdout_bounded(
+    out_buf: &[u8],
+    out_file: &mut Option<std::fs::File>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(f) = out_file.as_mut() {
+        f.seek(SeekFrom::Start(0))
+            .map_err(|_| "unreadable_stdout_spool".to_string())?;
+        let mut buf = Vec::new();
+        let mut limited = f.take((max_bytes + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|_| "unreadable_stdout_spool".to_string())?;
+        let _ = f.seek(SeekFrom::Start(0));
+        if buf.len() > max_bytes {
+            return Err("results_stream_too_large".to_string());
+        }
+        String::from_utf8(buf).map_err(|_| "non_utf8_results_stream".to_string())
+    } else {
+        if out_buf.len() > max_bytes {
+            return Err("results_stream_too_large".to_string());
+        }
+        String::from_utf8(out_buf.to_vec()).map_err(|_| "non_utf8_results_stream".to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 fn verify_run_with_options_with_cfg_reader(
     repo_root_raw: &str,
     verify_cmd: &str,
@@ -5257,11 +5864,63 @@ fn verify_run_with_options_with_cfg_reader(
     timeout_ms: Option<u64>,
     read_ign_cfg: IgnoredConfigReader<'_>,
 ) -> Result<(String, i32), B3Error> {
+    verify_run_with_options_with_cfg_reader_and_cases(
+        repo_root_raw,
+        verify_cmd,
+        receipt_path,
+        task_id,
+        scope,
+        relevant_paths,
+        ignore_dirty_paths,
+        log_path,
+        reuse_from,
+        timeout_ms,
+        VerifyCaseOptions::default(),
+        read_ign_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_run_with_options_with_cfg_reader_and_cases(
+    repo_root_raw: &str,
+    verify_cmd: &str,
+    receipt_path: &str,
+    task_id: &str,
+    scope: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    log_path: &str,
+    reuse_from: &str,
+    timeout_ms: Option<u64>,
+    case_opts: VerifyCaseOptions<'_>,
+    read_ign_cfg: IgnoredConfigReader<'_>,
+) -> Result<(String, i32), B3Error> {
     if verify_cmd.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --verify-cmd", 1));
     }
     if receipt_path.trim().is_empty() {
         return Err(fail("VERIFY_RUN_FAIL: missing --receipt-path", 1));
+    }
+    let parsed_required_cases = parse_required_cases(case_opts.required_cases)
+        .map_err(|e| fail(format!("VERIFY_RUN_FAIL: invalid --required-case: {e}"), 1))?;
+    if parsed_required_cases.is_empty()
+        && (!case_opts.test_results_format.trim().is_empty()
+            || !case_opts.test_results_file.trim().is_empty())
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-format and --test-results-file require --required-case",
+            1,
+        ));
+    }
+    // R1-4: Validate --test-results-format before resolving, locking, or clearing --test-results-file
+    // so an unusable format never mutates or deletes an existing file.
+    if !case_opts.test_results_file.trim().is_empty()
+        && TestResultsFormat::parse(case_opts.test_results_format.trim()).is_none()
+    {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: --test-results-file requires a supported --test-results-format (node-test-events|b3-test-results-v1)",
+            1,
+        ));
     }
 
     let repo_root = normalize_repo_root(repo_root_raw)?;
@@ -5406,7 +6065,44 @@ fn verify_run_with_options_with_cfg_reader(
         "VERIFY_RUN_FAIL",
     )?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_RUN_FAIL", true, None)?;
-    let rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
+    if !parsed_required_cases.is_empty() && !ignored.is_empty() {
+        let req_files: Vec<String> = parsed_required_cases
+            .iter()
+            .map(|c| c.file.clone())
+            .collect();
+        let excluded = find_ignored_required_case_files(&repo_root, &req_files, &ignored);
+        if !excluded.is_empty() {
+            return Err(fail(
+                format!(
+                    "VERIFY_RUN_FAIL: --ignore-dirty-paths cannot exclude required_case file ({})",
+                    excluded.join(",")
+                ),
+                1,
+            ));
+        }
+    }
+    let mut rel_arr = split_path_csv_checked(relevant_paths, "VERIFY_RUN_FAIL", false, None)?;
+
+    // R1-1: Auto-include required-case test files in the read/fingerprint scope of scoped runs
+    // (never expanding write ownership) so editing/skipping/deleting a required test invalidates
+    // the receipt. If a required-case filename contains a literal comma (incompatible with CSV
+    // relevant_paths), fall back safely to ALL scope.
+    if !parsed_required_cases.is_empty() && !rel_arr.is_empty() && !rel_arr.iter().any(|p| p == ".")
+    {
+        if parsed_required_cases.iter().any(|c| c.file.contains(',')) {
+            rel_arr.clear();
+        } else {
+            let current_csv = rel_arr.join(",");
+            for c in &parsed_required_cases {
+                if validate_receipt_covers_paths(&current_csv, std::slice::from_ref(&c.file))
+                    .is_some()
+                    && !rel_arr.iter().any(|p| p == &c.file)
+                {
+                    rel_arr.push(c.file.clone());
+                }
+            }
+        }
+    }
 
     if eff_scope.eq_ignore_ascii_case("full")
         && !rel_arr.is_empty()
@@ -5488,6 +6184,7 @@ fn verify_run_with_options_with_cfg_reader(
                     &cur_env_hash,
                     &req_paths_str,
                     &eff_scope,
+                    &parsed_required_cases,
                 )
                 .map(|rel_spec| (cand.as_str(), rel_spec))
             })
@@ -5524,6 +6221,7 @@ fn verify_run_with_options_with_cfg_reader(
                 false,
                 shared_maps.as_ref(),
                 shared_head,
+                &parsed_required_cases,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -5742,6 +6440,15 @@ fn verify_run_with_options_with_cfg_reader(
                         if let Some(owner) = dest_log_owner {
                             receipt_fields.push(format!("log_owner={owner}"));
                         }
+                        if let Some(fmt) = kv.get("proven_cases_format") {
+                            receipt_fields.push(format!("proven_cases_format={fmt}"));
+                        }
+                        if let (Some(pc), Some(psha)) =
+                            (kv.get("proven_cases"), kv.get("proven_cases_sha256"))
+                        {
+                            receipt_fields.push(format!("proven_cases={pc}"));
+                            receipt_fields.push(format!("proven_cases_sha256={psha}"));
+                        }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
                         if reuse_ns_lock.is_none() {
@@ -5780,6 +6487,23 @@ fn verify_run_with_options_with_cfg_reader(
             }
         }
     }
+
+    // Validate and exclusively lock --test-results-file BEFORE invalidating any prior destination
+    // receipt so invalid paths or concurrent collisions never destroy valid prior evidence or a
+    // peer worker's active results file (R1-4).
+    let (explicit_results_path, explicit_results_lock) =
+        if !case_opts.test_results_file.trim().is_empty() {
+            let p = resolve_safe_test_results_file(
+                &repo_root,
+                &full_receipt,
+                &full_log,
+                case_opts.test_results_file,
+            )?;
+            let lock = ExplicitResultsFileLock::acquire(&p)?;
+            (Some(p), Some(lock))
+        } else {
+            (None, None)
+        };
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
@@ -5884,6 +6608,49 @@ fn verify_run_with_options_with_cfg_reader(
     let out_cb_sink = Arc::clone(&out_sink);
     let err_cb_sink = Arc::clone(&err_sink);
 
+    if let Some(ref p) = explicit_results_path {
+        // Invalidate any pre-existing results file before execution so stale/static files cannot
+        // be replayed as proof of the current run.
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                    return Err(fail(
+                        "VERIFY_RUN_FAIL: --test-results-file is symlink or non-file",
+                        1,
+                    ));
+                }
+                std::fs::remove_file(p).map_err(|e| {
+                    fail(
+                        format!("VERIFY_RUN_FAIL: failed to clear prior --test-results-file: {e}"),
+                        1,
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("VERIFY_RUN_FAIL: cannot inspect --test-results-file: {e}"),
+                    1,
+                ));
+            }
+        }
+    }
+
+    let temp_results_guard = if !parsed_required_cases.is_empty() && explicit_results_path.is_none()
+    {
+        Some(TempResultsFileGuard::new_in_spool(&repo_root, &full_log)?)
+    } else {
+        None
+    };
+    let temp_results_path_str = explicit_results_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            temp_results_guard
+                .as_ref()
+                .map(|g| g.path.to_string_lossy().into_owned())
+        });
+
     let sw = Instant::now();
     let spawn_res = {
         #[cfg(windows)]
@@ -5892,13 +6659,16 @@ fn verify_run_with_options_with_cfg_reader(
             // mask a failing `$?`/`$LASTEXITCODE`. Never set `$ErrorActionPreference = 'Stop'`
             // globally, because native stderr output (e.g. `cargo test`) becomes a terminating
             // NativeCommandError when redirected under PowerShell 5.1.
-            let ps_env_owned = resolve_powershell_temp_overrides(
+            let mut ps_env_owned = resolve_powershell_temp_overrides(
                 &repo_root,
                 &spool_source,
                 std::env::var_os("TMP").as_deref(),
                 std::env::var_os("TEMP").as_deref(),
                 std::env::var_os("USERPROFILE").as_deref(),
             );
+            if let Some(ref p) = temp_results_path_str {
+                ps_env_owned.push(("B3_VERIFY_RESULTS_PATH", p.clone()));
+            }
             let ps_env: Vec<(&str, &str)> =
                 ps_env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let wrapper = format!(
@@ -5942,7 +6712,10 @@ fn verify_run_with_options_with_cfg_reader(
         {
             // C1 + F02: Require a verified `pipefail`-capable POSIX shell (`-e -o pipefail -c`)
             // and fail closed if none is available rather than masking pipeline failures via `sh -e -c`.
-            let no_env: [(&str, &str); 0] = [];
+            let mut unix_env: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref p) = temp_results_path_str {
+                unix_env.push(("B3_VERIFY_RESULTS_PATH", p.as_str()));
+            }
             let candidates = collect_unix_pipefail_shell_candidates();
             resolve_unix_pipefail_shell(&candidates, probe_shell_supports_pipefail).and_then(
                 |shell_prog| {
@@ -5950,7 +6723,7 @@ fn verify_run_with_options_with_cfg_reader(
                         shell_prog.as_os_str(),
                         &["-e", "-o", "pipefail", "-c", verify_cmd],
                         Some(&repo_root),
-                        &no_env,
+                        &unix_env,
                         &[],
                         None,
                         eff_timeout_ms,
@@ -5992,6 +6765,52 @@ fn verify_run_with_options_with_cfg_reader(
         timed_out,
     )?;
 
+    // Read structured results (and clean up temp results file) BEFORE post-execution tree
+    // fingerprinting so temp files never trigger spurious INPUT_MUTATED.
+    let captured_case_results: Option<Result<String, String>> =
+        if !parsed_required_cases.is_empty() && !timed_out && cmd_exit == 0 {
+            let fmt_trim = case_opts.test_results_format.trim();
+            if !fmt_trim.is_empty() && TestResultsFormat::parse(fmt_trim).is_some() {
+                if let Some(ref resolved) = explicit_results_path {
+                    Some(read_bounded_utf8_file(resolved, MAX_TEST_RESULTS_BYTES))
+                } else if let Some(ref guard) = temp_results_guard {
+                    match std::fs::symlink_metadata(&guard.path) {
+                        Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_file() => {
+                            Some(Err("unsafe_results_file".to_string()))
+                        }
+                        Ok(meta) if meta.len() > 0 => {
+                            Some(read_bounded_utf8_file(&guard.path, MAX_TEST_RESULTS_BYTES))
+                        }
+                        Ok(_) => Some(read_captured_stdout_bounded(
+                            &out_buf,
+                            &mut out_file,
+                            MAX_TEST_RESULTS_BYTES,
+                        )),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some(read_captured_stdout_bounded(
+                                &out_buf,
+                                &mut out_file,
+                                MAX_TEST_RESULTS_BYTES,
+                            ))
+                        }
+                        Err(_) => Some(Err("unsafe_results_file".to_string())),
+                    }
+                } else {
+                    Some(read_captured_stdout_bounded(
+                        &out_buf,
+                        &mut out_file,
+                        MAX_TEST_RESULTS_BYTES,
+                    ))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    drop(temp_results_guard);
+    drop(explicit_results_lock);
+
     let mut post_cfg_mismatch = false;
     let (post_fp, head_changed, tree_changed) = if pre_was_clean
         && fast_clean_tree_unchanged(&repo_root, &pre_fp.head_sha, &ignored)
@@ -6018,16 +6837,64 @@ fn verify_run_with_options_with_cfg_reader(
     let input_mutated = head_changed || tree_changed || env_changed;
 
     let tool_unavailable = summary.tool_unavailable;
+    let mut proven_cases_meta: Option<(String, String, String, usize)> = None;
+    let mut unproven_reason: Option<String> = None;
+
     let (status_val, failure_kind): (&str, Option<&str>) = if timed_out {
         ("TIMEOUT", Some("timeout"))
     } else if input_mutated {
         ("INPUT_MUTATED", Some("input_mutated"))
-    } else if cmd_exit == 0 {
-        ("PASS", None)
-    } else if tool_unavailable {
-        ("FAIL", Some("tool_unavailable"))
+    } else if cmd_exit != 0 {
+        if tool_unavailable {
+            ("FAIL", Some("tool_unavailable"))
+        } else {
+            ("FAIL", Some("command_failed"))
+        }
+    } else if !parsed_required_cases.is_empty() {
+        let fmt_trim = case_opts.test_results_format.trim();
+        if fmt_trim.is_empty() {
+            unproven_reason = Some("missing_structured_results".to_string());
+            ("UNPROVEN", Some("case_unproven"))
+        } else if let Some(fmt) = TestResultsFormat::parse(fmt_trim) {
+            let raw_results = captured_case_results
+                .unwrap_or_else(|| Err("missing_structured_results".to_string()));
+            match raw_results {
+                Ok(raw_text) => {
+                    let report = parse_structured_results(fmt, &repo_root, &raw_text);
+                    match evaluate_required_cases(&parsed_required_cases, &report, cmd_exit) {
+                        RequiredCaseProofOutcome::Proven {
+                            runner,
+                            proven_cases,
+                        } => {
+                            let enc = encode_proven_cases_field(&proven_cases);
+                            let sha = hash_proven_cases(&proven_cases);
+                            proven_cases_meta = Some((runner, enc, sha, proven_cases.len()));
+                            ("PASS", None)
+                        }
+                        RequiredCaseProofOutcome::Unproven { reason } => {
+                            unproven_reason = Some(reason);
+                            ("UNPROVEN", Some("case_unproven"))
+                        }
+                        RequiredCaseProofOutcome::SuiteFailed { reason } => {
+                            unproven_reason = Some(reason);
+                            ("FAIL", Some("command_failed"))
+                        }
+                    }
+                }
+                Err(reason) => {
+                    unproven_reason = Some(reason);
+                    ("UNPROVEN", Some("case_unproven"))
+                }
+            }
+        } else {
+            unproven_reason = Some(format!(
+                "unsupported_results_format({})",
+                normalize_single_line_ws(&strip_unsafe_control_chars(fmt_trim))
+            ));
+            ("UNPROVEN", Some("case_unproven"))
+        }
     } else {
-        ("FAIL", Some("command_failed"))
+        ("PASS", None)
     };
 
     let Some((post_receipt, _)) =
@@ -6133,6 +7000,20 @@ fn verify_run_with_options_with_cfg_reader(
         if let Some(fk) = failure_kind {
             receipt_fields.push(format!("failure_kind={fk}"));
         }
+        if let Some(ref reason) = unproven_reason {
+            receipt_fields.push(format!(
+                "unproven_reason={}",
+                sanitize_receipt_single_line(reason)
+            ));
+        }
+        if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+            receipt_fields.push(format!(
+                "proven_cases_format={}",
+                sanitize_receipt_single_line(runner)
+            ));
+            receipt_fields.push(format!("proven_cases={enc}"));
+            receipt_fields.push(format!("proven_cases_sha256={sha}"));
+        }
         if let Some(ms) = eff_timeout_ms {
             receipt_fields.push(format!("timeout_ms={ms}"));
         }
@@ -6187,13 +7068,28 @@ fn verify_run_with_options_with_cfg_reader(
 
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
+        let extra = match proven_cases_meta {
+            Some((_, _, _, n)) => format!(" proven_cases={n}"),
+            None => String::new(),
+        };
         return Ok((
-            format!("VERIFY_PASS: exit=0 tree={short_tree} receipt={receipt_rel} duration_ms={duration_ms}"),
+            format!(
+                "VERIFY_PASS: exit=0 tree={short_tree} receipt={receipt_rel} duration_ms={duration_ms}{extra}"
+            ),
             0,
         ));
     }
 
     let mut header = match status_val {
+        "UNPROVEN" => {
+            let reason_disp = unproven_reason
+                .as_deref()
+                .map(normalize_single_line_ws)
+                .unwrap_or_else(|| "required_case_unproven".to_string());
+            format!(
+                "VERIFY_CASE_UNPROVEN: reason={reason_disp} command_exit={cmd_exit} tree={short_tree} receipt={receipt_rel} log={log_disp} duration_ms={duration_ms}"
+            )
+        }
         "TIMEOUT" => {
             let tmo_disp = eff_timeout_ms
                 .map(|m| m.to_string())
@@ -6275,12 +7171,45 @@ pub fn verify_check_with_scope(
     has_target_commit_sha: bool,
     expected_scope: &str,
 ) -> Result<(String, i32), B3Error> {
+    verify_check_with_case_options(
+        repo_root_raw,
+        receipt_path,
+        expected_cmd,
+        relevant_paths,
+        ignore_dirty_paths,
+        target_commit_sha,
+        has_target_commit_sha,
+        expected_scope,
+        &[],
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt for `verify-check` with optional `--expected-scope`
+/// and repeatable `--required-case` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_check_with_case_options(
+    repo_root_raw: &str,
+    receipt_path: &str,
+    expected_cmd: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    target_commit_sha: &str,
+    has_target_commit_sha: bool,
+    expected_scope: &str,
+    required_cases_raw: &[String],
+) -> Result<(String, i32), B3Error> {
     if has_target_commit_sha && target_commit_sha.trim().is_empty() {
         return Err(fail("VERIFY_CHECK_FAIL: empty --target-commit-sha", 1));
     }
+    let parsed_required_cases = parse_required_cases(required_cases_raw).map_err(|e| {
+        fail(
+            format!("VERIFY_CHECK_FAIL: invalid --required-case: {e}"),
+            1,
+        )
+    })?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_CHECK_FAIL", true, None)?;
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let res = test_verify_receipt_checked(
+    let res = test_verify_receipt_checked_with_cases(
         &repo_root,
         receipt_path,
         &ignored,
@@ -6288,6 +7217,7 @@ pub fn verify_check_with_scope(
         relevant_paths,
         target_commit_sha,
         expected_scope,
+        &parsed_required_cases,
     );
     Ok((res.message, res.code))
 }
@@ -9048,28 +9978,55 @@ mod tests {
 
         // Wrong cmd, FAIL status, uncovered path, and scope upgrade are all rejected cheaply (0 Git calls).
         assert!(prefilter_reuse_candidate(
-            &repo, &wrong_cmd, &cmd_sha, &env_h, "src/a.rs", "scoped"
+            &repo,
+            &wrong_cmd,
+            &cmd_sha,
+            &env_h,
+            "src/a.rs",
+            "scoped",
+            &[]
         )
         .is_none());
-        assert!(
-            prefilter_reuse_candidate(&repo, &failed, &cmd_sha, &env_h, "src/a.rs", "scoped")
-                .is_none()
-        );
         assert!(prefilter_reuse_candidate(
-            &repo, &scoped_ok, &cmd_sha, &env_h, "src/c.rs", "scoped"
+            &repo,
+            &failed,
+            &cmd_sha,
+            &env_h,
+            "src/a.rs",
+            "scoped",
+            &[]
+        )
+        .is_none());
+        assert!(prefilter_reuse_candidate(
+            &repo,
+            &scoped_ok,
+            &cmd_sha,
+            &env_h,
+            "src/c.rs",
+            "scoped",
+            &[]
         )
         .is_none());
         assert!(
-            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "ALL", "full").is_none()
+            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "ALL", "full", &[])
+                .is_none()
         );
 
         // Matching scoped receipt returns its exact rel_spec (not repo-wide ALL); full returns empty (= ALL).
         assert_eq!(
-            prefilter_reuse_candidate(&repo, &scoped_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            prefilter_reuse_candidate(
+                &repo,
+                &scoped_ok,
+                &cmd_sha,
+                &env_h,
+                "src/a.rs",
+                "scoped",
+                &[]
+            ),
             Some(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
         );
         assert_eq!(
-            prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped"),
+            prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped", &[]),
             Some(Vec::new())
         );
 

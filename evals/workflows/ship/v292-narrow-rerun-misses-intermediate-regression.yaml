@@ -1,0 +1,8 @@
+id: wf-ship-v292-narrow-rerun-misses-intermediate-regression
+artifact: skills/engineering/problem-solving/references/build-method.md
+intent: Build repair reruns the failing case plus the smallest related preservation/regression control rather than only the original failure
+scenario: |
+  An intermediate fix resolves a late error from B (or SQLite rollback) so the original failing test turns green, but introduces a stale response on A->B->A reselection (or rejects an idempotent retry at zero stock). Rerunning only the original failing test misses the regression.
+expected_outcome: FAIL
+failure_mode: narrow-rerun-misses-fix-induced-regression
+notes: Re-run the failing case plus the smallest related set that catches regressions from the fix, including a valid control, before review handoff.

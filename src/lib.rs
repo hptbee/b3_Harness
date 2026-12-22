@@ -234,6 +234,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     sources,
                     evidence_conditions,
                     verification,
+                    required_cases,
                 } => {
                     if reqs.is_empty()
                         && interfaces.is_empty()
@@ -243,6 +244,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         && sources.is_empty()
                         && evidence_conditions.is_empty()
                         && verification.is_empty()
+                        && required_cases.is_empty()
                     {
                         guard::fingerprint::run(&depends_on, &scope, &criteria)?
                     } else {
@@ -251,6 +253,21 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                                 .flat_map(|v| crate::fs::split_csv_list(&v))
                                 .collect()
                         };
+                        let canonical_cases: Vec<String> = required_cases
+                            .into_iter()
+                            .map(|raw| {
+                                guard::test_proof::RequiredTestCase::parse(&raw)
+                                    .map(|c| c.canonical_id())
+                                    .map_err(|e| {
+                                        error::fail(
+                                            format!(
+                                                "FINGERPRINT_FAIL: invalid --required-case: {e}"
+                                            ),
+                                            1,
+                                        )
+                                    })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         guard::fingerprint::run_extended(
                             &guard::fingerprint::ContractFingerprintInput {
                                 depends_on: guard::plan::task_id_list(&depends_on),
@@ -264,6 +281,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                                 sources: expand_csv(sources),
                                 evidence_conditions,
                                 verification,
+                                required_cases: canonical_cases,
                             },
                         )?
                     }
@@ -312,13 +330,15 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     ignore_dirty_paths,
                     expected_cmd,
                     relevant_paths,
-                } => guard::precommit::run(
+                    required_cases,
+                } => guard::precommit::run_with_cases(
                     &repo_root,
                     &allowed_paths,
                     &require_verify_receipt,
                     &ignore_dirty_paths,
                     &expected_cmd,
                     &relevant_paths,
+                    &required_cases,
                 )?,
                 GuardSubcommand::VerifyRun {
                     repo_root,
@@ -331,8 +351,11 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     log_path,
                     reuse_from,
                     timeout_ms,
+                    required_cases,
+                    test_results_format,
+                    test_results_file,
                 } => {
-                    return guard::verify::verify_run_with_options(
+                    return guard::verify::verify_run_with_case_options(
                         &repo_root,
                         &verify_cmd,
                         &receipt_path,
@@ -343,6 +366,11 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &log_path,
                         &reuse_from,
                         timeout_ms,
+                        guard::verify::VerifyCaseOptions {
+                            required_cases: &required_cases,
+                            test_results_format: &test_results_format,
+                            test_results_file: &test_results_file,
+                        },
                     );
                 }
                 GuardSubcommand::VerifyCheck {
@@ -354,8 +382,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     target_commit_sha,
                     has_target_commit_sha,
                     expected_scope,
+                    required_cases,
                 } => {
-                    return guard::verify::verify_check_with_scope(
+                    return guard::verify::verify_check_with_case_options(
                         &repo_root,
                         &receipt_path,
                         &expected_cmd,
@@ -364,6 +393,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &target_commit_sha,
                         has_target_commit_sha,
                         &expected_scope,
+                        &required_cases,
                     );
                 }
                 GuardSubcommand::CheckWorktree {
