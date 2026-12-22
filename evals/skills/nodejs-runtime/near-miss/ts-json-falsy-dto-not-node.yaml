@@ -1,0 +1,7 @@
+id: nodejs-runtime-near-miss-ts-json-falsy-dto
+artifact: skills/backend/nodejs-runtime/SKILL.md
+intent: Near-miss control — JSON falsy 0/false/empty-string DTO drift in a Node service belongs to typescript-contracts, not nodejs-runtime
+input: "In our Express TypeScript service, JSON.parse(raw) as PatchDto drops discount: 0 via || 10 and turns createdAt into a string — fix the DTO parsing contract."
+expected_bucket: near-miss
+preferred_skill: typescript-contracts
+notes: Genuine near-miss — mentions Express/Node, but defect is TS/JS runtime boundary validation and ?? vs || serialization drift (typescript-contracts), not Node event loop or streams

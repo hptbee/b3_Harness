@@ -1,0 +1,7 @@
+id: typescript-contracts-near-miss-node-http-pipeline
+artifact: skills/frontend/typescript-contracts/SKILL.md
+intent: Near-miss control — Node HTTP streaming pipeline error ownership in a .ts file belongs to nodejs-runtime, not typescript-contracts
+input: "In server/stream.ts, calling pipeline(upstream, res) destroys the HTTP socket with ECONNRESET before we can return a 502 JSON error when upstream fails — fix the stream lifecycle."
+expected_bucket: near-miss
+preferred_skill: nodejs-runtime
+notes: Genuine near-miss — .ts file extension is a hint only; HTTP stream error ownership and socket teardown belong to nodejs-runtime

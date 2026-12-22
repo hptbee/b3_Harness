@@ -1,0 +1,7 @@
+id: accessibility-near-miss-form-state-race
+artifact: skills/frontend/accessibility/SKILL.md
+intent: Near-miss control — form async race and React 19 defaultValue reset belong to react-components, not accessibility
+input: "When users submit our React 19 form and a validation error object is returned from useActionState, all uncontrolled inputs clear out — fix the form state lifecycle."
+expected_bucket: near-miss
+preferred_skill: react-components
+notes: Genuine near-miss — mentions form inputs, but defect is React 19 uncontrolled form Action reset semantics (react-components), not WCAG/ARIA accessibility

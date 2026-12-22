@@ -1,61 +1,46 @@
 # Async Effects, DOM Teardown & Form Lifecycles
 
-Authority: synthesized in original B3 wording from `react.dev` (`3d9862bc`, CC-BY-4.0) and WHATWG/DOM specifications (`mdn/content` `c67af599`). Load on demand from `../SKILL.md` for async effects, Strict Mode cleanup, browser resource lifecycle, or form handling.
+Authority: synthesized in original B3 wording from `react.dev` (`3d9862bc`, CC-BY-4.0) and WHATWG/DOM specs (`mdn/content` `c67af599`). Load on demand from `../SKILL.md`.
 
 ## 1. Request-Identity Race & `AbortError` Guard
-
-Rapid prop changes (`userId: A -> B`) resolve out of order unless every effect run isolates its own lifecycle:
 
 ```tsx
 useEffect(() => {
   let ignore = false;
   const controller = new AbortController();
-
   async function load() {
-    setStatus('loading');
     try {
-      const res = await fetch(`/api/items/${encodeURIComponent(itemId)}`, {
-        signal: controller.signal,
-      });
+      const res = await fetch(`/api/items/${encodeURIComponent(itemId)}`, { signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: unknown = await res.json(); // body read can also throw AbortError
-      if (!ignore) {
-        setItem(parseItem(data));
-        setStatus('success');
-      }
+      if (!ignore) setItem(parseItem(data));
     } catch (err) {
       if (ignore || (err instanceof DOMException && err.name === 'AbortError')) return;
       setError(err instanceof Error ? err.message : 'Request failed');
-      setStatus('error');
     }
   }
-
   void load();
-  return () => {
-    ignore = true;
-    controller.abort();
-  };
+  return () => { ignore = true; controller.abort(); };
 }, [itemId]);
 ```
 
-- **Never reuse an aborted `AbortController`**; instantiate one per effect execution or user action.
-- **Strict Mode (`setup -> cleanup -> setup`):** if double-invocation causes duplicate widgets, broken `<dialog>.showModal()`, or duplicate subscriptions, fix the missing cleanup (`dialog.close()`, `unsubscribe()`, `disconnect()`) — never add `if (didInitRef.current) return`.
-- **Non-reactive callbacks in effects:** pass primitive deps rather than fresh object literals; use `useEffectEvent` **only** when the repository's React version supports it, and never list an effect event in the dependency array.
+- Instantiate a fresh `AbortController` per effect run or action; never reuse an aborted controller.
+- **Strict Mode (`setup -> cleanup -> setup`):** fix missing cleanup (`dialog.close()`, `disconnect()`, `unsubscribe()`) — never add `if (didInitRef.current) return`.
+- Use `useEffectEvent` only when supported by the repo's React version; never list it in deps.
 
-## 2. Browser Resource Cleanup Checklist
+## 2. Browser Resource Teardown
 
-| Resource opened in component | Required cleanup on unmount / re-run |
+| Resource | Cleanup on unmount / re-run |
 | --- | --- |
-| `target.addEventListener(type, fn, { signal })` | Abort the local `AbortController` or call `removeEventListener` with the exact function reference |
-| Long-lived external `AbortSignal` listener | Remove listener in `finally` (`{ once: true }` still retains closure memory if the signal never aborts) |
+| `addEventListener(type, fn, { signal })` | Abort local `AbortController` (or exact `removeEventListener`); on long-lived external `AbortSignal`, remove in `finally` (`{ once: true }` retains closure if never aborted) |
 | `ResizeObserver` / `IntersectionObserver` / `MutationObserver` | `observer.disconnect()` |
-| `URL.createObjectURL(blobOrFile)` | `URL.revokeObjectURL(objectUrl)` when preview changes or unmounts |
+| `URL.createObjectURL(blob)` | `URL.revokeObjectURL(url)` on change/unmount |
 | `setInterval` / `setTimeout` / `requestAnimationFrame` | `clearInterval` / `clearTimeout` / `cancelAnimationFrame` |
 | `WebSocket` / `EventSource` / `BroadcastChannel` | `.close()` and ignore late messages after cleanup |
 
-## 3. Controlled, Uncontrolled & Form Submission Boundaries
+## 3. Controlled, Uncontrolled & React 19 Form Action Reset
 
-- **Never flip controlled ↔ uncontrolled:** initialize controlled text state to `''` (never `undefined`) and guard nullable data with `value={draft ?? ''}`; checkboxes use `checked={Boolean(flag)}`.
-- **Explicit button types:** inside `<form>`, `<button>` defaults to `type="submit"`. Always write `<button type="button">` for cancel, clear, row-delete, modal, or tab triggers.
-- **Submission & error recovery:** disable or guard duplicate submits while pending, surface user-visible error feedback on failure, and **preserve entered form values** when submission fails.
-- **React 19 `<form action={fn}>` caveat (React 19+ only):** React automatically resets uncontrolled `<form action>` fields when the Action succeeds. Return validation errors as Action state (`useActionState`) or back `defaultValue` with returned payload so invalid submissions do not wipe user input.
+- **Never flip controlled ↔ uncontrolled:** initialize controlled inputs to `''` (`value={draft ?? ''}`, `checked={Boolean(flag)}`).
+- **Explicit button types:** `<button>` inside `<form>` defaults to `type="submit"`; use `<button type="button">` for cancel/clear/row actions.
+- **React 19 `<form action={fn}>` reset trap (verified against `react.dev` `form.md`):** React resets all uncontrolled fields to their `defaultValue` (empty if unset) whenever an Action completes **without throwing** — including returning a validation error object from `useActionState`. Returning errors via `useActionState` alone **does not** preserve uncontrolled inputs!
+  - **Preserve invalid input:** return the submitted field values in Action state and bind `defaultValue={state.values.email}` (clearing `state.values` to `''` on success when reset is intended), **or** use controlled state, **or** handle submission explicitly via `onSubmit` with `e.preventDefault()` (calling `requestFormReset(form)` or `form.reset()` only on success).

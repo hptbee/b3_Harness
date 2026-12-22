@@ -1,4 +1,4 @@
-# Decision 024 — v2.9.2 PR B: Domain Skill Effectiveness, Activation Precision & Contextual Efficiency
+# Decision 025 — v2.9.2 PR B: Domain Skill Effectiveness, Activation Precision & Contextual Efficiency
 
 - **Status:** Accepted (`feat/v2.9.2-domain-skill-effectiveness`, based on `origin/main` `3c36f070b99a40270926f0acfdb91da3c7cc4d8d`)
 - **Run & Mode:** `/b3-research-ship` (`20261222-0831-v292-domain-skill-effectiveness`, `research+implement`, isolated worktree `D:/Project/b3_Harness-v2.9.2-pr-b`)

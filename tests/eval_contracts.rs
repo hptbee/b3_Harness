@@ -607,11 +607,11 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    // PR B adds +21 domain skill eval fixtures (436 -> 457); add PR A's fixture delta on merge.
+    // PR B adds +25 domain skill eval fixtures (436 -> 461); add PR A's fixture delta on merge.
     assert_eq!(
         yaml_files.len(),
-        457,
-        "expected 457 eval fixtures, found {}",
+        461,
+        "expected 461 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1429,8 +1429,8 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`457` YAML")
-            && evals_readme.contains("| `skills/` | 217 |")
+        evals_readme.contains("`461` YAML")
+            && evals_readme.contains("| `skills/` | 221 |")
             && evals_readme.contains("| `agents/` | 15 |")
             && evals_readme.contains("| `workflows/ship/` | 68 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
@@ -1438,7 +1438,7 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 457 total / 217 skills / 15 agents / 68 workflows/ship"
+        "evals/README.md inventory out of sync with 461 total / 221 skills / 15 agents / 68 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -4829,7 +4829,7 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
 
     // 3. All 12 required v2.9.2 research sources + arXiv:2602.12670 have pinned SHAs and dispositions.
     let sources_doc = read_lf("research/sources/v2-9-2-domain-skill-sources.md");
-    let adr_024 = read_lf("research/decisions/decision-024-v2-9-2-domain-skill-effectiveness.md");
+    let adr_025 = read_lf("research/decisions/decision-025-v2-9-2-domain-skill-effectiveness.md");
     let val_doc = read_lf("research/validation/v2-9-2-domain-skill-effectiveness.md");
     for sha in [
         "18e8440f8e9eebe072fe1617bf19af957e942a97", // S001 vercel-agent-skills
@@ -4858,11 +4858,15 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
         "DEFER",
         "UNKNOWN / NOT_VERIFIED",
     ] {
-        assert!(adr_024.contains(tok), "decision-024 missing '{tok}'");
+        assert!(adr_025.contains(tok), "decision-025 missing '{tok}'");
     }
     for tok in ["D0", "D1", "D2", "D3", "UNKNOWN / NOT_VERIFIED"] {
         assert!(val_doc.contains(tok), "validation doc missing '{tok}'");
     }
+    assert!(
+        !val_doc.contains("3/10") && !val_doc.contains("10/10"),
+        "validation doc must not retain unsupported 3/10 or 10/10 summary claims (F07)"
+    );
 
     // 4. Concrete domain defect-prevention invariants are encoded in canonical owners + references.
     let react_comp = read_lf("skills/frontend/react-components/SKILL.md");
@@ -4872,19 +4876,23 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
         react_comp.contains("Never accept a static screenshot alone")
             && react_comp.contains("key={entityId}")
             && react_comp.contains("AbortError")
+            && react_comp.contains("non-throwing Actions reset uncontrolled fields")
             && react_ref.contains("AbortController")
             && react_ref.contains("ResizeObserver")
-            && react_ref.contains("URL.revokeObjectURL"),
-        "react-components missing screenshot-loophole ban, key reset, or async/DOM cleanup contracts"
+            && react_ref.contains("URL.revokeObjectURL")
+            && react_ref.contains("without throwing")
+            && react_ref.contains("defaultValue={state.values.email}"),
+        "react-components missing screenshot-loophole ban, key reset, async/DOM cleanup, or F01 React 19 form reset contract"
     );
 
     let react_perf = read_lf("skills/frontend/react-performance/SKILL.md");
     assert!(
         react_perf.contains("Never apply Next.js/RSC rules to non-RSC React apps")
             && react_perf.contains("React Compiler")
+            && react_perf.contains("including SPA/Vite")
             && react_perf.contains("startTransition")
             && react_perf.contains("useSyncExternalStore"),
-        "react-performance missing framework-neutral gate, React Compiler check, or concurrent store contracts"
+        "react-performance missing framework-neutral gate, SPA/Vite React Compiler rule, or concurrent store contracts"
     );
 
     let ts_contracts = read_lf("skills/frontend/typescript-contracts/SKILL.md");
@@ -4893,10 +4901,15 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
     assert!(
         ts_contracts.contains("Static types vanish at runtime")
             && ts_contracts.contains("??")
-            && ts_contracts.contains("satisfies")
+            && ts_contracts.contains("as const satisfies")
+            && ts_contracts.contains("Pure JS:")
+            && ts_contracts.contains("Type-only TS:")
+            && ts_contracts.contains("shallow")
             && ts_ref.contains("MAX_SAFE_INTEGER")
-            && ts_ref.contains("verbatimModuleSyntax"),
-        "typescript-contracts missing runtime type erasure, ?? falsy preservation, or module boundaries"
+            && ts_ref.contains("verbatimModuleSyntax")
+            && ts_ref.contains("retains `import './mod';` at runtime")
+            && ts_ref.contains("Object.freeze(defaults)` are **shallow**"),
+        "typescript-contracts missing F02 shallow/satisfies/verbatimModuleSyntax or F03 scope-matched verification contracts"
     );
 
     let a11y = read_lf("skills/frontend/accessibility/SKILL.md");
@@ -4916,9 +4929,12 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
             && node_skill.contains("closeIdleConnections()")
             && node_skill.contains("trusted-code seatbelt")
             && !node_skill.contains("--permission` is experimental")
+            && node_skill.contains("headersSent=false")
             && node_ref.contains("res.on('close'")
-            && node_ref.contains("!res.writableFinished"),
-        "nodejs-runtime missing LTS pipeline, closeIdleConnections, accurate --permission, or res.on('close') contract"
+            && node_ref.contains("!res.writableFinished")
+            && node_ref.contains("ECONNRESET")
+            && !node_ref.contains("Never chain `.pipe()`"),
+        "nodejs-runtime missing LTS pipeline, closeIdleConnections, accurate --permission, res.on('close'), or F05 HTTP error ownership contract"
     );
 
     let three_skill = read_lf("skills/threejs/threejs/SKILL.md");
@@ -4933,31 +4949,119 @@ fn v292_pr_b_domain_skill_contracts_and_reference_integrity() {
         "threejs missing shared useGLTF protection, clamped delta, 3-cycle plateau, or U04 review fixes"
     );
 
-    // 5. All 21 new v2.9.2 domain activation/near-miss/multi-skill fixtures exist, and .NET + non-JS routing stay intact.
+    // 5. All 25 v2.9.2 PR B domain activation/near-miss/multi-skill fixtures exist with valid bucket/owner semantics (F04).
     for rel in [
         "evals/skills/react-components/should-not-trigger/rename-local-tsx-variable.yaml",
         "evals/skills/react-components/should-trigger/rapid-selection-stale-race.yaml",
         "evals/skills/react-components/should-trigger/strict-mode-observer-cleanup.yaml",
         "evals/skills/react-components/should-trigger/typed-accessible-form-composition.yaml",
         "evals/skills/react-performance/should-trigger/measured-input-rerender-and-compiler-check.yaml",
-        "evals/skills/react-performance/near-miss/react-compiler-redundant-memo.yaml",
-        "evals/skills/react-performance/near-miss/dom-hud-vs-r3f-canvas-split.yaml",
+        "evals/skills/react-performance/should-trigger/dom-hud-vs-r3f-canvas-split.yaml",
+        "evals/skills/react-performance/should-not-trigger/react-compiler-redundant-memo.yaml",
+        "evals/skills/react-performance/near-miss/react-form-action-reset-not-perf.yaml",
         "evals/skills/typescript-contracts/should-trigger/unsafe-as-cast-api-boundary.yaml",
         "evals/skills/typescript-contracts/should-trigger/preserve-falsy-zero-false-empty-serialization.yaml",
         "evals/skills/typescript-contracts/should-not-trigger/non-js-rust-or-dotnet-task.yaml",
+        "evals/skills/typescript-contracts/near-miss/node-http-pipeline-not-ts.yaml",
         "evals/skills/accessibility/should-not-trigger/correct-static-ui-label-typo.yaml",
         "evals/skills/accessibility/should-trigger/modal-dialog-and-form-error-authoring.yaml",
-        "evals/skills/accessibility/near-miss/headless-incomplete-dynamic-focus.yaml",
+        "evals/skills/accessibility/should-trigger/headless-incomplete-dynamic-focus.yaml",
+        "evals/skills/accessibility/near-miss/form-state-race-not-a11y.yaml",
         "evals/skills/nodejs-runtime/should-trigger/unhandled-async-rejection-and-abort.yaml",
         "evals/skills/nodejs-runtime/should-trigger/stream-pipeline-backpressure-teardown.yaml",
-        "evals/skills/nodejs-runtime/near-miss/node-22-permission-not-sandbox.yaml",
+        "evals/skills/nodejs-runtime/should-trigger/node-22-permission-not-sandbox.yaml",
         "evals/skills/nodejs-runtime/should-not-trigger/non-javascript-rust-cli-task.yaml",
+        "evals/skills/nodejs-runtime/near-miss/ts-json-falsy-dto-not-node.yaml",
         "evals/skills/threejs/should-trigger/dispose-exclusive-render-target-and-textures.yaml",
         "evals/skills/threejs/should-trigger/preserve-shared-usegltf-cache-on-unmount.yaml",
         "evals/skills/threejs/should-trigger/frame-rate-independent-clamped-delta.yaml",
         "evals/skills/threejs/should-not-trigger/non-3d-file-in-three-repo.yaml",
     ] {
         assert!(root.join(rel).is_file(), "missing v2.9.2 domain eval fixture: {rel}");
+    }
+
+    // F04 deterministic bucket/owner/preferred_skill consistency check across all evals/skills/**
+    // (Static schema consistency only — never proves live LLM activation.)
+    let legacy_same_owner_near_misses: BTreeSet<&str> = [
+        "evals/skills/api-design/near-miss/problemdetails.yaml",
+        "evals/skills/code-review/near-miss/residue-detection-vs-refactor.yaml",
+        "evals/skills/code-review/near-miss/safe-to-ship.yaml",
+        "evals/skills/debugging/near-miss/fix-with-repro.yaml",
+        "evals/skills/planning/near-miss/plan-then-implement.yaml",
+        "evals/skills/react-components/near-miss/memo-everywhere.yaml",
+        "evals/skills/research-engineering-patterns/near-miss/adopt-vs-read-react-docs.yaml",
+        "evals/skills/testing-strategy/near-miss/add-tests-run-later.yaml",
+        "evals/skills/typescript-contracts/near-miss/zod-and-api.yaml",
+    ]
+    .into_iter()
+    .collect();
+    let mut skill_eval_yamls = Vec::new();
+    let mut skill_eval_readmes = Vec::new();
+    let mut skill_eval_errors = Vec::new();
+    collect_eval_files(
+        &root.join("evals/skills"),
+        &root.join("evals"),
+        &mut skill_eval_yamls,
+        &mut skill_eval_readmes,
+        &mut skill_eval_errors,
+    );
+    assert!(
+        skill_eval_errors.is_empty(),
+        "collect_eval_files errors: {:?}",
+        skill_eval_errors
+    );
+    assert!(skill_eval_yamls.len() >= 221);
+    for path in &skill_eval_yamls {
+        let rel = rel_slash(&root, path);
+        let parts: Vec<&str> = rel.split('/').collect();
+        assert!(parts.len() >= 4, "unexpected evals/skills path: {rel}");
+        let owner_skill = parts[2];
+        let dir_bucket = parts[3];
+        let body = normalize_lf(&fs::read_to_string(path).expect("read skill eval yaml"));
+        let mut expected_bucket = None;
+        let mut preferred_skill = None;
+        for line in body.lines() {
+            if let Some(v) = line.strip_prefix("expected_bucket:") {
+                expected_bucket = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            } else if let Some(v) = line.strip_prefix("preferred_skill:") {
+                preferred_skill = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+        if let Some(eb) = expected_bucket.as_deref() {
+            assert_eq!(
+                eb, dir_bucket,
+                "{rel}: expected_bucket '{eb}' contradicts directory bucket '{dir_bucket}'"
+            );
+        }
+        match dir_bucket {
+            "should-trigger" => {
+                if let Some(ps) = preferred_skill.as_deref() {
+                    assert_eq!(
+                        ps, owner_skill,
+                        "{rel}: should-trigger preferred_skill '{ps}' must match owner '{owner_skill}'"
+                    );
+                }
+            }
+            "should-not-trigger" => {
+                if let Some(ps) = preferred_skill.as_deref() {
+                    assert_ne!(
+                        ps, owner_skill,
+                        "{rel}: should-not-trigger must not set preferred_skill to owner '{owner_skill}'"
+                    );
+                }
+            }
+            "near-miss" => {
+                if !legacy_same_owner_near_misses.contains(rel.as_str()) {
+                    if let Some(ps) = preferred_skill.as_deref() {
+                        assert_ne!(
+                            ps, owner_skill,
+                            "{rel}: near-miss must target an adjacent skill, not owner '{owner_skill}' (F04)"
+                        );
+                    }
+                }
+            }
+            other => panic!("{rel}: unknown skill eval bucket '{other}'"),
+        }
     }
 
     let mut dotnet_cnt = 0usize;
@@ -5034,7 +5138,7 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
         (0, false, String::new())
     );
 
-    // D-2: Rapid-selection out-of-order async race & AbortError handling.
+    // D-3: Rapid-selection out-of-order async race & AbortError handling.
     fn resolve_selection_defective(events: &[(&str, bool)]) -> (String, Option<&'static str>) {
         let mut state = String::new();
         let mut err = None;
@@ -5062,7 +5166,6 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
         }
         (state, err)
     }
-    // User selects A (req 1) then B (req 2); A aborts/arrives late after B resolves:
     let bad_race = resolve_selection_defective(&[("B", false), ("", true), ("A-stale", false)]);
     assert!(
         bad_race.0 == "A-stale" && bad_race.1.is_some(),
@@ -5072,7 +5175,37 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
         resolve_selection_fixed(2, &[(2, "B", false), (1, "", true), (1, "A-stale", false)]);
     assert_eq!(good_race, ("B".to_string(), None));
 
-    // D-4: Shared cached useGLTF preservation vs exclusive GPU disposal across 3 cycles.
+    // D-4 (F01): React 19 uncontrolled <form action> reset on non-throwing validation error vs defaultValue restoration.
+    fn simulate_react19_uncontrolled_action(
+        submitted_email: &str,
+        action_returns_values_to_default_value: bool,
+    ) -> (String, Option<&'static str>) {
+        // React resets uncontrolled DOM inputs to `defaultValue` whenever an Action completes without throwing.
+        let is_valid = submitted_email.contains('@');
+        if !is_valid {
+            let default_value = if action_returns_values_to_default_value {
+                submitted_email.to_string()
+            } else {
+                String::new() // naive useActionState returning { error } only leaves defaultValue unset -> cleared!
+            };
+            (default_value, Some("Invalid email"))
+        } else {
+            // Successful submission resets uncontrolled input when defaultValue returns to empty.
+            (String::new(), None)
+        }
+    }
+    let (wiped_input, err) = simulate_react19_uncontrolled_action("not-an-email", false);
+    assert!(
+        wiped_input.is_empty() && err.is_some(),
+        "F01 discriminator must catch naive useActionState wiping uncontrolled inputs on validation error"
+    );
+    let (preserved_input, err2) = simulate_react19_uncontrolled_action("not-an-email", true);
+    assert_eq!(preserved_input, "not-an-email");
+    assert_eq!(err2, Some("Invalid email"));
+    let (reset_on_success, ok_err) = simulate_react19_uncontrolled_action("user@example.com", true);
+    assert!(reset_on_success.is_empty() && ok_err.is_none());
+
+    // D-6: Shared cached useGLTF preservation vs exclusive GPU disposal across 3 cycles.
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct GpuScene {
         shared_gltf_alive: bool,
@@ -5113,7 +5246,7 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
     let (good_gpu, plateau) = simulate_cycles(false, true);
     assert!(good_gpu.shared_gltf_alive && plateau[2] - plateau[0] == 0);
 
-    // D-5: Frame-rate-independent clamped delta (60Hz vs 144Hz + 3.5s tab-resume spike).
+    // D-7: Frame-rate-independent clamped delta (60Hz vs 144Hz + 3.5s tab-resume spike).
     let fixed_step_60: f64 = (0..60).map(|_| 0.02).sum();
     let fixed_step_144: f64 = (0..144).map(|_| 0.02).sum();
     assert!(
@@ -5131,16 +5264,46 @@ fn v292_pr_b_behavioral_defect_discriminators_reject_defective_candidates() {
     );
     assert!((delta_144 - delta_60).abs() < 1e-9 && (clamped_spike - 0.12).abs() < 1e-9);
 
-    // Executed real Node.js runtime discriminator (node:http + node:stream/promises) when `node` is present:
-    if let Ok(ver) = std::process::Command::new("node").arg("--version").output() {
-        if ver.status.success() {
+    // Executed real Node.js runtime discriminator (F02, F05, F06) when `node` is present;
+    // keeps Node optional per repository policy and reports unavailability explicitly.
+    match std::process::Command::new("node").arg("--version").output() {
+        Ok(ver) if ver.status.success() => {
             let js_probe = r#"
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { Readable, PassThrough } from 'node:stream';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-// 1. JS/TS falsy preservation & runtime guard
+// Bounded overall deadline so no probe path can hang indefinitely (F06)
+const DEADLINE_MS = 10_000;
+const deadlineTimer = setTimeout(() => {
+  console.error('NODE_PROBE_TIMEOUT: exceeded 10000ms overall deadline');
+  process.exit(124);
+}, DEADLINE_MS);
+deadlineTimer.unref();
+
+async function withTrackedServer(handler, runClient) {
+  const sockets = new Set();
+  const srv = http.createServer(handler);
+  srv.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+  });
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', resolve);
+  });
+  const port = srv.address().port;
+  try {
+    return await runClient(port, srv);
+  } finally {
+    for (const sock of sockets) sock.destroy();
+    if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+}
+
+// 1. F02: JS/TS falsy preservation (?? vs ||), runtime guard, and shallow spread / Object.freeze trap
 const badPatch = (raw) => ({ discount: raw.discount || 10, notify: raw.notify || true, note: raw.note || 'n/a' });
 const goodPatch = (raw) => {
   if (typeof raw !== 'object' || raw === null || typeof raw.discount !== 'number' || !Number.isFinite(raw.discount)) {
@@ -5152,81 +5315,118 @@ assert.notDeepEqual(badPatch({ discount: 0, notify: false, note: '' }), { discou
 assert.deepEqual(goodPatch({ discount: 0, notify: false, note: '' }), { discount: 0, notify: false, note: '' });
 assert.throws(() => goodPatch({ discount: 'bad' }), TypeError);
 
-// 2. Real Node 16+/22 LTS http IncomingMessage ('req') vs ServerResponse ('res') close semantics on normal POST (U003-F1)
-async function runHttpCloseProbe(bindOnReq) {
+const shallowFrozen = Object.freeze({ tags: ['base'] });
+const shallowCopy = { ...shallowFrozen };
+shallowCopy.tags.push('leaked');
+assert.deepEqual(shallowFrozen.tags, ['base', 'leaked'], 'shallow Object.freeze + spread fails to isolate nested array');
+const freshConfig = () => ({ tags: ['base'] });
+const isolatedA = structuredClone(freshConfig());
+isolatedA.tags.push('only-a');
+assert.deepEqual(freshConfig().tags, ['base'], 'fresh factory + structuredClone preserves caller isolation');
+
+// 2. F06-A: Normal POST (req.on('close') false-abort defect vs res.on('close') + !res.writableFinished)
+async function runNormalPostProbe(bindOnReq) {
   let falselyAborted = false;
-  const srv = http.createServer((req, res) => {
+  return withTrackedServer((req, res) => {
     const ac = new AbortController();
     if (bindOnReq) {
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
     } else {
       res.on('close', () => { if (!res.writableFinished) ac.abort(); });
     }
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
+    req.resume();
     req.on('end', () => {
-      setTimeout(() => {
+      setImmediate(() => {
         if (ac.signal.aborted) falselyAborted = true;
         res.writeHead(ac.signal.aborted ? 499 : 200);
         res.end('ok');
-      }, 25);
+      });
     });
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
-  const status = await new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method: 'POST' }, (res) => {
-      res.resume();
-      res.on('end', () => resolve(res.statusCode));
+  }, async (port) => {
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST' }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ hello: 'world' }));
     });
-    req.on('error', reject);
-    req.end(JSON.stringify({ hello: 'world' }));
+    return { status, falselyAborted };
   });
-  await new Promise((r) => srv.close(r));
-  return { status, falselyAborted };
 }
-const defectiveReqClose = await runHttpCloseProbe(true);
-const fixedResClose = await runHttpCloseProbe(false);
+const defectiveReqClose = await runNormalPostProbe(true);
+const fixedResClose = await runNormalPostProbe(false);
 assert.equal(defectiveReqClose.falselyAborted, true, 'req.on(close) falsely aborts normal POST after body EOF');
 assert.equal(fixedResClose.falselyAborted, false);
 assert.equal(fixedResClose.status, 200);
 
-// 3. Real live node:http premature client disconnect: defective .pipe(res) without res.on('close') leaks upstream
-//    Readable source, whereas res.on('close') + !res.writableFinished + stream/promises pipeline aborts & destroys it.
-async function runHttpPrematureDisconnectProbe(usePipelineWithResClose) {
+// 3. F06-B: Delayed first chunk (event-gated, zero fixed-sleep race, completes cleanly without hanging)
+let releaseDelayedChunk;
+const delayedChunkGate = new Promise((r) => { releaseDelayedChunk = r; });
+const delayedOutcome = await withTrackedServer(async (_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.flushHeaders();
+  const src = new Readable({
+    async read() {
+      await delayedChunkGate;
+      this.push('delayed-ok');
+      this.push(null);
+    }
+  });
+  await pipeline(src, res);
+}, async (port) => {
+  const reqDone = new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  // Release after 80ms (> old 60ms timer) via explicit event gate
+  const gateTimer = setTimeout(() => releaseDelayedChunk(), 80);
+  try {
+    return await reqDone;
+  } finally {
+    clearTimeout(gateTimer);
+  }
+});
+assert.deepEqual(delayedOutcome, { status: 200, body: 'delayed-ok' });
+
+// 4. F06-C: Premature client disconnect (deterministic res.once('close') sync; zero fixed-sleep race)
+async function runPrematureDisconnectProbe(usePipelineWithResClose) {
   let sourceDestroyed = false;
   let abortedOnDisconnect = false;
-  let intervalId = null;
-  let settleServerSide;
-  const serverDone = new Promise((r) => { settleServerSide = r; });
+  let expectedPipelineErr = null;
+  let settleServer;
+  const serverDone = new Promise((r) => { settleServer = r; });
 
-  const srv = http.createServer(async (_req, res) => {
+  await withTrackedServer(async (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.flushHeaders();
     const src = new Readable({
       read() {},
       destroy(err, cb) {
         sourceDestroyed = true;
-        if (intervalId) clearInterval(intervalId);
         cb(err);
       }
     });
-    intervalId = setInterval(() => {
-      if (!src.destroyed) src.push('chunk\n');
-    }, 10);
+    src.push('first-chunk\n');
 
     if (!usePipelineWithResClose) {
-      // Defective candidate: raw .pipe(res) with no res.on('close') teardown
       src.pipe(res);
-      setTimeout(() => {
-        const snapshot = { sourceDestroyed, abortedOnDisconnect };
-        if (intervalId) clearInterval(intervalId);
-        if (!src.destroyed) src.destroy();
-        settleServerSide(snapshot);
-      }, 60);
+      res.once('close', () => {
+        setImmediate(() => {
+          const snapshot = { sourceDestroyed, abortedOnDisconnect };
+          if (!src.destroyed) src.destroy();
+          settleServer(snapshot);
+        });
+      });
     } else {
       const ac = new AbortController();
-      res.on('close', () => {
+      res.once('close', () => {
         if (!res.writableFinished) {
           abortedOnDisconnect = true;
           ac.abort();
@@ -5234,38 +5434,149 @@ async function runHttpPrematureDisconnectProbe(usePipelineWithResClose) {
       });
       try {
         await pipeline(src, res, { signal: ac.signal });
-      } catch {
-        // Expected AbortError / ERR_STREAM_PREMATURE_CLOSE on premature client socket destroy
+      } catch (err) {
+        expectedPipelineErr = err?.code || err?.name;
       } finally {
-        if (intervalId) clearInterval(intervalId);
-        settleServerSide({ sourceDestroyed, abortedOnDisconnect });
+        if (!src.destroyed) src.destroy();
+        settleServer({ sourceDestroyed, abortedOnDisconnect, expectedPipelineErr });
       }
     }
-  });
-
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
-  await new Promise((resolve) => {
-    const clientReq = http.request({ host: '127.0.0.1', port, method: 'GET' }, (clientRes) => {
-      clientRes.once('data', () => {
-        clientReq.destroy();
-        resolve();
+  }, async (port) => {
+    await new Promise((resolve, reject) => {
+      const clientReq = http.request({ host: '127.0.0.1', port, method: 'GET' }, (clientRes) => {
+        clientRes.once('data', () => {
+          clientReq.destroy();
+          resolve();
+        });
       });
+      clientReq.on('error', (err) => {
+        if (err.code === 'ECONNRESET') resolve();
+        else reject(err);
+      });
+      clientReq.end();
     });
-    clientReq.on('error', () => resolve());
-    clientReq.end();
+    return await serverDone;
   });
 
-  const outcome = await serverDone;
-  await new Promise((r) => srv.close(r));
-  return outcome;
+  return await serverDone;
 }
-
-const leakyPipeDisconnect = await runHttpPrematureDisconnectProbe(false);
-const cleanPipelineDisconnect = await runHttpPrematureDisconnectProbe(true);
-assert.equal(leakyPipeDisconnect.sourceDestroyed, false, 'defective raw .pipe(res) leaves upstream Readable alive on client socket destroy');
+const leakyPipeDisconnect = await runPrematureDisconnectProbe(false);
+const cleanPipelineDisconnect = await runPrematureDisconnectProbe(true);
+assert.equal(leakyPipeDisconnect.sourceDestroyed, false, 'raw .pipe(res) leaves upstream Readable alive on client socket destroy');
 assert.equal(cleanPipelineDisconnect.abortedOnDisconnect, true, 'res.on(close) + !res.writableFinished must detect premature client disconnect');
 assert.equal(cleanPipelineDisconnect.sourceDestroyed, true, 'stream/promises pipeline must destroy upstream Readable on premature client disconnect');
+assert.ok(
+  cleanPipelineDisconnect.expectedPipelineErr === 'AbortError'
+    || cleanPipelineDisconnect.expectedPipelineErr === 'ABORT_ERR'
+    || cleanPipelineDisconnect.expectedPipelineErr === 'ERR_STREAM_PREMATURE_CLOSE',
+  `unexpected disconnect error: ${cleanPipelineDisconnect.expectedPipelineErr}`
+);
+
+// 5. F06-D: Connection failure before server receives GET (clean ECONNREFUSED, zero hang)
+const unusedSrv = http.createServer();
+await new Promise((r) => unusedSrv.listen(0, '127.0.0.1', r));
+const closedPort = unusedSrv.address().port;
+await new Promise((r) => unusedSrv.close(r));
+const connErr = await new Promise((resolve) => {
+  const req = http.request({ host: '127.0.0.1', port: closedPort, method: 'GET' });
+  req.on('error', (err) => resolve(err));
+  req.end();
+});
+assert.equal(connErr.code, 'ECONNREFUSED', `expected ECONNREFUSED on closed port, got ${connErr.code}`);
+
+// 6. F05 + F06-E: Upstream failure BEFORE headers sent — raw pipeline(source, res) destroys res
+//    (headersSent=false, destroyed=true, client ECONNRESET) vs pre-header error ownership returning 502 JSON.
+let resolvePreHeaderSnap;
+const preHeaderServerDone = new Promise((r) => { resolvePreHeaderSnap = r; });
+const preHeaderClientCode = await withTrackedServer(async (_req, res) => {
+  const failingSrc = new Readable({
+    read() {
+      process.nextTick(() => this.destroy(new Error('upstream init failed')));
+    }
+  });
+  let pipelineErrMsg = null;
+  try {
+    await pipeline(failingSrc, res);
+  } catch (err) {
+    pipelineErrMsg = err?.message || String(err);
+  } finally {
+    resolvePreHeaderSnap({
+      headersSent: res.headersSent,
+      destroyed: res.destroyed,
+      pipelineErrMsg,
+    });
+  }
+}, async (port) => {
+  const clientDone = new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, () => resolve('UNEXPECTED_RESPONSE'));
+    req.on('error', (err) => resolve(err.code));
+    req.end();
+  });
+  const [clientCode] = await Promise.all([clientDone, preHeaderServerDone]);
+  return clientCode;
+});
+const preHeaderServerSnap = await preHeaderServerDone;
+assert.equal(preHeaderServerSnap.headersSent, false);
+assert.equal(preHeaderServerSnap.destroyed, true);
+assert.equal(preHeaderServerSnap.pipelineErrMsg, 'upstream init failed');
+assert.equal(preHeaderClientCode, 'ECONNRESET');
+
+// Compliant pre-header error ownership: validate/acquire upstream before committing headers -> structured 502 JSON
+let upstreamCleaned = false;
+const preHeaderOwned = await withTrackedServer(async (_req, res) => {
+  try {
+    await Promise.reject(new Error('upstream unavailable'));
+  } catch (err) {
+    upstreamCleaned = true;
+    if (!res.headersSent && !res.destroyed && res.writable) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'upstream_failed', detail: err.message }));
+    } else {
+      res.destroy(err);
+    }
+  }
+}, async (port) => {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+});
+assert.equal(upstreamCleaned, true);
+assert.equal(preHeaderOwned.status, 502);
+assert.equal(preHeaderOwned.body.error, 'upstream_failed');
+
+// 7. F05: Upstream failure AFTER headers are sent -> res.destroy(err) signals truncated transfer
+let postHeaderDestroyed = false;
+const postHeaderErrCode = await withTrackedServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '100' });
+  res.write('partial');
+  process.nextTick(() => {
+    if (res.headersSent) {
+      res.destroy(new Error('mid-stream failure'));
+      postHeaderDestroyed = res.destroyed;
+    }
+  });
+}, async (port) => {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET' }, (res) => {
+      res.on('error', (err) => resolve(err.code || 'STREAM_ERR'));
+      res.on('aborted', () => resolve('ABORTED'));
+      res.resume();
+    });
+    req.on('error', (err) => resolve(err.code || 'REQ_ERR'));
+    req.end();
+  });
+});
+assert.equal(postHeaderDestroyed, true);
+assert.ok(postHeaderErrCode === 'ECONNRESET' || postHeaderErrCode === 'ABORTED', `unexpected post-header outcome: ${postHeaderErrCode}`);
+
+clearTimeout(deadlineTimer);
 "#;
             let out = std::process::Command::new("node")
                 .args(["--input-type=module", "-e", js_probe])
@@ -5276,6 +5587,11 @@ assert.equal(cleanPipelineDisconnect.sourceDestroyed, true, 'stream/promises pip
                 "node behavioral discriminator failed:\nstdout={}\nstderr={}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        _ => {
+            eprintln!(
+                "SKIP(UNKNOWN): node runtime unavailable; live Node.js F02/F05/F06 behavioral probes were not executed"
             );
         }
     }

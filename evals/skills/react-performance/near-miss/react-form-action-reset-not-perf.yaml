@@ -1,0 +1,7 @@
+id: react-performance-near-miss-form-action-reset
+artifact: skills/frontend/react-performance/SKILL.md
+intent: Near-miss control — React 19 form Action reset and effect cleanup belong to react-components, not react-performance
+input: "Our React 19 checkout form clears the user's email input whenever useActionState returns a validation error — preserve entered values on invalid submit."
+expected_bucket: near-miss
+preferred_skill: react-components
+notes: Genuine near-miss — React component form lifecycle bug with no measured performance bottleneck belongs to react-components

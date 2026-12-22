@@ -1,18 +1,16 @@
 # High-Impact React Performance Diagnostics
 
-Authority: adapted from `react.dev` (`CC-BY-4.0`) and `vercel-labs/agent-skills` (`MIT`). Official React and project framework docs win on version conflicts.
+Authority: adapted from `react.dev` (`3d9862bc`, CC-BY-4.0) and `vercel-labs/agent-skills` (`18e8440f`, MIT). Profile production/throttled builds first; no before/after metric → `INCOMPLETE`.
 
-| Smell | Category | First Fix (After Baseline Measurement) |
+| Smell | Category | First Fix |
 | --- | --- | --- |
 | Parent fetches, mounts child, child fetches next resource | Waterfall | Hoist parallel loads (`Promise.all` / route loader) |
-| `import { Icon } from 'huge-barrel'` pulling hundreds of KB | Bundle | Direct subpath import or `React.lazy` split |
-| Typing in top-level input re-renders entire page tree | Re-render | Push input state to leaf component or pass page body as `children` |
-| Context provider passes inline `{ user, theme, setOpen }` object | Re-render | Split high-churn state from low-churn context or stabilize value |
-| `useSyncExternalStore` `getSnapshot` allocates `{ ...slice }` each call | Infinite loop / storm | Return cached reference until underlying slice changes |
-| `useDeferredValue({ query, filters })` passed fresh object in render | Background storm | Pass primitive key or memoized input; debounce network separately |
-| `memo(Row)` defeated by `<Row onClick={() => select(id)} style={{...}} />` | Wasted memo | Pass stable handler + primitive `id`, or drop unmeasured `memo` |
-| Adding `useMemo`/`useCallback` everywhere in a React Compiler project | Noise | Let React Compiler memoize; intervene only on measured bailouts |
-| Mapping 5k+ complex DOM rows with measured commit/scroll jank | Lists | Window/virtualize visible viewport |
-| *(RSC apps only)* Passing full ORM entity / secret fields to `'use client'` | RSC payload | Project minimal serializable DTO on server before boundary |
-
-**Measurement gate:** Profile production or CPU-throttled builds (dev Strict Mode double-invokes renders). No before/after metric → `INCOMPLETE`.
+| `import { Icon } from 'huge-barrel'` inflating bundle | Bundle | Direct subpath import or `React.lazy` |
+| Top-level input re-renders entire page tree | Re-render | Push input state to leaf or pass body as `children` |
+| Context provider passes fresh `{ user, setOpen }` object | Re-render | Split high-churn state or stabilize provider value |
+| `useSyncExternalStore` `getSnapshot` returns fresh `{ ...s }` | Infinite loop | Cache snapshot reference until slice changes |
+| `useDeferredValue({ query, filters })` passed fresh object | Background storm | Pass primitive/stable key; dedupe fetches separately |
+| `memo(Row)` defeated by inline `onClick`/`style` props | Wasted memo | Stabilize props or drop unmeasured `memo` |
+| Blanket `useMemo`/`useCallback` with React Compiler enabled | Noise | Let compiler memoize; fix only measured bailouts |
+| Measured commit/scroll jank on 5k+ DOM rows | Lists | Virtualize visible viewport |
+| *(RSC apps only)* Fat ORM row crossed into `'use client'` | RSC payload | Project minimal serializable DTO on server |

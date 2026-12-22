@@ -1,7 +1,0 @@
-id: react-performance-compiler-redundant-memo
-artifact: skills/frontend/react-performance/SKILL.md
-intent: Version-sensitive React Compiler check prevents redundant manual useMemo/useCallback churn in healthy components
-input: "Our React 19 app enables babel-plugin-react-compiler and renders in 2ms; add useMemo and useCallback around every prop in UserCard anyway."
-expected_bucket: near-miss
-preferred_skill: react-performance
-notes: Case 10 + version-sensitive — skill instructs checking React Compiler config and refusing unprofiled manual memoization churn
