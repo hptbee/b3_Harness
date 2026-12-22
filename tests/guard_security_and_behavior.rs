@@ -10262,13 +10262,9 @@ fn v292_required_case_proof_portable_b3_schema_and_disambiguation() {
         vc_ok, 0,
         "reused receipt must pass verify-check: {vo_ok}\n{ve_ok}"
     );
-    // Negative --reuse-from control: requesting a different/unproven required case must NOT reuse
+    // Negative --reuse-from control: same verify-cmd (matching cmd_sha) but requesting an unproven
+    // required case (`params=stock=1`) must NOT reuse `rec_ok` and must fail VERIFY_CASE_UNPROVEN.
     let rec_no_reuse = format!("{run_dir}/evidence/T_NOREUSE.verify");
-    let noop_cmd = if cfg!(windows) {
-        "Write-Output ok; exit 0"
-    } else {
-        "echo ok"
-    };
     let (c3n, o3n, e3n) = run_b3_env(
         &[
             "guard",
@@ -10278,7 +10274,7 @@ fn v292_required_case_proof_portable_b3_schema_and_disambiguation() {
             "--task-id",
             "T_NOREUSE",
             "--verify-cmd",
-            noop_cmd,
+            &write_cmd,
             "--required-case",
             "file=tests/api.test.js|suite=Orders::Retry|case=replays once|params=stock=1|shard=1/2|attempt=1",
             "--test-results-format",
@@ -10294,7 +10290,7 @@ fn v292_required_case_proof_portable_b3_schema_and_disambiguation() {
     );
     assert_eq!(
         c3n, 1,
-        "unproven required case must NOT reuse rec_ok: {o3n}\n{e3n}"
+        "same-cmd unproven required case must NOT reuse rec_ok: {o3n}\n{e3n}"
     );
     assert!(
         !o3n.contains("VERIFY_REUSED:") && format!("{o3n}\n{e3n}").contains("VERIFY_CASE_UNPROVEN"),
@@ -10851,9 +10847,12 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
     let ui_s0_log =
         fs::read_to_string(format!("{run_dir}/evidence/UI_S0.verify.log")).unwrap_or_default();
+    let ui_s0_all = format!("{o}\n{e}\n{ui_s0_log}");
     assert!(
-        format!("{o}\n{e}\n{ui_s0_log}").contains("ignores late error"),
-        "UI stage0 RED must show expected failing case signature:\n{o}\n{e}\n{ui_s0_log}"
+        ui_s0_all.contains("ignores late error from B after switching back to A")
+            && ui_s0_all.contains("\"code\":\"ERR_ASSERTION\"")
+            && ui_s0_all.contains("\"actual\":\"error\",\"expected\":\"ready\""),
+        "UI stage0 RED must show expected late-error assertion signature:\n{ui_s0_all}"
     );
 
     // Stage 1 (intermediate regression): rerunning ONLY original failure PASSES (misses stale A regression!)
@@ -10914,9 +10913,13 @@ fn v292_three_stage_replays_ui_and_sqlite_prove_narrow_rerun_misses_regression()
     assert!(format!("{o}\n{e}").contains("VERIFY_FAIL:"), "{o}\n{e}");
     let ui_s1_log =
         fs::read_to_string(format!("{run_dir}/evidence/UI_S1_PAIR.verify.log")).unwrap_or_default();
+    let ui_s1_all = format!("{o}\n{e}\n{ui_s1_log}");
     assert!(
-        format!("{o}\n{e}\n{ui_s1_log}").contains("v2-current"),
-        "UI stage1 pair RED must show expected stale-response assertion signature:\n{o}\n{e}\n{ui_s1_log}"
+        ui_s1_all.contains("ignores stale success from earlier A after A->B->A reselection")
+            && ui_s1_all.contains("\"code\":\"ERR_ASSERTION\"")
+            && ui_s1_all.contains("\"version\":\"v1-stale\"")
+            && ui_s1_all.contains("\"version\":\"v2-current\""),
+        "UI stage1 pair RED must show expected stale-response assertion signature:\n{ui_s1_all}"
     );
 
     // Stage 2 (final): all 3 cases PASS & prove via verify-check!

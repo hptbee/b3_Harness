@@ -7078,12 +7078,17 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
 }
 
 fn shell_hint_single_quote(raw: &str) -> String {
-    let clean = crate::fs::strip_unsafe_control_chars(raw)
-        .replace(['\r', '\n', '\t'], " ")
-        .replace(
+    let base = crate::fs::strip_unsafe_control_chars(raw).replace(['\r', '\n', '\t'], " ");
+    let clean = if cfg!(windows) {
+        // PowerShell single-quoted strings escape `'` by doubling (`''`), and treat Unicode
+        // single-quote characters `\u{2018}`..`\u{201B}` as string terminators.
+        base.replace(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''")
+    } else {
+        base.replace(
             ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'],
             "'\\''",
-        );
+        )
+    };
     format!("'{clean}'")
 }
 
@@ -7117,6 +7122,17 @@ fn build_verify_next_check_hint(
 mod tests {
     use super::*;
     use crate::guard::test_support::{git_ok, init_test_repo};
+
+    #[test]
+    fn shell_hint_single_quote_prevents_quote_breakout() {
+        let quoted = shell_hint_single_quote("a'; calc # \u{2018}x\u{2019}");
+        if cfg!(windows) {
+            assert_eq!(quoted, "'a''; calc # ''x'''");
+            assert!(!quoted.contains("'\\''"));
+        } else {
+            assert_eq!(quoted, "'a'\\''; calc # '\\''x'\\'''");
+        }
+    }
 
     #[test]
     fn parse_progress_preserves_trailing_empty_columns() {
