@@ -10,13 +10,15 @@ use crate::fs::{
     is_unc_or_network_path, is_valid_task_id, normalize_path_value, paths_equal_fs,
     read_small_nonlink_file, resolve_safe_repo_write_path, resolve_unresolved_path,
     sha256_bytes_hex, split_csv_list, strip_windows_verbatim_prefix, test_checkpoint_staging_path,
-    test_contained_repo_path, test_secret_path,
+    test_contained_repo_path, test_secret_path, valid_timestamp_utc,
 };
 use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
-use crate::guard::plan::{compute_task_contract_fp, is_safe_plan_rel_path, parse_plan_markdown};
+use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown};
 use crate::guard::push_unique_str;
+
+use crate::json::parse_json_strict;
 
 /// Purpose separating cryptographic proof paths, run-owned artifacts, and evidence inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,13 +1300,36 @@ pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn is_safe_dispatch_rel_path(p: &str) -> bool {
-    is_safe_plan_rel_path(p)
-        && !test_secret_path(p)
-        && !is_protected_dot_b3_config_rel(p)
-        && !test_checkpoint_staging_path(p, true)
-        && !p
+    let norm = p.trim();
+    let trimmed = norm.trim_end_matches('/');
+    norm == p
+        && !norm.is_empty()
+        && !trimmed.is_empty()
+        && norm != "."
+        && !norm.starts_with('/')
+        && !norm.starts_with('~')
+        && !norm.contains('\\')
+        && !norm.contains("//")
+        && !norm.contains('`')
+        && !crate::fs::has_dotdot_segment(norm)
+        && !has_control_chars(norm)
+        && !norm
+            .bytes()
+            .any(|b| matches!(b, b';' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
+        && !test_secret_path(trimmed)
+        && !is_protected_dot_b3_config_rel(trimmed)
+        && !test_checkpoint_staging_path(trimmed, true)
+        && !norm
             .split('/')
             .any(|s| s == "." || s.eq_ignore_ascii_case(".git"))
+}
+
+pub(crate) fn is_safe_dispatch_csv_path(p: &str) -> bool {
+    is_safe_dispatch_rel_path(p)
+        && !p.contains(',')
+        && p != "none"
+        && p != "[]"
+        && !(p.starts_with('[') && p.ends_with(']'))
 }
 
 fn normalized_safe_dispatch_paths(paths: &[String]) -> Option<Vec<String>> {
@@ -1668,13 +1693,19 @@ pub(crate) struct EffectiveDispatchClaim {
 
 impl EffectiveDispatchClaim {
     pub(crate) fn from_dispatch(rec: &DispatchRecord) -> Self {
+        let mut read_paths = rec.read_paths.clone();
+        if let Some(snapshot) = &rec.read_snapshot {
+            for path in snapshot {
+                push_unique_str(&mut read_paths, path.clone());
+            }
+        }
         Self {
             task_id: rec.task_id.clone(),
             agent_id: rec.agent_id.clone(),
             mode: rec.mode.clone(),
             worker_root: rec.worker_root.clone(),
             write_paths: rec.write_paths.clone(),
-            read_paths: rec.read_paths.clone(),
+            read_paths,
             from_dispatch_file: true,
         }
     }
@@ -2754,6 +2785,8 @@ pub(crate) struct DispatchRecord {
     pub(crate) base_sha: String,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
+    // None identifies legacy records that stored only the explicit --read-paths.
+    pub(crate) read_snapshot: Option<Vec<String>>,
     pub(crate) stage: String,
     pub(crate) recorded_at_utc: String,
     pub(crate) exit_outcome: String,
@@ -2929,6 +2962,17 @@ pub(crate) fn read_approach_header_checked(
     Ok(header)
 }
 
+fn parse_dispatch_csv_paths(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "none" {
+        return Vec::new();
+    }
+    t.split(',')
+        .map(normalize_path_value)
+        .filter(|p| !p.is_empty() && p != "none")
+        .collect()
+}
+
 pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error> {
     let raw = read_nonlink_file_checked(path, "dispatch record", "DISPATCH_CORRUPT")?;
     let mut kv: HashMap<&str, &str> = HashMap::new();
@@ -2986,6 +3030,60 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
             1,
         ));
     }
+    let read_snapshot = kv
+        .get("read_snapshot")
+        .map(|raw| {
+            parse_json_strict(raw)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .as_array()?
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .filter(|p| is_safe_dispatch_rel_path(p))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| {
+                    fail(
+                        format!(
+                            "DISPATCH_CORRUPT: invalid read_snapshot in {}",
+                            path.display()
+                        ),
+                        1,
+                    )
+                })
+        })
+        .transpose()?;
+    let base_sha = opt("base_sha");
+    let raw_write_paths = opt("write_paths");
+    let raw_read_paths = opt("read_paths");
+    let write_paths = parse_dispatch_csv_paths(&raw_write_paths);
+    let read_paths = parse_dispatch_csv_paths(&raw_read_paths);
+    let recorded_at_utc = val("recorded_at_utc");
+    let exit_outcome = opt("exit_outcome");
+    let exited_at_utc = opt("exited_at_utc");
+    let bad_base = !base_sha.is_empty()
+        && !(base_sha.len() == 40 && base_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    let bad_ts = !valid_timestamp_utc(&recorded_at_utc)
+        || ((state == "exited" || !exited_at_utc.is_empty())
+            && !valid_timestamp_utc(&exited_at_utc));
+    let bracket_wrapped = |raw: &str| raw.starts_with('[') && raw.ends_with(']');
+    let bad_paths = bracket_wrapped(&raw_write_paths)
+        || bracket_wrapped(&raw_read_paths)
+        || !write_paths.iter().all(|p| is_safe_dispatch_csv_path(p))
+        || !read_paths.iter().all(|p| is_safe_dispatch_csv_path(p));
+    if bad_base || bad_ts || bad_paths {
+        return Err(fail(
+            format!(
+                "DISPATCH_CORRUPT: invalid timestamp, base_sha, or path in {}",
+                path.display()
+            ),
+            1,
+        ));
+    }
     Ok(DispatchRecord {
         file_path: path.to_path_buf(),
         state,
@@ -2995,13 +3093,14 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         dispatch_fingerprint: fp,
         mode,
         worker_root: wr,
-        base_sha: opt("base_sha"),
-        write_paths: parse_norm_paths(&opt("write_paths")),
-        read_paths: parse_norm_paths(&opt("read_paths")),
+        base_sha,
+        write_paths,
+        read_paths,
+        read_snapshot,
         stage,
-        recorded_at_utc: val("recorded_at_utc"),
-        exit_outcome: opt("exit_outcome"),
-        exited_at_utc: opt("exited_at_utc"),
+        recorded_at_utc,
+        exit_outcome,
+        exited_at_utc,
     })
 }
 
@@ -3636,10 +3735,15 @@ mod progress_identity_tests {
         let fp2 = "b".repeat(64);
         let receipt = ev_dir.join("T001.verify");
         let write_disp = |name: &str, state: &str, agent: &str, pv: &str, fp: &str| {
+            let exited_ts = if state == "exited" {
+                "2026-12-21T00:00:01Z"
+            } else {
+                "none"
+            };
             fs::write(
                 disp_dir.join(name),
                 format!(
-                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc={exited_ts}\n"
                 ),
             )
             .unwrap();
@@ -3795,6 +3899,7 @@ mod progress_identity_tests {
             base_sha: "0".repeat(40),
             write_paths: vec![s("src")],
             read_paths: vec![s("docs")],
+            read_snapshot: None,
             stage: s("execution"),
             recorded_at_utc: s("2026-12-21T00:00:00Z"),
             exit_outcome: s("none"),
@@ -3815,6 +3920,17 @@ mod progress_identity_tests {
             &rec,
             false
         ));
+
+        assert_eq!(
+            super::EffectiveDispatchClaim::from_dispatch(&rec).read_paths,
+            ["docs"]
+        );
+        let mut snapshot_record = rec.clone();
+        snapshot_record.read_snapshot = Some(vec![s("docs"), s("inputs/edition.md")]);
+        assert_eq!(
+            super::EffectiveDispatchClaim::from_dispatch(&snapshot_record).read_paths,
+            ["docs", "inputs/edition.md"]
+        );
 
         let tmp = TempDirGuard::new("r5-live-fps");
         assert!(load_live_plan_task_fps(&tmp.path, false).unwrap().is_none());
@@ -3917,5 +4033,68 @@ mod progress_identity_tests {
         assert!(load_live_plan_task_fps(&f4_dir.path, false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn sec3_parse_dispatch_file_rejects_corrupt_metadata_and_paths() {
+        use crate::guard::test_support::TempDirGuard;
+        use std::fs;
+        let dir = TempDirGuard::new("sec3-disp-corrupt");
+        let fp = "a".repeat(64);
+        let good_sha = "b".repeat(40);
+        let mk = |name: &str, body: &str| {
+            let p = dir.path.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let base_fields = |extra: &str| {
+            format!(
+                "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+                 dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+                 mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\n{extra}"
+            )
+        };
+        assert!(super::parse_dispatch_file(&mk(
+            "ok.dispatch",
+            &base_fields(&format!(
+                "base_sha={good_sha}\nwrite_paths=src/a.rs\nread_paths=src/b.rs\n\
+                 recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+                 exited_at_utc=2026-01-01T00:00:01Z\n"
+            )),
+        ))
+        .is_ok());
+        for (name, extra) in [
+            (
+                "bad_exit_ts.dispatch",
+                "recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\nexited_at_utc=z\n",
+            ),
+            (
+                "missing_exit_ts.dispatch",
+                "recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n",
+            ),
+            (
+                "bad_rec_ts.dispatch",
+                "recorded_at_utc=2026-99-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_base.dispatch",
+                "base_sha=nothex\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_write.dispatch",
+                "write_paths=../escape.rs\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+            (
+                "bad_read.dispatch",
+                "read_paths=README:ads\nrecorded_at_utc=2026-01-01T00:00:00Z\nexited_at_utc=2026-01-01T00:00:01Z\n",
+            ),
+        ] {
+            let err = super::parse_dispatch_file(&mk(name, &base_fields(extra))).unwrap_err();
+            assert!(
+                err.message.contains("DISPATCH_CORRUPT"),
+                "{name}: {}",
+                err.message
+            );
+        }
     }
 }

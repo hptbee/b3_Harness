@@ -334,6 +334,7 @@ pub(crate) struct ReservationSummary {
     pub(crate) classification: String,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
+    pub(crate) dispatch_read_paths: Vec<String>,
     pub(crate) from_dispatch_file: bool,
 }
 
@@ -848,28 +849,114 @@ fn is_canonical_unit_id(s: &str) -> bool {
     }
 }
 
-/// Extracts a filesystem path from a `task.consumed_outputs` entry, preserving valid unit-scoped
-/// file refs (`T001:src/api.ts` -> `Some("src/api.ts")`), skipping pure logical contract tokens
-/// (`U001:api_v1` -> `None`), and forwarding plain paths or malformed/ADS/drive strings intact so
-/// `resolve_context_paths` validates or fails closed on them.
-fn extract_consumed_output_fs_path(raw: &str, declared_ids: &HashSet<&str>) -> Option<String> {
+/// Classifies and extracts filesystem paths from `task.consumed_outputs`, unifying context packet
+/// resolution and runtime freshness checks:
+/// - Preserves unit-scoped file refs (`T001:src/api.ts` -> `src/api.ts`) and owned bare filenames
+///   (`T001:Makefile` -> `Makefile`).
+/// - Skips pure logical contract tokens (`U001:api_v1`, or unqualified `ApiV1` matching a declared
+///   shared contract or produced non-path token) and prose commentary (`prior wave summary notes`,
+///   text inside parentheses like `(v2, replaces src/other.rs)`).
+/// - Forwards plain paths (`src/order_schema.rs`) and unsafe/ADS/drive strings (`README:ads`)
+///   intact so callers validate or fail closed on them.
+pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let declared_ids: HashSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let owned_all: Vec<String> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
+        .collect();
+    let mut logical_contracts: HashSet<String> = plan
+        .shared_contracts
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    for t in &plan.tasks {
+        for tok in crate::guard::plan::task_declared_produced_tokens(plan, t) {
+            let bare = tok
+                .split_once(':')
+                .filter(|(lhs, _)| declared_ids.contains(*lhs) || is_canonical_unit_id(lhs))
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(&tok);
+            if !bare.contains('/') && !bare.contains('\\') && !bare.contains('.') {
+                logical_contracts.insert(bare.to_ascii_lowercase());
+            }
+        }
+    }
+    let is_owned_bare = |name: &str| {
+        owned_all
+            .iter()
+            .any(|o| !o.contains('/') && o.eq_ignore_ascii_case(name))
+    };
+    let mut out = Vec::new();
+    let push_tok = |out: &mut Vec<String>, tok: &str| {
+        if let Some(p) =
+            extract_consumed_output_fs_path(tok, &declared_ids, &logical_contracts, &is_owned_bare)
+        {
+            push_unique_str(out, p);
+        }
+    };
+    let mut push_entry = |raw_co: &str, already_normalized: bool| {
+        if already_normalized {
+            push_tok(&mut out, raw_co);
+            return;
+        }
+        if let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
+            raw_co,
+            Some(&declared_ids),
+            Some(&owned_all),
+            false,
+        ) {
+            for tok in toks {
+                push_tok(&mut out, &tok);
+            }
+        }
+    };
+    for iface in &task.interfaces {
+        if let Some((false, rhs)) = crate::guard::plan::split_interface_directive(iface) {
+            push_entry(rhs, false);
+        }
+    }
+    for raw_co in &task.consumed_outputs {
+        push_entry(raw_co, task.consumed_outputs_normalized);
+    }
+    out
+}
+
+fn extract_consumed_output_fs_path(
+    raw: &str,
+    declared_ids: &HashSet<&str>,
+    logical_contracts: &HashSet<String>,
+    is_owned_bare: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "[]" {
         return None;
     }
     if let Some((lhs, rhs)) = t.split_once(':') {
         let known_unit = declared_ids.contains(lhs) || is_canonical_unit_id(lhs);
         if known_unit && !rhs.is_empty() && !rhs.contains(':') && !rhs.contains('$') {
+            if is_owned_bare(rhs) {
+                return Some(rhs.to_string());
+            }
             if rhs.contains('/') || rhs.contains('\\') || rhs.contains('.') {
                 return Some(rhs.to_string());
             }
-            if rhs
+            let is_ident = rhs
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if is_ident {
                 return None;
             }
         }
+        return Some(t.to_string());
+    }
+    let is_ident = !t.contains('/')
+        && !t.contains('\\')
+        && !t.contains('.')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if is_ident && logical_contracts.contains(&t.to_ascii_lowercase()) && !is_owned_bare(t) {
+        return None;
     }
     Some(t.to_string())
 }
@@ -1034,11 +1121,8 @@ fn resolve_task_context_unified(st: &RunState, task: &PlanTask) -> UnitContext {
             .chain(active_res.into_iter().flat_map(|r| r.read_paths.iter()))
             .map(String::as_str),
     );
-    let declared_ids: HashSet<&str> = st.plan.tasks.iter().map(|t| t.id.as_str()).collect();
-    for raw_co in &task.consumed_outputs {
-        if let Some(p) = extract_consumed_output_fs_path(raw_co, &declared_ids) {
-            push_unique_str(&mut read_only, p);
-        }
+    for p in collect_task_consumed_fs_paths(&st.plan, task) {
+        push_unique_str(&mut read_only, p);
     }
 
     resolve_context_for_unit(&task.id, eff_root, &writable, &read_only)
@@ -1626,7 +1710,7 @@ pub(crate) fn render_context_packet(
                 format_dispatch(r, false),
                 format_dispatch(r, true),
                 r.write_paths.clone(),
-                r.read_paths.clone(),
+                r.dispatch_read_paths.clone(),
             ),
             None => (
                 "none".to_string(),

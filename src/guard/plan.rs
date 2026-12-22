@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use crate::error::{fail, B3Error};
@@ -42,7 +42,9 @@ pub struct PlanTask {
     pub order_after: Vec<String>,
     pub reqs: Vec<String>,
     pub interfaces: Vec<String>,
+    pub(crate) interfaces_explicit_empty: bool,
     pub consumed_outputs: Vec<String>,
+    pub(crate) consumed_outputs_normalized: bool,
     pub acceptance_criteria: Vec<String>,
     pub verification: String,
     pub claims: Vec<String>,
@@ -86,6 +88,7 @@ pub struct CanonicalPlan {
     pub reqs_registry: BTreeMap<String, String>,
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
+    duplicate_registry_id: Option<(String, &'static str)>,
     pub unindexed_reqs: Vec<String>,
     pub unindexed_invariants: Vec<String>,
     pub unindexed_contracts: Vec<String>,
@@ -153,10 +156,89 @@ fn is_valid_id(raw: &str) -> bool {
 
 fn is_tbd_placeholder(raw: &str) -> bool {
     let t = raw.trim();
-    t.eq_ignore_ascii_case("tbd")
-        || t == "?"
-        || t.eq_ignore_ascii_case("todo")
-        || (t.starts_with('<') && t.ends_with('>'))
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().all(|c| c == '?') {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    for kw in ["tbd", "todo", "fixme", "tba"] {
+        if let Some(rest) = lower.strip_prefix(kw) {
+            // "Todo" can name a product feature or directory. Require an
+            // explicit marker in that case instead of treating prose as a stub.
+            if rest.is_empty()
+                || rest.trim_start().starts_with([':', '(', '['])
+                || (kw != "todo" && rest.starts_with(char::is_whitespace))
+            {
+                return true;
+            }
+        }
+    }
+    // Single angle-bracket placeholder like `<fill later>`, `<behavior>`, or `<if >=M/>=MEDIUM>` — exclude nested generics (`<Vec<Item>>`) and HTML tags (`<span>`).
+    if let Some(inner) = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        if !inner.is_empty()
+            && !inner.contains('<')
+            && (!inner.contains('>') || inner.contains(">="))
+            && !inner.starts_with('/')
+            && !inner.eq_ignore_ascii_case("span")
+            && !inner.eq_ignore_ascii_case("div")
+            && !inner.eq_ignore_ascii_case("br")
+            && !inner.eq_ignore_ascii_case("hr")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_path_placeholder(raw: &str) -> bool {
+    let t = raw.trim();
+    if is_tbd_placeholder(t) {
+        return true;
+    }
+    // Reject angle-bracket placeholder segments inside paths (e.g. `src/<file>.ts`) while
+    // allowing real directory names such as `todo/src/app.ts` or `todo-client/src/view.ts`.
+    t.split(['/', '\\']).any(|seg| {
+        seg.find('<')
+            .zip(seg.rfind('>'))
+            .is_some_and(|(a, b)| a < b && is_tbd_placeholder(&seg[a..=b]))
+    })
+}
+
+fn is_criterion_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "failure/nfr" | "failure" | "failure-mode" | "failure_mode"
+    ) {
+        return true;
+    }
+    for prefix in ["ac", "nfr"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ac_placeholder(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some((lhs, rhs)) = t.split_once(':') {
+        if is_criterion_label(lhs) {
+            let payload = rhs.trim();
+            return payload.is_empty() || is_tbd_placeholder(payload);
+        }
+    }
+    is_tbd_placeholder(t)
 }
 
 pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
@@ -165,7 +247,7 @@ pub(crate) fn is_safe_plan_rel_path(p: &str) -> bool {
         && norm != "."
         && !norm.starts_with('/')
         && !norm.starts_with('~')
-        && !norm.contains("..")
+        && !crate::fs::has_dotdot_segment(&norm.replace('\\', "/"))
         && !norm.contains("//")
         && !has_control_chars(norm)
         && !norm
@@ -193,21 +275,111 @@ pub(crate) fn task_id_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn outer_pair_wraps_whole(s: &str, open: char, close: char) -> bool {
+    let mut chars = s.char_indices();
+    if chars.next().map(|(_, c)| c) != Some(open) || !s.ends_with(close) || s.len() < 2 {
+        return false;
+    }
+    let mut depth = 1usize;
+    let last_idx = s.len() - close.len_utf8();
+    for (idx, c) in chars {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return idx == last_idx;
+            }
+        }
+    }
+    false
+}
+
+fn split_top_level_csv(raw: &str, stop_at_semicolon: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut in_backticks = false;
+    let bytes = raw.as_bytes();
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        if ch == '`' {
+            if in_backticks {
+                in_backticks = false;
+            } else if raw[idx + 1..].contains('`') {
+                in_backticks = true;
+            }
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|p| bytes[p] as char);
+        let next = raw[idx + ch.len_utf8()..].chars().next();
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' if !matches!(prev, Some('-' | '='))
+                && next != Some('=')
+                && raw[idx + 1..].contains('>') =>
+            {
+                angle += 1;
+            }
+            '>' if angle > 0 && !matches!(prev, Some('-' | '=')) => {
+                angle -= 1;
+            }
+            ';' if stop_at_semicolon && paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                end = idx;
+                break;
+            }
+            ',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                let part = raw[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..end].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+pub(crate) fn split_structured_contract_items(raw: &str) -> Vec<String> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    if outer_pair_wraps_whole(trimmed, '[', ']') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+        if trimmed.is_empty() || trimmed == "[]" || trimmed.eq_ignore_ascii_case("none") {
+            return Vec::new();
+        }
+    }
+    split_top_level_csv(trimmed, true)
+}
+
 fn strip_csv_items_raw(raw: &str) -> Vec<String> {
     let mut trimmed = raw.trim();
-    if (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
-        || (trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2)
-    {
+    if outer_pair_wraps_whole(trimmed, '[', ']') || outer_pair_wraps_whole(trimmed, '(', ')') {
         trimmed = &trimmed[1..trimmed.len() - 1];
     }
     let t = trimmed.trim();
     if t.is_empty() || t == "[]" || t.eq_ignore_ascii_case("none") {
         return Vec::new();
     }
-    t.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    split_top_level_csv(t, false)
 }
 
 fn parse_dep_item(raw: &str) -> Result<DepEdge, String> {
@@ -370,7 +542,7 @@ fn is_source_id(raw: &str) -> bool {
 pub(crate) fn is_unresolved_marker(raw: &str) -> bool {
     let t = raw.trim();
     t.is_empty()
-        || is_tbd_placeholder(t)
+        || is_path_placeholder(t)
         || t.eq_ignore_ascii_case("none")
         || t.eq_ignore_ascii_case("pending")
         || t.eq_ignore_ascii_case("unresolved")
@@ -424,15 +596,16 @@ fn push_checked_paths(
     val: &str,
     flag_empty_tbd: bool,
 ) {
-    if flag_empty_tbd && is_tbd_placeholder(val) {
+    if flag_empty_tbd && is_path_placeholder(val) {
         malformed.push(field.to_string());
         return;
     }
-    for p in split_csv_list(val) {
-        if is_tbd_placeholder(&p) {
+    for p in strip_csv_items_raw(val) {
+        let p = strip_outer_backticks(&p);
+        if is_path_placeholder(p) {
             malformed.push(field.to_string());
         } else {
-            let norm = normalize_path_value(&p);
+            let norm = normalize_path_value(p);
             if !norm.is_empty() && !dest.contains(&norm) {
                 dest.push(norm);
             }
@@ -448,6 +621,25 @@ fn parse_registry_bullet(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((id.to_string(), rest.trim().to_string()))
+}
+
+fn insert_registry_entry(
+    registry: &mut BTreeMap<String, String>,
+    id: String,
+    body: String,
+    kind: &'static str,
+    duplicate: &mut Option<(String, &'static str)>,
+) -> bool {
+    match registry.entry(id) {
+        Entry::Vacant(entry) => {
+            entry.insert(body);
+            true
+        }
+        Entry::Occupied(entry) => {
+            duplicate.get_or_insert_with(|| (entry.key().clone(), kind));
+            false
+        }
+    }
 }
 
 fn is_bullet_key(trimmed: &str, key: &str) -> Option<String> {
@@ -470,6 +662,112 @@ fn push_unindexed_line(dest: &mut Vec<String>, trim: &str) {
     }
 }
 
+fn push_consumed_raw_entry(dest: &mut Vec<String>, raw: &str) {
+    let t = raw.trim();
+    if !t.is_empty() && !t.eq_ignore_ascii_case("none") && t != "[]" {
+        dest.push(t.to_string());
+    }
+}
+
+fn split_top_level_semicolons(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut in_backticks = false;
+    let mut commentary = false;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let last_angle_close = s.rfind('>');
+    for (idx, c) in s.char_indices() {
+        if c == '`' {
+            if in_backticks {
+                in_backticks = false;
+            } else if s[idx + 1..].contains('`') {
+                in_backticks = true;
+            }
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
+        let prev_byte = idx.checked_sub(1).map(|p| bytes[p] as char);
+        let next_ch = s[idx + c.len_utf8()..].chars().next();
+        match c {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '—' | '–' if paren == 0 && bracket == 0 && angle == 0 => commentary = true,
+            '-' if paren == 0
+                && bracket == 0
+                && angle == 0
+                && prev_byte.is_some_and(|prev| prev.is_ascii_whitespace())
+                && next_ch.is_some_and(char::is_whitespace) =>
+            {
+                commentary = true;
+            }
+            '<' if paren == 0
+                && bracket == 0
+                && !commentary
+                && !matches!(prev_byte, Some('-' | '='))
+                && next_ch != Some('=')
+                && !(prev_byte.is_some_and(|prev| prev.is_ascii_whitespace())
+                    && next_ch.is_some_and(char::is_whitespace))
+                && last_angle_close.is_some_and(|close| close > idx) =>
+            {
+                angle += 1;
+            }
+            '>' if paren == 0
+                && bracket == 0
+                && angle > 0
+                && !matches!(prev_byte, Some('-' | '=')) =>
+            {
+                angle -= 1;
+            }
+            ';' if paren == 0 && bracket == 0 && angle == 0 => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + c.len_utf8();
+                commentary = false;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn push_interface_entry(task: &mut PlanTask, raw: &str) {
+    let vtrim = raw.trim();
+    if vtrim.is_empty() {
+        return;
+    }
+    let semi_parts = split_top_level_semicolons(vtrim);
+    if semi_parts.len() > 1
+        && semi_parts
+            .iter()
+            .all(|s| split_interface_directive(s).is_some())
+    {
+        for part in semi_parts {
+            task.interfaces.push(part.to_string());
+            if let Some((false, c_body)) = split_interface_directive(part) {
+                push_consumed_raw_entry(&mut task.consumed_outputs, c_body);
+            }
+        }
+        return;
+    }
+    task.interfaces.push(vtrim.to_string());
+    if let Some((false, c_body)) = split_interface_directive(vtrim) {
+        push_consumed_raw_entry(&mut task.consumed_outputs, c_body);
+    }
+}
+
 /// Parses a Ship `master-plan.md` or Research Ship `research-plan.md` along with optional `evidence-index.md`.
 pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> CanonicalPlan {
     let normalized = plan_md.replace("\r\n", "\n");
@@ -486,6 +784,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut reqs_registry = BTreeMap::new();
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
+    let mut duplicate_registry_id = None;
     let mut unindexed_reqs = Vec::new();
     let mut unindexed_invariants = Vec::new();
     let mut unindexed_contracts = Vec::new();
@@ -522,7 +821,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
 
     let mut section = Section::Header;
     let mut cur_task: Option<PlanTask> = None;
-    let mut cur_contract: Option<String> = None;
+    let mut cur_contract: Option<(String, bool)> = None;
     let mut nested = NestedTarget::None;
 
     for raw_line in normalized.lines() {
@@ -573,8 +872,14 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         if let Some(h3_raw) = trim.strip_prefix("### ") {
             if section == Section::SharedContracts {
                 let id = h3_raw.trim().to_string();
-                shared_contracts.entry(id.clone()).or_default();
-                cur_contract = Some(id);
+                let inserted = insert_registry_entry(
+                    &mut shared_contracts,
+                    id.clone(),
+                    String::new(),
+                    "shared contract",
+                    &mut duplicate_registry_id,
+                );
+                cur_contract = Some((id, inserted));
                 continue;
             }
             let tid_peek = h3_raw
@@ -656,7 +961,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::OriginalReqs => {
                 if let Some((id, txt)) = parse_registry_bullet(trim) {
-                    reqs_registry.insert(id, txt);
+                    insert_registry_entry(
+                        &mut reqs_registry,
+                        id,
+                        txt,
+                        "requirement",
+                        &mut duplicate_registry_id,
+                    );
                 } else {
                     push_unindexed_line(&mut unindexed_reqs, trim);
                 }
@@ -664,7 +975,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::Invariants => {
                 if let Some((id, txt)) = parse_registry_bullet(trim) {
-                    invariants_registry.insert(id, txt);
+                    insert_registry_entry(
+                        &mut invariants_registry,
+                        id,
+                        txt,
+                        "invariant",
+                        &mut duplicate_registry_id,
+                    );
                 } else {
                     push_unindexed_line(&mut unindexed_invariants, trim);
                 }
@@ -673,15 +990,23 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             Section::SharedContracts => {
                 if cur_contract.is_none() {
                     if let Some((id, txt)) = parse_registry_bullet(trim) {
-                        shared_contracts.insert(id, txt);
+                        insert_registry_entry(
+                            &mut shared_contracts,
+                            id,
+                            txt,
+                            "shared contract",
+                            &mut duplicate_registry_id,
+                        );
                         continue;
                     }
                     push_unindexed_line(&mut unindexed_contracts, trim);
                     continue;
                 }
-                if let Some(cname) = cur_contract.as_deref() {
+                if let Some((cname, true)) = &cur_contract {
                     if !trim.is_empty() {
-                        let entry = shared_contracts.entry(cname.to_string()).or_default();
+                        let entry = shared_contracts
+                            .get_mut(cname)
+                            .expect("contract heading registered before its body");
                         if !entry.is_empty() {
                             entry.push('\n');
                         }
@@ -720,16 +1045,10 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                         task.acceptance_criteria.push(item.to_string());
                     }
                     NestedTarget::Interfaces => {
-                        task.interfaces.push(item.to_string());
-                        if let Some(c_body) = item.strip_prefix("Consumes:") {
-                            let c_trim = c_body.trim();
-                            if !c_trim.is_empty() && !c_trim.eq_ignore_ascii_case("none") {
-                                task.consumed_outputs.push(c_trim.to_string());
-                            }
-                        }
+                        push_interface_entry(task, item);
                     }
                     NestedTarget::ConsumedOutputs => {
-                        task.consumed_outputs.push(item.to_string());
+                        push_consumed_raw_entry(&mut task.consumed_outputs, item);
                     }
                     NestedTarget::EvidenceConditions => {
                         task.evidence_conditions.push(item.to_string());
@@ -828,16 +1147,15 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             is_research = true;
             task.current_knowledge = val;
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
-            if !val.is_empty() && !val.eq_ignore_ascii_case("none") && val != "[]" {
-                task.interfaces.push(val);
+            let vtrim = val.trim();
+            if vtrim.eq_ignore_ascii_case("none") || vtrim == "[]" {
+                task.interfaces_explicit_empty = true;
+            } else if !vtrim.is_empty() {
+                push_interface_entry(task, vtrim);
             }
             nested = NestedTarget::Interfaces;
         } else if let Some(val) = is_bullet_key(trim, "consumed_outputs") {
-            if !val.is_empty() && !val.eq_ignore_ascii_case("none") && val != "[]" {
-                for item in strip_csv_items_raw(&val) {
-                    task.consumed_outputs.push(item);
-                }
-            }
+            push_consumed_raw_entry(&mut task.consumed_outputs, &val);
             nested = NestedTarget::ConsumedOutputs;
         } else if let Some(val) =
             is_bullet_key(trim, "evidence_conditions").or_else(|| is_bullet_key(trim, "conditions"))
@@ -875,6 +1193,40 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         tasks.push(t);
     }
 
+    let declared_ids: std::collections::HashSet<String> =
+        tasks.iter().map(|t| t.id.clone()).collect();
+    let declared_id_refs: std::collections::HashSet<&str> =
+        declared_ids.iter().map(String::as_str).collect();
+    let owned_all: Vec<String> = tasks
+        .iter()
+        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
+        .collect();
+    for task in &mut tasks {
+        let raw_entries = std::mem::take(&mut task.consumed_outputs);
+        let mut normalized_consumed = Vec::new();
+        let mut all_ok = true;
+        for raw in raw_entries {
+            match parse_structured_contract_items_with_context(
+                &raw,
+                Some(&declared_id_refs),
+                Some(&owned_all),
+                true,
+            ) {
+                Ok((toks, _)) => {
+                    for tok in toks {
+                        normalized_consumed.push(tok);
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                    normalized_consumed.push(raw);
+                }
+            }
+        }
+        task.consumed_outputs = normalized_consumed;
+        task.consumed_outputs_normalized = all_ok;
+    }
+
     let (sources, claims) = match evidence_md {
         Some(em) => parse_evidence_index(em),
         None => (Vec::new(), Vec::new()),
@@ -897,6 +1249,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         reqs_registry,
         invariants_registry,
         shared_contracts,
+        duplicate_registry_id,
         unindexed_reqs,
         unindexed_invariants,
         unindexed_contracts,
@@ -984,11 +1337,18 @@ pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
     (sources, claims)
 }
 
-fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
+pub(crate) fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
     let non_impl = mode_hint.trim().eq_ignore_ascii_case("research-only")
         || matches!(
             producer_imp.trim().to_ascii_lowercase().as_str(),
-            "research-only" | "internal-only" | "doc" | "research-doc" | "knowledge"
+            "research-only"
+                | "internal-only"
+                | "doc"
+                | "research-doc"
+                | "knowledge"
+                | "structured-knowledge"
+                | "withheld"
+                | "blocked"
         );
     !non_impl || !matches!(stage, 'G' | 'I' | 'J' | 'K')
 }
@@ -1073,6 +1433,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             &format!("invalid declared estimate '{}'", plan.declared_size),
         ));
     }
+    if let Some((id, kind)) = &plan.duplicate_registry_id {
+        return Err(plan_err(
+            "DUPLICATE_ID",
+            id,
+            &format!("duplicate {kind} id"),
+        ));
+    }
     if plan.tasks.is_empty() {
         return Err(plan_err(
             "MISSING_FIELD",
@@ -1142,6 +1509,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             return Err(plan_err("MALFORMED_FIELD", &t.id, dep_err));
         }
         for p in &t.scope {
+            if p.contains(',') {
+                return Err(plan_err(
+                    "MALFORMED_FIELD",
+                    &t.id,
+                    &format!("unsupported comma in scope path '{p}'"),
+                ));
+            }
             if !is_safe_plan_rel_path(p) {
                 return Err(plan_err(
                     "MALFORMED_FIELD",
@@ -1167,9 +1541,7 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             ));
         }
         if t.acceptance_criteria.is_empty()
-            || t.acceptance_criteria
-                .iter()
-                .any(|ac| is_tbd_placeholder(ac))
+            || t.acceptance_criteria.iter().any(|ac| is_ac_placeholder(ac))
         {
             return Err(plan_err(
                 "MISSING_FIELD",
@@ -1413,6 +1785,1083 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
 
     // Cycle check over directed task graph (`depends_on` + `order_after`) and claim graph
     detect_cycles_in_tasks(&plan.tasks, &plan.claims)?;
+    validate_plan_traceability_and_contracts(plan)?;
+    Ok(())
+}
+
+pub(crate) fn split_interface_directive(raw: &str) -> Option<(bool, &str)> {
+    let t = raw.trim();
+    if let Some((lhs, rhs)) = t.split_once(':') {
+        let key = lhs.trim();
+        if key.eq_ignore_ascii_case("produces") {
+            return Some((true, rhs.trim()));
+        }
+        if key.eq_ignore_ascii_case("consumes") {
+            return Some((false, rhs.trim()));
+        }
+    }
+    None
+}
+
+pub(crate) fn collapse_task_ref_colon_ws(
+    raw: &str,
+    extra_ids: Option<&std::collections::HashSet<&str>>,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find(": ") {
+        let prefix = &rest[..pos];
+        let tok_start = prefix
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')' | ';'))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let lhs = &prefix[tok_start..];
+        let is_ref = is_task_ref_like(lhs) || extra_ids.is_some_and(|s| s.contains(lhs));
+        out.push_str(prefix);
+        out.push(':');
+        if is_ref {
+            rest = rest[pos + 2..].trim_start();
+        } else {
+            out.push(' ');
+            rest = &rest[pos + 2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn text_mentions_contract(text: &str, cid: &str) -> bool {
+    if cid.is_empty() {
+        return false;
+    }
+    let hay = text.as_bytes();
+    for (start, _) in text.match_indices(cid) {
+        let end = start + cid.len();
+        let left_ok = start == 0 || !is_ident_char(hay[start - 1]);
+        let right_ok = end == hay.len() || !is_ident_char(hay[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_task_ref_like(id: &str) -> bool {
+    id.len() >= 2
+        && (id.starts_with('T') || id.starts_with('U'))
+        && id[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn matching_close_idx(s: &str, open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, c) in s[open_idx..].char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_idx + idx);
+            }
+        }
+    }
+    None
+}
+
+fn strip_item_commentary(raw: &str, stop_at_dash: impl Fn(&str, &str) -> bool) -> &str {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "";
+    }
+    let bytes = t.as_bytes();
+    let mut angle = 0usize;
+    let mut prev_ch: Option<char> = None;
+    for (idx, c) in t.char_indices() {
+        let prev_byte = idx.checked_sub(1).map(|p| bytes[p] as char);
+        let next_ch = t[idx + c.len_utf8()..].chars().next();
+        match c {
+            '<' if !matches!(prev_byte, Some('-' | '=')) && next_ch != Some('=') => {
+                angle += 1;
+            }
+            '>' if angle > 0 && !matches!(prev_byte, Some('-' | '=')) => {
+                angle -= 1;
+            }
+            '(' if angle == 0 => {
+                let ws_before = prev_ch.is_some_and(char::is_whitespace);
+                let close_opt = matching_close_idx(t, idx, '(', ')');
+                if ws_before {
+                    if !matches!(close_opt, Some(ci) if !t[ci + 1..].trim().is_empty()) {
+                        return t[..idx].trim();
+                    }
+                } else if idx > 0 && !t[..idx].contains(['/', '\\']) {
+                    let tail_is_path = close_opt.is_some_and(|ci| {
+                        let after = t[ci + 1..].trim();
+                        !after.is_empty()
+                            && (after.contains('/') || after.contains('\\') || after.contains('.'))
+                    });
+                    if !tail_is_path {
+                        return t[..idx].trim();
+                    }
+                }
+            }
+            '[' if angle == 0 => {
+                if prev_ch.is_some_and(char::is_whitespace) {
+                    let close_opt = matching_close_idx(t, idx, '[', ']');
+                    if !matches!(close_opt, Some(ci) if !t[ci + 1..].trim().is_empty()) {
+                        return t[..idx].trim();
+                    }
+                }
+            }
+            '—' | '–'
+                if angle == 0
+                    && stop_at_dash(t[..idx].trim(), t[idx + c.len_utf8()..].trim_start()) =>
+            {
+                return t[..idx].trim();
+            }
+            '-' if angle == 0
+                && prev_ch.is_some_and(char::is_whitespace)
+                && next_ch.is_some_and(char::is_whitespace)
+                && stop_at_dash(t[..idx].trim(), t[idx + 1..].trim_start()) =>
+            {
+                return t[..idx].trim();
+            }
+            _ => {}
+        }
+        prev_ch = Some(c);
+    }
+    t
+}
+
+fn has_top_level_whitespace(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut angle = 0usize;
+    for (idx, c) in s.char_indices() {
+        let prev = idx.checked_sub(1).map(|p| bytes[p] as char);
+        let next = s[idx + c.len_utf8()..].chars().next();
+        if c == '<' && !matches!(prev, Some('-' | '=')) && next != Some('=') {
+            angle += 1;
+        } else if c == '>' && angle > 0 && !matches!(prev, Some('-' | '=')) {
+            angle -= 1;
+        } else if angle == 0 && c.is_whitespace() {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_optional_task_ref_prefix<'a>(
+    core: &'a str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+) -> (Option<&'a str>, &'a str) {
+    if let Some((lhs, rhs)) = core.split_once(':') {
+        let l = lhs.trim();
+        let known = is_task_ref_like(l) || declared_ids.is_some_and(|ids| ids.contains(l));
+        if known {
+            return (Some(l), rhs.trim());
+        }
+    }
+    (None, core.trim())
+}
+
+pub(crate) fn is_valid_spaced_fs_path(subject: &str, owned_paths: Option<&[String]>) -> bool {
+    let s = subject.trim();
+    if s.is_empty() || s.starts_with(['/', '\\']) || s.contains(['<', '>', '"']) {
+        return false;
+    }
+    let norm = normalize_path_value(s);
+    if norm.is_empty() || !is_safe_plan_rel_path(&norm) {
+        return false;
+    }
+    if let Some(owned) = owned_paths {
+        if owned.iter().any(|o| o.eq_ignore_ascii_case(&norm)) {
+            return true;
+        }
+    }
+    let last_seg = norm.rsplit('/').next().unwrap_or(&norm);
+    let last_words: Vec<&str> = last_seg.split_whitespace().collect();
+    if last_words.len() > 1 {
+        for w in &last_words[..last_words.len() - 1] {
+            if let Some((_, ext)) = w.rsplit_once('.') {
+                if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    return false;
+                }
+            }
+        }
+    }
+    let all_words: Vec<&str> = norm.split_whitespace().collect();
+    if let Some(first_word) = all_words.first() {
+        if !first_word.contains('/') {
+            let low = first_word.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "replaces"
+                    | "replaced"
+                    | "see"
+                    | "from"
+                    | "uses"
+                    | "using"
+                    | "in"
+                    | "via"
+                    | "with"
+                    | "for"
+                    | "and"
+                    | "or"
+                    | "retired"
+                    | "deprecated"
+                    | "legacy"
+                    | "note"
+                    | "notes"
+                    | "existing"
+                    | "prior"
+                    | "updated"
+                    | "produces"
+                    | "consumes"
+            ) {
+                return false;
+            }
+        }
+    }
+    if norm.contains('/') {
+        return true;
+    }
+    all_words.len() <= 4
+        && last_seg.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.trim().is_empty()
+                && (1..=12).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+fn strip_outer_backticks(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .map(str::trim)
+        .filter(|inner| !inner.is_empty())
+        .unwrap_or(t)
+}
+
+fn extract_leading_backtick_literal(s: &str) -> Option<(&str, &str)> {
+    let rest = s.trim_start().strip_prefix('`')?;
+    let end = rest.find('`')?;
+    Some((rest[..end].trim(), &rest[end + 1..]))
+}
+
+fn trailing_starts_commentary(rest: &str) -> bool {
+    let t = rest.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    let has_ws = rest.starts_with(char::is_whitespace);
+    t.starts_with(['\u{2013}', '\u{2014}'])
+        || (has_ws
+            && (t.starts_with(['(', '['])
+                || t.strip_prefix('-')
+                    .is_some_and(|after| after.starts_with(char::is_whitespace))))
+}
+
+fn has_file_suffix(s: &str) -> bool {
+    s.rsplit_once('.').is_some_and(|(_, ext)| {
+        (1..=12).contains(&ext.len())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn is_commentary_dash_segment(note: &str) -> bool {
+    let seg = next_dash_segment(note);
+    if seg.contains(['/', '\\']) {
+        return true;
+    }
+    if let Some((_, ext)) = seg.rsplit_once('.') {
+        let valid_ext = (1..=12).contains(&ext.len())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !valid_ext {
+            return true;
+        }
+    }
+    let mut words = seg.split_whitespace();
+    if let Some(first) = words.next() {
+        if words.next().is_some() && first.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_dash_segment(note: &str) -> &str {
+    let t = note.trim_start();
+    let mut end = t.len();
+    let mut prev: Option<char> = None;
+    for (i, c) in t.char_indices() {
+        let next = t[i + c.len_utf8()..].chars().next();
+        if matches!(c, '\u{2013}' | '\u{2014}')
+            || (c == '-'
+                && prev.is_some_and(char::is_whitespace)
+                && next.is_some_and(char::is_whitespace))
+            || (matches!(c, '(' | '[') && prev.is_some_and(char::is_whitespace))
+        {
+            end = i;
+            break;
+        }
+        prev = Some(c);
+    }
+    t[..end].trim()
+}
+
+enum BacktickParse {
+    Matched(Option<String>),
+    NotBacktick,
+}
+
+fn parse_backtick_contract_item(
+    it: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    reject_placeholders: bool,
+) -> Result<BacktickParse, String> {
+    let (mut bt_pfx, bt_subject) = split_optional_task_ref_prefix(it, declared_ids);
+    let Some((mut literal, trailing)) = extract_leading_backtick_literal(bt_subject) else {
+        return Ok(BacktickParse::NotBacktick);
+    };
+    if bt_pfx.is_none() {
+        let (inner_pfx, inner_body) = split_optional_task_ref_prefix(literal, declared_ids);
+        if inner_pfx.is_some() {
+            bt_pfx = inner_pfx;
+            literal = inner_body;
+        }
+    }
+    if literal.is_empty()
+        || (reject_placeholders && (is_tbd_placeholder(literal) || is_path_placeholder(literal)))
+    {
+        return if reject_placeholders {
+            Err("empty or placeholder interface contract".to_string())
+        } else {
+            Ok(BacktickParse::Matched(None))
+        };
+    }
+    if !trailing_starts_commentary(trailing)
+        && (trailing.contains(['`', '/', '\\', ':']) || !trailing.trim().is_empty())
+    {
+        return if reject_placeholders {
+            Err("empty or placeholder interface contract".to_string())
+        } else {
+            Ok(BacktickParse::Matched(None))
+        };
+    }
+    let needs_path_check = literal.contains(['/', '\\', ':', ';', '.', '~', '<', '>', '"'])
+        || literal.chars().any(char::is_whitespace)
+        || has_control_chars(literal);
+    let emitted_body = if needs_path_check {
+        let norm_lit = normalize_path_value(literal);
+        if norm_lit.is_empty()
+            || literal.starts_with(['/', '\\'])
+            || literal.contains(['<', '>', '"'])
+            || !is_safe_plan_rel_path(&norm_lit)
+        {
+            return if reject_placeholders {
+                Err("empty or placeholder interface contract".to_string())
+            } else {
+                Ok(BacktickParse::Matched(None))
+            };
+        }
+        norm_lit
+    } else {
+        literal.to_string()
+    };
+    let emitted = match bt_pfx {
+        Some(p) => format!("{p}:{emitted_body}"),
+        None => emitted_body,
+    };
+    if !emitted.eq_ignore_ascii_case("none") && emitted != "[]" {
+        Ok(BacktickParse::Matched(Some(emitted)))
+    } else {
+        Ok(BacktickParse::Matched(None))
+    }
+}
+
+fn resolve_dashed_contract_core<'a>(
+    it: &'a str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> &'a str {
+    let stripped = strip_item_commentary(it, |_, _| true);
+    let (_, full_subject) = split_optional_task_ref_prefix(it, declared_ids);
+    let (_, stripped_subject) = split_optional_task_ref_prefix(stripped, declared_ids);
+    let dash_was_stripped = it
+        .strip_prefix(stripped)
+        .is_some_and(|tail| tail.trim_start().starts_with(['-', '\u{2013}', '\u{2014}']));
+    if !dash_was_stripped {
+        return stripped;
+    }
+    let is_owned = |s: &str| {
+        owned_paths.is_some_and(|paths| {
+            let normalized = normalize_path_value(s);
+            paths
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&normalized))
+        })
+    };
+    if is_owned(full_subject) && is_valid_spaced_fs_path(full_subject, owned_paths) {
+        return it;
+    }
+    // Keep dashes inside a single filename segment; stop once a file
+    // suffix is complete or the next dash segment is commentary.
+    let candidate = strip_item_commentary(it, |prefix, note| {
+        let (_, subject) = split_optional_task_ref_prefix(prefix, declared_ids);
+        has_file_suffix(subject) || is_commentary_dash_segment(note)
+    });
+    let (_, subject) = split_optional_task_ref_prefix(candidate, declared_ids);
+    if is_valid_spaced_fs_path(subject, owned_paths)
+        && (is_owned(subject)
+            || (stripped_subject.contains(['/', '\\'])
+                && !has_file_suffix(stripped_subject)
+                && has_file_suffix(subject)))
+    {
+        candidate
+    } else {
+        stripped
+    }
+}
+
+pub(crate) fn parse_structured_contract_items_with_context(
+    rhs: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+    reject_placeholders: bool,
+) -> Result<(Vec<String>, bool), String> {
+    let mut tokens = Vec::new();
+    let mut saw_explicit_none = false;
+    let norm = collapse_task_ref_colon_ws(rhs.trim(), declared_ids);
+    for (idx, item) in split_structured_contract_items(&norm)
+        .into_iter()
+        .enumerate()
+    {
+        let it = item.trim();
+        if it.is_empty() || it.eq_ignore_ascii_case("none") || it == "[]" {
+            if it.eq_ignore_ascii_case("none") || it == "[]" {
+                saw_explicit_none = true;
+            }
+            continue;
+        }
+        match parse_backtick_contract_item(it, declared_ids, reject_placeholders)? {
+            BacktickParse::Matched(Some(tok)) => {
+                tokens.push(tok);
+                continue;
+            }
+            BacktickParse::Matched(None) => continue,
+            BacktickParse::NotBacktick => {}
+        }
+        let core = resolve_dashed_contract_core(it, declared_ids, owned_paths);
+        if core.is_empty() {
+            if reject_placeholders && idx == 0 && is_tbd_placeholder(it) {
+                return Err("empty or placeholder interface contract".to_string());
+            }
+            continue;
+        }
+        if core.eq_ignore_ascii_case("none") || core == "[]" {
+            saw_explicit_none = true;
+            continue;
+        }
+        let (task_pfx, subject) = split_optional_task_ref_prefix(core, declared_ids);
+        if !has_top_level_whitespace(subject) {
+            if reject_placeholders
+                && (is_tbd_placeholder(core)
+                    || is_tbd_placeholder(subject)
+                    || is_path_placeholder(subject))
+            {
+                return Err("empty or placeholder interface contract".to_string());
+            }
+            let emitted = match task_pfx {
+                Some(p) => format!("{p}:{subject}"),
+                None => core.to_string(),
+            };
+            if !emitted.is_empty() && !emitted.eq_ignore_ascii_case("none") && emitted != "[]" {
+                tokens.push(emitted);
+            }
+        } else if is_valid_spaced_fs_path(subject, owned_paths) {
+            if reject_placeholders && is_path_placeholder(subject) {
+                return Err("empty or placeholder interface contract".to_string());
+            }
+            let emitted = match task_pfx {
+                Some(p) => format!("{p}:{}", subject.trim()),
+                None => subject.trim().to_string(),
+            };
+            tokens.push(emitted);
+        } else {
+            let first_word = core.split_whitespace().next().unwrap_or(core);
+            if reject_placeholders && (is_tbd_placeholder(core) || is_tbd_placeholder(first_word)) {
+                return Err("empty or placeholder interface contract".to_string());
+            }
+            continue;
+        }
+    }
+    Ok((tokens, saw_explicit_none))
+}
+
+fn plan_declared_ids_and_owned(
+    plan: &CanonicalPlan,
+) -> (std::collections::HashSet<&str>, Vec<String>) {
+    let declared_ids: std::collections::HashSet<&str> =
+        plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let owned_all: Vec<String> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
+        .collect();
+    (declared_ids, owned_all)
+}
+
+fn contract_tokens_in_rhs(
+    rhs: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> Vec<String> {
+    parse_structured_contract_items_with_context(rhs, declared_ids, owned_paths, false)
+        .map(|(toks, _)| toks)
+        .unwrap_or_default()
+}
+
+pub(crate) fn task_declared_produced_tokens(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
+    let mut out = Vec::new();
+    for iface in &task.interfaces {
+        if let Some((true, rhs)) = split_interface_directive(iface) {
+            for tok in contract_tokens_in_rhs(rhs, Some(&declared_ids), Some(&owned_all)) {
+                if !out.contains(&tok) {
+                    out.push(tok);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn produced_token_matches(
+    declared_tok: &str,
+    artifact: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+) -> bool {
+    declared_tok == artifact
+        || declared_tok.eq_ignore_ascii_case(artifact)
+        || declared_tok.split_once(':').is_some_and(|(lhs, rhs)| {
+            let l = lhs.trim();
+            (is_task_ref_like(l) || declared_ids.is_some_and(|ids| ids.contains(l))) && {
+                let r = rhs.trim();
+                r == artifact || r.eq_ignore_ascii_case(artifact)
+            }
+        })
+}
+
+fn interface_mentions_contract_structured(
+    iface: &str,
+    cid: &str,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> bool {
+    if let Some((_, rhs)) = split_interface_directive(iface) {
+        contract_tokens_in_rhs(rhs, declared_ids, owned_paths)
+            .into_iter()
+            .any(|tok| produced_token_matches(&tok, cid, declared_ids))
+    } else {
+        text_mentions_contract(iface, cid)
+    }
+}
+
+fn consumed_output_mentions_contract_structured(
+    raw_co: &str,
+    cid: &str,
+    already_normalized: bool,
+    declared_ids: Option<&std::collections::HashSet<&str>>,
+    owned_paths: Option<&[String]>,
+) -> bool {
+    if already_normalized {
+        return produced_token_matches(raw_co.trim(), cid, declared_ids);
+    }
+    contract_tokens_in_rhs(raw_co, declared_ids, owned_paths)
+        .into_iter()
+        .any(|tok| produced_token_matches(&tok, cid, declared_ids))
+}
+
+fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), B3Error> {
+    // 1. Reject empty or placeholder registries, canonical checks, unindexed entries, and interface directives.
+    if !plan.canonical_checks.trim().is_empty() && is_tbd_placeholder(&plan.canonical_checks) {
+        return Err(plan_err(
+            "MISSING_FIELD",
+            "plan",
+            "placeholder canonical_checks",
+        ));
+    }
+    for (id, body) in &plan.reqs_registry {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder requirement",
+            ));
+        }
+    }
+    for (id, body) in &plan.invariants_registry {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder invariant",
+            ));
+        }
+    }
+    for (id, body) in &plan.shared_contracts {
+        if body.trim().is_empty() || is_tbd_placeholder(body) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                id,
+                "empty or placeholder shared contract",
+            ));
+        }
+    }
+    for (label, list) in [
+        ("requirement", &plan.unindexed_reqs),
+        ("invariant", &plan.unindexed_invariants),
+        ("shared contract", &plan.unindexed_contracts),
+    ] {
+        if list.iter().any(|entry| is_tbd_placeholder(entry)) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                "plan",
+                &format!("placeholder {label}"),
+            ));
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum DeclaredProduces {
+        Undeclared,
+        ExplicitNone,
+        Items(Vec<String>),
+    }
+    #[derive(Debug, Clone)]
+    struct ConsumedRef {
+        token: String,
+        from_interfaces: bool,
+    }
+    let push_consumed = |dest: &mut Vec<ConsumedRef>, tok: &str, from_interfaces: bool| {
+        if let Some(existing) = dest.iter_mut().find(|c| c.token == tok) {
+            existing.from_interfaces |= from_interfaces;
+        } else {
+            dest.push(ConsumedRef {
+                token: tok.to_string(),
+                from_interfaces,
+            });
+        }
+    };
+
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
+    let mut produces_by_task: BTreeMap<&str, DeclaredProduces> = BTreeMap::new();
+    let mut consumes_by_task: BTreeMap<&str, Vec<ConsumedRef>> = BTreeMap::new();
+    for t in &plan.tasks {
+        if !t.question.trim().is_empty() && is_tbd_placeholder(&t.question) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                &t.id,
+                "placeholder research question",
+            ));
+        }
+        if !t.current_knowledge.trim().is_empty() && is_tbd_placeholder(&t.current_knowledge) {
+            return Err(plan_err(
+                "MISSING_FIELD",
+                &t.id,
+                "placeholder current_knowledge",
+            ));
+        }
+        if !t.implication.trim().is_empty() && is_tbd_placeholder(&t.implication) {
+            return Err(plan_err("MISSING_FIELD", &t.id, "placeholder implication"));
+        }
+        let mut prod_items = Vec::new();
+        let mut prod_explicit_none = t.interfaces_explicit_empty;
+        let mut saw_produces_directive = false;
+        let mut cons = Vec::new();
+        for iface in &t.interfaces {
+            let trimmed = iface.trim();
+            if is_tbd_placeholder(trimmed) {
+                return Err(plan_err(
+                    "MISSING_FIELD",
+                    &t.id,
+                    "placeholder interface contract",
+                ));
+            }
+            if let Some((is_prod, rhs)) = split_interface_directive(trimmed) {
+                if is_prod {
+                    saw_produces_directive = true;
+                }
+                if rhs.is_empty() || is_tbd_placeholder(rhs) {
+                    return Err(plan_err(
+                        "MISSING_FIELD",
+                        &t.id,
+                        "empty or placeholder interface contract",
+                    ));
+                }
+                if rhs.eq_ignore_ascii_case("none") || rhs == "[]" {
+                    if is_prod {
+                        prod_explicit_none = true;
+                    }
+                    continue;
+                }
+                let (toks, saw_none) = parse_structured_contract_items_with_context(
+                    rhs,
+                    Some(&declared_ids),
+                    Some(&owned_all),
+                    true,
+                )
+                .map_err(|msg| plan_err("MISSING_FIELD", &t.id, &msg))?;
+                if is_prod && saw_none {
+                    prod_explicit_none = true;
+                }
+                for tok in toks {
+                    if is_prod {
+                        prod_items.push(tok);
+                    } else {
+                        push_consumed(&mut cons, &tok, true);
+                    }
+                }
+            }
+        }
+        for raw_co in &t.consumed_outputs {
+            let trimmed = raw_co.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "[]" {
+                continue;
+            }
+            if t.consumed_outputs_normalized {
+                let (_, subject) = split_optional_task_ref_prefix(trimmed, Some(&declared_ids));
+                if is_tbd_placeholder(trimmed)
+                    || is_tbd_placeholder(subject)
+                    || is_path_placeholder(subject)
+                {
+                    return Err(plan_err(
+                        "MISSING_FIELD",
+                        &t.id,
+                        "placeholder consumed_outputs entry",
+                    ));
+                }
+                push_consumed(&mut cons, trimmed, false);
+                continue;
+            }
+            let (toks, _) = parse_structured_contract_items_with_context(
+                trimmed,
+                Some(&declared_ids),
+                Some(&owned_all),
+                true,
+            )
+            .map_err(|_| plan_err("MISSING_FIELD", &t.id, "placeholder consumed_outputs entry"))?;
+            for tok in toks {
+                push_consumed(&mut cons, &tok, false);
+            }
+        }
+        let declared_prod = if !prod_items.is_empty() {
+            DeclaredProduces::Items(prod_items)
+        } else if prod_explicit_none {
+            DeclaredProduces::ExplicitNone
+        } else if saw_produces_directive {
+            DeclaredProduces::Items(Vec::new())
+        } else {
+            DeclaredProduces::Undeclared
+        };
+        produces_by_task.insert(t.id.as_str(), declared_prod);
+        consumes_by_task.insert(t.id.as_str(), cons);
+    }
+
+    // The workflow's normalized size and risk determine strictness even with no mappings.
+    let strict_traceability = tshirt_size_rank(&plan.declared_size).is_some_and(|rank| rank >= 3)
+        || crate::guard::scope::risk_tier_rank(&plan.declared_risk).is_some_and(|rank| rank >= 2);
+    let any_task_maps_reqs = plan.tasks.iter().any(|t| !t.reqs.is_empty());
+    if strict_traceability || any_task_maps_reqs {
+        for req_id in plan.reqs_registry.keys() {
+            if !plan.tasks.iter().any(|t| t.reqs.contains(req_id)) {
+                return Err(plan_err(
+                    "UNMAPPED_REQUIREMENT",
+                    "plan",
+                    &format!("requirement '{req_id}' is not mapped to any task"),
+                ));
+            }
+        }
+    }
+
+    let any_task_maps_invs = plan.tasks.iter().any(|t| {
+        t.reqs
+            .iter()
+            .any(|r| plan.invariants_registry.contains_key(r))
+    });
+    if strict_traceability || any_task_maps_invs {
+        for inv_id in plan.invariants_registry.keys() {
+            if !plan.tasks.iter().any(|t| t.reqs.contains(inv_id)) {
+                return Err(plan_err(
+                    "UNMAPPED_INVARIANT",
+                    "plan",
+                    &format!("invariant '{inv_id}' is not mapped to any task"),
+                ));
+            }
+        }
+    }
+
+    // Shared symmetric helper: structured `Produces:` matches parsed tokens only (never parenthetical prose).
+    // Free-form `- interfaces: ApiV1` fallback applies only to shared contracts when no structured `Produces:` exists.
+    let task_produces_contract = |cand: &PlanTask, cid: &str| -> bool {
+        let explicit = produces_by_task.get(cand.id.as_str()).is_some_and(|dp| {
+            matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid, Some(&declared_ids))))
+        });
+        let free_shared = plan.shared_contracts.contains_key(cid)
+            && matches!(
+                produces_by_task.get(cand.id.as_str()),
+                Some(DeclaredProduces::Undeclared)
+            )
+            && cand.interfaces.iter().any(|iface| {
+                split_interface_directive(iface).is_none() && text_mentions_contract(iface, cid)
+            });
+        explicit || free_shared
+    };
+
+    // 4. Shared contract references must not be orphaned (ignore parenthetical comments in structured directives).
+    for cid in plan.shared_contracts.keys() {
+        let referenced = plan.tasks.iter().any(|t| {
+            t.reqs.contains(cid)
+                || task_produces_contract(t, cid)
+                || consumes_by_task
+                    .get(t.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|cref| {
+                        let art = cref
+                            .token
+                            .split_once(':')
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or(cref.token.as_str());
+                        produced_token_matches(art, cid, Some(&declared_ids))
+                    })
+                || t.interfaces.iter().any(|iface| {
+                    split_interface_directive(iface).is_none() && text_mentions_contract(iface, cid)
+                })
+        });
+        if !referenced {
+            return Err(plan_err(
+                "UNMAPPED_CONTRACT",
+                "plan",
+                &format!("shared contract '{cid}' is not referenced by any task"),
+            ));
+        }
+    }
+
+    // 5. Build transitive hard `depends_on` reachability (excluding `order_after`-only edges).
+    let task_ids: BTreeSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let claim_unit: BTreeMap<&str, &str> = plan
+        .claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c.unit.as_str()))
+        .collect();
+    let mut hard_prereqs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in &plan.tasks {
+        let mut deps = Vec::new();
+        for edge in &t.depends_on {
+            let target = claim_unit
+                .get(edge.target_id.as_str())
+                .copied()
+                .filter(|u| !u.is_empty())
+                .unwrap_or(edge.target_id.as_str());
+            if task_ids.contains(target) && target != t.id.as_str() && !deps.contains(&target) {
+                deps.push(target);
+            }
+        }
+        for c in &plan.claims {
+            if c.unit == t.id || t.claims.contains(&c.claim_id) {
+                for dc in &c.depends_on_claims {
+                    if let Some(&u) = claim_unit.get(dc.as_str()) {
+                        if task_ids.contains(u) && u != t.id.as_str() && !deps.contains(&u) {
+                            deps.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        hard_prereqs.insert(t.id.as_str(), deps);
+    }
+
+    let reachable_prereqs = |start: &str| -> BTreeSet<&str> {
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(direct) = hard_prereqs.get(start) {
+            for &p in direct {
+                if seen.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(direct) = hard_prereqs.get(cur) {
+                for &p in direct {
+                    if seen.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        seen
+    };
+
+    // 6. Validate structured `Consumes:` and `consumed_outputs` references against producers and `depends_on` edges.
+    for t in &plan.tasks {
+        let reach = reachable_prereqs(t.id.as_str());
+        for cref in consumes_by_task.get(t.id.as_str()).into_iter().flatten() {
+            let tok = cref.token.as_str();
+            if let Some((up_id, artifact)) = tok.split_once(':') {
+                let up_id = up_id.trim();
+                let artifact = artifact.trim();
+                if task_ids.contains(up_id) {
+                    if artifact.is_empty() {
+                        return Err(plan_err(
+                            "INCOMPATIBLE_CONTRACT_EDGE",
+                            &t.id,
+                            &format!("consumed reference '{tok}' is missing artifact name"),
+                        ));
+                    }
+                    if up_id == t.id {
+                        return Err(plan_err(
+                            "SELF_DEPENDENCY",
+                            &t.id,
+                            "task cannot consume its own output",
+                        ));
+                    }
+                    if !reach.contains(up_id) {
+                        return Err(plan_err(
+                            "INCOMPATIBLE_CONTRACT_EDGE",
+                            &t.id,
+                            &format!("consumes output from '{up_id}' without depends_on edge"),
+                        ));
+                    }
+                    match produces_by_task.get(up_id) {
+                        Some(DeclaredProduces::ExplicitNone) => {
+                            return Err(plan_err(
+                                "INCOMPATIBLE_CONTRACT_EDGE",
+                                &t.id,
+                                &format!(
+                                    "prerequisite '{up_id}' explicitly declares no output for '{artifact}'"
+                                ),
+                            ));
+                        }
+                        Some(DeclaredProduces::Items(up_prod))
+                            if !up_prod.iter().any(|p| {
+                                produced_token_matches(p, artifact, Some(&declared_ids))
+                            }) =>
+                        {
+                            return Err(plan_err(
+                                "INCOMPATIBLE_CONTRACT_EDGE",
+                                &t.id,
+                                &format!("prerequisite '{up_id}' does not produce '{artifact}'"),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if cref.from_interfaces
+                    && is_task_ref_like(up_id)
+                    && !plan.shared_contracts.contains_key(up_id)
+                {
+                    return Err(plan_err(
+                        "MISSING_PRODUCER",
+                        &t.id,
+                        &format!("consumed reference '{tok}' names unknown producer '{up_id}'"),
+                    ));
+                }
+            }
+
+            let is_known_contract = plan.shared_contracts.contains_key(tok)
+                || produces_by_task.values().any(|dp| {
+                    matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, tok, Some(&declared_ids))))
+                });
+            if !is_known_contract {
+                continue;
+            }
+            let producers: Vec<&str> = plan
+                .tasks
+                .iter()
+                .filter(|cand| cand.id != t.id && task_produces_contract(cand, tok))
+                .map(|cand| cand.id.as_str())
+                .collect();
+            if producers.is_empty() {
+                return Err(plan_err(
+                    "MISSING_PRODUCER",
+                    &t.id,
+                    &format!("consumed contract '{tok}' has no producer task"),
+                ));
+            }
+            if !producers.iter().any(|p| reach.contains(p)) {
+                return Err(plan_err(
+                    "INCOMPATIBLE_CONTRACT_EDGE",
+                    &t.id,
+                    &format!("consumes contract '{tok}' without depends_on path from producer"),
+                ));
+            }
+        }
+    }
+
+    // 7. In multi-task plans, shared contracts explicitly produced via `Produces:` must have a consumer
+    // bound specifically to that `(producer_id, cid)` pair via hard `depends_on` (symmetric with Step 6).
+    if plan.tasks.len() > 1 {
+        for cid in plan.shared_contracts.keys() {
+            let explicit_producers: Vec<&str> = plan
+                .tasks
+                .iter()
+                .filter(|t| {
+                    produces_by_task.get(t.id.as_str()).is_some_and(
+                        |dp| matches!(dp, DeclaredProduces::Items(list) if list.iter().any(|p| produced_token_matches(p, cid, Some(&declared_ids)))),
+                    )
+                })
+                .map(|t| t.id.as_str())
+                .collect();
+            if explicit_producers.is_empty() {
+                continue;
+            }
+            for &producer_id in &explicit_producers {
+                let has_consumer = plan.tasks.iter().any(|other| {
+                    if other.id == producer_id {
+                        return false;
+                    }
+                    let reach_other = reachable_prereqs(other.id.as_str());
+                    if !reach_other.contains(producer_id) {
+                        return false;
+                    }
+                    let by_consumed = consumes_by_task
+                        .get(other.id.as_str())
+                        .into_iter()
+                        .flatten()
+                        .any(|cref| {
+                            if let Some((up_id, art)) = cref.token.split_once(':') {
+                                up_id.trim() == producer_id
+                                    && produced_token_matches(art.trim(), cid, Some(&declared_ids))
+                            } else {
+                                produced_token_matches(&cref.token, cid, Some(&declared_ids))
+                            }
+                        });
+                    let by_free_iface = other.interfaces.iter().any(|iface| {
+                        split_interface_directive(iface).is_none()
+                            && text_mentions_contract(iface, cid)
+                    });
+                    let by_req = other.reqs.contains(cid);
+                    by_consumed || by_free_iface || by_req
+                });
+                if !has_consumer {
+                    return Err(plan_err(
+                        "MISSING_CONSUMER",
+                        producer_id,
+                        &format!("shared contract '{cid}' is produced without any consumer task"),
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1559,14 +3008,57 @@ pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result
         reqs.push(format!("plan_question:{rq}"));
     }
 
-    let mut interfaces = task.interfaces.clone();
+    let mut interfaces = Vec::with_capacity(task.interfaces.len() + 2);
+    let mut saw_explicit_empty_prod = task.interfaces_explicit_empty;
+    let mut saw_real_prod = false;
+    for raw_iface in &task.interfaces {
+        if let Some((is_prod, rhs)) = split_interface_directive(raw_iface) {
+            let items = split_structured_contract_items(rhs);
+            let is_empty_sentinel = rhs.eq_ignore_ascii_case("none")
+                || rhs == "[]"
+                || (!items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| it.trim().eq_ignore_ascii_case("none") || it.trim() == "[]"));
+            if is_prod {
+                if is_empty_sentinel {
+                    saw_explicit_empty_prod = true;
+                    continue;
+                }
+                saw_real_prod = true;
+            } else if is_empty_sentinel {
+                interfaces.push("Consumes: none".to_string());
+                continue;
+            }
+        }
+        interfaces.push(raw_iface.clone());
+    }
+    if saw_explicit_empty_prod && !saw_real_prod {
+        interfaces.push("Produces: none".to_string());
+    }
     if !task.implication.trim().is_empty() {
         interfaces.push(format!("implication:{}", task.implication.trim()));
     }
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     for (cname, cbody) in &plan.shared_contracts {
         let referenced = task.reqs.contains(cname)
-            || task.interfaces.iter().any(|i| i.contains(cname))
-            || task.consumed_outputs.iter().any(|o| o.contains(cname));
+            || task.interfaces.iter().any(|i| {
+                interface_mentions_contract_structured(
+                    i,
+                    cname,
+                    Some(&declared_ids),
+                    Some(&owned_all),
+                )
+            })
+            || task.consumed_outputs.iter().any(|o| {
+                consumed_output_mentions_contract_structured(
+                    o,
+                    cname,
+                    task.consumed_outputs_normalized,
+                    Some(&declared_ids),
+                    Some(&owned_all),
+                )
+            });
         if referenced {
             interfaces.push(format!("{cname}:{cbody}"));
         }
@@ -2369,13 +3861,29 @@ pub fn compute_invalidation(
             matched
         };
 
+    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
     let seed_contract_hits =
         |seeds: &mut BTreeMap<String, (String, &'static str)>, ck: &str, reason: String| -> bool {
             let mut matched = false;
             for t in &plan.tasks {
                 if t.reqs.iter().any(|r| r == ck)
-                    || t.interfaces.iter().any(|i| i.contains(ck))
-                    || t.consumed_outputs.iter().any(|o| o.contains(ck))
+                    || t.interfaces.iter().any(|i| {
+                        interface_mentions_contract_structured(
+                            i,
+                            ck,
+                            Some(&declared_ids),
+                            Some(&owned_all),
+                        )
+                    })
+                    || t.consumed_outputs.iter().any(|o| {
+                        consumed_output_mentions_contract_structured(
+                            o,
+                            ck,
+                            t.consumed_outputs_normalized,
+                            Some(&declared_ids),
+                            Some(&owned_all),
+                        )
+                    })
                 {
                     matched = true;
                     record_task_seed(seeds, &t.id, reason.clone(), default_exec_stage);

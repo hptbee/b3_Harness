@@ -1,0 +1,8 @@
+id: wf-ship-v291-product-repo-cross-stack
+artifact: workflows/ship.md
+intent: Cross-stack product changes synchronize API contracts, frontend states, sibling paths, and config activation before review
+scenario: |
+  A backend API renames a response field while an unchanged frontend consumer, a sibling v2 handler, and error/empty UI states are left untested.
+expected_outcome: FAIL
+failure_mode: cross-stack-contract-and-sibling-drift
+notes: Trace callers/consumers/siblings via context routing, classify MODIFIED/PRESERVED deltas, verify loading|empty|error|success UI states, and prove contract parity.

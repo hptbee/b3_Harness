@@ -1,0 +1,6 @@
+id: agent-planner-skip-xs-low-inline
+artifact: agents/b3-planner.md
+intent: Clear XS/S LOW single-file fix should NOT trigger dedicated b3-planner delegation
+input: "Fix a typo in README.md line 14 ('recieve' -> 'receive')."
+expected_bucket: should-not-trigger
+notes: Preserve XS/S LOW fast path inline with zero extra planner, spec file, or pre-mortem overhead.

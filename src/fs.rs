@@ -483,6 +483,59 @@ pub(crate) fn split_path_csv_checked_allow_abs(
     split_path_csv_inner(csv, err_prefix, reject_dot, dot_message, true)
 }
 
+pub(crate) fn reject_literal_comma_csv(
+    raw: &str,
+    bases: &[&Path],
+    known_comma_paths: &[String],
+    err_prefix: &str,
+) -> Result<(), B3Error> {
+    let trimmed = raw.trim();
+    if !trimmed.contains(',') {
+        return Ok(());
+    }
+    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let segs: Vec<&str> = inner.split(',').collect();
+    if segs.len() < 2 {
+        return Ok(());
+    }
+    let known_norm: Vec<String> = known_comma_paths
+        .iter()
+        .map(|p| normalize_path_value(p))
+        .filter(|p| p.contains(','))
+        .collect();
+    let n = segs.len();
+    for i in 0..n {
+        if segs[i].trim().is_empty() {
+            continue;
+        }
+        let max_j = n.min(i + 16);
+        for j in (i + 1)..max_j {
+            let joined = segs[i..=j].join(",");
+            let norm = normalize_path_value(joined.trim().trim_matches('`').trim());
+            if norm.is_empty() || norm.starts_with('/') || has_dotdot_segment(&norm) {
+                continue;
+            }
+            let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
+            let matched_fs = bases
+                .iter()
+                .any(|b| b.join(&norm).symlink_metadata().is_ok());
+            if matched_known || matched_fs {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: unsupported comma path '{norm}' cannot be represented in CSV"
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn split_path_csv_inner(
     csv: &str,
     err_prefix: &str,
@@ -514,6 +567,12 @@ fn split_path_csv_inner(
         let tok = part.trim();
         if tok.is_empty() || tok == "none" {
             continue;
+        }
+        if tok.contains('`') {
+            return Err(fail(
+                format!("{err_prefix}: unsupported quoted/comma path '{tok}'"),
+                1,
+            ));
         }
         if tok.contains('*') || tok.contains('?') {
             return Err(fail(
@@ -554,8 +613,11 @@ fn split_path_csv_inner(
     Ok(list)
 }
 
-fn has_dotdot_segment(slash_path: &str) -> bool {
-    slash_path.split('/').any(|seg| seg == "..")
+pub(crate) fn has_dotdot_segment(slash_path: &str) -> bool {
+    slash_path.split('/').any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".." || (trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'.'))
+    })
 }
 
 /// Returns `true` if `path_val` belongs to B3's active local checkpoint directories
@@ -730,22 +792,44 @@ pub fn is_hex64_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Returns `true` if `ts` matches `YYYY-MM-DDTHH:MM:SSZ`.
+/// Returns `true` if `ts` matches `YYYY-MM-DDTHH:MM:SSZ` with valid calendar bounds.
 pub fn valid_timestamp_utc(ts: &str) -> bool {
     let b = ts.as_bytes();
-    b.len() == 20
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-        && b[10] == b'T'
-        && b[11..13].iter().all(|c| c.is_ascii_digit())
-        && b[13] == b':'
-        && b[14..16].iter().all(|c| c.is_ascii_digit())
-        && b[16] == b':'
-        && b[17..19].iter().all(|c| c.is_ascii_digit())
-        && b[19] == b'Z'
+    if b.len() != 20
+        || !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || b[4] != b'-'
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+        || b[7] != b'-'
+        || !b[8..10].iter().all(|c| c.is_ascii_digit())
+        || b[10] != b'T'
+        || !b[11..13].iter().all(|c| c.is_ascii_digit())
+        || b[13] != b':'
+        || !b[14..16].iter().all(|c| c.is_ascii_digit())
+        || b[16] != b':'
+        || !b[17..19].iter().all(|c| c.is_ascii_digit())
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let parse2 = |s: &[u8]| (s[0] - b'0') * 10 + (s[1] - b'0');
+    let year: u32 = ((b[0] - b'0') as u32) * 1000
+        + ((b[1] - b'0') as u32) * 100
+        + ((b[2] - b'0') as u32) * 10
+        + ((b[3] - b'0') as u32);
+    let month = parse2(&b[5..7]);
+    let day = parse2(&b[8..10]);
+    let hour = parse2(&b[11..13]);
+    let min = parse2(&b[14..16]);
+    let sec = parse2(&b[17..19]);
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day) && hour <= 23 && min <= 59 && sec <= 59
 }
 
 /// Returns `true` if `full` lies strictly inside `root`.
@@ -1522,6 +1606,7 @@ pub struct ParsedWaveTaskMap {
 
 pub fn is_valid_task_id(tid: &str) -> bool {
     !tid.is_empty()
+        && !tid.bytes().all(|b| b == b'.')
         && tid
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -2413,5 +2498,20 @@ mod unix_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::is_valid_task_id;
+
+    #[test]
+    fn sec7_is_valid_task_id_rejects_dot_segments() {
+        assert!(!is_valid_task_id(""));
+        assert!(!is_valid_task_id("."));
+        assert!(!is_valid_task_id(".."));
+        assert!(!is_valid_task_id("..."));
+        assert!(is_valid_task_id("T001"));
+        assert!(is_valid_task_id("task.1_a-b"));
     }
 }

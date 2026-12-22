@@ -119,6 +119,10 @@ flowchart TD
 
 Workflows follow the on-demand `WORKFLOW_ONLY` contract in [`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md) (never inside `b3 hook` Tier 0/1 fast paths): `REUSE` → `FALLBACK` → authorized `BOOTSTRAP` discovery from manifests/CI, scoped safe auto-fixes before `b3 guard verify-run`, baseline regression attribution against `run_base_sha`, and 4-level dead-code + production-consumer verification alongside `mechanical-check` and `symbol-check`.
 
+### Adaptive `b3-planner` & Pre-Review Implementation Convergence (v2.9.1)
+
+On ambiguous, multi-module, contract, stateful, or `>=HIGH`-risk work (never routine `XS`/`S` `LOW` fast path or already-valid plans), Preflight/Plan can delegate read-only `agents/b3-planner.md` (`spec-only|plan-only|spec+plan`) via the `planning` route while Parent retains clarification, `plan-check`, scheduling, and state ownership. After Build + incremental Verify and **before** independent review, the implementer classifies any remaining gaps via [`implementation-convergence.md`](../skills/engineering/problem-solving/references/implementation-convergence.md) (`MISSING|PARTIAL|CONTRADICTS|UNREQUESTED|UNVERIFIED`) and resolves confirmed in-scope gaps without substituting self-check for independent review.
+
 ---
 
 ### Research Ship evidence and resume

@@ -1,6 +1,6 @@
 # Research Ship Templates
 
-Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes the plan, progress, index, manifests, `dispatches/*.dispatch` (`run-dispatch`), and authority records.
+Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}` via `b3 guard resolve-run --namespace research-ship`. Parent writes plan, progress, index, manifests, `dispatches/*.dispatch` (`run-dispatch`), and authority records.
 
 ## 1. Progress (`{RUN_DIR}/progress.md`)
 
@@ -23,9 +23,9 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 - updated: <ISO-8601>
 
 ## Units
-| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| U001 | pending | C | SHARED_READ_ONLY | . | | | pending | draft | | | |
+| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review | impl_agent | dispatch_plan_version | dispatch_fingerprint |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| U001 | pending | C | SHARED_READ_ONLY | . | | | pending | draft | | | | pending | | | |
 
 ## Active dispatch
 | work_id | phase | subagent_id | dispatch_plan_version | dispatch_fingerprint | read_paths | write_paths |
@@ -36,7 +36,7 @@ Checkpoint schemas for [Research Ship](../research-ship.md). Resolve `{RUN_DIR}`
 ## Limitations
 ```
 
-`phase` is the next stage. Unit `integration` summarizes that stage (`pending|output_ready|integrated`). Each accepted output ref records its stage and availability, including receipt/review refs. Consume only current stage proof and integrate isolated writes first. Dispatch identity/scope and base/root/mode stay fixed in `dispatches/*.dispatch` until `run-dispatch --action exit --host-confirmed`; issue packets via `run-check --namespace research-ship --packet <U00N>`. Return `work_id`, stage and dispatch identity.
+`phase` is next while pending and certified for accepted output. Keep `impl_agent`, `dispatch_plan_version` and `dispatch_fingerprint` on Units after host-confirmed exit until advancing the stage. `unit_spec_fingerprint` tracks the contract. Keep dispatch scope/base/root/mode fixed. Integration: `pending|output_ready|integrated`. Integrate isolated writes before use. Issue packets via `run-check --namespace research-ship --packet <U00N>` and return worker/stage identity.
 
 ## 2. Research Plan (`{RUN_DIR}/research-plan.md` or one unit inline)
 

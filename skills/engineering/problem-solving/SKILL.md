@@ -5,24 +5,21 @@ description: "End-to-end feature/fix delivery (scope -> plan -> build -> verify)
 
 # Problem solving
 
-Choose brief depth and investigation per [engineering principles](../../../rules/engineering-principles.md).
-
-Use for implementation with a clear cause or spec, including standalone without B3 commands. Use `debugging` for unknown bugs and `code-review` for review.
-- **Context routing:** `workflows/references/context-routing.md` for cross-file impact. Stay within the authorized workflow and Git/host scope.
+Choose depth per [engineering principles](../../../rules/engineering-principles.md). Clear-spec/cause builds (incl. standalone without B3 commands); unknown bugs -> `debugging`; review -> `code-review`; cross-file nav -> `workflows/references/context-routing.md`.
 
 ## Procedure
 
 Before inline build, resolve `b3 config get --route implementation` and apply `dispatch-naming.md`'s model-and-effort fast-path.
 
-- **XS/S Low-Risk Fast Path:** Clear 1-file `XS`/`S`+`LOW`, any `review.bugbot` `off|auto|required`, no risk promotion, compatible model/effort. Build inline, run `diff-scope + mechanical-check` (`FULL` on `recommended_verify_scope=full`, unproven closure, manifest/config, contract, CI, or cross-boundary; else `LOCAL`), one `b3-reviewer`, Bugbot gate below, and Commit. Skip planning/spec/optional refs; escalate on promotion.
-1. **Scope** — Prefer `existing → stdlib → native tools → custom`; reuse current specs, contracts, plans, and discovery. Load `../specification-engineering/SKILL.md` on `>=M`, `>=MEDIUM` risk, or unclear behavior (capture ACs, guarantees, invariants, callers, failure modes).
-2. **Plan** — Reuse valid plan; else inline (`XS`/`S`+`LOW`) or `../planning/SKILL.md`. Split into verifiable commit units. `/b3-ship` uses `Scope`+`Gate`.
-3. **Build** — `delete/simplify before adding`; follow `dispatch-naming.md` for inline/worker ownership. Bugfixes need failing-first regression tests.
-4. **Verify (`REUSE|LOCAL|BATCH|FULL`)** — `verification`+`static-analysis.md`; `verify-run` `--reuse-from` on `HEAD`/tree; reuse fresh matching worker receipts; note `pending_shared_checks`.
-5. **Review (risk-sensitive)** — Reuse `diff-scope`; require `mechanical-check` (+`symbol-check` refactors) & `review-quality.md`. `LOW`: 1 `b3-reviewer` (`SINGLE_AGENT_LIMIT` if unavail); `MEDIUM`: independent + triggered specialists; `HIGH`/`CRITICAL`: independent + all specialists (`SHARED_READ_ONLY`). Gaps→`INCOMPLETE`. `off` skips Bugbot; `auto`/`required`: `convergence.md` §5.
-6. **Fix** — Root causes + regression tests; `CONFIRMED` residue via Delete → Simplify → Optimize (`residue-checklist.md`; keep `SPECULATIVE`/`INTENTIONAL COMPLEXITY`/`UNKNOWN`).
-7. **Verify & Commit** — Reuse fresh evidence if review is clean and inputs remain unchanged; after fixes reverify the affected closure + delta (max 2 fix-verify rounds; broaden checks when closure is unproven/cross-boundary/CI). Commit verified units at the earliest safe opportunity (never commit while shared-WT peers write; no auto-push/merge). Cumulative review checks cross-cutting issues (no re-review of unchanged verified work). Unresolved→`FAIL`/`INCOMPLETE`.
+- **XS/S Low-Risk Fast Path:** Clear 1-file `XS`/`S`+`LOW`, any `review.bugbot` `off|auto|required`, no promotion, compatible model/effort. Build inline, run `diff-scope + mechanical-check` before verify (`FULL` on `recommended_verify_scope=full`, unproven closure, manifest/config, contract, CI, or cross-boundary; else `LOCAL`), then one `b3-reviewer`, Bugbot gate, Commit. Skip plan/spec/optional refs; escalate on promotion.
+1. **Scope** - `existing -> stdlib -> native tools -> custom`; reuse current specs, contracts, plans, and discovery. Load `../specification-engineering/SKILL.md` on `>=M`, `>=MEDIUM` risk, or unclear behavior; check ACs, invariants, callers/consumers/siblings, scope, helpers, checks before editing.
+2. **Plan** - Reuse valid plan; else inline (`XS`/`S`+`LOW`) or `../planning/SKILL.md` (adaptive `b3-planner`). `/b3-ship` uses `Scope`+`Gate`.
+3. **Build (incremental)** - `delete/simplify before adding`; follow `dispatch-naming.md` ownership. Set independent expectations before code (`../testing-strategy/SKILL.md`; bugfixes RED->GREEN). Preserve valid behavior, wire complete paths, keep one source of truth, handle error/cleanup (no silent fail/speculative/unrelated edits), update consumers+tests together; selectively replan if assumptions break (never mutate ACs).
+4. **Verify (`REUSE|LOCAL|BATCH|FULL`)** - Verify each behavior (`LOCAL`), then integration (`verification` + `static-analysis.md`; `verify-run --reuse-from`; reuse fresh matching worker receipts; broaden checks when closure is unproven; note `pending_shared_checks`). Green tests alone != req proof.
+5. **Convergence** - On `>=M` or `>=MEDIUM`, run [`references/implementation-convergence.md`](references/implementation-convergence.md) (`MISSING|PARTIAL|CONTRADICTS|UNREQUESTED|UNVERIFIED` + self-check, post-integration). Fix in-scope gaps & reverify before Review; skip when review is clean and inputs remain unchanged. Not a substitute for independent review.
+6. **Review (risk-sensitive)** - `diff-scope` + `mechanical-check` (+ `symbol-check` refactors) and `review-quality.md`. `LOW`: 1 `b3-reviewer` (`SINGLE_AGENT_LIMIT` fallback); `MEDIUM`: 1 independent + triggered specialists; `HIGH`/`CRITICAL`: independent + applicable specialists (`SHARED_READ_ONLY`; missing -> `INCOMPLETE`). `off` skips Bugbot; `auto`/`required` follows `review-loop/convergence.md` §5 (`required` needs fresh full-target evidence before commit; reconcile on clean `HEAD`).
+7. **Fix & Commit** - Fix confirmed causes + regression tests; `CONFIRMED` residue via Delete → Simplify → Optimize (`residue-checklist.md`; keep `SPECULATIVE`/`INTENTIONAL COMPLEXITY`/`UNKNOWN`). To finish, reverify the affected closure & review delta (max 2 fix-verify rounds). Commit verified units at the earliest safe opportunity under single-writer ownership (never commit while shared-WT peers write; no re-review of unchanged verified work; no forced splits/auto-push/merge). Unresolved -> `FAIL`/`INCOMPLETE`. Loop needs separate request.
 
 ## Failure handling
 
-Reproduction gap → `debugging`. Missing evidence or tools → `UNKNOWN / INCOMPLETE`.
+Reproduction gap -> `debugging`. Missing evidence/tools -> `UNKNOWN / INCOMPLETE`.

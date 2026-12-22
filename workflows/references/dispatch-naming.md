@@ -2,7 +2,7 @@
 
 Dispatch contract across all 14 B3 commands. Load once and link from briefs. Use [clarification](clarification-gate.md), [hooks](hook-integration.md) and [static analysis](static-analysis.md) as applicable.
 
-- **Canonical roles & aliases:** Keep `agents/b3-*.md` stems/`name:` stable (`b3-reviewer`, `b3-fixer`, `b3-{security,architecture,performance}-reviewer`). Prefer lowercase kebab-case aliases when supported: `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`; never block on naming.
+- **Canonical roles & aliases:** Keep `agents/b3-*.md` stable (`b3-{planner,reviewer,fixer}`, `b3-{security,architecture,performance}-reviewer`). Prefer kebab-case aliases: `b3-plan-<slug>`, `b3-impl-<task-id-lower>`, `b3-review-u<NN>-p<K>`, `b3-fix-p<K>`, `b3-research-<slug>`, `b3-verify-<slug>`.
 - **Session IDs & no nesting:** Store host IDs separately; workers run direct (0 nesting). Optional native Bugbot (`review.bugbot != off`) runs parent-owned alongside `b3-reviewer` (`convergence.md` §5).
 
 ## Model routing & preferences
@@ -40,6 +40,7 @@ Dispatch contract across all 14 B3 commands. Load once and link from briefs. Use
   - `UNVERIFIED_COMBINED_ONLY` (`0`, shared disjoint), `CALLER_ATTRIBUTED` (`0`, `--worker-changes`), `VERIFIED_PER_WORKER` (`0`, `--worker-roots`), `PARTIAL_ATTRIBUTION` (`2`, `missing_worker`), `VIOLATION` (`2`, `stale_base_conflict`/cross-worker/protected/dirty tamper).
 - **Safe integration, failure & resume (`Cursor`, `Claude Code`, `Codex`, `Antigravity`):**
   - When Parent integrates `A` (`sha_A`) while isolated `E` (`wt-e`) stays at `sha_0`, never silently rebase active `wt-e`; verify `E` via `mechanical-check --base-sha <sha_A> --worker-roots "E=<wt-e>" --worker-bases "E=<sha_0>"` (fails closed `stale_base_conflict` on overlap).
+  - Keep discovered reads in the checkpoint through exit or pass them via exit `--read-paths`.
   - On partial failure (`C` fails, `D` passes, `E` runs), isolate `C`, keep `D`'s output and `E` running; never run destructive `git reset` across peers.
   - Reconcile `progress.md`; keep `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable until exit (≠ reconciled `plan_version`/approach); accept unaffected work across bumps. Reject stale results, revoke `readiness`/`integration`/stale evidence before downstream use (`history!=proof`), block redispatch while old workers write `files` (`--active-specs`), & re-run `check-freshness`/`verify-check`.
   - Degrade to `SEQUENTIAL` if isolation/subagents unavailable (`SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`; never claim `PARALLEL`). Keep `progress.md`, `findings.md`, ledgers/manifests, authority pins, PRs, & `precommit` single-writer.

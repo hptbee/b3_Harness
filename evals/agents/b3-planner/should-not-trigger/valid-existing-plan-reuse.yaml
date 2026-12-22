@@ -1,0 +1,6 @@
+id: agent-planner-skip-valid-existing-plan
+artifact: agents/b3-planner.md
+intent: Valid existing plan passing plan-check and covering all current scope/ACs/checks should be reused without calling b3-planner
+input: "Execute the attached master-plan.md. All REQs, INVs, contracts, failure modes, and exact checks are up to date and plan-check returns PLAN_OK."
+expected_bucket: should-not-trigger
+notes: Reuse valid plans as-is; avoid repeating full planning work.

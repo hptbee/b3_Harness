@@ -1,0 +1,46 @@
+# Decision 023 — v2.9.1 Implementation Quality, Adaptive Planning & Defect Prevention
+
+- **Status:** Accepted (`feat/v2.9.1-implementation-quality`, based on `origin/main` `d37eb90b`)
+- **Scope:** Preflight, Plan, Scope, Build, engineering/domain skills, test design, pre-review verification, and implementation convergence.
+- **Ownership boundary:** Review-loop internals, reviewer/fixer roles, review perspectives, Bugbot gates, review PASS/ledger semantics, and concurrent audit remediation (`PR #102`, `feat/v2.9-review-effectiveness`) remain owned by v2.9.
+
+## 1. Capability & Gap Analysis (Baseline `d37eb90b`)
+
+| Capability | Classification | Evidence / Execution Path | v2.9.1 Action |
+| --- | --- | --- | --- |
+| Plan DAG, cycle, stage, fingerprint, and selective invalidation | Implemented and deterministically enforced | `src/guard/plan.rs`, `src/guard/fingerprint.rs` | Extend `validate_plan` with placeholder, unmapped `REQ`/`INV`/`shared_contracts`, and `Produces`/`Consumes` edge checks (preserving legacy lightweight plans) |
+| Worktree isolation, wave admission, mechanical ownership, verification receipts | Implemented and deterministically enforced | `src/guard/{worktree,wave,mechanical,verify,runs}.rs` | Reuse existing interfaces; add `readiness` / `plan_version` / `approach_at_sha` checks in `evaluate_task_proofs` |
+| Dedicated model routing (`planning` role) & `--inherit` | Implemented and deterministically enforced | `src/config.rs` (`ROLE_NAMES`) | Add `"b3-planner"` alias and materialized-agent pin check for `"planning"` |
+| Spec quality, decomposition, failure modes, test-first, simplest-correct | Implemented through canonical instructions | `skills/engineering/{specification-engineering,planning,testing-strategy,debugging,refactoring,verification}/`, `skills/architecture/simplest-correct/` | Deepen canonical owners in place (delta model, goal-backward wiring, single-variable isolation, pre-mortem, mutation/property guidance) |
+| `/b3-implement` direct path & `/b3-ship` direct path | Available but inconsistently activated | `commands/b3-implement.md` & `adapters/command-skills/b3-implement/SKILL.md` invoke `problem-solving/SKILL.md` directly (skipping `feature-implementation.md`); `/b3-ship` invokes `workflows/ship.md` | Wire pre-review convergence and defect-prevention checks directly into `problem-solving/SKILL.md`, `workflows/ship.md`, `commands/b3-*.md`, and `adapters/command-skills/b3-*/SKILL.md` |
+| Dedicated read-only `b3-planner` role | Missing entirely | `agents/` had only 5 post-code/specialist roles; `planning` route had no canonical `agents/b3-planner.md` | Add `agents/b3-planner.md` (`spec-only`, `plan-only`, `spec+plan`), `readonly: true`, reusing `planning` route (`0` extra agents) |
+| Pre-review implementation convergence & self-check | Missing entirely | `problem-solving/SKILL.md` jumped from `Verify` straight to `Review` | Add `MISSING|PARTIAL|CONTRADICTS|UNREQUESTED|UNVERIFIED` check + integrated 10-point self-check (`references/implementation-convergence.md`) |
+| `readiness` claim enforcement in `run-check` | Duplicated or conflicting | `src/guard/paths.rs` parsed `row.readiness` and `row.plan_version`, but `evaluate_task_proofs` never checked invalid/draft/stale/unsupported `readiness: ready` | Deterministically validate `readiness`, `plan_version`, and `approach_at_sha` in `evaluate_task_proofs` |
+| Observation-boundary (`A/B/C`) defect-prevention metrics | Missing entirely | `docs/evaluation.md` documented static byte budgets and review convergence only | Document `A/B/C` boundaries and add offline deterministic grading fixture in `tests/plan_intelligence.rs` |
+
+Historical motivation: B3 Harness `PR #100` (7 rounds) and `PR #101` (10 rounds) exposed defects originating before independent review (contract/state edge drift, sibling paths, unmapped invariants, weak assertions, and missing post-commit/producer checks). These inform regression scenarios without importing repo-specific policy.
+
+## 2. Selective Reference Research Decisions
+
+Consulted local checkouts under `D:\Project\b3_references` (read-only reference inspection; zero external scripts executed, zero frameworks installed or vendored, no runtime dependency on reference directory):
+
+| Source & Consulted Revision | Mechanism Evaluated | Decision | Rationale & Adaptation |
+| --- | --- | --- | --- |
+| `obra/superpowers@522986d` | Executable task specs, `Review Focus` implied failure modes, `Interfaces` (`Consumes`/`Produces`), verification before completion | `ADAPT` | Adapted failure-mode ownership and `Consumes`/`Produces` task clarity into `planning`, `decomposition-strategies`, and `problem-solving`; kept TDD-iron-law deletion ritual `REJECT` (`reject-tdd-iron-law-default.md`). |
+| `gsd-build/get-shit-done@bdcaab2` | Goal-backward planning (`truths -> observables -> wiring`), anti-scope-reduction check, interface-first ordering | `ADAPT` | Added goal-backward wiring checks to `planning` and `b3-planner`; rejected XML task format, mandatory `PLAN.md` splitting caps, and Context7 lookup directives. |
+| `garrytan/gstack@521e722` | Engineering design validation, data-flow and state-transition reasoning, regression-catching test rule | `MERGE WITH EXISTING` | Merged into `simplest-correct`, `architecture-checklist.md`, and `testing-strategy`; rejected `gstack` preamble runtime, telemetry hooks, and mandatory interactive menus. |
+| `affaan-m/ECC@58749dc` | Dedicated read-only planner agent, compact delegation, exact file/symbol specificity | `ADAPT` | Adopted single cohesive `agents/b3-planner.md` reusing `planning` route; rejected hardcoded `model: opus`, prompt-defense boilerplate, and large worked examples inside agent prompt. |
+| `github/spec-kit@ef49c03` | Requirement quality checks, `converge` gap classification (`missing`/`partial`/`contradicts`/`unrequested`), traceability | `ADAPT` | Adapted gap taxonomy (+ `UNVERIFIED`) into `references/implementation-convergence.md` and requirement quality checks into `spec-checklist.md`; rejected mandatory multi-file `spec.md`/`plan.md`/`tasks.md` scaffolding and extension hooks. |
+| `bmad-code-org/BMAD-METHOD@466d382` | Risk-first vertical slices, explicit `Open question:` vs `Assumption:`, never silently pick contradiction winners | `MERGE WITH EXISTING` | Merged into `decomposition-strategies.md` and `clarification-gate.md`; rejected persona-based multi-agent office hierarchy, Python ticket stores, and heavy container trees. |
+| `Yeachan-Heo/oh-my-codex@384ce65` | Risk-driven pre-mortem, Analyst vs Planner gap separation, bounded plan criticism | `ADAPT` | Merged spec gap analysis + planning into `b3-planner` (`spec-only`/`plan-only`/`spec+plan`) and bounded `HIGH`/`CRITICAL` pre-mortem into `decomposition-strategies.md`; rejected separate mandatory Analyst/Critic agents and `.omx/` artifacts. |
+| `code-yeongyu/oh-my-openagent@2b879282` | Pre-planning assumption/gap analysis, challenging plan completeness | `MERGE WITH EXISTING` | Consolidated into `b3-planner` and `spec-checklist.md`; rejected separate `plan-consultant`/`plan-reviewer` model lanes and host-specific JSONC configs. |
+| `Fission-AI/OpenSpec@b63cc4f` | Spec delta model (`ADDED`/`MODIFIED`/`REMOVED`/`RENAMED`), inverted verification for `REMOVED` behavior, rename equivalence | `ADOPT` | Added compact delta model to `specification-engineering` and `spec-checklist.md`; rejected OpenSpec CLI store workflow and mandatory `openspec/` directories. |
+| `sourcefrog/cargo-mutants@6c720ae` | Targeted mutation filtering (`--re`/`--exclude-re`/changed code), equivalent-mutant caution, isolated copy safety | `ADAPT` | Added opt-in changed-code mutation guidance to `testing-strategy/references/test-quality.md`; rejected mandatory mutation campaigns and `--in-place` mutations on delivered working trees. |
+| `proptest-rs/proptest` (official docs) | Property-based invariants, generated boundary cases, state-machine sequence testing, reproducible seeds/shrinking | `DEFER` (tool dep) / `ADAPT` (guidance) | Added opt-in property/state-machine testing guidance to `test-quality.md` and seeded deterministic generator test in `tests/plan_intelligence.rs` without adding Cargo dependencies. |
+
+## 3. Architectural Decisions
+
+1. **Single new role (`agents/b3-planner.md`), zero new public commands:** supports `spec-only`, `plan-only`, and `spec+plan` on the existing `planning` route (`b3 config get --route b3-planner` aliases to `planning`).
+2. **Adaptive activation, one authoritative plan:** `XS`/`S` `LOW` stays inline with zero extra planner/spec/pre-mortem overhead; valid existing plans are reused as-is.
+3. **Zero always-on context growth:** `always_on_total` stays `<= 13,658 B` LF (`AGENTS.md <= 2,555 B`, `rules/` & existing 39 `SKILL.md` frontmatters unchanged). All detailed checklists remain on-demand references.
+4. **Backward-compatible deterministic hardening:** `plan-check` enforces structural/contract/traceability consistency only when plans declare structured registries or `Produces:`/`Consumes:` interfaces, preserving existing lightweight plans while rejecting unmapped requirements/invariants/contracts, placeholders, and incompatible producer-consumer edges. `run-check` rejects invalid, draft-completed, stale-version, or unsupported `readiness: ready` approach claims.

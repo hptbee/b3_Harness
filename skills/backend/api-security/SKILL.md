@@ -35,7 +35,7 @@ Rationalizations (ADAPT Trail of Bits): "small PR" and "just a refactor" do not 
 
 ## Verification
 
-Repro unauthorized access or unsafe input attempt, or mark INCOMPLETE. Inspect cookie flags, CORS headers, and raw-body HMAC verify when present.
+Repro unauthorized access or unsafe input attempt (isolating single identity, tenant, or role variables while holding others constant), or mark INCOMPLETE. Inspect cookie flags, CORS headers, and raw-body HMAC verify when present.
 
 ## Failure handling
 

@@ -23,8 +23,8 @@ use crate::guard::freshness::{cached_is_ancestor, check_freshness_with_snapshot}
 use crate::guard::ledger::{inspect_review_ledger_readonly, LedgerInspection};
 use crate::guard::plan::{
     canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
-    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, validate_plan, CanonicalPlan,
-    PlanCheckOptions, PlanKind,
+    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, producer_supports_stage,
+    validate_plan, CanonicalPlan, PlanCheckOptions, PlanKind,
 };
 use crate::guard::push_unique_str;
 use crate::guard::verify::{
@@ -1431,7 +1431,25 @@ fn dispatch_filename(task_id: &str, agent_id: &str) -> String {
     )
 }
 
-fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
+fn serialize_dispatch_record(rec: &DispatchRecord) -> Result<String, B3Error> {
+    for p in rec.write_paths.iter().chain(rec.read_paths.iter()) {
+        if !is_safe_dispatch_csv_path(p) {
+            return Err(fail(
+                format!("DISPATCH_FAIL: unsupported dispatch path '{p}'"),
+                1,
+            ));
+        }
+    }
+    if let Some(snap) = rec.read_snapshot.as_ref() {
+        for p in snap {
+            if !is_safe_dispatch_rel_path(p) {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: unsupported dispatch path '{p}'"),
+                    1,
+                ));
+            }
+        }
+    }
     let w = if rec.write_paths.is_empty() {
         "none".to_string()
     } else {
@@ -1442,8 +1460,19 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
     } else {
         rec.read_paths.join(",")
     };
-    format!(
-        "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\nstage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
+    if (w.starts_with('[') && w.ends_with(']')) || (r.starts_with('[') && r.ends_with(']')) {
+        return Err(fail(
+            "DISPATCH_FAIL: unsupported bracket-wrapped dispatch path list",
+            1,
+        ));
+    }
+    let snapshot = rec
+        .read_snapshot
+        .as_ref()
+        .map(|paths| format!("read_snapshot={}\n", json_arr(paths).to_json_string()))
+        .unwrap_or_default();
+    Ok(format!(
+        "schema=b3-dispatch-v1\nstate={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
         rec.state,
         rec.task_id,
         rec.agent_id,
@@ -1456,7 +1485,7 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> String {
         rec.recorded_at_utc,
         or_none(&rec.exit_outcome),
         or_none(&rec.exited_at_utc)
-    )
+    ))
 }
 
 fn validate_dispatch_paths_csv(
@@ -1473,6 +1502,20 @@ fn validate_dispatch_paths_csv(
         };
     }
     let parsed = split_path_csv_checked(raw, err_prefix, true, None)?;
+    if parsed.is_empty() {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err(fail(format!("{err_prefix}: missing paths"), 1))
+        };
+    }
+    let joined = parsed.join(",");
+    if joined.starts_with('[') && joined.ends_with(']') {
+        return Err(fail(
+            format!("{err_prefix}: invalid bracket-wrapped dispatch path list"),
+            1,
+        ));
+    }
     for p in &parsed {
         if is_protected_dot_b3_config_rel(p)
             || test_checkpoint_staging_path(p, true)
@@ -1485,8 +1528,208 @@ fn validate_dispatch_paths_csv(
                 1,
             ));
         }
+        if !is_safe_dispatch_csv_path(p) {
+            return Err(fail(
+                format!("{err_prefix}: invalid dispatch path '{p}'"),
+                1,
+            ));
+        }
     }
     Ok(parsed)
+}
+
+fn collect_effective_task_read_inputs(
+    plan: Option<&CanonicalPlan>,
+    task_id: &str,
+    row_opt: Option<&ParsedProgressRow>,
+    explicit_reads: &[String],
+    active_table_reads: &[String],
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_safe = |paths: &[String]| {
+        for p in filter_safe_rel_paths(paths) {
+            if p != "."
+                && !effective_writes
+                    .iter()
+                    .any(|w| path_matches_prefix(&p, w, case_insensitive))
+            {
+                push_unique_str(&mut out, p);
+            }
+        }
+    };
+    push_safe(explicit_reads);
+    push_safe(active_table_reads);
+    if let Some(p) = plan {
+        if let Some(task) = p.tasks.iter().find(|t| t.id == task_id) {
+            push_safe(&task.watched_paths);
+            let consumed = collect_task_consumed_fs_paths(p, task);
+            push_safe(&consumed);
+        }
+    }
+    if let Some(r) = row_opt {
+        push_safe(&r.watched_paths);
+        push_safe(&r.read_only_deps);
+    }
+    out
+}
+
+fn active_dispatch_read_inputs(
+    rec: &DispatchRecord,
+    plan: Option<&CanonicalPlan>,
+    progress: Option<&ParsedProgress>,
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut reads = rec.read_snapshot.clone().unwrap_or_default();
+    let row = progress.and_then(|p| p.rows.iter().find(|r| r.id == rec.task_id));
+    let at_reads = progress
+        .and_then(|p| {
+            p.active_table_rows
+                .iter()
+                .find(|r| r.work_id == rec.task_id)
+        })
+        .map(|r| r.read_paths.as_slice())
+        .unwrap_or(&[]);
+    // Preserve dispatch-time inputs while honoring later checkpoint declarations.
+    for path in collect_effective_task_read_inputs(
+        plan,
+        &rec.task_id,
+        row,
+        &rec.read_paths,
+        at_reads,
+        effective_writes,
+        case_insensitive,
+    ) {
+        push_unique_str(&mut reads, path);
+    }
+    reads
+}
+
+pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<String> {
+    let Some(p) = plan else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in &p.tasks {
+        for s in t
+            .scope
+            .iter()
+            .chain(t.watched_paths.iter())
+            .chain(t.consumed_outputs.iter())
+            .cloned()
+            .chain(collect_task_consumed_fs_paths(p, t))
+        {
+            if s.contains(',') {
+                push_unique_str(&mut out, s);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn load_optional_dispatch_context(
+    run_dir: &Path,
+    is_research: bool,
+    only_task: Option<&str>,
+) -> Result<(Option<CanonicalPlan>, Option<ParsedProgress>), B3Error> {
+    let read_optional_nonlink = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => read_nonlink_file_checked(path, label, "DISPATCH_FAIL").map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(
+                format!("DISPATCH_FAIL: failed inspecting {label}: {e}"),
+                1,
+            )),
+        }
+    };
+    let research_plan = run_dir.join("research-plan.md");
+    let has_research_plan = match fs::symlink_metadata(&research_plan) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(fail(
+                format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
+                1,
+            ));
+        }
+    };
+    let (plan_file, plan_label) = if is_research || has_research_plan {
+        (research_plan, "research-plan.md")
+    } else {
+        (run_dir.join("master-plan.md"), "master-plan.md")
+    };
+    let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
+        Some(plan_raw) => {
+            // Closing one reservation needs file inputs, not the evidence registry.
+            let ev_raw = if only_task.is_none() {
+                read_optional_nonlink(&run_dir.join("evidence-index.md"), "evidence-index.md")?
+            } else {
+                None
+            };
+            Some(parse_plan_markdown(&plan_raw, ev_raw.as_deref()))
+        }
+        None => None,
+    };
+    let prog_file = run_dir.join("progress.md");
+    let prog_opt = match read_optional_nonlink(&prog_file, "progress.md")? {
+        Some(prog_raw) => {
+            let mut p = parse_progress_markdown(&prog_raw, is_research);
+            let approach_dir = run_dir.join("approach");
+            let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
+                Ok(m) => {
+                    if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                        return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
+                        1,
+                    ));
+                }
+            };
+            if has_approach_dir {
+                for row in &mut p.rows {
+                    if !is_valid_task_id(&row.id) || only_task.is_some_and(|id| id != row.id) {
+                        continue;
+                    }
+                    let app_path = approach_dir.join(format!("{}.md", row.id));
+                    match fs::symlink_metadata(&app_path) {
+                        Ok(_) => {
+                            let raw = read_approach_header_checked(
+                                &app_path,
+                                &format!("approach/{}.md", row.id),
+                                "DISPATCH_FAIL",
+                            )?;
+                            apply_approach_file_to_row(row, &raw);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(fail(
+                                format!(
+                                    "DISPATCH_FAIL: failed inspecting approach/{}.md: {e}",
+                                    row.id
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    Ok((plan_opt, prog_opt))
 }
 
 fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) -> Option<String> {
@@ -1593,10 +1836,50 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
+        if outcome == "completed" {
+            let is_research =
+                layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
+            let case_insensitive = test_repo_case_insensitive(&wt_root);
+            let (plan, progress) =
+                load_optional_dispatch_context(&run_dir, is_research, Some(tid))?;
+            let mut reads = active_dispatch_read_inputs(
+                &rec,
+                plan.as_ref(),
+                progress.as_ref(),
+                &rec.write_paths,
+                case_insensitive,
+            );
+            let plan_comma_paths = collect_plan_comma_paths(plan.as_ref());
+            crate::fs::reject_literal_comma_csv(
+                opts.read_paths,
+                &[Path::new(&rec.worker_root), wt_root.as_path()],
+                &plan_comma_paths,
+                "DISPATCH_FAIL",
+            )?;
+            // The parent can carry forward discoveries no longer listed in the checkpoint.
+            let observed = validate_dispatch_paths_csv(opts.read_paths, "DISPATCH_FAIL", true)?;
+            for path in observed {
+                if !rec
+                    .write_paths
+                    .iter()
+                    .any(|w| path_matches_prefix(&path, w, case_insensitive))
+                {
+                    push_unique_str(&mut reads, path);
+                }
+            }
+            rec.read_snapshot = Some(reads);
+        }
         rec.state = "exited".to_string();
         rec.exit_outcome = outcome.to_string();
         rec.exited_at_utc = format_utc_iso8601_now();
-        write_atomic_lf(&disp_path, &serialize_dispatch_record(&rec))?;
+        let record = serialize_dispatch_record(&rec)?;
+        if record.len() as u64 > MAX_CHECKPOINT_BYTES {
+            return Err(fail(
+                "DISPATCH_FAIL: dispatch record exceeds max size limit",
+                1,
+            ));
+        }
+        write_atomic_lf(&disp_path, &record)?;
         return Ok((
             format!("DISPATCH_EXITED: task={tid} agent={aid} outcome={outcome}"),
             0,
@@ -1691,6 +1974,53 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     }
 
     let dispatches = load_dispatch_records(&run_dir)?;
+    let (disp_plan_opt, disp_prog_opt) =
+        load_optional_dispatch_context(&run_dir, is_research, None)?;
+    let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
+    let comma_bases = [Path::new(&wr_canon), wt_root.as_path()];
+    if mode != "SHARED_READ_ONLY" {
+        crate::fs::reject_literal_comma_csv(
+            opts.write_paths,
+            &comma_bases,
+            &plan_comma_paths,
+            "DISPATCH_FAIL",
+        )?;
+        if let Some(bad) = disp_plan_opt
+            .as_ref()
+            .and_then(|p| p.tasks.iter().find(|t| t.id == tid))
+            .and_then(|t| t.scope.iter().find(|s| s.contains(',')))
+        {
+            return Err(fail(
+                format!("DISPATCH_FAIL: unsupported comma in writer scope path '{bad}'"),
+                1,
+            ));
+        }
+    }
+    crate::fs::reject_literal_comma_csv(
+        opts.read_paths,
+        &comma_bases,
+        &plan_comma_paths,
+        "DISPATCH_FAIL",
+    )?;
+    let eff_new_reads = {
+        let row_opt = disp_prog_opt
+            .as_ref()
+            .and_then(|p| p.rows.iter().find(|r| r.id == tid));
+        let at_reads = disp_prog_opt
+            .as_ref()
+            .and_then(|p| p.active_table_rows.iter().find(|at| at.work_id == tid))
+            .map(|at| at.read_paths.as_slice())
+            .unwrap_or(&[]);
+        collect_effective_task_read_inputs(
+            disp_plan_opt.as_ref(),
+            tid,
+            row_opt,
+            &reads,
+            at_reads,
+            &writes,
+            case_insensitive,
+        )
+    };
     let active_records = dispatches.iter().filter(|record| record.state == "active");
     let mut active_count = 0;
     let check_worker_conflict = |active: &EffectiveDispatchClaim| -> Result<(), B3Error> {
@@ -1725,7 +2055,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             for (kind, a, b) in [
                 ("write-write", &writes, &active.write_paths),
                 ("write-read", &writes, &active.read_paths),
-                ("read-write", &reads, &active.write_paths),
+                ("read-write", &eff_new_reads, &active.write_paths),
             ] {
                 if let Some(hit) = any_path_list_overlaps(a, b, case_insensitive) {
                     return Err(fail(
@@ -1760,7 +2090,32 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        check_worker_conflict(&EffectiveDispatchClaim::from_dispatch(active))?;
+        let mut claim = EffectiveDispatchClaim::from_dispatch(active);
+        if paths_equal_fs(
+            &exact_worker_root_path(&active.worker_root),
+            &wr_canon,
+            case_insensitive,
+        ) {
+            if claim.mode == "SHARED_READ_ONLY" {
+                claim.write_paths.clear();
+            } else if claim.write_paths.is_empty() {
+                claim.write_paths = disp_plan_opt
+                    .as_ref()
+                    .and_then(|p| p.tasks.iter().find(|t| t.id == active.task_id))
+                    .map(|t| filter_safe_rel_paths(&t.scope))
+                    .unwrap_or_default();
+            }
+            for path in active_dispatch_read_inputs(
+                active,
+                disp_plan_opt.as_ref(),
+                disp_prog_opt.as_ref(),
+                &claim.write_paths,
+                case_insensitive,
+            ) {
+                push_unique_str(&mut claim.read_paths, path);
+            }
+        }
+        check_worker_conflict(&claim)?;
     }
 
     // A08: Enforce cross-run and cross-namespace (`ship` + `research-ship`) worktree exclusivity.
@@ -2011,6 +2366,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         base_sha,
         write_paths: writes,
         read_paths: reads,
+        read_snapshot: Some(eff_new_reads),
         stage,
         recorded_at_utc: format_utc_iso8601_now(),
         exit_outcome: String::new(),
@@ -2032,9 +2388,18 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         ));
     }
 
+    let record = serialize_dispatch_record(&rec)?;
+    // Exit replaces the two "none" fields with a timestamp and an outcome.
+    let exit_growth = rec.recorded_at_utc.len() + "completed".len() - 2 * "none".len();
+    if (record.len() + exit_growth) as u64 > MAX_CHECKPOINT_BYTES {
+        return Err(fail(
+            "DISPATCH_FAIL: dispatch record exceeds max size limit",
+            1,
+        ));
+    }
     fs::create_dir_all(&disp_dir)
         .map_err(|e| fail(format!("DISPATCH_FAIL: create dir failed: {e}"), 1))?;
-    write_atomic_lf(&disp_path, &serialize_dispatch_record(&rec))?;
+    write_atomic_lf(&disp_path, &record)?;
     Ok((
         format!("DISPATCH_RECORDED: task={tid} agent={aid} mode={mode} version={pv} fp={fp}"),
         0,
@@ -3344,7 +3709,50 @@ fn has_finding_id_prefix(body: &str) -> bool {
         || rest.starts_with(char::is_whitespace)
 }
 
+fn row_has_dispatch_identity(row: &ParsedProgressRow) -> bool {
+    !row.impl_agent.is_empty()
+        || !row.dispatch_plan_version.is_empty()
+        || !row.dispatch_fingerprint.is_empty()
+}
+
+fn push_dispatch_reads(dest: &mut Vec<String>, rec: &DispatchRecord) {
+    for p in filter_safe_rel_paths(rec.read_snapshot.as_deref().unwrap_or(&rec.read_paths)) {
+        push_unique_str(dest, p);
+    }
+}
+
+fn plan_has_non_empty_changes(plan_raw: &str) -> bool {
+    plan_raw
+        .lines()
+        .skip_while(|l| !l.trim().eq_ignore_ascii_case("## Plan changes"))
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with("## "))
+        .any(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("none")
+        })
+}
+
 impl<'a> RunEvaluator<'a> {
+    fn is_forward_plan_bump(&self, dispatch_pv: &str) -> bool {
+        if let (Ok(dpv), Ok(cpv)) = (
+            dispatch_pv.trim().parse::<u64>(),
+            self.plan.version.trim().parse::<u64>(),
+        ) {
+            dpv < cpv
+                && (!self.opts.baseline_plan_path.trim().is_empty()
+                    || plan_has_non_empty_changes(self.plan_raw))
+        } else {
+            false
+        }
+    }
+
+    fn is_valid_active_dispatch_version(&self, dispatch_pv: &str) -> bool {
+        let cur = self.plan.version.trim();
+        let dpv = dispatch_pv.trim();
+        (!cur.is_empty() && dpv == cur) || self.is_forward_plan_bump(dpv)
+    }
+
     fn validate_identity(&mut self) {
         let p = self.progress;
         if p.run_id.is_empty() {
@@ -3512,21 +3920,12 @@ impl<'a> RunEvaluator<'a> {
                     self.malformed_reasons.push(format!(
                         "contradictory_plan_version(progress={pv},plan={cv})"
                     ));
-                } else if pv < cv && self.opts.baseline_plan_path.trim().is_empty() {
-                    let has_plan_changes = self
-                        .plan_raw
-                        .lines()
-                        .skip_while(|l| !l.trim().eq_ignore_ascii_case("## Plan changes"))
-                        .skip(1)
-                        .take_while(|l| !l.trim_start().starts_with("## "))
-                        .any(|l| {
-                            let t = l.trim();
-                            !t.is_empty() && !t.eq_ignore_ascii_case("none")
-                        });
-                    if !has_plan_changes {
-                        self.malformed_reasons
-                            .push(format!("MISSING_PLAN_CHANGES(progress={pv},plan={cv})"));
-                    }
+                } else if pv < cv
+                    && self.opts.baseline_plan_path.trim().is_empty()
+                    && !plan_has_non_empty_changes(self.plan_raw)
+                {
+                    self.malformed_reasons
+                        .push(format!("MISSING_PLAN_CHANGES(progress={pv},plan={cv})"));
                 }
             }
         }
@@ -3844,6 +4243,194 @@ impl<'a> RunEvaluator<'a> {
         (Some(li), open_findings)
     }
 
+    fn research_proof_dispatch(
+        &self,
+        row: &ParsedProgressRow,
+        live_fp: &str,
+    ) -> Result<Option<&'a DispatchRecord>, &'static str> {
+        let Some(stage) = canonical_research_output_stage(&row.phase) else {
+            return Ok(None);
+        };
+        let mut stage_history = self
+            .dispatches
+            .iter()
+            .filter(|rec| rec.task_id == row.id && research_stage_matches(&stage, &rec.stage));
+        let matches_row = |rec: &DispatchRecord| {
+            progress_matches_dispatch_ci(row, rec, true, self.case_insensitive)
+                && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && (rec.state == "active"
+                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
+        };
+        let has_identity = row_has_dispatch_identity(row);
+        if has_identity {
+            if row.impl_agent.is_empty()
+                || row.dispatch_plan_version.is_empty()
+                || row.dispatch_fingerprint.is_empty()
+            {
+                return Err("INCOMPLETE_RESEARCH_DISPATCH_IDENTITY");
+            }
+            return stage_history
+                .find(|rec| matches_row(rec) && rec.dispatch_fingerprint == live_fp)
+                .map(Some)
+                .ok_or("UNPROVEN_RESEARCH_DISPATCH");
+        }
+
+        // An undispatched stage can still prove its output through independent evidence.
+        if stage_history.clone().next().is_none() {
+            return Ok(None);
+        }
+        // Older Units tables lack the identity tuple. Only recover a unique attempt
+        // corroborated by the checkpoint root/mode and the current stage contract.
+        if row.worker_root.is_empty() || row.mode.is_empty() {
+            return Err("UNPROVEN_RESEARCH_DISPATCH");
+        }
+        let mut matching = stage_history.filter(|rec| {
+            matches_row(rec)
+                && rec.dispatch_fingerprint == live_fp
+                && (row.plan_version.is_empty() || rec.dispatch_plan_version == row.plan_version)
+        });
+        let Some(rec) = matching.next() else {
+            return Err("UNPROVEN_RESEARCH_DISPATCH");
+        };
+        if matching.next().is_some() {
+            return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+        }
+        Ok(Some(rec))
+    }
+
+    fn ship_proof_dispatch(
+        &self,
+        row: &ParsedProgressRow,
+        active_rec: Option<&'a DispatchRecord>,
+        live_fp: &str,
+    ) -> Result<Option<&'a DispatchRecord>, &'static str> {
+        let task_history = self.dispatches.iter().filter(|rec| {
+            rec.task_id == row.id
+                && (rec.state == "active"
+                    || (rec.state == "exited" && rec.exit_outcome == "completed"))
+        });
+        if task_history.clone().next().is_none() {
+            let claims_worker_dispatch =
+                !row.impl_agent.eq_ignore_ascii_case("inline") && row_has_dispatch_identity(row);
+            if claims_worker_dispatch && self.dispatches.iter().any(|rec| rec.task_id == row.id) {
+                return Err("UNPROVEN_SHIP_DISPATCH");
+            }
+            return Ok(None);
+        }
+        let matches_ship = |rec: &DispatchRecord| {
+            progress_matches_dispatch_ci(row, rec, false, self.case_insensitive)
+                && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                && rec.dispatch_fingerprint == live_fp
+        };
+        if !row_has_dispatch_identity(row) {
+            let mut matching = task_history.filter(|rec| matches_ship(rec));
+            let Some(rec) = matching.next() else {
+                return Err("UNPROVEN_SHIP_DISPATCH");
+            };
+            if matching.next().is_some() {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            return Ok(Some(rec));
+        }
+        let active_match = active_rec.filter(|rec| matches_ship(rec));
+        if active_match.is_some() && !row.impl_agent.is_empty() {
+            return Ok(active_match);
+        }
+        let matching_exited = self.dispatches.iter().filter(|rec| {
+            rec.state == "exited"
+                && rec.exit_outcome == "completed"
+                && rec.task_id == row.id
+                && matches_ship(rec)
+        });
+        let exit_order =
+            |rec: &'a DispatchRecord| (rec.exited_at_utc.as_str(), rec.recorded_at_utc.as_str());
+        if let Some(latest) = matching_exited.clone().max_by_key(|rec| exit_order(rec)) {
+            if active_match.is_some()
+                || matching_exited
+                    .filter(|rec| exit_order(rec) == exit_order(latest))
+                    .nth(1)
+                    .is_some()
+            {
+                return Err("AMBIGUOUS_COMPLETED_DISPATCH");
+            }
+            return Ok(Some(latest));
+        }
+        if active_match.is_some() {
+            return Ok(active_match);
+        }
+        Err("UNPROVEN_SHIP_DISPATCH")
+    }
+
+    fn collect_prior_peer_reads(
+        &mut self,
+        task: &crate::guard::plan::PlanTask,
+        row: &ParsedProgressRow,
+        rec: &DispatchRecord,
+        is_research: bool,
+        checking_proof: bool,
+        effective_watched: &mut Vec<String>,
+    ) {
+        if !checking_proof {
+            return;
+        }
+        if !is_research && row.impl_agent.is_empty() {
+            for other in self.dispatches.iter().filter(|other| {
+                other.task_id == task.id
+                    && other.state == "exited"
+                    && other.exit_outcome == "completed"
+                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
+            }) {
+                push_dispatch_reads(effective_watched, other);
+            }
+            return;
+        }
+        if !is_research {
+            let mut fresh_rcpt_ts: Option<Option<String>> = None;
+            for other in self.dispatches.iter().filter(|other| {
+                other.task_id == task.id
+                    && other.agent_id != rec.agent_id
+                    && other.state == "exited"
+                    && other.exit_outcome == "completed"
+                    && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                    && other.base_sha == rec.base_sha
+            }) {
+                let ts_opt = fresh_rcpt_ts.get_or_insert_with(|| {
+                    self.evidence_index
+                        .find_task_receipt_candidate(self.run_dir, Some(row), &task.id)
+                        .and_then(|p| {
+                            crate::guard::verify::peek_receipt_fresh_timestamp_utc(&p, &task.id)
+                        })
+                });
+                let fresh_after_other = ts_opt.as_deref().is_some_and(|ts| {
+                    crate::fs::valid_timestamp_utc(&other.exited_at_utc)
+                        && crate::fs::valid_timestamp_utc(&rec.recorded_at_utc)
+                        && ts > other.exited_at_utc.as_str()
+                        && ts > rec.recorded_at_utc.as_str()
+                });
+                if !fresh_after_other {
+                    push_dispatch_reads(effective_watched, other);
+                }
+            }
+            return;
+        }
+        if row.commit_shas.is_empty() {
+            if let Some(stage) = canonical_research_output_stage(&row.phase) {
+                if !matches!(stage.as_str(), "G" | "H" | "I" | "J" | "K") {
+                    for other in self.dispatches.iter().filter(|other| {
+                        other.task_id == task.id
+                            && research_stage_matches(&stage, &other.stage)
+                            && other.state == "exited"
+                            && other.exit_outcome == "completed"
+                            && other.dispatch_fingerprint == rec.dispatch_fingerprint
+                            && other.base_sha == rec.base_sha
+                    }) {
+                        push_dispatch_reads(effective_watched, other);
+                    }
+                }
+            }
+        }
+    }
+
     fn evaluate_task_proofs(&mut self) -> Result<TaskProofOutcome, B3Error> {
         let mut out = TaskProofOutcome {
             task_fps: BTreeMap::new(),
@@ -3861,12 +4448,24 @@ impl<'a> RunEvaluator<'a> {
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
         let mut unverifiable_commit_diffs = HashSet::new();
 
+        let empty_row = ParsedProgressRow::default();
         for task in &self.plan.tasks {
             let fp = compute_task_contract_fp(self.plan, task)?;
             out.task_fps.insert(task.id.clone(), fp.clone());
 
-            let Some(row) = self.progress.rows.iter().find(|r| r.id == task.id) else {
-                continue;
+            let active_rec = self
+                .dispatches
+                .iter()
+                .find(|r| r.state == "active" && r.task_id == task.id);
+            let active_at = self
+                .progress
+                .active_table_rows
+                .iter()
+                .find(|at| at.work_id == task.id);
+            let row = match self.progress.rows.iter().find(|r| r.id == task.id) {
+                Some(r) => r,
+                None if active_rec.is_some() || active_at.is_some() => &empty_row,
+                None => continue,
             };
             if !row.spec_fingerprint.is_empty() && row.spec_fingerprint != fp {
                 out.changed_task_ids.insert(task.id.clone());
@@ -3891,29 +4490,380 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 row.base_sha.as_str()
             };
+            let completed = row.status == "completed";
+            let integration = row.integration.as_deref();
+            let is_done_or_ready =
+                completed || matches!(integration, Some("output_ready" | "integrated"));
+            let mut effective_watched = row.watched_paths.clone();
+            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
+            for p in filter_safe_rel_paths(&row.read_only_deps)
+                .into_iter()
+                .chain(filter_safe_rel_paths(&task.watched_paths))
+                .chain(filter_safe_rel_paths(&consumed_fs))
+            {
+                push_unique_str(&mut effective_watched, p);
+            }
+            let is_research = self.plan.kind == PlanKind::ResearchShip;
+            let checking_proof = is_done_or_ready || row.status == "verified";
+            let mut worker_rec = active_rec;
+            if is_research && checking_proof {
+                match self.research_proof_dispatch(row, &fp) {
+                    Ok(rec) => worker_rec = rec,
+                    Err(reason) => {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:{reason}", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
+            } else if !is_research && checking_proof {
+                match self.ship_proof_dispatch(row, active_rec, &fp) {
+                    Ok(rec) => worker_rec = rec,
+                    Err(reason) => {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:{reason}", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
+            }
+            let is_isolated = worker_rec
+                .map(|rec| rec.mode.as_str())
+                .unwrap_or(&row.mode)
+                .eq_ignore_ascii_case("ISOLATED_WRITES");
+            let effective_owned = if let Some(rec) = worker_rec {
+                if rec.mode == "SHARED_READ_ONLY" {
+                    Vec::new()
+                } else if !rec.write_paths.is_empty() {
+                    filter_safe_rel_paths(&rec.write_paths)
+                } else {
+                    filter_safe_rel_paths(&task.scope)
+                }
+            } else if row.mode == "SHARED_READ_ONLY" && !is_done_or_ready {
+                Vec::new()
+            } else {
+                filter_safe_rel_paths(&task.scope)
+            };
+            if let Some(rec) = worker_rec {
+                push_dispatch_reads(&mut effective_watched, rec);
+                self.collect_prior_peer_reads(
+                    task,
+                    row,
+                    rec,
+                    is_research,
+                    checking_proof,
+                    &mut effective_watched,
+                );
+            }
+            if let Some(at) = active_at {
+                for p in filter_safe_rel_paths(&at.read_paths) {
+                    push_unique_str(&mut effective_watched, p);
+                }
+            }
+            let mut non_iso_dispatch_base: Option<&str> = None;
+            if let Some(rec) = worker_rec {
+                if checking_proof && (rec.base_sha.is_empty() || !is_hex40(&rec.base_sha)) {
+                    out.stale_or_unproven_work
+                        .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                    out.changed_task_ids.insert(task.id.clone());
+                    continue;
+                }
+                if checking_proof && !row.commit_shas.is_empty() {
+                    let lineage_ok = !rec.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                        && is_hex40(&rec.base_sha)
+                        && row.commit_shas.iter().all(|csha| {
+                            is_hex40(csha)
+                                && csha != &rec.base_sha
+                                && cached_is_ancestor(
+                                    self.wt_root,
+                                    &rec.base_sha,
+                                    csha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)
+                        });
+                    if !lineage_ok {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
+                // A private isolated base can still be awaiting integration. Use it
+                // for parent freshness only once it belongs to the live history.
+                let isolated_base_visible = is_isolated
+                    && is_hex40(&rec.base_sha)
+                    && cached_is_ancestor(
+                        self.wt_root,
+                        &rec.base_sha,
+                        self.live_head,
+                        &mut self.ancestry_cache,
+                    )
+                    .unwrap_or(false);
+                if (!is_isolated || isolated_base_visible) && !rec.base_sha.is_empty() {
+                    let base_ok = is_hex40(&rec.base_sha)
+                        && cached_is_ancestor(
+                            self.wt_root,
+                            &rec.base_sha,
+                            self.live_head,
+                            &mut self.ancestry_cache,
+                        )
+                        .unwrap_or(false);
+                    let chain_ok = row.approach_at_sha.is_empty()
+                        || (is_hex40(&row.approach_at_sha)
+                            && (cached_is_ancestor(
+                                self.wt_root,
+                                &row.approach_at_sha,
+                                &rec.base_sha,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false)
+                                || cached_is_ancestor(
+                                    self.wt_root,
+                                    &rec.base_sha,
+                                    &row.approach_at_sha,
+                                    &mut self.ancestry_cache,
+                                )
+                                .unwrap_or(false)));
+                    if !base_ok || !chain_ok {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:INCONSISTENT_DISPATCH_BASE_SHA", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                    non_iso_dispatch_base = Some(rec.base_sha.as_str());
+                }
+            }
+            let fresh_anchor = if !row.approach_at_sha.is_empty() {
+                if let Some(db) = non_iso_dispatch_base {
+                    if db != row.approach_at_sha
+                        && cached_is_ancestor(
+                            self.wt_root,
+                            db,
+                            &row.approach_at_sha,
+                            &mut self.ancestry_cache,
+                        )
+                        .unwrap_or(false)
+                    {
+                        db
+                    } else {
+                        row.approach_at_sha.as_str()
+                    }
+                } else {
+                    row.approach_at_sha.as_str()
+                }
+            } else if let Some(db) = non_iso_dispatch_base {
+                if !row.base_sha.is_empty()
+                    && row.base_sha != db
+                    && is_hex40(&row.base_sha)
+                    && cached_is_ancestor(self.wt_root, &row.base_sha, db, &mut self.ancestry_cache)
+                        .unwrap_or(false)
+                {
+                    row.base_sha.as_str()
+                } else {
+                    db
+                }
+            } else {
+                task_base
+            };
             let check_fresh =
                 |anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {
                     check_freshness_with_snapshot(
                         self.wt_root,
                         self.live_head,
-                        &row.approach_at_sha,
-                        task_base,
-                        &row.watched_paths,
-                        &task.scope,
+                        fresh_anchor,
+                        if task_base.is_empty() {
+                            fresh_anchor
+                        } else {
+                            task_base
+                        },
+                        &effective_watched,
+                        &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
                         anc_c,
                         diff_c,
                     )
                 };
-
-            let completed = row.status == "completed";
-            let integration = row.integration.as_deref();
-            let is_done_or_ready =
-                completed || matches!(integration, Some("output_ready" | "integrated"));
+            if !row.readiness.is_empty() && !matches!(row.readiness.as_str(), "draft" | "ready") {
+                out.stale_or_unproven_work
+                    .push(format!("{}:INVALID_READINESS({})", task.id, row.readiness));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
+            let has_unaffected_active_dispatch = row.status == "in_progress"
+                && self.dispatches.iter().any(|rec| {
+                    rec.state == "active"
+                        && rec.task_id == task.id
+                        && rec.dispatch_fingerprint == fp
+                        && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
+                        && progress_matches_dispatch_ci(
+                            row,
+                            rec,
+                            is_research,
+                            self.case_insensitive,
+                        )
+                        && lookup_host_state(self.host_map, &rec.task_id, &rec.agent_id)
+                            != HostWorkerState::Failed
+                        && match self.plan.kind {
+                            PlanKind::Ship => {
+                                !row.plan_version.is_empty()
+                                    && row.plan_version == rec.dispatch_plan_version
+                            }
+                            PlanKind::ResearchShip => {
+                                row.plan_version.is_empty()
+                                    || row.plan_version == rec.dispatch_plan_version
+                            }
+                        }
+                });
+            if !has_unaffected_active_dispatch {
+                let (expected_pv, have_pv) = match self.plan.kind {
+                    PlanKind::Ship => (
+                        if !self.plan.version.trim().is_empty() {
+                            self.plan.version.trim()
+                        } else {
+                            self.progress.plan_version.trim()
+                        },
+                        row.plan_version.trim(),
+                    ),
+                    PlanKind::ResearchShip => (
+                        self.plan.version.trim(),
+                        if !row.plan_version.trim().is_empty() {
+                            row.plan_version.trim()
+                        } else {
+                            self.progress.plan_version.trim()
+                        },
+                    ),
+                };
+                if !expected_pv.is_empty()
+                    && ((row.readiness == "ready" && have_pv.is_empty())
+                        || (!have_pv.is_empty()
+                            && have_pv != expected_pv
+                            && (row.readiness == "ready" || is_done_or_ready)))
+                {
+                    let have = if have_pv.is_empty() {
+                        "missing"
+                    } else {
+                        have_pv
+                    };
+                    out.stale_or_unproven_work.push(format!(
+                        "{}:STALE_APPROACH_PLAN_VERSION(have={have},need={expected_pv})",
+                        task.id
+                    ));
+                    out.changed_task_ids.insert(task.id.clone());
+                    continue;
+                }
+            }
+            if self.plan.kind == PlanKind::ResearchShip {
+                if let Some(stg) = canonical_research_output_stage(&row.phase) {
+                    if !producer_supports_stage(
+                        &self.progress.mode,
+                        &task.implication,
+                        stg.as_bytes()[0] as char,
+                    ) {
+                        out.stale_or_unproven_work
+                            .push(format!("{}:UNSUPPORTED_RESEARCH_STAGE({stg})", task.id));
+                        out.changed_task_ids.insert(task.id.clone());
+                        continue;
+                    }
+                }
+            }
+            if row.readiness == "ready" {
+                match self.plan.kind {
+                    PlanKind::Ship => {
+                        if row.spec_fingerprint.is_empty()
+                            || !is_hex40(&row.approach_at_sha)
+                            || !cached_is_ancestor(
+                                self.wt_root,
+                                &row.approach_at_sha,
+                                self.live_head,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false)
+                        {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        }
+                    }
+                    PlanKind::ResearchShip => {
+                        let Some(stg) = canonical_research_output_stage(&row.phase) else {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        };
+                        let anchor = if !row.approach_at_sha.is_empty() {
+                            row.approach_at_sha.as_str()
+                        } else {
+                            row.base_sha.as_str()
+                        };
+                        if row.spec_fingerprint.is_empty()
+                            || !is_hex40(anchor)
+                            || !cached_is_ancestor(
+                                self.wt_root,
+                                anchor,
+                                self.live_head,
+                                &mut self.ancestry_cache,
+                            )
+                            .unwrap_or(false)
+                        {
+                            out.stale_or_unproven_work
+                                .push(format!("{}:UNSUPPORTED_READINESS_CLAIM", task.id));
+                            out.changed_task_ids.insert(task.id.clone());
+                            continue;
+                        }
+                        if stg != "C" {
+                            let req_sids = collect_required_sources(self.plan, task);
+                            let mut blocked_reason: Option<String> = None;
+                            if req_sids.is_empty() && matches!(stg.as_str(), "D" | "E" | "F") {
+                                blocked_reason =
+                                    Some("MISSING_RESEARCH_SOURCE_EVIDENCE".to_string());
+                            } else {
+                                for sid in &req_sids {
+                                    match self.ev.source_status.get(sid).map(String::as_str) {
+                                        Some("FRESH") => {}
+                                        Some("STALE") => {
+                                            blocked_reason =
+                                                Some(format!("SOURCE_MANIFEST_STALE({sid})"));
+                                            break;
+                                        }
+                                        _ => {
+                                            blocked_reason = Some(format!(
+                                                "MISSING_RESEARCH_SOURCE_EVIDENCE({sid})"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(reason) = blocked_reason {
+                                out.stale_or_unproven_work
+                                    .push(format!("{}:{reason}", task.id));
+                                out.changed_task_ids.insert(task.id.clone());
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if row.readiness == "draft" && is_done_or_ready {
+                out.stale_or_unproven_work
+                    .push(format!("{}:READINESS_STILL_DRAFT", task.id));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
             if !is_done_or_ready {
-                if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
+                if !effective_watched.is_empty()
+                    && (active_rec.is_some()
+                        || active_at.is_some()
+                        || !row.approach_at_sha.is_empty()
+                        || row.readiness == "ready"
+                        || row.status == "in_progress"
+                        || row.status == "verified")
+                {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         out.stale_or_unproven_work
                             .push(format!("{}:{}", task.id, e.message));
@@ -4022,7 +4972,7 @@ impl<'a> RunEvaluator<'a> {
             }
             let requires_commit =
                 (self.plan.kind == PlanKind::Ship && completed && !task.scope.is_empty())
-                    || row.mode == "ISOLATED_WRITES"
+                    || is_isolated
                     || (self.plan.kind == PlanKind::ResearchShip
                         && completed
                         && matches!(phase_up.as_str(), "G" | "H" | "I" | "J" | "K")
@@ -4064,7 +5014,7 @@ impl<'a> RunEvaluator<'a> {
                 if !cached_is_ancestor(self.wt_root, csha, self.live_head, &mut self.ancestry_cache)
                     .unwrap_or(false)
                 {
-                    if row.mode == "ISOLATED_WRITES" {
+                    if is_isolated {
                         isolated_unintegrated = true;
                         out.unintegrated_tasks.push(task.id.clone());
                         out.integration_prereqs
@@ -4075,12 +5025,73 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
-            if !row.approach_at_sha.is_empty() && !row.watched_paths.is_empty() {
-                if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
-                    if e.code == 2 {
-                        out.changed_task_ids.insert(task.id.clone());
+            if !effective_watched.is_empty() {
+                if row.commit_shas.is_empty()
+                    || isolated_unintegrated
+                    || worker_rec.is_some_and(|rec| rec.state == "active")
+                {
+                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                        if e.code == 2 {
+                            out.changed_task_ids.insert(task.id.clone());
+                        }
+                        proof_reasons.push(e.message);
                     }
-                    proof_reasons.push(e.message);
+                } else {
+                    let last_sha = row.commit_shas.last().map(String::as_str).unwrap_or("");
+                    let mut ro_watched = Vec::new();
+                    let mut owned_watched = Vec::new();
+                    for w in &effective_watched {
+                        if effective_owned
+                            .iter()
+                            .any(|o| path_matches_prefix(w, o, self.case_insensitive))
+                        {
+                            owned_watched.push(w.clone());
+                        } else {
+                            ro_watched.push(w.clone());
+                        }
+                    }
+                    if !ro_watched.is_empty() {
+                        if let Err(e) = check_freshness_with_snapshot(
+                            self.wt_root,
+                            self.live_head,
+                            fresh_anchor,
+                            if task_base.is_empty() {
+                                fresh_anchor
+                            } else {
+                                task_base
+                            },
+                            &ro_watched,
+                            &effective_owned,
+                            self.combined_ignore,
+                            &self.wt_maps.dirty_all,
+                            &mut self.ancestry_cache,
+                            &mut self.diff_cache,
+                        ) {
+                            if e.code == 2 {
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
+                            proof_reasons.push(e.message);
+                        }
+                    }
+                    if !owned_watched.is_empty() && is_hex40(last_sha) {
+                        if let Err(e) = check_freshness_with_snapshot(
+                            self.wt_root,
+                            self.live_head,
+                            last_sha,
+                            last_sha,
+                            &owned_watched,
+                            &effective_owned,
+                            self.combined_ignore,
+                            &self.wt_maps.dirty_all,
+                            &mut self.ancestry_cache,
+                            &mut self.diff_cache,
+                        ) {
+                            if e.code == 2 {
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
+                            proof_reasons.push(e.message);
+                        }
+                    }
                 }
             }
 
@@ -4223,9 +5234,38 @@ impl<'a> RunEvaluator<'a> {
                                 && scope_satisfies(&s.scope, "batch"))
                     });
                     if task_ok {
-                        self.ev
-                            .valid
-                            .push(format!("{}:verify:{}", task.id, rcpt_str));
+                        let receipt_chronology_ok = match worker_rec {
+                            Some(rec) => sum_opt.as_ref().is_some_and(|s| {
+                                is_hex40(&rec.base_sha)
+                                    && is_hex40(&s.head_sha)
+                                    && cached_is_ancestor(
+                                        self.wt_root,
+                                        &rec.base_sha,
+                                        &s.head_sha,
+                                        &mut self.ancestry_cache,
+                                    )
+                                    .unwrap_or(false)
+                            }),
+                            None => true,
+                        };
+                        if receipt_chronology_ok {
+                            self.ev
+                                .valid
+                                .push(format!("{}:verify:{}", task.id, rcpt_str));
+                        } else {
+                            let got_head = sum_opt
+                                .as_ref()
+                                .map(|s| s.head_sha.as_str())
+                                .unwrap_or("unknown");
+                            proof_reasons.push(format!(
+                                "VERIFY_STALE: receipt_predates_dispatch(head={got_head})"
+                            ));
+                            self.ev.stale.push(format!(
+                                "{}:VERIFY_STALE: receipt_predates_dispatch",
+                                task.id
+                            ));
+                            out.changed_task_ids.insert(task.id.clone());
+                        }
                     } else {
                         let got_id = sum_opt.map(|s| s.task_id).unwrap_or_default();
                         proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
@@ -4305,9 +5345,7 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if proof_reasons.is_empty() {
-                if isolated_unintegrated
-                    || (row.mode == "ISOLATED_WRITES" && integration == Some("output_ready"))
-                {
+                if isolated_unintegrated || (is_isolated && integration == Some("output_ready")) {
                     // Isolated output must be both `integrated` and current before satisfying
                     // ordinary [A] or [A@output_ready] dependencies. Keep it out of
                     // `proven_verified_outputs` and `stale_or_unproven_work` so unrelated tasks
@@ -4400,15 +5438,53 @@ impl<'a> RunEvaluator<'a> {
                 .map(String::as_str)
                 .unwrap_or("");
             let fp_matches = !cur_fp.is_empty() && cur_fp == rec.dispatch_fingerprint;
+            let same_ver = rec.dispatch_plan_version.trim() == self.plan.version.trim();
+            let task_stale = proofs.changed_task_ids.contains(&rec.task_id);
+            let valid_bump =
+                !same_ver && self.is_forward_plan_bump(&rec.dispatch_plan_version) && !task_stale;
+            let stage_unsupported = self.plan.kind == PlanKind::ResearchShip
+                && canonical_research_output_stage(&rec.stage).is_some_and(|stg| {
+                    let imp = self
+                        .plan
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == rec.task_id)
+                        .map(|t| t.implication.as_str())
+                        .unwrap_or("");
+                    !producer_supports_stage(&self.progress.mode, imp, stg.as_bytes()[0] as char)
+                });
             let cls = match host_state {
                 HostWorkerState::Failed => "HOST_FAILED_AWAITING_EXIT",
-                HostWorkerState::Exited if fp_matches => "AWAITING_HOST_EXIT_RECORD",
-                _ if !fp_matches => "STALE_ACTIVE_WRITER",
-                _ if rec.dispatch_plan_version != self.plan.version => {
-                    "UNAFFECTED_ACTIVE_ACROSS_BUMP"
+                _ if !fp_matches
+                    || (!same_ver && !valid_bump)
+                    || task_stale
+                    || stage_unsupported =>
+                {
+                    "STALE_ACTIVE_WRITER"
                 }
+                HostWorkerState::Exited => "AWAITING_HOST_EXIT_RECORD",
+                _ if valid_bump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
                 _ => "ACTIVE_VALID",
             };
+            let eff_writes = if rec.mode == "SHARED_READ_ONLY" {
+                Vec::new()
+            } else if !rec.write_paths.is_empty() {
+                rec.write_paths.clone()
+            } else {
+                self.plan
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == rec.task_id)
+                    .map(|t| filter_safe_rel_paths(&t.scope))
+                    .unwrap_or_default()
+            };
+            let eff_reads = active_dispatch_read_inputs(
+                rec,
+                Some(self.plan),
+                Some(self.progress),
+                &eff_writes,
+                self.case_insensitive,
+            );
             reservations.push(ReservationSummary {
                 task_id: rec.task_id.clone(),
                 agent_id: rec.agent_id.clone(),
@@ -4418,8 +5494,9 @@ impl<'a> RunEvaluator<'a> {
                 dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
                 host_state,
                 classification: cls.to_string(),
-                write_paths: rec.write_paths.clone(),
-                read_paths: rec.read_paths.clone(),
+                write_paths: eff_writes,
+                read_paths: eff_reads,
+                dispatch_read_paths: rec.read_paths.clone(),
                 from_dispatch_file: true,
             });
         }
@@ -4550,7 +5627,13 @@ impl<'a> RunEvaluator<'a> {
                         .get(&row.id)
                         .map(String::as_str)
                         .unwrap_or("");
-                    let cls = if !cur_fp.is_empty() && cur_fp == row.dispatch_fingerprint {
+                    let ver_ok = row.dispatch_plan_version.is_empty()
+                        || self.is_valid_active_dispatch_version(&row.dispatch_plan_version);
+                    let cls = if !cur_fp.is_empty()
+                        && cur_fp == row.dispatch_fingerprint
+                        && ver_ok
+                        && !proofs.changed_task_ids.contains(&row.id)
+                    {
                         "PROGRESS_ACTIVE_NO_DISPATCH_FILE"
                     } else {
                         "STALE_PROGRESS_ACTIVE_WRITER"
@@ -4564,6 +5647,23 @@ impl<'a> RunEvaluator<'a> {
                         .map(|t| t.scope.clone())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| filter_safe_rel_paths(&row.scope));
+                    let explicit_reads = filter_safe_rel_paths(&row.read_only_deps);
+                    let at_reads = self
+                        .progress
+                        .active_table_rows
+                        .iter()
+                        .find(|at| at.work_id == row.id)
+                        .map(|at| at.read_paths.as_slice())
+                        .unwrap_or(&[]);
+                    let eff_reads = collect_effective_task_read_inputs(
+                        Some(self.plan),
+                        &row.id,
+                        Some(row),
+                        &explicit_reads,
+                        at_reads,
+                        &canonical_writes,
+                        self.case_insensitive,
+                    );
                     reserved_ids.insert(row.id.clone());
                     reservations.push(ReservationSummary {
                         task_id: row.id.clone(),
@@ -4583,7 +5683,8 @@ impl<'a> RunEvaluator<'a> {
                         host_state,
                         classification: cls.to_string(),
                         write_paths: canonical_writes,
-                        read_paths: filter_safe_rel_paths(&row.read_only_deps),
+                        read_paths: eff_reads,
+                        dispatch_read_paths: explicit_reads,
                         from_dispatch_file: false,
                     });
                 } else {
@@ -4629,6 +5730,18 @@ impl<'a> RunEvaluator<'a> {
                     merge_at_paths(&mut reservations, at);
                 }
             } else if !reserved_ids.contains(&at.work_id) {
+                let row_opt = self.progress.rows.iter().find(|r| r.id == at.work_id);
+                let safe_writes = filter_safe_rel_paths(&at.write_paths);
+                let safe_reads = filter_safe_rel_paths(&at.read_paths);
+                let eff_reads = collect_effective_task_read_inputs(
+                    Some(self.plan),
+                    &at.work_id,
+                    row_opt,
+                    &safe_reads,
+                    &[],
+                    &safe_writes,
+                    self.case_insensitive,
+                );
                 reserved_ids.insert(at.work_id.clone());
                 reservations.push(ReservationSummary {
                     task_id: at.work_id.clone(),
@@ -4639,8 +5752,9 @@ impl<'a> RunEvaluator<'a> {
                     dispatch_fingerprint: at.dispatch_fingerprint.clone(),
                     host_state: lookup_host_state(self.host_map, &at.work_id, &at.subagent_id),
                     classification: "ACTIVE_TABLE_RESERVATION".to_string(),
-                    write_paths: filter_safe_rel_paths(&at.write_paths),
-                    read_paths: filter_safe_rel_paths(&at.read_paths),
+                    write_paths: safe_writes,
+                    read_paths: eff_reads,
+                    dispatch_read_paths: safe_reads,
                     from_dispatch_file: false,
                 });
             } else {
@@ -4874,13 +5988,34 @@ impl<'a> RunEvaluator<'a> {
                             .map(exact_worker_root_path)
                     })
                     .unwrap_or_else(|| wt_top_canon.clone());
+                let at_reads = self
+                    .progress
+                    .active_table_rows
+                    .iter()
+                    .find(|at| at.work_id == g.id)
+                    .map(|at| at.read_paths.as_slice())
+                    .unwrap_or(&[]);
+                let cand_writes = if row_opt.is_some_and(|r| r.mode == "SHARED_READ_ONLY") {
+                    Vec::new()
+                } else {
+                    filter_safe_rel_paths(&task.scope)
+                };
+                let task_read_inputs = collect_effective_task_read_inputs(
+                    Some(self.plan),
+                    &task.id,
+                    row_opt,
+                    &[],
+                    at_reads,
+                    &cand_writes,
+                    self.case_insensitive,
+                );
                 if let Some(res) = reservations.iter().find(|res| {
                     res.task_id != g.id
                         && paths_equal_fs(&res.worker_root, &task_wr_norm, self.case_insensitive)
                         && [
-                            (&task.scope, &res.write_paths),
-                            (&task.watched_paths, &res.write_paths),
-                            (&task.scope, &res.read_paths),
+                            (&cand_writes, &res.write_paths),
+                            (&task_read_inputs, &res.write_paths),
+                            (&cand_writes, &res.read_paths),
                         ]
                         .iter()
                         .any(|(a, b)| any_path_list_overlaps(a, b, self.case_insensitive).is_some())
@@ -5052,6 +6187,23 @@ impl<'a> RunEvaluator<'a> {
         {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
         }
+        if !self.is_valid_active_dispatch_version(&rec.dispatch_plan_version) {
+            return Err(format!(
+                "DISPATCH_PLAN_VERSION_MISMATCH(dispatch={},plan={})",
+                rec.dispatch_plan_version, self.plan.version
+            ));
+        }
+        if self.plan.kind == PlanKind::ResearchShip {
+            if let Some(stg) = canonical_research_output_stage(&spec.stage) {
+                if !producer_supports_stage(
+                    &self.progress.mode,
+                    &task.implication,
+                    stg.as_bytes()[0] as char,
+                ) {
+                    return Err(format!("UNSUPPORTED_RESEARCH_STAGE({stg})"));
+                }
+            }
+        }
         if let Some(row) = self.progress.rows.iter().find(|r| r.id == spec.task_id) {
             if self.plan.kind == PlanKind::ResearchShip
                 && !row.phase.is_empty()
@@ -5197,6 +6349,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         let mut p = parse_progress_markdown(&prog_raw, is_research_ns);
         malformed_reasons.append(&mut p.malformed_reasons);
         for row in &mut p.rows {
+            if !is_valid_task_id(&row.id) {
+                malformed_reasons.push(format!("invalid_approach_task_id:{}", row.id));
+                continue;
+            }
             let app_path = run_dir.join("approach").join(format!("{}.md", row.id));
             if app_path.is_file() {
                 let res = if opts.resume_packet && row.status == "completed" {
@@ -6143,5 +7299,292 @@ mod tests {
         assert!(!test_worktree_root_overlap(&plain, &trailing, false));
         assert_eq!(exact_worker_root_path(""), "");
         assert_eq!(exact_worker_root_path("   "), "");
+    }
+
+    #[test]
+    fn pr104r13_dispatch_path_roundtrip_property() {
+        use crate::guard::test_support::TempDirGuard;
+        let dir = TempDirGuard::new("pr104r13-roundtrip");
+        let fp = "a".repeat(64);
+        let good_sha = "b".repeat(40);
+        let mk_rec =
+            |writes: Vec<String>, reads: Vec<String>, snap: Option<Vec<String>>| DispatchRecord {
+                file_path: dir.path.join("rt.dispatch"),
+                state: "exited".to_string(),
+                task_id: "T001".to_string(),
+                agent_id: "w1".to_string(),
+                dispatch_plan_version: "1".to_string(),
+                dispatch_fingerprint: fp.clone(),
+                mode: "SHARED_DISJOINT_WRITES".to_string(),
+                worker_root: "/repo".to_string(),
+                base_sha: good_sha.clone(),
+                write_paths: writes,
+                read_paths: reads,
+                read_snapshot: snap,
+                stage: String::new(),
+                recorded_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                exit_outcome: "completed".to_string(),
+                exited_at_utc: "2026-01-01T00:00:01Z".to_string(),
+            };
+
+        let prefixes = [
+            "",
+            "docs/",
+            "src/pages/",
+            "~/",
+            "/",
+            "../",
+            ".git/",
+            ".b3/ship/",
+        ];
+        let stems = [
+            "v1..2",
+            "lang=en",
+            "Release - Notes",
+            "[id]",
+            "[bracket]",
+            "a;b",
+            "a|b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a`b",
+            "a, b",
+            "a//b",
+            "a\\b",
+            "..",
+            ".",
+            "none",
+            "[]",
+            ".env",
+        ];
+        let exts = ["", ".md", ".tsx", ".rs"];
+        let mut candidates = Vec::new();
+        for prefix in prefixes {
+            for stem in stems {
+                for ext in exts {
+                    candidates.push(format!("{prefix}{stem}{ext}"));
+                }
+            }
+        }
+        candidates.extend([
+            "docs/a\nb.md".to_string(),
+            "docs/a\rb.md".to_string(),
+            "docs/a\0b.md".to_string(),
+            " docs/ok.md".to_string(),
+            "docs/ok.md ".to_string(),
+            "src/./a.rs".to_string(),
+            "docs/v1..2.md".to_string(),
+            "docs/lang=en.md".to_string(),
+        ]);
+
+        let mut admitted_count = 0usize;
+        let mut rejected_count = 0usize;
+        let rt_file = dir.path.join("rt.dispatch");
+        for (idx, p) in candidates.iter().enumerate() {
+            let admit_w = validate_dispatch_paths_csv(p, "DISPATCH_FAIL", false);
+            let admit_r = validate_dispatch_paths_csv(p, "DISPATCH_FAIL", true);
+            match (admit_w, admit_r) {
+                (Ok(ws), Ok(rs)) => {
+                    admitted_count += 1;
+                    assert_eq!(ws, rs, "write/read admission mismatch for {p:?}");
+                    if !p.contains(',') {
+                        assert_eq!(ws.len(), 1, "unexpected split for {p:?}: {ws:?}");
+                    } else {
+                        assert!(!ws.is_empty(), "empty split for {p:?}");
+                        assert!(
+                            !is_safe_dispatch_csv_path(p),
+                            "comma path must fail CSV predicate: {p:?}"
+                        );
+                        let direct_rec = mk_rec(vec![p.clone()], Vec::new(), None);
+                        assert!(
+                            serialize_dispatch_record(&direct_rec).is_err(),
+                            "serialize must reject literal comma CSV path {p:?}"
+                        );
+                    }
+                    for item in &ws {
+                        assert!(
+                            is_safe_dispatch_csv_path(item),
+                            "admitted path failed predicate: {p:?} -> {item:?}"
+                        );
+                    }
+                    let rec = mk_rec(ws.clone(), rs.clone(), Some(rs.clone()));
+                    let serialized = serialize_dispatch_record(&rec)
+                        .unwrap_or_else(|e| panic!("serialize failed for {p:?}: {}", e.message));
+                    fs::write(&rt_file, serialized).unwrap();
+                    let reloaded = parse_dispatch_file(&rt_file)
+                        .unwrap_or_else(|e| panic!("reload failed for {p:?}: {}", e.message));
+                    assert_eq!(
+                        reloaded.write_paths, ws,
+                        "write round-trip mismatch {idx}: {p:?}"
+                    );
+                    assert_eq!(
+                        reloaded.read_paths, rs,
+                        "read round-trip mismatch {idx}: {p:?}"
+                    );
+                    assert_eq!(
+                        reloaded.read_snapshot,
+                        Some(rs),
+                        "snapshot round-trip mismatch {idx}: {p:?}"
+                    );
+
+                    // Paired with an ordinary path.
+                    let paired = format!("src/ok.rs,{p}");
+                    let is_bracket_wrapped = p.starts_with('[') && p.ends_with(']');
+                    if is_bracket_wrapped && ws.len() == 1 && ws[0] != p.trim() {
+                        assert!(
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", false).is_err(),
+                            "bracket-wrapped token {p:?} must be rejected when paired"
+                        );
+                    } else {
+                        let pw =
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", false).unwrap();
+                        let pr =
+                            validate_dispatch_paths_csv(&paired, "DISPATCH_FAIL", true).unwrap();
+                        let prec = mk_rec(pw.clone(), pr.clone(), Some(pr.clone()));
+                        let pser = serialize_dispatch_record(&prec).unwrap();
+                        fs::write(&rt_file, pser).unwrap();
+                        let pre = parse_dispatch_file(&rt_file).unwrap();
+                        assert_eq!(pre.write_paths, pw);
+                        assert_eq!(pre.read_paths, pr);
+                        assert_eq!(pre.read_snapshot, Some(pr));
+                    }
+                }
+                (Err(_), Err(_)) => {
+                    rejected_count += 1;
+                    let direct_rec = mk_rec(vec![p.clone()], Vec::new(), None);
+                    assert!(
+                        serialize_dispatch_record(&direct_rec).is_err(),
+                        "serialize must reject unadmitted path {p:?}"
+                    );
+                }
+                (Err(_), Ok(rs)) => {
+                    assert!(
+                        rs.is_empty(),
+                        "read admission accepted non-empty rejected write path {p:?}: {rs:?}"
+                    );
+                    rejected_count += 1;
+                }
+                (Ok(ws), Err(_)) => {
+                    panic!("write admitted {ws:?} while read rejected {p:?}");
+                }
+            }
+        }
+        assert!(admitted_count > 10 && rejected_count > 50);
+
+        for bad_csv in [
+            "[[.env,a]]",
+            "[[src/a.rs,src/b.rs]]",
+            "[[,]]",
+            "[[none,a]]",
+            "[none]",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+        ] {
+            assert!(
+                validate_dispatch_paths_csv(bad_csv, "DISPATCH_FAIL", false).is_err(),
+                "validate_dispatch_paths_csv must reject {bad_csv:?}"
+            );
+        }
+        for bad_direct in [
+            " docs/ok.md",
+            "docs/ok.md ",
+            ".env/",
+            "keys/id_rsa/",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+        ] {
+            let direct_rec = mk_rec(vec![bad_direct.to_string()], Vec::new(), None);
+            assert!(
+                serialize_dispatch_record(&direct_rec).is_err(),
+                "serialize_dispatch_record must reject {bad_direct:?}"
+            );
+        }
+        let joined_bracket_rec = mk_rec(
+            vec!["[src/a.rs".to_string(), "src/b.rs]".to_string()],
+            Vec::new(),
+            None,
+        );
+        assert!(
+            serialize_dispatch_record(&joined_bracket_rec).is_err(),
+            "serialize_dispatch_record must reject split-bracket CSV"
+        );
+        let raw_bracket = format!(
+            "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+             dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+             mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\nbase_sha={good_sha}\n\
+             write_paths=[src/a.rs,src/b.rs]\nread_paths=none\n\
+             recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+             exited_at_utc=2026-01-01T00:00:01Z\n"
+        );
+        fs::write(&rt_file, raw_bracket).unwrap();
+        assert!(
+            parse_dispatch_file(&rt_file).is_err(),
+            "parse_dispatch_file must reject bracket-wrapped CSV"
+        );
+        for valid in ["docs/v1..2.md", "docs/lang=en.md", "src/pages/[id].tsx"] {
+            let rev_paired = format!("{valid},src/ok.rs");
+            let pw = validate_dispatch_paths_csv(&rev_paired, "DISPATCH_FAIL", false).unwrap();
+            let rec = mk_rec(pw.clone(), pw.clone(), Some(pw.clone()));
+            fs::write(&rt_file, serialize_dispatch_record(&rec).unwrap()).unwrap();
+            let pre = parse_dispatch_file(&rt_file).unwrap();
+            assert_eq!(pre.write_paths, pw);
+        }
+
+        let good_snap = vec![
+            "docs/a, b.md".to_string(),
+            "docs/v1..2.md".to_string(),
+            "docs/lang=en.md".to_string(),
+        ];
+        let good_rec = mk_rec(
+            vec!["src/ok.rs".to_string()],
+            Vec::new(),
+            Some(good_snap.clone()),
+        );
+        let ser = serialize_dispatch_record(&good_rec).unwrap();
+        fs::write(&rt_file, ser).unwrap();
+        let reloaded = parse_dispatch_file(&rt_file).unwrap();
+        assert_eq!(reloaded.read_snapshot, Some(good_snap));
+
+        for bad in [
+            ".env",
+            ".env/",
+            "keys/id_rsa/",
+            ".git/config",
+            "../escape",
+            "src/.. /foo.rs",
+            "src/.../foo.rs",
+            "docs/a;b.md",
+            "src\\a.rs",
+            "docs/a|b.md",
+            "~secret/a.md",
+            "src//a.rs",
+            "docs/`a`.md",
+        ] {
+            let bad_rec = mk_rec(
+                vec!["src/ok.rs".to_string()],
+                Vec::new(),
+                Some(vec![bad.to_string()]),
+            );
+            assert!(
+                serialize_dispatch_record(&bad_rec).is_err(),
+                "serialize_dispatch_record must reject bad read_snapshot item {bad:?}"
+            );
+            let raw = format!(
+                "schema=b3-dispatch-v1\nstate=exited\ntask_id=T001\nagent_id=w1\n\
+                 dispatch_plan_version=1\ndispatch_fingerprint={fp}\n\
+                 mode=SHARED_DISJOINT_WRITES\nworker_root=/repo\nbase_sha={good_sha}\n\
+                 write_paths=src/ok.rs\nread_paths=none\n\
+                 read_snapshot=[\"{}\"]\n\
+                 recorded_at_utc=2026-01-01T00:00:00Z\nexit_outcome=completed\n\
+                 exited_at_utc=2026-01-01T00:00:01Z\n",
+                bad.replace('\\', "\\\\")
+            );
+            fs::write(&rt_file, raw).unwrap();
+            assert!(
+                parse_dispatch_file(&rt_file).is_err(),
+                "parse_dispatch_file must reject bad read_snapshot item {bad:?}"
+            );
+        }
     }
 }

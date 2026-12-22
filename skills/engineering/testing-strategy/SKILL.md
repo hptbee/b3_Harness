@@ -5,49 +5,38 @@ description: "Choose what to test, write behavior/regression tests, judge covera
 
 # Testing strategy
 
-Tests should catch the risk. Coverage theater and mock-only tests do not.
+Tests must catch the named risk with independent expectations. Coverage theater and mock-echo tests do not.
 
-## When to use
+## When to use / not use
 
-- New behavior or bugfix that should not regress; deciding what tests belong here; reviewing whether tests would fail if the bug returned
+- **Use:** new behavior, bugfix regressions, refactoring characterization, choosing test level/sensitivity, judging whether tests detect real defects.
+- **Not:** declaring checks passed (`verification`), root-cause diagnosis (`debugging`), full build loop (`problem-solving`).
 
-## When not to use
+## Adaptive Test-First Selection
 
-- Declaring “tests passed” → `verification` (must run them)
-- Debugging without a test question → `debugging`
-- Full product implementation loop → `problem-solving`
+Define expected outcomes **independently from production logic** before coding meaningful behavioral changes (no ritual deletion of working code):
 
-Near miss: “add unit tests” without running them is this skill, then `verification`.
+| Task Kind | Primary Test Design |
+| --- | --- |
+| Bug fix | Confirm root cause + repro; failing regression test first when reproducible (`RED -> GREEN`); keep positive controls |
+| New business logic | Input -> independent expected output examples; positive, negative, boundary, and interacting rule cases |
+| Refactoring | Characterize existing observable behavior first; prove consumer/contract equivalence after edit |
+| API / schema | Request/response contract, consumer compatibility, validation & error shapes (`400`/`401`/`403`/`404`/`409`/`422`) |
+| State machine | Valid & invalid transitions, recovery, repeated-op idempotency, invariants across op sequences |
+| Concurrency / ownership | Isolation, conflicting vs non-conflicting ops; deterministic sync barriers (avoid arbitrary `sleep`) |
+| Frontend | User-visible behavior across `loading|empty|error|success`, interactions, a11y, responsive when applicable |
+| Config / tooling | Defaults, overrides, invalid config, actual activation paths, applicable host/platform differences |
 
 ## Procedure
 
-1. **Name the risk** (behavior that must not silently break).
-2. **Choose the cheapest honest test:**
-   - Unit: pure logic, parsing, mapping
-   - Integration: DB, HTTP, auth, ORM/SQL queries
-   - UI/e2e: user-visible contracts only
-   - Performance: only with an existing budget or probe; never invent flaky wall-clock tests
-3. **Prefer a failing test first** for new behavior and reproduced bugs **when the harness exists**. On brownfield code, add a test that would have failed before fixing — never delete working code for ritual.
-4. **Assert real behavior with independent expectations:** compute expected values from independent literals (never mirror/import prod calculation helpers); assert real outcomes, not mock call counts, unless the mock *is* the contract (e.g., outbound HTTP).
-5. **Ban test padding & private trivia:** no render-only tests, mock-echo tests, test-only prod `destroy()`/reset hooks, or private trivia unless that *is* the contract. Unskip and run skipped tests (or prove the feature was removed) before deleting them.
-6. **Mutation spot-check & run:** briefly invert/break critical logic to verify the test catches it, then run via `verification`. Unrun tests are not evidence.
+1. **Name the risk** and pick the cheapest honest level (unit -> integration -> UI/E2E -> bounded perf probe with budget).
+2. **Establish 4 required properties** (per [`references/test-quality.md`](references/test-quality.md)): protected behavior, independent expected results (hardcoded domain literals, never mirrored prod helpers), observable outcomes, and a specific failure the test catches.
+3. **Avoid weak padding:** no mock-echo/call-count-only, render-only, unjustified snapshots, private trivia, test-only prod hooks, weakened assertions, or blind skip deletion.
+4. **Verify failure reason & sensitivity:** confirm failures happen for the **intended** reason. For critical decision logic, verify sensitivity via known-bad baseline, negative control, condition inversion, boundary substitution, or isolated mutation spot-check (never leave temporary mutations in the candidate). Consider opt-in targeted mutation or property-based testing per [`references/test-quality.md`](references/test-quality.md).
+5. **Run via `verification`** (unrun tests != evidence; no test runner -> `UNKNOWN / INCOMPLETE` with strongest honest alternative).
 
 ## Progressive disclosure
 
-- `references/test-quality.md` — good vs weak tests
-- [`../verification/references/runtime-verification.md`](../verification/references/runtime-verification.md) — executing live UI/E2E/API/DB behavioral proof
+- [`references/test-quality.md`](references/test-quality.md) — anti-patterns, sensitivity, targeted mutation & property-based guidance
+- [`../verification/references/runtime-verification.md`](../verification/references/runtime-verification.md) — live UI/E2E/API/DB probes
 - Rejected default: `research/rejected/reject-tdd-iron-law-default.md`
-
-## Verification
-
-Skill applied well when a named risk has a test that would fail if the bug returned, **or** INCOMPLETE with why tests could not be added/run.
-
-## Failure handling
-
-- No test runner → INCOMPLETE; do not invent a green suite
-- Untestable blob → say so; smallest seam to make it testable, or mark gap
-- Flakes → do not treat as PASS
-
-## Provenance
-
-ADAPT Superpowers TDD (red/green intent, honest tests). REJECT iron law. Tiki TDD skill: observe only.

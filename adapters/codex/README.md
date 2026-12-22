@@ -12,7 +12,7 @@
 | `rules/*.md` | Referenced from `AGENTS.md` — do not duplicate prose |
 | `skills/` | Exposed through gitignored flattened `.agents/skills/<name>` via `b3 sync --host codex` |
 | `commands/` + `adapters/command-skills/` | Exposed as `$b3-ship`, `$b3-research-ship`, `$b3-plan`, `$b3-implement`, `$b3-debug`, `$b3-research`, `$b3-audit`, `$b3-review`, `$b3-refactor`, `$b3-verify`, `$b3-review-loop`, `$b3-pr-resolve`, `$b3-pr-reply`, `$b3-pr-comment` in `.agents/skills/<name>` + prompt routing |
-| `agents/*.md` | Role prompt source for delegated reviewer/fixer/security/architecture/performance work |
+| `agents/*.md` | Role prompt source for delegated planner/reviewer/fixer/security/architecture/performance work (read-only is prompt-enforced unless host-sandboxed) |
 
 Review-loop model slots stay host-configured (`review-loop/models.md`, `~/.b3/config.toml`). Do not hard-code vendor model names in skill bodies.
 
@@ -120,7 +120,7 @@ In legacy single-task Codex Cloud environments where a privileged **Setup Script
 ## Command and role routing
 
 - `b3-ship` on Codex is `$b3-ship` (`adapters/command-skills/b3-ship/SKILL.md`), installed as `.agents/skills/b3-ship`. It routes directly in 1 hop to `{B3_HOME}/workflows/ship.md` without an intermediate `commands/b3-ship.md` hop or duplicating the procedure.
-- For review-loop delegation, pass `agents/b3-reviewer.md`, `b3-fixer.md`, `b3-security-reviewer.md`, `b3-architecture-reviewer.md`, or `b3-performance-reviewer.md` to an isolated delegated agent when available. Parent remains orchestrator.
+- For planning or review-loop delegation, pass `agents/b3-planner.md`, `b3-reviewer.md`, `b3-fixer.md`, `b3-security-reviewer.md`, `b3-architecture-reviewer.md`, or `b3-performance-reviewer.md` to an isolated delegated agent when available. Parent remains orchestrator.
 - **Host-native parallel/subagent fallback:** When Codex runs without isolated parallel subagents, degrade cleanly to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback` per [`../../workflows/references/dispatch-naming.md`](../../workflows/references/dispatch-naming.md)) and record `SINGLE_AGENT_LIMIT` / `UNKNOWN` where independent review is required.
 
 ## Thin by design

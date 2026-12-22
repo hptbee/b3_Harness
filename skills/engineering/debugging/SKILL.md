@@ -14,12 +14,12 @@ Find the cause before changing code; do not patch symptoms.
 
 ## Diagnosis and fix
 
-- **Required before editing.** Reproduce the failure and record inputs, environment, observed output and the broken invariant. Isolate the cause with evidence that distinguishes it from alternatives. If reproduction fails, report the gap and keep speculative fixes out.
+- **Required before editing.** Reproduce the failure and record inputs, environment, observed output and the broken invariant. Isolate the root cause with evidence that explicitly rules out plausible alternative hypotheses. If reproduction fails, report the gap and keep speculative fixes out.
 - **Choose diagnostics by uncertainty.** Start with the smallest relevant observation. Use logs, stacks, diffs, config, dependency or environment comparisons, bisect and targeted probes as useful. Use bounded condition-based waits for flakes. Repeat a failed diagnostic only when inputs or evidence change. Read known targets directly and use context routing on demand.
 - **Share evidence.** Pass the reproduction, diagnostics, and ruled-out hypotheses to any scoped scouts. Use independent `SHARED_READ_ONLY` scouts only when checks are safe to run concurrently. Serialize shared-state checks and stop redundant work once the cause is established.
 
 - **Fix cause and check siblings.** serialize conflicting edits, apply the smallest root-cause patch restoring the invariant, and add a defense-in-depth guard at the validated boundary (never silent fallback masks). Inspect **affected callers and sibling entry points** sharing that broken invariant in scope (no speculative scans or drive-by refactors).
-- **Verify against the reproduction.** add/update a **regression test** (or exact repro probe if no harness exists), verify the invariant holds (no error-swallowing or relaxed assertions), and confirm via `verification` (serialize `b3 guard verify-run` for non-trivial fixes).
+- **Verify against the reproduction.** add/update a **regression test** (RED -> GREEN before/after the fix when reproducible, plus preserved positive controls), verify the invariant holds (no error-swallowing or relaxed assertions), and confirm via `verification` (serialize `b3 guard verify-run` for non-trivial fixes).
 
 Record disproved hypotheses and evidence; diagnostic hypothesis checks do not count as fix attempts. Stop after **3 failed fix attempts** (changes intended to fix the bug that fail verification): stop stacking patches and escalate to architecture/design re-investigation or report `INCOMPLETE`/`BLOCKED`.
 

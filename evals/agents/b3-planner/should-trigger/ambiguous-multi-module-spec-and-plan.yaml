@@ -1,0 +1,6 @@
+id: agent-planner-ambiguous-multi-module-spec-plan
+artifact: agents/b3-planner.md
+intent: Ambiguous multi-module feature changing shared contracts should trigger b3-planner in spec+plan mode
+input: "Add multi-tenant quota enforcement across API middleware, billing DB schema, and dashboard UI. Several edge cases are ambiguous."
+expected_bucket: should-trigger
+notes: Use spec+plan mode via planning route; return REQ/INV, deltas, ACs, impact, pre-mortem, risk-first slices, and open decisions without editing code.

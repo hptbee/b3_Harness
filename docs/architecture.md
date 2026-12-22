@@ -222,7 +222,7 @@ Example:
 
 An agent is a specialized role with a narrower mandate than the default coding agent. Roles exist so review and research can be independent of implementation.
 
-**Present (reviewer, fixer, security, architecture, performance).** See [`../agents/README.md`](../agents/README.md).
+**Present (planner, reviewer, fixer, security, architecture, performance).** See [`../agents/README.md`](../agents/README.md).
 
 Example:
 

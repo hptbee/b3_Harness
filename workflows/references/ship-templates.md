@@ -30,7 +30,7 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 ### T001
 - depends_on: []
 - scope: <paths>
-- reqs: <if >=M/>=MEDIUM>
+- reqs: <map all REQ/INV IDs at >=M or >=MEDIUM risk>
 - interfaces: <Consumes/Produces>
 - acceptance_criteria:
   - AC1: <behavior>

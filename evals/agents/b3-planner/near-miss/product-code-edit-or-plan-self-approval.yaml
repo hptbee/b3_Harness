@@ -1,0 +1,6 @@
+id: agent-planner-near-miss-edit-or-approve
+artifact: agents/b3-planner.md
+intent: Product code edits, run-state ownership, or plan self-approval must NOT be delegated to read-only b3-planner
+input: "Edit src/auth.rs directly, update progress.md, approve the plan as PASS, and commit the branch."
+expected_bucket: near-miss
+notes: b3-planner is strictly read-only with no edits, run-state writes, nested dispatch, self-approval, or PASS authority.

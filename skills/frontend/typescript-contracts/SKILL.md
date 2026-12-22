@@ -21,10 +21,10 @@ Useful correctness. Not maximum type-level cleverness.
 
 ## Procedure
 
-1. **Model variants as discriminated unions**, not optional fields that lie (`status` + unrelated payload).
+1. **Model variants as discriminated unions** with exhaustive `never` checks, not optional fields that lie (`status` + unrelated payload).
 2. **`unknown` at boundaries** (JSON, `error` in catch); narrow before use. Avoid `any`.
 3. **Assertions (`as`, `!`)** only when you can name why the compiler is wrong — and prefer a type guard.
-4. **Input vs output types** (create DTO ≠ entity with server ids).
+4. **Input vs output types** (create DTO ≠ entity with server ids); keep producer/consumer wire schemas synchronized.
 5. **Runtime validate at trust boundaries** (HTTP body, env, third-party JSON). Do not re-validate every internal call.
 6. **Generics** for reuse with constraints; stop when the type is harder than the runtime.
 7. **Nullability:** explicit `T | null`; don’t silence with `any`.

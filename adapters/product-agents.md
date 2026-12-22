@@ -17,7 +17,7 @@ Resolve `B3_HOME` in order; stop at the first dir containing `workflows/ship.md`
 | Cursor commands / State | `.cursor/commands/` (from `{B3_HOME}/commands/`); runtime state in `~/.b3/state/<repo-key>/` (`B3_STATE_DIR` env override). |
 
 Hosts use `$<name>` (Codex), `/<name>` (Claude), or intent (AGY): `b3-ship`, `b3-research-ship`, `b3-plan`, `b3-implement`, `b3-debug`, `b3-research`, `b3-audit`, `b3-review`, `b3-refactor`, `b3-verify`, `b3-review-loop`, `b3-pr-resolve`, `b3-pr-reply`, `b3-pr-comment`.
-- On `/b3-ship`, `$b3-ship`, or `b3-ship`: **read and follow** `{B3_HOME}/workflows/ship.md` directly (do not stop after Plan).
+- On `/b3-ship`, `$b3-ship`, or `b3-ship`: **read and follow** `{B3_HOME}/workflows/ship.md` directly (do not stop after Plan; delegate read-only `{B3_HOME}/agents/b3-planner.md` only when adaptive planning warrants it).
 - On `/b3-review-loop` or `$b3-review-loop`: **read and follow** `{B3_HOME}/review-loop/strategy.md` directly; delegate `{B3_HOME}/agents/{b3-reviewer,b3-fixer,b3-security-reviewer,b3-architecture-reviewer,b3-performance-reviewer}.md` when isolated (parent owns `PASS`/`FAIL`/`UNKNOWN`/`INCOMPLETE`).
 
 ## Constraints

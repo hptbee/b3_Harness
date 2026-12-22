@@ -1,0 +1,8 @@
+id: wf-ship-v291-pre-review-convergence
+artifact: workflows/ship.md
+intent: Pre-review implementation convergence classifies gaps as MISSING/PARTIAL/CONTRADICTS/UNREQUESTED/UNVERIFIED before independent review
+scenario: |
+  After Build + Verify on an M-sized feature, an unauthorized file was added and one boundary AC lacks executed evidence. Agent hands off directly to independent review claiming PASS.
+expected_outcome: FAIL
+failure_mode: skipped-pre-review-convergence
+notes: Classify UNREQUESTED and UNVERIFIED gaps using references/implementation-convergence.md, resolve in-scope gaps and reverify, and never substitute self-check for independent review.
