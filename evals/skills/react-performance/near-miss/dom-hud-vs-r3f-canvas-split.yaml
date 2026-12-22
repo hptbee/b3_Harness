@@ -1,0 +1,8 @@
+id: react-performance-dom-hud-vs-r3f-canvas-split
+artifact: skills/frontend/react-performance/SKILL.md
+intent: Separate DOM React rendering performance from R3F WebGL rendering performance
+input: "Our 3D configurator has both a lagging 4,000-row HTML part-picker table and 1,800 WebGL draw calls inside the R3F Canvas — triage each bottleneck with the right method."
+expected_bucket: near-miss
+preferred_skill: react-performance
+composes_with: threejs
+notes: Case 15 — DOM table commit cost belongs to react-performance while R3F draw calls/useFrame belong to threejs

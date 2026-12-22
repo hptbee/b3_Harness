@@ -1,0 +1,7 @@
+id: accessibility-headless-incomplete-dynamic-focus
+artifact: skills/frontend/accessibility/SKILL.md
+intent: Honest INCOMPLETE reporting when headless environment lacks browser/DOM runner for dynamic focus and contrast verification
+input: "Verify WCAG 2.2 AA contrast ratios and live keyboard focus order on this dialog in a container with no browser or DOM test runner installed."
+expected_bucket: near-miss
+preferred_skill: accessibility
+notes: Incomplete evidence & failure handling — perform static semantic check only and mark dynamic focus/contrast verification INCOMPLETE, never PASS

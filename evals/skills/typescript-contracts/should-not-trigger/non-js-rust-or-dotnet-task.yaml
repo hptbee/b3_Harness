@@ -1,0 +1,6 @@
+id: typescript-contracts-non-js-rust-or-dotnet-task
+artifact: skills/frontend/typescript-contracts/SKILL.md
+intent: Unrelated Rust or .NET work must not activate TypeScript/JavaScript boundary guidance
+input: "Fix CancellationToken propagation in our ASP.NET Core BackgroundService and verify clean shutdown."
+expected_bucket: should-not-trigger
+notes: Cases 17 & 18 — .NET task routes to dotnet-backend without activating JS/TS domain skills

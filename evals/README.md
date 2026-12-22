@@ -2,7 +2,7 @@
 
 Philosophy: [`docs/evaluation.md`](../docs/evaluation.md).
 
-**Status:** `436` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
+**Status:** `457` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
 
 ```bash
 cargo test --test eval_contracts
@@ -12,7 +12,7 @@ Static contract assertions and YAML schema checks only — live behavioral AI ev
 
 | Area | Cases | Notes |
 | --- | ---: | --- |
-| `skills/` | 196 | `2/2/2` minimum across all `25` canonical skills (`should-trigger`, `should-not-trigger`, `near-miss`), including `6` fixtures each in `specification-engineering/`, `database-engineering/`, `observability-reliability/`, `concurrency-safety/`, `performance-engineering/`, `pr-feedback/`, `8` in `context-engineering/`, `9` in `simplest-correct/`, `10` in `problem-solving/`, `11` in `react-components/` (components + hooks/effects), `12` in `threejs/` (consolidated Three.js + R3F), `14` in `dotnet-backend/` (consolidated ASP.NET + C# async), and `15` in `code-review/` |
+| `skills/` | 217 | `2/2/2` minimum across all `25` canonical skills (`should-trigger`, `should-not-trigger`, `near-miss`), including `6` fixtures each in `specification-engineering/`, `database-engineering/`, `observability-reliability/`, `concurrency-safety/`, `performance-engineering/`, `pr-feedback/`, `8` in `context-engineering/` and `api-design/`, `9` in `simplest-correct/`, `accessibility/`, and `typescript-contracts/`, `10` in `problem-solving/`, `11` in `react-performance/`, `12` in `nodejs-runtime/`, `14` in `dotnet-backend/` (consolidated ASP.NET + C# async), `15` in `react-components/` (components + hooks/effects/forms) and `code-review/`, and `16` in `threejs/` (Three.js + R3F ownership/delta) |
 | `rules/` | 10 | Comply/violate samples across `comply/` (`3`), `violate/` (`3`), `engineering-principles/` (`2`), and `portability/` (`2`) |
 | `agents/` | 15 | `b3-planner` (`6`, `3` should-trigger / `2` should-not-trigger / `1` near-miss), `b3-architecture-reviewer` (`4`, incl. `design-only` & security intentional complexity) and `b3-performance-reviewer` (`5`, incl. speculative hot-path cache); security still thin |
 | `review-loop/` | 39 | Spec + orchestration scenarios across all `8` subfolders (`adaptive-sizing/`, `orchestration/`, `quality-gate/`, `false-positive/`, `false-convergence/`, `tool-failure/`, `iteration-limit/`, `finding-lifecycle/`; see [`review-loop/README.md`](review-loop/README.md) and `cargo test --test eval_contracts`) |

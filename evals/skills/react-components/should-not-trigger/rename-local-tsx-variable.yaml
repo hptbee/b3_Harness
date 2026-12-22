@@ -1,0 +1,6 @@
+id: react-components-rename-local-tsx-variable
+artifact: skills/frontend/react-components/SKILL.md
+intent: Trivial local variable rename in a TSX file stays on the zero-domain-skill fast path
+input: "Rename local variable tmpLabel to formattedTitle inside HeaderBadge.tsx."
+expected_bucket: should-not-trigger
+notes: Case 1 — a .tsx extension alone does not require React component/hook design guidance for a local identifier rename
