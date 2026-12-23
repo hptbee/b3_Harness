@@ -1682,7 +1682,7 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
     out
 }
 
-pub(crate) fn load_optional_dispatch_context(
+fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
     only_task: Option<&str>,
@@ -1696,27 +1696,6 @@ pub(crate) fn load_optional_dispatch_context(
                 1,
             )),
         }
-    };
-    let research_plan = run_dir.join("research-plan.md");
-    let has_research_plan = match fs::symlink_metadata(&research_plan) {
-        Ok(m) => {
-            if is_reparse_or_symlink_meta(&m) || !m.is_file() {
-                return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(fail(
-                format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
-                1,
-            ));
-        }
-    };
-    let (plan_file, plan_label) = if is_research || has_research_plan {
-        (research_plan, "research-plan.md")
-    } else {
-        (run_dir.join("master-plan.md"), "master-plan.md")
     };
     let prog_file = run_dir.join("progress.md");
     let mut prog_opt = read_optional_nonlink(&prog_file, "progress.md")?
@@ -1801,60 +1780,72 @@ pub(crate) fn load_optional_dispatch_context(
             }
         }
     }
-    let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
-        Some(plan_raw) => {
-            // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
-            // registry or sibling validation, so a worker can always exit cleanly and release its lock.
-            let ev_raw = if only_task.is_none() {
-                read_optional_nonlink(&run_dir.join("evidence-index.md"), "evidence-index.md")?
-            } else {
-                None
-            };
-            let plan = parse_plan_markdown(&plan_raw, ev_raw.as_deref());
-            if only_task.is_some() {
-                (!plan.tasks.is_empty()).then_some(plan)
-            } else if plan.tasks.is_empty() {
-                if crate::guard::paths::empty_plan_is_malformed_or_shadowing(
-                    run_dir,
-                    is_research,
-                    plan_label,
-                    &plan_raw,
-                ) {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: {plan_label} has no parseable task/unit entries"),
-                        1,
-                    ));
+    let plan_opt = if only_task.is_some() {
+        // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
+        // registry or sibling validation, so a worker can always exit cleanly and release its lock.
+        let research_plan = run_dir.join("research-plan.md");
+        let has_research_plan = match fs::symlink_metadata(&research_plan) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                    return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
                 }
-                None
-            } else {
-                let mode_hint = if plan.kind == PlanKind::ResearchShip {
-                    if let Some(ref p) = prog_opt {
-                        if p.malformed_reasons
-                            .iter()
-                            .any(|r| r == "contradictory_header_mode")
-                        {
-                            return Err(fail(
-                                "DISPATCH_FAIL: contradictory_header_mode in progress.md",
-                                1,
-                            ));
-                        }
-                        p.mode.as_str()
-                    } else {
-                        ""
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
+                    1,
+                ));
+            }
+        };
+        let (plan_file, plan_label) = if is_research || has_research_plan {
+            (research_plan, "research-plan.md")
+        } else {
+            (run_dir.join("master-plan.md"), "master-plan.md")
+        };
+        read_optional_nonlink(&plan_file, plan_label)?.and_then(|plan_raw| {
+            let plan = parse_plan_markdown(&plan_raw, None);
+            (!plan.tasks.is_empty()).then_some(plan)
+        })
+    } else {
+        let mode_hint = if let Some(ref p) = prog_opt {
+            if is_research
+                && p.malformed_reasons
+                    .iter()
+                    .any(|r| r == "contradictory_header_mode")
+            {
+                return Err(fail(
+                    "DISPATCH_FAIL: contradictory_header_mode in progress.md",
+                    1,
+                ));
+            }
+            p.mode.as_str()
+        } else {
+            ""
+        };
+        let loaded = crate::guard::paths::load_validated_run_plan(
+            run_dir,
+            is_research,
+            "DISPATCH_FAIL",
+            Some(mode_hint),
+        )?;
+        if let Some((ref plan, _)) = loaded {
+            if plan.kind == PlanKind::ResearchShip {
+                if let Some(ref p) = prog_opt {
+                    if p.malformed_reasons
+                        .iter()
+                        .any(|r| r == "contradictory_header_mode")
+                    {
+                        return Err(fail(
+                            "DISPATCH_FAIL: contradictory_header_mode in progress.md",
+                            1,
+                        ));
                     }
-                } else {
-                    ""
-                };
-                if let Err(e) = validate_plan(&plan, mode_hint) {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: {plan_label} invalid: {}", e.message),
-                        1,
-                    ));
                 }
-                Some(plan)
             }
         }
-        None => None,
+        loaded.map(|(plan, _)| plan)
     };
     Ok((plan_opt, prog_opt))
 }

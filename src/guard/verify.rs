@@ -6047,18 +6047,6 @@ fn same_on_disk_entry(existing: &Path, target: &Path, kind: &str) -> Result<bool
 
 /// Returns true when `full_receipt` lives under a run directory (`<ns>/runs/<run_id>/...`,
 /// including run-root and nested `evidence/` directories) that has registered tasks
-/// (`dispatches/`, `progress.md`, or plan), requiring ownership preservation even on fresh
-/// non-reuse runs.
-fn receipt_run_has_registered_tasks(
-    repo_root: &Path,
-    full_receipt: &Path,
-) -> Result<bool, B3Error> {
-    let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_receipt) else {
-        return Ok(false);
-    };
-    Ok(!super::paths::read_run_task_ids(&run_dir)?.is_empty())
-}
-
 /// Resolves the single provable owner of `full_log` across every non-symlink directory under
 /// `<run_dir>` (including top-level and nested `review-loop/` and `dispatches/`).
 ///
@@ -6455,10 +6443,10 @@ fn check_dest_receipt_task_id(
     full_receipt: &Path,
     eff_task_id: &str,
     receipt_rel: &str,
-) -> Result<(), B3Error> {
+) -> Result<Option<HashMap<String, String>>, B3Error> {
     let meta = match std::fs::symlink_metadata(full_receipt) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(fail(
                 format!("VERIFY_RUN_FAIL: failed to inspect destination receipt: {e}"),
@@ -6493,7 +6481,7 @@ fn check_dest_receipt_task_id(
             1,
         ));
     }
-    Ok(())
+    Ok(Some(kv))
 }
 
 /// Rejects writing `full_path` when its parent directory already holds an entry whose name
@@ -7132,16 +7120,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             }
         }
     }
-    let receipt_lease = super::paths::authorize_verify_write_target_with_attempt_ci(
+    let init_auth = super::paths::authorize_verify_write_targets_with_attempt(
         &repo_root,
         &full_receipt,
-        scoped_task,
-        explicit_attempt.as_ref(),
-        None,
-        repo_case_ins,
-    )?;
-    let log_lease = super::paths::authorize_verify_write_target_with_attempt_ci(
-        &repo_root,
         &full_log,
         scoped_task,
         explicit_attempt.as_ref(),
@@ -7150,21 +7131,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     )?;
     // Receipt and log destinations must always belong to the same canonical run (both for fresh
     // execution and cross-run `--reuse-from`, which materializes destination-run logs).
-    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
-    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
-    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
-        (Some(rr), Some(lr)) => {
-            if repo_case_ins {
-                rr.to_string_lossy()
-                    .eq_ignore_ascii_case(&lr.to_string_lossy())
-            } else {
-                rr == lr
-            }
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_canonical_run {
+    if !init_auth.same_canonical_run {
         return Err(fail(
             format!(
                 "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
@@ -7172,18 +7139,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             1,
         ));
     }
-    let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
-    if !log_lease.matches(&receipt_lease, lease_case_ins) {
-        return Err(fail(
-            "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
-            1,
-        ));
-    }
-    let write_lease = log_lease;
-    let dest_schema_mode = match receipt_run.as_deref() {
-        Some(rr) => super::paths::read_run_schema_mode(rr)?,
-        None => super::paths::RunSchemaMode::LegacyV1,
-    };
+    let write_lease = init_auth.lease;
+    let receipt_run = init_auth.run_dir;
+    let dest_schema_mode = init_auth.schema_mode;
+    let init_live_plan = init_auth.live_plan;
     let dest_run_id = receipt_run
         .as_deref()
         .and_then(|rr| rr.file_name())
@@ -7224,6 +7183,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let emit_v2_identity =
         receipt_run.is_none() || dest_schema_mode == super::paths::RunSchemaMode::AttemptAwareV2;
     let bound_dispatch_rec = write_lease.bound_dispatch_record().cloned();
+    let mut loaded_plan_for_comma: Option<super::plan::CanonicalPlan> = None;
     let (dest_plan_fp, dest_contract_fp) = if emit_v2_identity {
         let mut plan_fp = String::new();
         let mut contract_fp = bound_dispatch_rec
@@ -7232,20 +7192,25 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             .unwrap_or_default();
         if let Some(rr) = receipt_run.as_deref() {
             let is_rs = run_dir_is_research(rr);
-            let live_fps = super::paths::load_live_plan_task_fps(rr, is_rs)?;
+            let live_plan_tuple = match init_live_plan {
+                Some(t) => Some(t),
+                None => super::paths::load_live_plan_task_fps_with_plan(rr, is_rs)?,
+            };
+            let live_fps_ref = live_plan_tuple.as_ref().map(|(_, _, fps)| fps);
             if let Some(ref brec) = bound_dispatch_rec {
-                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                validate_bound_dispatch_live_fps(live_fps_ref, brec)?;
             }
-            if let (Some(plan), _) = super::runs::load_optional_dispatch_context(rr, is_rs, None)? {
+            if let Some((plan, _, fps)) = live_plan_tuple {
                 plan_fp = plan.whole_plan_fingerprint.clone();
                 if contract_fp.is_empty() {
                     if let Some(tid) = scoped_task {
-                        if let Some(task) = plan.tasks.iter().find(|t| t.id == tid) {
-                            if let Ok(tfp) = super::plan::compute_task_contract_fp(&plan, task) {
-                                contract_fp = tfp;
-                            }
+                        if let Some(tfp) = fps.get(tid) {
+                            contract_fp = tfp.clone();
                         }
                     }
+                }
+                if relevant_paths.contains(',') {
+                    loaded_plan_for_comma = Some(plan);
                 }
             }
         }
@@ -7253,17 +7218,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     } else {
         (String::new(), String::new())
     };
-    let recheck_write_targets = || -> Result<(), B3Error> {
-        super::paths::authorize_verify_write_target_with_attempt_ci(
+    let recheck_write_targets = || -> Result<bool, B3Error> {
+        let auth = super::paths::authorize_verify_write_targets_with_attempt(
             &repo_root,
             &full_receipt,
-            scoped_task,
-            explicit_attempt.as_ref(),
-            Some(&write_lease),
-            repo_case_ins,
-        )?;
-        super::paths::authorize_verify_write_target_with_attempt_ci(
-            &repo_root,
             &full_log,
             scoped_task,
             explicit_attempt.as_ref(),
@@ -7272,11 +7230,15 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         )?;
         if emit_v2_identity {
             if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
-                let live_fps = super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
-                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                // Worker authorization already validated live plan FPs against the bound dispatch.
+                if auth.live_plan.is_none() {
+                    let live_fps =
+                        super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
+                    validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                }
             }
         }
-        Ok(())
+        Ok(auth.has_registered_tasks)
     };
     let acquire_verify_mutation_lock =
         || -> Result<Option<super::runs::StateLockGuard>, B3Error> {
@@ -7298,13 +7260,22 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     };
 
     let known_comma_paths = if relevant_paths.contains(',') {
-        match receipt_run.as_deref() {
-            Some(rr) => {
-                let (plan, _) =
-                    super::runs::load_optional_dispatch_context(rr, run_dir_is_research(rr), None)?;
-                super::runs::collect_plan_comma_paths(plan.as_ref())
+        if let Some(ref plan) = loaded_plan_for_comma {
+            super::runs::collect_plan_comma_paths(Some(plan))
+        } else {
+            match receipt_run.as_deref() {
+                Some(rr) => {
+                    let plan_opt = super::paths::load_validated_run_plan(
+                        rr,
+                        run_dir_is_research(rr),
+                        "DISPATCH_FAIL",
+                        None,
+                    )?
+                    .map(|(p, _)| p);
+                    super::runs::collect_plan_comma_paths(plan_opt.as_ref())
+                }
+                None => Vec::new(),
             }
-            None => Vec::new(),
         }
     } else {
         Vec::new()
@@ -7642,7 +7613,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
                                 recheck_write_targets()?;
                                 check_case_collision(&full_receipt, "receipt")?;
-                                check_dest_receipt_task_id(
+                                let pre_own = check_dest_receipt_task_id(
                                     &full_receipt,
                                     &eff_task_id,
                                     &receipt_rel,
@@ -7660,22 +7631,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                         ));
                                     }
                                 };
-                                let pre_own = std::fs::symlink_metadata(&full_receipt)
-                                    .ok()
-                                    .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
-                                    .and_then(|_| {
-                                        super::paths::read_nonlink_file_checked(
-                                            &full_receipt,
-                                            &receipt_rel,
-                                            "VERIFY_RUN_FAIL",
-                                        )
-                                        .ok()
-                                    })
-                                    .and_then(|raw| parse_receipt_kv(&raw).ok())
-                                    .filter(|rkv| {
-                                        rkv.get("task_id").map(|s| s.trim())
-                                            == Some(eff_task_id.as_str())
-                                    });
                                 check_dest_log_ownership(
                                     &repo_root,
                                     &full_log,
@@ -7826,11 +7781,14 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
+                        let already_locked_and_checked = reuse_ns_lock.is_some();
                         if reuse_ns_lock.is_none() {
                             reuse_ns_lock = acquire_verify_mutation_lock()?;
                         }
                         let publish_res = (|| -> Result<(), B3Error> {
-                            recheck_write_targets()?;
+                            if !already_locked_and_checked || wrote_cross_run_log {
+                                recheck_write_targets()?;
+                            }
                             check_case_collision(&full_receipt, "receipt")?;
                             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                             write_atomic_lf(&full_receipt, &receipt_body)?;
@@ -7882,7 +7840,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        recheck_write_targets()?;
+        let has_registered_tasks_pre = recheck_write_targets()?;
         // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
         // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
         check_case_collision(&full_receipt, "receipt")?;
@@ -7902,23 +7860,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 ));
             }
         };
-        let enforce_dest_owner =
-            has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        let enforce_dest_owner = has_reuse || has_registered_tasks_pre;
         let pre_existing_own_receipt = if enforce_dest_owner {
-            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-            let own_kv = std::fs::symlink_metadata(&full_receipt)
-                .ok()
-                .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
-                .and_then(|_| {
-                    super::paths::read_nonlink_file_checked(
-                        &full_receipt,
-                        &receipt_rel,
-                        "VERIFY_RUN_FAIL",
-                    )
-                    .ok()
-                })
-                .and_then(|raw| parse_receipt_kv(&raw).ok())
-                .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
+            let own_kv = check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
             check_dest_log_ownership(
                 &repo_root,
                 &full_log,
@@ -8301,7 +8245,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     }
     let log_disp = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        recheck_write_targets()?;
+        let has_registered_tasks_now = recheck_write_targets()?;
 
         // Recheck receipt case collision and ownership before writing the sibling log so a rejected
         // destination receipt never clobbers its log file.
@@ -8316,8 +8260,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 ));
             }
         };
-        let enforce_dest_owner_now =
-            enforce_dest_owner || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        let enforce_dest_owner_now = enforce_dest_owner || has_registered_tasks_now;
         if enforce_dest_owner_now {
             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
             check_dest_log_ownership(
@@ -8420,20 +8363,24 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         let receipt_body = receipt_fields.join("\n") + "\n";
         let wrote_fresh_log = !log_disp_now.eq_ignore_ascii_case("none");
         let publish_res = (|| -> Result<(), B3Error> {
-            recheck_write_targets()?;
-            check_case_collision(&full_receipt, "receipt")?;
-            if enforce_dest_owner_now {
-                check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-                check_dest_log_ownership(
-                    &repo_root,
-                    &full_log,
-                    &full_receipt,
-                    &eff_task_id,
-                    &log_rel,
-                    pre_existing_own_receipt.as_ref(),
-                    log_existed_now,
-                    repo_case_ins,
-                )?;
+            // When no log was written, `_ns_lock` has remained held with zero intervening I/O
+            // since the post-exec recheck above; only re-run ownership checks after log streaming.
+            if wrote_fresh_log {
+                recheck_write_targets()?;
+                check_case_collision(&full_receipt, "receipt")?;
+                if enforce_dest_owner_now {
+                    check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                    check_dest_log_ownership(
+                        &repo_root,
+                        &full_log,
+                        &full_receipt,
+                        &eff_task_id,
+                        &log_rel,
+                        pre_existing_own_receipt.as_ref(),
+                        log_existed_now,
+                        repo_case_ins,
+                    )?;
+                }
             }
             write_atomic_lf(&full_receipt, &receipt_body)?;
             Ok(())
