@@ -2288,15 +2288,11 @@ fn is_canonical_reused_read_path(p: &str) -> bool {
 fn validate_bound_dispatch_live_fps(
     live_fps: Option<&HashMap<String, String>>,
     brec: &super::paths::BoundDispatchRecord,
-    explicit_attempt: bool,
-    is_worker: bool,
 ) -> Result<(), B3Error> {
     let Some(fps) = live_fps else {
         return Ok(());
     };
-    if (!brec.is_active || explicit_attempt || is_worker)
-        && fps.get(&brec.task_id).map(String::as_str) != Some(brec.dispatch_fingerprint.as_str())
-    {
+    if fps.get(&brec.task_id).map(String::as_str) != Some(brec.dispatch_fingerprint.as_str()) {
         return Err(fail(
             format!(
                 "VERIFY_CONTRACT_MISMATCH: bound dispatch '{}' contract invalidated by live plan",
@@ -7054,7 +7050,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         ));
     }
     let write_lease = log_lease;
-    let is_worker_lease = matches!(write_lease, super::paths::VerifyWriteLease::Worker { .. });
     let dest_schema_mode = match receipt_run.as_deref() {
         Some(rr) => super::paths::read_run_schema_mode(rr)?,
         None => super::paths::RunSchemaMode::LegacyV1,
@@ -7109,12 +7104,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             let is_rs = run_dir_is_research(rr);
             let live_fps = super::paths::load_live_plan_task_fps(rr, is_rs)?;
             if let Some(ref brec) = bound_dispatch_rec {
-                validate_bound_dispatch_live_fps(
-                    live_fps.as_ref(),
-                    brec,
-                    explicit_attempt.is_some(),
-                    is_worker_lease,
-                )?;
+                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
             }
             if let Ok((Some(plan), _)) =
                 super::runs::load_optional_dispatch_context(rr, is_rs, None)
@@ -7152,16 +7142,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         )?;
         if emit_v2_identity {
             if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
-                if !brec.is_active || explicit_attempt.is_some() || is_worker_lease {
-                    let live_fps =
-                        super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
-                    validate_bound_dispatch_live_fps(
-                        live_fps.as_ref(),
-                        brec,
-                        explicit_attempt.is_some(),
-                        is_worker_lease,
-                    )?;
-                }
+                let live_fps = super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
+                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
             }
         }
         Ok(())

@@ -6321,7 +6321,13 @@ fn setup_diff_base_reuse(label: &str, a2_reads: &str, record_a2: bool) -> DiffBa
     }
 }
 
-fn write_attempt_completed_progress(fx: &DiffBaseFixture, agent: &str, att_id: &str) {
+fn write_attempt_progress(
+    fx: &DiffBaseFixture,
+    status: &str,
+    integration: &str,
+    agent: &str,
+    att_id: &str,
+) {
     let r = fx.hs.repo_str();
     let hdr = fx.hs.progress_header(&fx.b0, "1");
     let (pre, _) = hdr.split_once("## Tasks").unwrap();
@@ -6340,11 +6346,15 @@ fn write_attempt_completed_progress(fx: &DiffBaseFixture, agent: &str, att_id: &
         "{pre}## Tasks\n\
          | id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |{att_col}\n\
          | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |{att_sep}\n\
-         | T001 | completed | SHARED_DISJOINT_WRITES | {r} | {} | src/f1.txt | {} | {} | PASS | integrated | {agent} | 1 | {} |{tail_cell}\n\
+         | T001 | {status} | SHARED_DISJOINT_WRITES | {r} | {} | src/f1.txt | {} | {} | PASS | {integration} | {agent} | 1 | {} |{tail_cell}\n\
          | T002 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f2.txt | none | none | pending | pending | none | none | none |{empty_tail}\n\
          | T003 | pending | SHARED_DISJOINT_WRITES | {r} | {} | src/f3.txt | none | none | pending | pending | none | none | none |{empty_tail}\n",
         fx.b1, fx.c_sha, fx.rcpt, fx.fps["T001"], fx.b0, fx.b0
     ));
+}
+
+fn write_attempt_completed_progress(fx: &DiffBaseFixture, agent: &str, att_id: &str) {
+    write_attempt_progress(fx, "completed", "integrated", agent, att_id);
 }
 
 #[test]
@@ -6622,5 +6632,42 @@ fn v293_prb_r4_03_split_freshness_anchor_preserves_dest_reads() {
             .iter()
             .any(|s| s.contains("src/unrelated.txt")),
         "R4-3: expected src/unrelated.txt stale: {un_raw}"
+    );
+
+    // R5-1: status=verified, integration=pending must enforce the same split provenance anchors.
+    git_in(&fx.hs.repo, &["checkout", "-qb", "vp-base", &fx.c_sha]);
+    write_attempt_progress(&fx, "verified", "pending", "agent-1", "T001#2");
+    let (_, vp_j, vp_raw) = fx.hs.run_check_json(&[]);
+    assert!(
+        !json_str_array(&vp_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:")),
+        "R5-1: verified/pending baseline must preserve split B0/B1 anchors: {vp_raw}"
+    );
+    git_in(&fx.hs.repo, &["checkout", "-q", "mut-dep"]);
+    write_attempt_progress(&fx, "verified", "pending", "agent-1", "T001#2");
+    let (vdep_rc, vdep_j, vdep_raw) = fx.hs.run_check_json(&[]);
+    assert_eq!(
+        vdep_rc, 2,
+        "R5-1: verified/pending must catch source-only src/dep.txt mutation: {vdep_raw}"
+    );
+    assert!(
+        json_str_array(&vdep_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:") && s.contains("src/dep.txt")),
+        "R5-1: expected T001 stale on src/dep.txt: {vdep_raw}"
+    );
+    git_in(&fx.hs.repo, &["checkout", "-q", "mut-unrel"]);
+    write_attempt_progress(&fx, "verified", "pending", "agent-1", "T001#2");
+    let (vun_rc, vun_j, vun_raw) = fx.hs.run_check_json(&[]);
+    assert_eq!(
+        vun_rc, 2,
+        "R5-1: verified/pending must catch dest-only src/unrelated.txt mutation: {vun_raw}"
+    );
+    assert!(
+        json_str_array(&vun_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:") && s.contains("src/unrelated.txt")),
+        "R5-1: expected T001 stale on src/unrelated.txt: {vun_raw}"
     );
 }

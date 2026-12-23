@@ -21646,9 +21646,52 @@ fn pr102_r5_replanned_worker_must_not_invalidate_current_parent_receipt() {
 
     let (rc, out, err) = pr102_r5_worker_verify(&h, "T002", b, "echo ok");
     assert_eq!(rc, 0, "unaffected dispatch must remain usable: {out} {err}");
-    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
-    assert_eq!(rc, 0, "parent must remain authorized: {out} {err}");
     let path = h.receipt_path("T001");
+    // While stale w1 (T001#1, fp_a) is still active, neither stale w1 nor parent may bind
+    // current-contract proof to the invalidated active dispatch.
+    let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, "echo ok");
+    assert_ne!(rc, 0, "stale active worker must fail: {out} {err}");
+    assert!(
+        format!("{out} {err}").contains("STATE_OWNERSHIP"),
+        "expected STATE_OWNERSHIP for stale active worker: {out} {err}"
+    );
+    assert!(!Path::new(&path).exists(), "stale worker wrote receipt");
+    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
+    assert_ne!(
+        rc, 0,
+        "parent must not bind new proof to stale active dispatch: {out} {err}"
+    );
+    assert!(
+        format!("{out} {err}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "expected VERIFY_CONTRACT_MISMATCH while stale w1 is active: {out} {err}"
+    );
+    assert!(!Path::new(&path).exists(), "invalid receipt was written");
+
+    // Once stale w1 exit is confirmed cancelled, parent verify-run produces immediately valid proof.
+    let (rc, out, err) = h.dispatch_exit("T001", "w1", true, "cancelled");
+    assert_eq!(rc, 0, "cancel stale w1 failed: {out} {err}");
+    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
+    assert_eq!(rc, 0, "parent must succeed after w1 cancelled: {out} {err}");
+    let parent_text = fs::read_to_string(&path).unwrap();
+    assert!(
+        parent_text.contains(&format!("contract_fingerprint={new_a}"))
+            && !parent_text.contains("attempt_id="),
+        "parent receipt must carry new contract_fingerprint and no attempt_id:\n{parent_text}"
+    );
+    let (vrc, vout, verr) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &root,
+        "--receipt-path",
+        &path,
+        "--relevant-paths",
+        a,
+    ]);
+    assert_eq!(
+        vrc, 0,
+        "parent receipt failed immediate verify-check: {vout} {verr}"
+    );
     let parent = fs::read(&path).unwrap();
     let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, "echo ok");
     assert_eq!(

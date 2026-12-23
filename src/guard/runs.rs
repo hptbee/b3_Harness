@@ -5205,6 +5205,28 @@ impl<'a> RunEvaluator<'a> {
                         diff_c,
                     )
                 };
+            let check_provenance_fresh = |anc_c: &mut HashMap<(String, String), bool>,
+                                          diff_c: &mut HashMap<String, Vec<String>>|
+             -> Vec<B3Error> {
+                let mut errs = Vec::new();
+                for (pbase, preads) in &provenance_anchors {
+                    if let Err(e) = check_freshness_with_snapshot(
+                        self.wt_root,
+                        self.live_head,
+                        pbase,
+                        pbase,
+                        preads,
+                        &effective_owned,
+                        self.combined_ignore,
+                        &self.wt_maps.dirty_all,
+                        anc_c,
+                        diff_c,
+                    ) {
+                        errs.push(e);
+                    }
+                }
+                errs
+            };
             if !row.readiness.is_empty() && !matches!(row.readiness.as_str(), "draft" | "ready") {
                 out.stale_or_unproven_work
                     .push(format!("{}:INVALID_READINESS({})", task.id, row.readiness));
@@ -5388,6 +5410,11 @@ impl<'a> RunEvaluator<'a> {
                             .push(format!("{}:{}", task.id, e.message));
                         out.changed_task_ids.insert(task.id.clone());
                     }
+                }
+                for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    out.stale_or_unproven_work
+                        .push(format!("{}:{}", task.id, e.message));
+                    out.changed_task_ids.insert(task.id.clone());
                 }
                 continue;
             }
@@ -5613,24 +5640,11 @@ impl<'a> RunEvaluator<'a> {
                     }
                 }
             }
-            for (pbase, preads) in &provenance_anchors {
-                if let Err(e) = check_freshness_with_snapshot(
-                    self.wt_root,
-                    self.live_head,
-                    pbase,
-                    pbase,
-                    preads,
-                    &effective_owned,
-                    self.combined_ignore,
-                    &self.wt_maps.dirty_all,
-                    &mut self.ancestry_cache,
-                    &mut self.diff_cache,
-                ) {
-                    if e.code == 2 {
-                        out.changed_task_ids.insert(task.id.clone());
-                    }
-                    proof_reasons.push(e.message);
+            for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                if e.code == 2 {
+                    out.changed_task_ids.insert(task.id.clone());
                 }
+                proof_reasons.push(e.message);
             }
 
             if isolated_unintegrated {
