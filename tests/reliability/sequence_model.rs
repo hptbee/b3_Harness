@@ -7038,7 +7038,7 @@ fn v293_prc_prune_tasks_clears_mark_integrated_prereq_on_invalidation() {
         "--task-id",
         "T001",
         "--verify-cmd",
-        ok_cmd(),
+        "echo ok",
         "--receipt-path",
         &rcpt,
         "--relevant-paths",
@@ -7314,7 +7314,8 @@ fn v293_prc_effective_high_risk_review_state_never_emits_ledger_pass() {
     hs.write_plan(plan);
     let c1 = hs.commit_file("docs/note.md", "note\n", "T001");
     assert_eq!(
-        hs.verify_task(&hs.repo, "T001", ok_cmd(), "docs/note.md").0,
+        hs.verify_task(&hs.repo, "T001", "echo ok", "docs/note.md")
+            .0,
         0
     );
     let wr = hs.repo_str();
