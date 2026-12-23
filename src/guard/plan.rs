@@ -1536,12 +1536,29 @@ pub(crate) fn parse_evidence_index_checked(
 
     for raw in md.replace("\r\n", "\n").lines() {
         let trim = raw.trim();
-        if trim.is_empty() || trim.starts_with('#') || !trim.starts_with('|') {
+        if trim.is_empty() || trim.starts_with('#') {
             state = EvTable::None;
             continue;
         }
-        let Some(cols) = crate::guard::paths::split_md_table_cells(trim) else {
-            let sep_cols = trim.trim_matches('|').split('|').count();
+        let row_line: std::borrow::Cow<'_, str> = if trim.starts_with('|') {
+            std::borrow::Cow::Borrowed(trim)
+        } else if (!matches!(state, EvTable::None | EvTable::Invalid) && trim.contains('|'))
+            || (matches!(state, EvTable::None)
+                && trim.split_once('|').is_some_and(|(first, _)| {
+                    matches!(
+                        first.trim().to_ascii_lowercase().as_str(),
+                        "source_id" | "claim_id"
+                    )
+                }))
+        {
+            errors.push("malformed evidence-index table row missing leading '|'".to_string());
+            std::borrow::Cow::Owned(format!("|{trim}"))
+        } else {
+            state = EvTable::None;
+            continue;
+        };
+        let Some(cols) = crate::guard::paths::split_md_table_cells(&row_line) else {
+            let sep_cols = row_line.trim_matches('|').split('|').count();
             state = match state {
                 EvTable::ExpectSep { kind, cols } => {
                     if sep_cols != cols {

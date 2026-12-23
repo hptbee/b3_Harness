@@ -9749,7 +9749,10 @@ fn v293_prd_r1_corrective_regressions() {
     assert_eq!(hs.dispatch_exit("T001", "w1b", true, "completed").0, 0);
     let out_c = hs.commit_file("src/a.txt", "a v2\n", "impl a");
     let _late_c = hs.commit_file("src/late.txt", "late v2\n", "drift late");
-    assert_eq!(hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt").0, 0);
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T001", "echo ok", "src/a.txt").0,
+        0
+    );
     hs.write_progress(&format!(
         "{hdr}{}",
         done_row(
@@ -9777,6 +9780,138 @@ fn v293_prd_r1_corrective_regressions() {
                     .any(|entry| format!("{entry:?}").contains("src/late.txt"))
             }),
         "F01 positive control must record src/late.txt in stale_or_unproven_work: {d_raw}"
+    );
+
+    // R2-02: Missing progress.md must still inspect approach/<task>.md during completed exit:
+    // - contradictory approach/<task>.md fails closed before mutating the dispatch record
+    // - cancellation, failed exit, and unrelated sibling completed exit remain allowed
+    // - valid late-discovered watched_paths/read_only_deps are captured into read_snapshot
+    let hs2 = RunHarness::new("prd-r2-02-no-progress", "ship");
+    write_lf(&hs2.repo.join("src/a.txt"), "a\n");
+    write_lf(&hs2.repo.join("src/b.txt"), "b\n");
+    write_lf(&hs2.repo.join("src/late.txt"), "late v1\n");
+    git_in(&hs2.repo, &["add", "."]);
+    git_in(&hs2.repo, &["commit", "-qm", "seed r2-02"]);
+    hs2.write_plan(plan);
+    let r2_fp1 = hs2.task_fp("T001");
+    let r2_fp2 = hs2.task_fp("T002");
+    assert!(
+        !hs2.run_dir.join("progress.md").exists(),
+        "R2-02 fixture requires progress.md to be absent"
+    );
+    assert_eq!(
+        hs2.dispatch_record(
+            "T001",
+            "w1",
+            "1",
+            &r2_fp1,
+            "SHARED_DISJOINT_WRITES",
+            &hs2.repo,
+            "src/a.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        hs2.dispatch_record(
+            "T002",
+            "w2",
+            "1",
+            &r2_fp2,
+            "SHARED_DISJOINT_WRITES",
+            &hs2.repo,
+            "src/b.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    // Conflicting approach/T001.md with absent progress.md must block completed exit without mutation.
+    write_lf(
+        &hs2.run_dir.join("approach/T001.md"),
+        "# T001\n- watched_paths: src/a.txt\n- watched_paths: src/late.txt\n",
+    );
+    let r2_t1_file = fs::read_dir(hs2.run_dir.join("dispatches"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            fs::read_to_string(p)
+                .map(|s| s.contains("task_id=T001\n"))
+                .unwrap_or(false)
+        })
+        .unwrap();
+    let r2_t1_before = fs::read(&r2_t1_file).unwrap();
+    let (r2_bad_rc, r2_bad_o, r2_bad_e) = hs2.dispatch_exit("T001", "w1", true, "completed");
+    assert_ne!(
+        r2_bad_rc, 0,
+        "R2-02 completed exit must fail closed on conflicting approach/T001.md even without progress.md: {r2_bad_o}\n{r2_bad_e}"
+    );
+    assert_eq!(
+        fs::read(&r2_t1_file).unwrap(),
+        r2_t1_before,
+        "R2-02 failed completed exit must not mutate T001 dispatch record"
+    );
+    // Corrupt (non-UTF-8) approach/T001.md with absent progress.md must also fail closed without mutation.
+    fs::write(hs2.run_dir.join("approach/T001.md"), [0xff]).unwrap();
+    let (r2_utf_rc, r2_utf_o, r2_utf_e) = hs2.dispatch_exit("T001", "w1", true, "completed");
+    assert_ne!(
+        r2_utf_rc, 0,
+        "R2-02 completed exit must fail closed on unreadable approach/T001.md without progress.md: {r2_utf_o}\n{r2_utf_e}"
+    );
+    assert_eq!(
+        fs::read(&r2_t1_file).unwrap(),
+        r2_t1_before,
+        "R2-02 failed completed exit on corrupt approach/T001.md must not mutate T001 dispatch record"
+    );
+    // Sibling T002 (no approach file, no progress.md) can still complete; T001 can still cancel/fail.
+    assert_eq!(
+        hs2.dispatch_exit("T002", "w2", true, "completed").0,
+        0,
+        "R2-02 sibling T002 completed exit without progress.md or approach/T002.md must stay allowed"
+    );
+    assert_eq!(
+        hs2.dispatch_exit("T001", "w1", true, "failed").0,
+        0,
+        "R2-02 failed exit must remain allowed when approach/T001.md has conflicts"
+    );
+    // Valid late-discovered read_only_deps in approach/T001.md with absent progress.md must be persisted.
+    write_lf(
+        &hs2.run_dir.join("approach/T001.md"),
+        "# T001\n- read_only_deps: src/late.txt\n",
+    );
+    assert_eq!(
+        hs2.dispatch_record(
+            "T001",
+            "w1c",
+            "1",
+            &r2_fp1,
+            "SHARED_DISJOINT_WRITES",
+            &hs2.repo,
+            "src/a.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        hs2.dispatch_exit("T001", "w1c", true, "completed").0,
+        0,
+        "R2-02 valid approach/T001.md completed exit must succeed without progress.md"
+    );
+    let r2_t1_done = fs::read_dir(hs2.run_dir.join("dispatches"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find_map(|p| {
+            let s = fs::read_to_string(&p).ok()?;
+            (s.contains("task_id=T001\n") && s.contains("agent_id=w1c\n")).then_some(s)
+        })
+        .expect("R2-02 exited dispatch record for w1c");
+    assert!(
+        r2_t1_done.contains("read_snapshot=") && r2_t1_done.contains("src/late.txt"),
+        "R2-02 completed exit without progress.md must preserve late read src/late.txt in read_snapshot:\n{r2_t1_done}"
     );
 
     // F02 negative controls: bad headers, bad row width, and WITHHELD/BLOCKED claims.
@@ -9880,6 +10015,44 @@ fn v293_prd_r1_corrective_regressions() {
                         .is_some_and(|s| s.starts_with(&format!("U001:claim:C001:{disp}:")))
                 })),
             "F02 {disp} must record unproven claim evidence: {raw}"
+        );
+
+        // R2-01: Removing ONLY the leading pipe from the WITHHELD/BLOCKED claim row must NOT
+        // silently drop the claim, clear seen_claims, or make U001 eligible.
+        let ev_missing_pipe = ev_disp.replace("| C001 |", "C001 |");
+        assert_ne!(ev_missing_pipe, ev_disp);
+        write_lf(&rhs.run_dir.join("evidence-index.md"), &ev_missing_pipe);
+        let (mp_pc, mp_po, mp_pe) = rhs.b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &rwr,
+            "--plan-path",
+            rhs.run_dir.join("research-plan.md").to_str().unwrap(),
+            "--evidence-index",
+            rhs.run_dir.join("evidence-index.md").to_str().unwrap(),
+        ]);
+        assert_ne!(
+            mp_pc, 0,
+            "R2-01 {disp}: plan-check must reject claim row missing leading pipe: {mp_po}\n{mp_pe}"
+        );
+        let (mp_rc, mp_j, mp_raw) = rhs.run_check_json(&[]);
+        assert_eq!(
+            mp_rc, 2,
+            "R2-01 {disp}: run-check must block on claim row missing leading pipe: {mp_raw}"
+        );
+        assert_eq!(
+            mp_j.get("eligible_candidates")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "R2-01 {disp}: U001 must NEVER become eligible when claim row lacks leading pipe: {mp_raw}"
+        );
+        let (mp_dc, mp_do, mp_de) =
+            rhs.dispatch_with_stage("U001", "rw-mp", "1", &rfp, "C", "docs/out.md");
+        assert_ne!(
+            mp_dc, 0,
+            "R2-01 {disp}: run-dispatch must reject U001 when claim row lacks leading pipe: {mp_do}\n{mp_de}"
         );
     }
 
@@ -10055,7 +10228,10 @@ fn v293_prd_r1_corrective_regressions() {
     hp.write_plan(aplan);
     let pfp = hp.task_fp("T001");
     let pc1 = hp.commit_file("src/a.txt", "done\n", "impl f07");
-    assert_eq!(hp.verify_task(&hp.repo, "T001", ok_cmd(), "src/a.txt").0, 0);
+    assert_eq!(
+        hp.verify_task(&hp.repo, "T001", "echo ok", "src/a.txt").0,
+        0
+    );
     let phdr_base = hp.progress_header(&pbase, "1");
     for (label, status_lines) in [
         ("PASS_then_pass", "- run_status: PASS\n- run_status: pass\n"),

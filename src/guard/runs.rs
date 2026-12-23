@@ -1719,37 +1719,54 @@ pub(crate) fn load_optional_dispatch_context(
         (run_dir.join("master-plan.md"), "master-plan.md")
     };
     let prog_file = run_dir.join("progress.md");
-    let prog_opt = match read_optional_nonlink(&prog_file, "progress.md")? {
-        Some(prog_raw) => {
-            let mut p = parse_progress_markdown(&prog_raw, is_research);
-            let approach_dir = run_dir.join("approach");
-            let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
-                Ok(m) => {
-                    if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
-                        return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
+    let mut prog_opt = read_optional_nonlink(&prog_file, "progress.md")?
+        .map(|prog_raw| parse_progress_markdown(&prog_raw, is_research));
+    if prog_opt.is_some() || only_task.is_some() {
+        let approach_dir = run_dir.join("approach");
+        let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                    return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
+                    1,
+                ));
+            }
+        };
+        if has_approach_dir {
+            if let Some(tid) = only_task {
+                if is_valid_task_id(tid)
+                    && !prog_opt
+                        .as_ref()
+                        .is_some_and(|p| p.rows.iter().any(|r| r.id == tid))
+                {
+                    match fs::symlink_metadata(approach_dir.join(format!("{tid}.md"))) {
+                        Ok(_) => {
+                            let p = prog_opt.get_or_insert_with(|| ParsedProgress {
+                                is_research,
+                                ..Default::default()
+                            });
+                            p.rows.push(ParsedProgressRow {
+                                id: tid.to_string(),
+                                ..Default::default()
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(fail(
+                                format!("DISPATCH_FAIL: failed inspecting approach/{tid}.md: {e}"),
+                                1,
+                            ));
+                        }
                     }
-                    true
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
-                        1,
-                    ));
-                }
-            };
-            if has_approach_dir {
-                if let Some(tid) = only_task {
-                    if is_valid_task_id(tid)
-                        && !p.rows.iter().any(|r| r.id == tid)
-                        && fs::symlink_metadata(approach_dir.join(format!("{tid}.md"))).is_ok()
-                    {
-                        p.rows.push(ParsedProgressRow {
-                            id: tid.to_string(),
-                            ..Default::default()
-                        });
-                    }
-                }
+            }
+            if let Some(ref mut p) = prog_opt {
                 for row in &mut p.rows {
                     if !is_valid_task_id(&row.id) || only_task.is_some_and(|id| id != row.id) {
                         continue;
@@ -1782,10 +1799,8 @@ pub(crate) fn load_optional_dispatch_context(
                     }
                 }
             }
-            Some(p)
         }
-        None => None,
-    };
+    }
     let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
         Some(plan_raw) => {
             // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
