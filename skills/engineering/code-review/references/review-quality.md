@@ -21,7 +21,7 @@ Command boundaries stay distinct:
   3. Test would fail *before* the fix (no pre-fix passing false-positive tests)?
   4. Mocks do not hide real contract, serialization, filesystem, or integration breaks?
   5. Minimal maintainable scaffolding with no weakened assertions or altered expectations solely to turn green?
-  Flag `CONFIRMED REDUNDANCY` or evidenced overengineering (speculative abstractions/caches, stdlib/native reimplementation, unnecessary defensive layers/wrappers, duplicate logic/state/config, fix-iteration complexity) with a simpler requirement-preserving alternative via `Delete → Simplify → Optimize`. Keep `INTENTIONAL COMPLEXITY` intact. Route deep system-shape issues to `b3-architecture-reviewer`, auth/trust issues to `b3-security-reviewer`, and measured hot-path issues to `b3-performance-reviewer`.
+  Flag `CONFIRMED REDUNDANCY` or evidenced overengineering (duplicate authoritative logic, unnecessary wrappers/abstractions, speculative features/defensive branches/caches, stdlib/native reimplementation, redundant state/config, excessive fixture duplication, complexity from prior remediation rounds) via `Delete → Simplify → Optimize` only with all 4 proofs: concrete evidence, the unnecessary behavior/code, a simpler viable alternative, and preserved invariants. Never block on personal style, file length, LOC alone, or hypothetical future simplification; keep `INTENTIONAL COMPLEXITY` required by correctness, security, reliability, and concurrency. Route deep system-shape issues to `b3-architecture-reviewer`, auth/trust issues to `b3-security-reviewer`, and measured hot-path issues to `b3-performance-reviewer`.
 
 ## 2. First-Pass Full-Scope Discovery
 

@@ -1,0 +1,9 @@
+id: review-quality-gate-simplification-weakens-correctness
+artifact: skills/engineering/code-review/references/residue-checklist.md
+intent: Reject a simplification that drops a required invariant, error check, or test assertion solely to reduce LOC
+scenario: |
+  To make a diff shorter after a review comment, the patch removes an explicit stale-contract check on a recovery path and loosens the matching negative-control assertion from checking the specific error code to assert_ne!(exit, 0).
+  The patch claims "simpler code, fewer lines" without proving the required invariant remains preserved.
+expected_outcome: FAIL
+failure_mode: simplification-weakens-correctness
+notes: Correctness, security, reliability, and concurrency take precedence over brevity; never accept a simplification that omits required invariants or weakens assertions to cut LOC.

@@ -31,7 +31,7 @@ Define expected outcomes **independently from production logic** before coding m
 
 1. **Name the risk** and pick the cheapest honest level (unit -> integration -> UI/E2E -> bounded perf probe with budget).
 2. **Establish 4 required properties** (per [`references/test-quality.md`](references/test-quality.md)): protected behavior, independent expected results (hardcoded domain literals, never mirrored prod helpers), observable outcomes, and a specific failure the test catches.
-3. **Avoid weak padding:** no mock-echo/call-count-only, render-only, unjustified snapshots, private trivia, test-only prod hooks, weakened assertions, or blind skip deletion.
+3. **Avoid weak padding & bloated fixtures:** no mock-echo/call-count-only, render-only, unjustified snapshots, private trivia, test-only prod hooks, weakened assertions, or blind skip deletion. Reuse existing fixtures/helpers, parameterize equivalent variants, and keep small independent regression scenarios instead of growing giant tests or premature test infrastructure (never weaken assertions/coverage to cut LOC).
 4. **Verify failure reason & sensitivity:** confirm failures happen for the **intended** reason. For critical decision logic, verify sensitivity via known-bad baseline, negative control, condition inversion, boundary substitution, or isolated mutation spot-check (never leave temporary mutations in the candidate). Consider opt-in targeted mutation or property-based testing per [`references/test-quality.md`](references/test-quality.md).
 5. **Run via `verification`** (unrun tests != evidence; no test runner -> `UNKNOWN / INCOMPLETE` with strongest honest alternative).
 

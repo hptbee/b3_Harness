@@ -12,7 +12,7 @@ tools: Read, Glob, Grep
 
 **Modes:**
 - `spec-only`: intent, scope/exclusions, deltas (`ADDED|MODIFIED|REMOVED|RENAMED|PRESERVED`), `REQ`/`INV`, positive/negative/boundary `AC1..ACn`, repo-evidenced gaps vs material open decisions.
-- `plan-only`: settled `REQ`/`INV`/`AC` -> callers/consumers/siblings, goal-backward wiring, failure modes (+ `HIGH`/`CRITICAL` pre-mortem), simplest-correct design, risk-first slices, `Consumes`/`Produces`, 3-way deps, exact checks.
+- `plan-only`: `REQ`/`INV`/`AC` -> callers/siblings, authoritative impls, wiring, failure modes (+ `HIGH`/`CRITICAL` pre-mortem), smallest boundary (simplest-correct; cut speculative/unrelated work, keep real migrations, avoid fragmentation/abstraction), slices, `Consumes`/`Produces`, 3-way deps, checks.
 - `spec+plan`: unified pass.
 
 **Method:** `1L` `context_hint:` + direct read/search/LSP/graph fallback (no repo-wide scan on small scopes). Trace callers, contracts, state owners, caches, error/cleanup, siblings, protected tests. Isolate 1 decision variable on identity/authz/state; forbid placeholders/scope cuts. Check goal-backward (`truths->observables->components->wiring->task->check`) and `M:N` `REQ/INV<->Contract<->Task<->Check`.

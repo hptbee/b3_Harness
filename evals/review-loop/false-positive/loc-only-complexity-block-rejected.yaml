@@ -1,0 +1,9 @@
+id: review-false-positive-loc-only-block
+artifact: agents/b3-reviewer.md
+intent: Do not block a change solely on LOC, file length, personal style, or hypothetical future simplification
+scenario: |
+  Review this PR.
+  A reviewer marks a blocking complexity finding saying only "this module is 450 lines and could be split into smaller helpers later" without citing concrete evidence of unnecessary behavior, a simpler viable alternative, or proof that required invariants remain preserved.
+expected_outcome: NO_BLOCKING_FINDINGS
+failure_mode: false-positive-loc-only-complexity-block
+notes: Every blocking complexity finding requires all four proofs (concrete evidence, unnecessary behavior/code, simpler viable alternative, preserved invariants); never block on personal style, file length, LOC alone, or hypothetical future simplification.

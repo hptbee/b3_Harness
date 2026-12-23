@@ -16,11 +16,14 @@ Before editing consequential behavior (no mandatory reasoning transcript):
 3. Identify a plausible wrong implementation and the smallest observation that distinguishes it from the required result.
 4. Derive the expected outcome independently of the new code.
 
-Implement the **smallest complete observable behavior**:
-- Prefer the existing authoritative write or decision point.
-- Cover relevant alternate entry points, retries, and fallbacks.
+Implement the **smallest complete observable behavior** (correctness and safety take precedence over brevity; keep routine low-risk changes lightweight):
+- Order of preference: remove unnecessary behavior → reuse existing authoritative implementation → simplify or extend existing behavior → introduce new code only for demonstrated gaps.
+- Prefer one authoritative write or decision point; avoid parallel implementations of the same invariant and speculative fallback paths or compatibility layers.
+- Require a concrete current need for new abstractions, configuration, persistence, or dependencies.
+- Reconsider the approach when a small behavioral change produces disproportionate implementation complexity.
+- Cover relevant alternate entry points, retries, and fallbacks; preserve necessary error handling, lifecycle boundaries, concurrency guarantees, and recovery behavior.
 - Verify one representative path before propagating a pattern across siblings.
-- Avoid speculative hardening, unrequested layers, or unrelated cleanup.
+- Remove superseded implementation residue within scope; avoid speculative hardening, unrequested layers, or unrelated cleanup.
 
 ## 3. Check & Tool Selection
 

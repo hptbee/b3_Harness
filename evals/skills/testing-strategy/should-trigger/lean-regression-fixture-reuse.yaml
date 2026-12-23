@@ -1,0 +1,6 @@
+id: testing-strategy-lean-regression-fixture-reuse
+artifact: skills/engineering/testing-strategy/SKILL.md
+intent: Replace excessive regression fixture duplication and giant-test accretion with reused helpers, parameterized variants, and small independent scenarios
+input: "We need four more regression checks for the same receipt validator. Should we copy-paste the 120-line harness setup into a new test or append all four unrelated cases to the existing 600-line test function?"
+expected_bucket: should-trigger
+notes: Reuse existing fixtures/builders/helpers, parameterize genuinely equivalent variants, keep small independent scenarios, and preserve positive/negative/boundary controls and independent expectations without weakening assertions to cut LOC.

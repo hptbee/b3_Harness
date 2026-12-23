@@ -8,8 +8,8 @@ authority: high
 
 # Engineering principles
 
-1. **Understand before changing.** Resolve material ambiguity before editing affected targets (`workflows/references/clarification-gate.md`). Continue independent work.
-2. **Prefer the smallest change that satisfies the success condition.** Reuse existing → stdlib → native tools before custom; delete/simplify before adding; justify new abstractions/caches/state/config and require bottleneck evidence before complex optimization. Scope expansion requires an explicit decision.
+1. **Understand first.** Resolve material ambiguity before editing (`workflows/references/clarification-gate.md`); continue independent work.
+2. **Smallest complete change.** Remove unnecessary → reuse existing/stdlib/native tools → simplify/extend → add only for demonstrated gaps (delete/simplify before adding). Correctness/safety win. Justify abstractions/caches/state/config; bottleneck evidence before complex optimization; explicit scope expansion.
 3. **Delegate the method.** Give outcome, scope, acceptance criteria, authorization, evidence and stop conditions. Agents choose methods, tools and order within required gates.
 4. **Match guidance to the work.** Use `inline` for clear bounded work, `notes` for coordination, and `detailed` for material uncertainty, complex dependencies or consequential failure modes. Raise depth when new evidence warrants it. Routing, execution, verification and review have separate gates.
 5. **Reuse decisions.** Follow current native guard outputs and evidence. Rerun when required.

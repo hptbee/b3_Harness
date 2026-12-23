@@ -607,11 +607,11 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) = 467.
+    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) + 6 (v2.9.3 PR B.1) = 473.
     assert_eq!(
         yaml_files.len(),
-        467,
-        "expected 467 eval fixtures, found {}",
+        473,
+        "expected 473 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1429,16 +1429,16 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`467` YAML")
-            && evals_readme.contains("| `skills/` | 221 |")
+        evals_readme.contains("`473` YAML")
+            && evals_readme.contains("| `skills/` | 222 |")
             && evals_readme.contains("| `agents/` | 15 |")
-            && evals_readme.contains("| `workflows/ship/` | 74 |")
+            && evals_readme.contains("| `workflows/ship/` | 76 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 467 total / 221 skills / 15 agents / 74 workflows/ship"
+        "evals/README.md inventory out of sync with 473 total / 222 skills / 15 agents / 76 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -6076,6 +6076,198 @@ fn v293_pra_fitness_recursive_guard_imports_and_zero_deps() {
             owners.len(),
             1,
             "D3 invariant: {rel_suite} must have strictly 1 owning binary, found: {owners:?}"
+        );
+    }
+}
+
+#[test]
+fn v293_pr_b1_minimal_sufficient_change_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // 1. Zero always-on growth over merged PR #109 baseline (13,588 B) and 0 strict warnings.
+    let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
+    assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    let always_on: usize = report
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("parse always_on_total");
+    assert!(
+        always_on <= 13_588,
+        "PR B.1 always_on_total ({always_on} B) must not exceed 741a97d baseline (13588 B)"
+    );
+
+    // 2. Anti-overengineering structural invariants: 6 runtime agents, 39 skills, 0 new guards/deps.
+    let agent_count = fs::read_dir(root.join("agents"))
+        .expect("read agents/")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension().and_then(|x| x.to_str()) == Some("md")
+                && p.file_name().and_then(|n| n.to_str()) != Some("README.md")
+        })
+        .count();
+    assert_eq!(agent_count, 6, "PR B.1 must not add new agent roles");
+    let mut skill_files = Vec::new();
+    collect_skill_md_files(&root.join("skills"), &mut skill_files);
+    collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
+    assert_eq!(skill_files.len(), 39, "PR B.1 must not add new skills");
+
+    // 3. Canonical minimal-sufficient-change invariants across updated owners.
+    let required: &[(&str, &[&str])] = &[
+        (
+            "rules/engineering-principles.md",
+            &[
+                "Remove unnecessary",
+                "demonstrated gaps",
+                "Correctness/safety win",
+            ],
+        ),
+        (
+            "skills/engineering/planning/SKILL.md",
+            &[
+                "smallest sufficient boundary",
+                "existing authoritative implementations",
+                "cross-cutting migrations",
+            ],
+        ),
+        (
+            "skills/engineering/planning/references/decomposition-strategies.md",
+            &[
+                "Smallest sufficient boundary",
+                "existing authoritative implementations",
+                "legitimate cross-cutting changes and migrations",
+            ],
+        ),
+        (
+            "agents/b3-planner.md",
+            &[
+                "authoritative impls",
+                "smallest boundary",
+                "keep real migrations",
+            ],
+        ),
+        (
+            "skills/engineering/problem-solving/references/build-method.md",
+            &[
+                "remove unnecessary behavior",
+                "parallel implementations of the same invariant",
+                "Reconsider the approach when a small behavioral change",
+                "Remove superseded implementation residue",
+            ],
+        ),
+        (
+            "skills/engineering/problem-solving/references/implementation-convergence.md",
+            &[
+                "parallel/duplicated invariant implementations",
+                "superseded fix residue",
+            ],
+        ),
+        (
+            "skills/engineering/testing-strategy/SKILL.md",
+            &[
+                "Reuse existing fixtures/helpers",
+                "parameterize equivalent variants",
+                "never weaken assertions/coverage to cut LOC",
+            ],
+        ),
+        (
+            "skills/engineering/testing-strategy/references/test-quality.md",
+            &[
+                "Regression Fixture Efficiency",
+                "Parameterize genuinely equivalent behavioral variants",
+                "Never weaken assertions or coverage to reduce LOC",
+            ],
+        ),
+        (
+            "skills/engineering/code-review/references/residue-checklist.md",
+            &[
+                "Duplicated authoritative logic",
+                "Excessive regression fixture duplication",
+                "previous remediation rounds",
+                "all four elements",
+                "personal style, file length, LOC alone, or hypothetical future simplification",
+            ],
+        ),
+        (
+            "skills/engineering/code-review/references/review-quality.md",
+            &[
+                "duplicate authoritative logic",
+                "excessive fixture duplication",
+                "all 4 proofs",
+                "personal style, file length, LOC alone, or hypothetical future simplification",
+            ],
+        ),
+        (
+            "agents/b3-reviewer.md",
+            &[
+                "dup authoritative logic",
+                "fixture dup",
+                "4-part proof",
+                "never style/length/LOC/hypothetical",
+            ],
+        ),
+        (
+            "agents/b3-fixer.md",
+            &[
+                "Confirm first",
+                "remove conflicting logic over exceptions",
+                "Reassess redundant prior fixes",
+                "reconsider if fixes expand one decision tree",
+            ],
+        ),
+        (
+            "review-loop/convergence.md",
+            &[
+                "removing conflicting logic",
+                "Reassess previous fixes that became redundant",
+                "cumulative remediation diff",
+                "expanding decision tree",
+            ],
+        ),
+        (
+            "skills/engineering/debugging/SKILL.md",
+            &[
+                "authoritative decision point",
+                "prefer removing conflicting logic over adding exceptions",
+                "reusing existing fixtures/helpers",
+            ],
+        ),
+        (
+            "skills/engineering/pr-feedback/SKILL.md",
+            &["b3-fixer", "remove conflicting logic over layering guards"],
+        ),
+    ];
+    for &(rel, needles) in required {
+        let body = read_lf(rel);
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "PR B.1 contract missing '{needle}' in {rel}"
+            );
+        }
+    }
+
+    // 4. All 6 new + 2 reused behavioral eval fixtures exist.
+    for rel in [
+        "evals/workflows/ship/v293-bugfix-rejects-unnecessary-framework.yaml",
+        "evals/review-loop/orchestration/remediation-remove-conflicting-not-layer.yaml",
+        "evals/skills/code-review/should-trigger/duplicate-validation.yaml",
+        "evals/skills/testing-strategy/should-trigger/lean-regression-fixture-reuse.yaml",
+        "evals/review-loop/false-positive/non-simplifiable-complex-implementation.yaml",
+        "evals/review-loop/false-positive/loc-only-complexity-block-rejected.yaml",
+        "evals/workflows/ship/v293-legitimate-broad-migration-preserved.yaml",
+        "evals/review-loop/quality-gate/simplification-weakens-correctness-rejected.yaml",
+    ] {
+        assert!(
+            root.join(rel).is_file(),
+            "missing PR B.1 eval fixture: {rel}"
         );
     }
 }
