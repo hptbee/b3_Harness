@@ -1340,7 +1340,7 @@ fn receipt_scope_covers_edited_paths(
     if rec_scope == "ALL" {
         !rel_paths.is_empty()
     } else {
-        let patterns = crate::fs::split_csv_list_as_paths(rec_scope);
+        let patterns = crate::fs::split_canonical_path_csv(rec_scope);
         rel_paths.iter().any(|p| test_path_match(p, &patterns))
     }
 }

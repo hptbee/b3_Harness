@@ -784,6 +784,28 @@ pub fn split_csv_list_as_paths(csv: &str) -> Vec<String> {
     out
 }
 
+/// Splits a canonical persisted CSV path list (never bracket-wrapped, e.g. receipt
+/// `relevant_paths` or ledger `files_csv`) into deduplicated normalized paths, preserving
+/// standalone root-level dynamic-route directories such as `[id]`, `[...slug]`, and `[[...slug]]`.
+pub(crate) fn split_canonical_path_csv(csv: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = csv.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
+        return out;
+    }
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() || item == "none" {
+            continue;
+        }
+        let norm = normalize_path_value(item);
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 /// Normalizes a path lexically against `B3_LOGICAL_PWD`, `PWD`, or the current directory.
 pub fn normalize_logical_path(raw: &str) -> Result<PathBuf, B3Error> {
     normalize_logical_path_inner(raw, false)

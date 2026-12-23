@@ -7,7 +7,7 @@ use crate::config::{resolve_config, ReviewBugbotMode};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     is_reparse_or_symlink_meta, normalize_path_value, normalize_repo_root, sha256_bytes_hex,
-    sort_ordinal, split_csv_list, split_csv_list_as_paths, split_path_csv_checked,
+    sort_ordinal, split_canonical_path_csv, split_csv_list, split_path_csv_checked,
     test_checkpoint_path, test_path_match, test_test_path, write_atomic_lf,
 };
 use crate::git::{
@@ -1363,7 +1363,7 @@ fn reconcile_owner_blockers(
         let unit_files_all: Vec<String> = ledger
             .units
             .iter()
-            .flat_map(|u| split_csv_list_as_paths(&u.files_csv))
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
             .collect();
         let has_instruction_unit = unit_files_all
             .iter()
@@ -3022,7 +3022,7 @@ fn invoke_review_ledger_check_inner(
 
     let mut assigned_set = HashSet::new();
     for u in &ledger.units {
-        for uf in split_csv_list_as_paths(&u.files_csv) {
+        for uf in split_canonical_path_csv(&u.files_csv) {
             assigned_set.insert(uf);
         }
     }
@@ -3102,7 +3102,7 @@ fn invoke_review_ledger_check_inner(
             ));
         }
 
-        let u_files = split_csv_list_as_paths(&u.files_csv);
+        let u_files = split_canonical_path_csv(&u.files_csv);
         let live_u_risk = eval_risk_for_subset(
             &u_files,
             Some(&live_scope.file_signals),
@@ -3289,7 +3289,7 @@ fn invoke_review_ledger_check_inner(
             !assigned_set.contains(p.as_str()) && !(test_doc_or_asset_path(p) || test_test_path(p))
         });
         let all_code_units_have_receipt = ledger.units.iter().all(|u| {
-            let u_files = split_csv_list_as_paths(&u.files_csv);
+            let u_files = split_canonical_path_csv(&u.files_csv);
             let has_code = u_files
                 .iter()
                 .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
@@ -3997,13 +3997,13 @@ pub(crate) fn check_ledger_effective_run_gates(
         let assigned_set: HashSet<String> = ledger
             .units
             .iter()
-            .flat_map(|u| split_csv_list_as_paths(&u.files_csv))
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
             .collect();
         let has_unassigned_tracked_code = tracked_paths.iter().any(|p| {
             !assigned_set.contains(p.as_str()) && !(test_doc_or_asset_path(p) || test_test_path(p))
         });
         let all_code_units_have_receipt = ledger.units.iter().all(|u| {
-            let u_files = split_csv_list_as_paths(&u.files_csv);
+            let u_files = split_canonical_path_csv(&u.files_csv);
             let has_code = u_files
                 .iter()
                 .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
@@ -5170,7 +5170,7 @@ pub fn run(
                 let ls = live_scope_upd
                     .as_ref()
                     .expect("live_scope_upd populated when need_unit_drift_check");
-                let u_files = split_csv_list_as_paths(&ledger.units[idx].files_csv);
+                let u_files = split_canonical_path_csv(&ledger.units[idx].files_csv);
                 let live_u_lines: usize = u_files.iter().filter_map(|f| ls.file_lines.get(f)).sum();
                 let live_u_risk =
                     eval_risk_for_subset(&u_files, Some(&ls.file_signals), Some(&ls.file_lines));
@@ -6296,7 +6296,7 @@ pub fn run(
                 let sync_risk_noise = risk_bearing_noise_paths(sync_ls);
                 let mut unit_hashes = HashMap::with_capacity(ledger.units.len());
                 for u in &ledger.units {
-                    let mut paths = split_csv_list_as_paths(&u.files_csv);
+                    let mut paths = split_canonical_path_csv(&u.files_csv);
                     paths.extend(sync_contracts.iter().cloned());
                     paths.extend(sync_risk_noise.iter().cloned());
                     let uh = sync_tree.scope_paths_tree_hash(&repo_root, &paths, &ignored)?;

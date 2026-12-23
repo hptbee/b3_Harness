@@ -745,6 +745,119 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
             rvc, 0,
             "verify-run must accept standalone {dot_form}: {rvo}\n{rve}"
         );
+        // Round-trip the freshly created receipt through `verify-check` both without and with
+        // `--relevant-paths`, plus `--reuse-from` reuse and mutation staleness detection.
+        let (vchk_c, vchk_o, vchk_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                &r,
+                "--receipt-path",
+                root_rcpt.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            vchk_c, 0,
+            "verify-check (no --relevant-paths) must round-trip standalone {dot_form}: {vchk_o}\n{vchk_e}"
+        );
+        let (vchk_s_c, vchk_s_o, vchk_s_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                &r,
+                "--receipt-path",
+                root_rcpt.to_str().unwrap(),
+                "--relevant-paths",
+                &dot_form,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            vchk_s_c, 0,
+            "verify-check (--relevant-paths {dot_form}) must round-trip standalone {dot_form}: {vchk_s_o}\n{vchk_s_e}"
+        );
+        let reuse_rcpt = run_dir.join(format!("evidence/ROOT{idx}_REUSE.verify"));
+        let (ru_c, ru_o, ru_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r,
+                "--task-id",
+                &format!("ROOT{idx}R"),
+                "--verify-cmd",
+                ok_cmd(),
+                "--receipt-path",
+                reuse_rcpt.to_str().unwrap(),
+                "--relevant-paths",
+                &dot_form,
+                "--reuse-from",
+                root_rcpt.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            ru_c, 0,
+            "verify-run --reuse-from must succeed for standalone {dot_form}: {ru_o}\n{ru_e}"
+        );
+        assert!(
+            ru_o.contains("VERIFY_REUSED") || ru_o.contains("reused"),
+            "verify-run --reuse-from must reuse standalone {dot_form} receipt rather than re-running: {ru_o}"
+        );
+        let (ru_chk_c, ru_chk_o, ru_chk_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                &r,
+                "--receipt-path",
+                reuse_rcpt.to_str().unwrap(),
+                "--relevant-paths",
+                &dot_form,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            ru_chk_c, 0,
+            "verify-check must validate reused standalone {dot_form} receipt: {ru_chk_o}\n{ru_chk_e}"
+        );
+        // Mutating a file under the standalone dynamic-route directory must turn verify-check stale.
+        let route_file = repo.join(format!("{dir_name}/page.tsx"));
+        let orig_route = fs::read_to_string(&route_file).unwrap();
+        write_lf(&route_file, "export const rootRoute = 2;\n");
+        let (st_c, st_o, _st_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                &r,
+                "--receipt-path",
+                root_rcpt.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        write_lf(&route_file, &orig_route);
+        assert_ne!(
+            st_c, 0,
+            "verify-check must detect mutation under standalone {dot_form}: {st_o}"
+        );
+        assert!(
+            st_o.contains("VERIFY_STALE"),
+            "expected VERIFY_STALE after mutating {dir_name}/page.tsx, got: {st_o}"
+        );
         for (tag, cache_arg) in [("dot", dot_form.as_str()), ("bare", *dir_name)] {
             let cache_p = run_dir.join(format!("context-cache-standalone-{idx}-{tag}.ctx"));
             let (cc, co, ce) = run_b3_env_combined(

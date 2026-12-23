@@ -9,9 +9,9 @@ use crate::error::{fail, B3Error};
 use crate::fs::{
     format_utc_iso8601_now, is_hex64_lower, is_reparse_or_symlink, is_reparse_or_symlink_meta,
     normalize_path_value, normalize_repo_root, path_matches_prefix, sha256_bytes_hex, sort_ordinal,
-    split_csv_list_as_paths, split_path_csv_checked, strip_unsafe_control_chars,
-    test_checkpoint_path, test_path_match, valid_timestamp_utc, write_atomic_lf,
-    write_atomic_streamed,
+    split_canonical_path_csv, split_csv_list_as_paths, split_path_csv_checked,
+    strip_unsafe_control_chars, test_checkpoint_path, test_path_match, valid_timestamp_utc,
+    write_atomic_lf, write_atomic_streamed,
 };
 use crate::git::{
     git_err_detail, git_hash_text, is_hex40, merge_base_is_ancestor, run_git, run_git_paths_z,
@@ -554,7 +554,7 @@ pub(crate) fn validate_receipt_covers_paths(
     if trimmed == "ALL" {
         return None;
     }
-    let rec_list = split_csv_list_as_paths(trimmed);
+    let rec_list = split_canonical_path_csv(trimmed);
     if rec_list.iter().any(|p| p == ".") {
         return None;
     }
@@ -2074,16 +2074,8 @@ fn valid_exit_code_str(s: &str) -> bool {
     !digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub(crate) fn valid_receipt_rel_list(raw_csv: &str) -> Option<Vec<String>> {
-    let mut trimmed = raw_csv.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        trimmed = &trimmed[1..trimmed.len() - 1];
-    }
-    if trimmed.contains('*') || trimmed.contains('?') {
-        return None;
-    }
-    let spec = split_csv_list_as_paths(raw_csv);
-    if spec.is_empty() {
+fn validate_receipt_rel_spec(raw_csv: &str, spec: Vec<String>) -> Option<Vec<String>> {
+    if raw_csv.contains('*') || raw_csv.contains('?') || spec.is_empty() {
         return None;
     }
     for p in &spec {
@@ -2097,6 +2089,19 @@ pub(crate) fn valid_receipt_rel_list(raw_csv: &str) -> Option<Vec<String>> {
         }
     }
     Some(spec)
+}
+
+/// Validates a canonical persisted or pre-normalized CSV path list (no outer `[...]` list
+/// stripping) so standalone root dynamic-route directories (`[id]`, `[...slug]`, `[[...slug]]`)
+/// round-trip losslessly between receipt write (`normalize_tree_fp_rel_paths`) and read.
+pub(crate) fn valid_receipt_rel_list(raw_csv: &str) -> Option<Vec<String>> {
+    validate_receipt_rel_spec(raw_csv, split_canonical_path_csv(raw_csv))
+}
+
+/// Validates a CLI `--relevant-paths` CSV argument using the same optional outer `[...]` list
+/// grammar as `verify-run` (`split_path_csv_checked`), where `./[id]` names the literal directory.
+fn valid_cli_receipt_rel_list(raw_csv: &str) -> Option<Vec<String>> {
+    validate_receipt_rel_spec(raw_csv, split_csv_list_as_paths(raw_csv))
 }
 
 /// Validates a `b3-verify-v1` receipt against working tree or `target_commit_sha`.
@@ -3542,10 +3547,7 @@ fn test_verify_receipt_inner(
         }
     }
 
-    let rec_is_all = kv["relevant_paths"].trim() == "ALL"
-        || split_csv_list_as_paths(&kv["relevant_paths"])
-            .iter()
-            .any(|p| p == ".");
+    let rec_is_all = kv["relevant_paths"].trim() == "ALL" || rel_spec.iter().any(|p| p == ".");
 
     // R2-1: Never allow ignore_dirty_paths to exclude required or proven test case files from
     // tree fingerprinting under either ALL or scoped receipts across verify-check, --reuse-from,
@@ -5825,7 +5827,7 @@ fn prefilter_reuse_candidate(
         receipt_proves_all_required_cases(&proven, required_cases).ok()?;
     }
     let rec_is_all =
-        rel_paths == "ALL" || split_csv_list_as_paths(rel_paths).iter().any(|p| p == ".");
+        rel_paths == "ALL" || split_canonical_path_csv(rel_paths).iter().any(|p| p == ".");
     if (scope.eq_ignore_ascii_case("full") || expected_scope.eq_ignore_ascii_case("full"))
         && !rec_is_all
     {
@@ -8612,12 +8614,22 @@ pub fn verify_check_with_case_and_attempt_options(
     })?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_CHECK_FAIL", true, None)?;
     let repo_root = normalize_repo_root(repo_root_raw)?;
+    let canonical_rel_paths =
+        if relevant_paths.trim().is_empty() || relevant_paths.trim().eq_ignore_ascii_case("ALL") {
+            relevant_paths.to_string()
+        } else if let Some(parsed) = valid_cli_receipt_rel_list(relevant_paths) {
+            parsed.join(",")
+        } else {
+            // Preserve receipt-first error precedence in `test_verify_receipt_inner`, while ensuring
+            // an invalid CLI list cannot accidentally parse as a literal canonical path.
+            "invalid:*".to_string()
+        };
     let res = test_verify_receipt_checked_with_cases_and_attempt(
         &repo_root,
         receipt_path,
         &ignored,
         expected_cmd,
-        relevant_paths,
+        &canonical_rel_paths,
         target_commit_sha,
         expected_scope,
         &parsed_required_cases,
@@ -8920,6 +8932,37 @@ mod tests {
             Some(vec!["src/b.rs".to_string()])
         );
         assert_eq!(validate_receipt_covers_paths("src/a.rs", &[]), Some(vec![]));
+
+        // Standalone root-level dynamic-route directories round-trip canonically in persisted
+        // receipt CSV without outer-bracket list stripping, while CLI `--relevant-paths` keeps
+        // bracket-list grammar parity (`./[id]` -> `[id]`, `[a,b]` -> `a,b`).
+        for dir in ["[id]", "[...slug]", "[[...slug]]"] {
+            assert_eq!(
+                super::valid_receipt_rel_list(dir),
+                Some(vec![dir.to_string()])
+            );
+            assert_eq!(
+                validate_receipt_covers_paths(dir, &[format!("{dir}/page.tsx")]),
+                None
+            );
+            assert_eq!(
+                super::valid_cli_receipt_rel_list(&format!("./{dir}")),
+                Some(vec![dir.to_string()])
+            );
+        }
+        assert_eq!(
+            super::valid_receipt_rel_list("[id],src/a.rs"),
+            Some(vec!["[id]".to_string(), "src/a.rs".to_string()])
+        );
+        assert_eq!(super::valid_receipt_rel_list("[]"), None);
+        assert_eq!(
+            super::valid_cli_receipt_rel_list("[src/a.rs,src/b.rs]"),
+            Some(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
+        );
+        assert_eq!(
+            super::valid_cli_receipt_rel_list("[id]"),
+            Some(vec!["id".to_string()])
+        );
     }
 
     #[test]
