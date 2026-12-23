@@ -7359,6 +7359,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         receipt_run.is_none() || dest_schema_mode == super::paths::RunSchemaMode::AttemptAwareV2;
     let bound_dispatch_rec = write_lease.bound_dispatch_record().cloned();
     let mut loaded_plan_for_comma: Option<super::plan::CanonicalPlan> = None;
+    let mut approach_validated = false;
     let (dest_plan_fp, dest_contract_fp) = if emit_v2_identity {
         let mut plan_fp = String::new();
         let mut contract_fp = bound_dispatch_rec
@@ -7375,6 +7376,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             if let Some(ref brec) = bound_dispatch_rec {
                 validate_bound_dispatch_live_fps(live_fps_ref, brec)?;
             }
+            super::paths::validate_run_approach_artifacts(rr, is_rs, "DISPATCH_FAIL")?;
+            approach_validated = true;
             if let Some((plan, _, fps)) = live_plan_tuple {
                 plan_fp = plan.whole_plan_fingerprint.clone();
                 if contract_fp.is_empty() {
@@ -7435,6 +7438,15 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     };
 
     let known_comma_paths = if relevant_paths.contains(',') {
+        if !approach_validated {
+            if let Some(rr) = receipt_run.as_deref() {
+                super::paths::validate_run_approach_artifacts(
+                    rr,
+                    run_dir_is_research(rr),
+                    "DISPATCH_FAIL",
+                )?;
+            }
+        }
         if let Some(ref plan) = loaded_plan_for_comma {
             super::runs::collect_plan_comma_paths(Some(plan))
         } else {
@@ -12870,5 +12882,190 @@ mod tests {
             assert_eq!(st, expected, "code={code} msg={msg} status={status:?}");
             assert!(!st.is_valid());
         }
+    }
+
+    #[test]
+    fn v293_pre_f01_verify_run_rejects_unsafe_approach_dir_and_files() {
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("v293-pre-f01-approach");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        write_atomic_lf(&tmp.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", "src/a.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let base_sha = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        let tmp_str = tmp.as_str();
+
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f01-approach", "20261224-0001", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let run_path = Path::new(&run_dir);
+        let plan_md = concat!(
+            "# Master Plan\n- plan_id: f01\n- version: 1\n\n## Tasks\n",
+            "### T001\n- depends_on: []\n- scope: src/a.rs\n",
+            "- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n",
+        );
+        write_atomic_lf(&run_path.join("master-plan.md"), plan_md).unwrap();
+        let prog_md = format!(
+            "# Progress\n- run_id: {run_id}\n- plan_version: 1\n- run_base_sha: {base_sha}\n- run_status: running\n\
+             ## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+             |T001|in_progress|SHARED_DISJOINT_WRITES|{tmp_str}|{base_sha}|src/a.rs|||pending|pending|inline|1||\n"
+        );
+        write_atomic_lf(&run_path.join("progress.md"), &prog_md).unwrap();
+        let approach_dir = run_path.join("approach");
+        fs::create_dir_all(&approach_dir).unwrap();
+        write_atomic_lf(
+            &approach_dir.join("T001.md"),
+            "# Approach T001\n- readiness: ready\n- plan_version: 1\n",
+        )
+        .unwrap();
+
+        let ok_rcpt = format!("{run_dir}/evidence/T001-ok.verify");
+        let ok_log = format!("{run_dir}/evidence/T001-ok.verify.log");
+        let ok_res = super::verify_run(
+            &tmp_str, "echo ok", &ok_rcpt, "T001", "scoped", "src/a.rs", "", &ok_log,
+        );
+        assert!(
+            ok_res.is_ok(),
+            "positive baseline with valid approach/T001.md must pass: {ok_res:?}"
+        );
+        assert!(Path::new(&ok_rcpt).is_file());
+
+        // Case 1: invalid UTF-8 / unreadable approach/<task>.md must fail closed without writing receipt.
+        fs::write(approach_dir.join("T001.md"), [0xFFu8, 0xFE, 0x00]).unwrap();
+        let bad_file_rcpt = format!("{run_dir}/evidence/T001-badfile.verify");
+        let bad_file_log = format!("{run_dir}/evidence/T001-badfile.verify.log");
+        let bad_file_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_file_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_file_log,
+        );
+        assert!(
+            bad_file_res.is_err(),
+            "corrupt/unreadable approach/T001.md must fail closed in verify-run: {bad_file_res:?}"
+        );
+        assert!(
+            !Path::new(&bad_file_rcpt).exists(),
+            "failed approach check must not publish receipt"
+        );
+
+        // Case 2: approach/<task>.md replaced with a directory must fail closed.
+        fs::remove_file(approach_dir.join("T001.md")).unwrap();
+        fs::create_dir_all(approach_dir.join("T001.md")).unwrap();
+        let bad_entry_rcpt = format!("{run_dir}/evidence/T001-badentry.verify");
+        let bad_entry_log = format!("{run_dir}/evidence/T001-badentry.verify.log");
+        let bad_entry_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_entry_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_entry_log,
+        );
+        assert!(
+            bad_entry_res.is_err(),
+            "non-file approach/T001.md directory must fail closed in verify-run: {bad_entry_res:?}"
+        );
+        assert!(!Path::new(&bad_entry_rcpt).exists());
+
+        // Case 3: approach/ replaced with a regular file (unsafe approach directory) must fail closed.
+        fs::remove_dir_all(&approach_dir).unwrap();
+        write_atomic_lf(&approach_dir, "not a directory\n").unwrap();
+        let bad_dir_rcpt = format!("{run_dir}/evidence/T001-baddir.verify");
+        let bad_dir_log = format!("{run_dir}/evidence/T001-baddir.verify.log");
+        let bad_dir_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_dir_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_dir_log,
+        );
+        assert!(
+            bad_dir_res.is_err(),
+            "non-directory approach path must fail closed in verify-run: {bad_dir_res:?}"
+        );
+        assert!(
+            bad_dir_res
+                .unwrap_err()
+                .message
+                .contains("unsafe approach directory"),
+            "expected unsafe approach directory error"
+        );
+        assert!(!Path::new(&bad_dir_rcpt).exists());
+
+        // Case 4: symlinked/junction approach directory must fail closed.
+        fs::remove_file(&approach_dir).unwrap();
+        let link_target = tmp.join("outside_approach_target");
+        fs::create_dir_all(&link_target).unwrap();
+        let linked_ok = {
+            #[cfg(windows)]
+            {
+                let link_win = approach_dir.to_string_lossy().replace('/', "\\");
+                let target_win = link_target.to_string_lossy().replace('/', "\\");
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link_win, &target_win])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &approach_dir).is_ok()
+            }
+        };
+        assert!(
+            linked_ok,
+            "must create junction/symlink for approach/ link test"
+        );
+        let link_rcpt = format!("{run_dir}/evidence/T001-link.verify");
+        let link_log = format!("{run_dir}/evidence/T001-link.verify.log");
+        let link_res = super::verify_run(
+            &tmp_str, "echo ok", &link_rcpt, "T001", "scoped", "src/a.rs", "", &link_log,
+        );
+        assert!(
+            link_res.is_err(),
+            "symlink/junction approach/ directory must fail closed in verify-run: {link_res:?}"
+        );
+        assert!(
+            link_res
+                .unwrap_err()
+                .message
+                .contains("unsafe approach directory"),
+            "expected unsafe approach directory error for junction/symlink"
+        );
+        assert!(!Path::new(&link_rcpt).exists());
+
+        // Case 5: LegacyV1 run with comma-containing relevant_paths must also fail closed on unsafe approach/.
+        fs::remove_file(run_path.join(crate::guard::paths::RUN_SCHEMA_FILENAME)).unwrap();
+        let leg_rcpt = format!("{run_dir}/evidence/T001-leg.verify");
+        let leg_log = format!("{run_dir}/evidence/T001-leg.verify.log");
+        let leg_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &leg_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs,src/b.rs",
+            "",
+            &leg_log,
+        );
+        assert!(
+            leg_res.is_err(),
+            "LegacyV1 verify-run with comma relevant_paths must also reject unsafe approach/: {leg_res:?}"
+        );
+        assert!(!Path::new(&leg_rcpt).exists());
     }
 }

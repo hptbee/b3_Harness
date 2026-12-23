@@ -5415,7 +5415,9 @@ mod task_identity_list_tests {
     }
 
     #[test]
-    fn v293_pre_prepared_plan_graph_matches_compute_graph_on_diamond_order_after_and_research() {
+    fn v293_pre_prepared_plan_graph_ground_truth_ship_and_research_revocation() {
+        // Part 1: Ship diamond (T001 -> T002, T001+T002 -> T003) + order_after (T003 after T004)
+        // verified against explicit independent ground-truth outputs (not self-referential).
         let ship_md = concat!(
             "# Diamond + OrderAfter\n- plan_id: dia-ord\n- version: 1\n\n## Tasks\n",
             "### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n",
@@ -5423,40 +5425,260 @@ mod task_identity_list_tests {
             "### T003\n- depends_on: [T002@integrated, T001@integrated]\n- order_after: [T004]\n- scope: src/c.rs\n- acceptance_criteria:\n  - AC1: c\n- verification: echo ok\n\n",
             "### T004\n- depends_on: []\n- scope: src/d.rs\n- acceptance_criteria:\n  - AC1: d\n- verification: echo ok\n",
         );
-        let plan = parse_plan_markdown(ship_md, None);
-        validate_plan(&plan, "").unwrap();
-        let ctx = PlanContractContext::new(&plan);
-        let prep = PreparedPlanGraph::build(&plan, &ctx).unwrap();
-        let fps = ctx.compute_all_task_contract_fps().unwrap();
-        for (v_csv, act_csv, comp_csv) in [
-            ("", "", ""),
-            ("T001=integrated", "", "T001"),
-            ("T001=integrated,T002=integrated", "", "T001,T002"),
-            ("T002=integrated,T003=integrated", "", ""),
+        let ship_plan = parse_plan_markdown(ship_md, None);
+        validate_plan(&ship_plan, "").unwrap();
+        let ship_ctx = PlanContractContext::new(&ship_plan);
+        let ship_prep = PreparedPlanGraph::build(&ship_plan, &ship_ctx).unwrap();
+        let ship_fps = ship_ctx.compute_all_task_contract_fps().unwrap();
+
+        type ShipCase<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            Vec<&'a str>,
+            Vec<(&'a str, &'a str, &'a str)>,
+        );
+        let ship_cases: Vec<ShipCase<'_>> = vec![
+            (
+                "",
+                "",
+                "",
+                vec!["T001", "T004"],
+                vec![
+                    ("T001", "eligible", "READY"),
+                    ("T002", "blocked", "WAITING_PREREQ(T001)"),
+                    ("T003", "blocked", "WAITING_PREREQ(T002)"),
+                    ("T004", "eligible", "READY"),
+                ],
+            ),
+            (
+                "T001=integrated",
+                "",
+                "T001",
+                vec!["T002", "T004"],
+                vec![
+                    ("T001", "completed", "COMPLETED"),
+                    ("T002", "eligible", "READY"),
+                    ("T003", "blocked", "WAITING_PREREQ(T002)"),
+                    ("T004", "eligible", "READY"),
+                ],
+            ),
+            (
+                "T001=integrated,T002=integrated",
+                "",
+                "T001,T002",
+                vec!["T004"],
+                vec![
+                    ("T001", "completed", "COMPLETED"),
+                    ("T002", "completed", "COMPLETED"),
+                    ("T003", "blocked", "WAITING_ORDER(T004)"),
+                    ("T004", "eligible", "READY"),
+                ],
+            ),
+            (
+                "T001=integrated,T002=integrated,T004=integrated",
+                "",
+                "T001,T002,T004",
+                vec!["T003"],
+                vec![
+                    ("T001", "completed", "COMPLETED"),
+                    ("T002", "completed", "COMPLETED"),
+                    ("T003", "eligible", "READY"),
+                    ("T004", "completed", "COMPLETED"),
+                ],
+            ),
             (
                 "T001=integrated,T002=integrated,T004=integrated",
                 "T003",
                 "T001,T002,T004",
+                vec![],
+                vec![
+                    ("T001", "completed", "COMPLETED"),
+                    ("T002", "completed", "COMPLETED"),
+                    ("T003", "active", "ACTIVE_WORKER"),
+                    ("T004", "completed", "COMPLETED"),
+                ],
             ),
-        ] {
-            let expected = compute_graph(&plan, v_csv, act_csv, comp_csv).unwrap();
-            let v_map = parse_verified_outputs_csv(v_csv, plan.kind).unwrap();
+        ];
+        for (v_csv, act_csv, comp_csv, exp_elig, exp_rows) in ship_cases {
+            let v_map = parse_verified_outputs_csv(v_csv, ship_plan.kind).unwrap();
             let act_owned = task_id_list(act_csv);
             let comp_owned = task_id_list(comp_csv);
             let act_set: BTreeSet<&str> = act_owned.iter().map(String::as_str).collect();
             let comp_set: BTreeSet<&str> = comp_owned.iter().map(String::as_str).collect();
-            let actual = prep.evaluate_into_graph(&fps, &v_map, &act_set, &comp_set);
-            assert_eq!(actual.critical_path, expected.critical_path);
-            assert_eq!(actual.eligible_ids, expected.eligible_ids);
-            assert_eq!(actual.tasks.len(), expected.tasks.len());
-            for (a, e) in actual.tasks.iter().zip(expected.tasks.iter()) {
-                assert_eq!(a.id, e.id);
-                assert_eq!(a.fingerprint, e.fingerprint);
-                assert_eq!(a.status, e.status);
-                assert_eq!(a.reason, e.reason);
-                assert_eq!(a.unlock_count, e.unlock_count);
-                assert_eq!(a.on_critical_path, e.on_critical_path);
-            }
+            let g = ship_prep.evaluate_into_graph(&ship_fps, &v_map, &act_set, &comp_set);
+            assert_eq!(g.critical_path, vec!["T001", "T002", "T003"]);
+            assert_eq!(g.eligible_ids, exp_elig, "v={v_csv} act={act_csv}");
+            let got_rows: Vec<(&str, &str, &str)> = g
+                .tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.status, t.reason.as_str()))
+                .collect();
+            assert_eq!(got_rows, exp_rows, "v={v_csv} act={act_csv}");
+            let unlock_and_cp: Vec<(&str, usize, bool)> = g
+                .tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.unlock_count, t.on_critical_path))
+                .collect();
+            assert_eq!(
+                unlock_and_cp,
+                vec![
+                    ("T001", 2, true),
+                    ("T002", 1, true),
+                    ("T003", 0, true),
+                    ("T004", 1, false),
+                ]
+            );
+            // Also verify public `compute_graph` wrapper returns the exact same ground truth.
+            let g_pub = compute_graph(&ship_plan, v_csv, act_csv, comp_csv).unwrap();
+            assert_eq!(g_pub.eligible_ids, exp_elig);
+            assert_eq!(g_pub.critical_path, vec!["T001", "T002", "T003"]);
         }
+
+        // Part 2: ResearchShip stage-qualified deps (U001@C, U002@E), claim-level proofs (C001@D),
+        // unavailable claim output (C002), order_after (U002 after U004), and wave-by-wave
+        // transitive revocation preserving independent U004 and never revoking on WAITING_ORDER.
+        let research_md = concat!(
+            "# Research Plan: Graph Ground Truth\n- plan_id: res-gt\n- version: 1\n\n",
+            "## Units\n",
+            "### U001\n- depends_on: []\n- scope: research/u1.md\n- claims: [C001]\n- sources: [S001]\n- acceptance_criteria:\n  - AC1: u1\n- verification: echo ok\n\n",
+            "### U002\n- depends_on: [U001@C]\n- order_after: [U004]\n- scope: research/u2.md\n- sources: [S001]\n- acceptance_criteria:\n  - AC1: u2\n- verification: echo ok\n\n",
+            "### U003\n- depends_on: [C001@D, U002@E]\n- scope: research/u3.md\n- sources: [S001]\n- acceptance_criteria:\n  - AC1: u3\n- verification: echo ok\n\n",
+            "### U004\n- depends_on: []\n- scope: research/u4.md\n- claims: [C002]\n- sources: [S001]\n- acceptance_criteria:\n  - AC1: u4\n- verification: echo ok\n\n",
+            "### U005\n- depends_on: [C002@D]\n- scope: research/u5.md\n- sources: [S001]\n- acceptance_criteria:\n  - AC1: u5\n- verification: echo ok\n",
+        );
+        let ev_md = concat!(
+            "# Evidence Index\n\n## Sources\n",
+            "| source_id | ref_and_edition | local_path | manifest_ref | freshness_conditions |\n",
+            "|---|---|---|---|---|\n",
+            "| S001 | Spec v1 | docs/spec.md | evidence/s001.manifest | unchanged |\n\n",
+            "## Claims\n",
+            "| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n",
+            "|---|---|---|---|---|---|---|---|\n",
+            "| C001 | U001 | normative | S001 sec1 | [] | [] | none | low |\n",
+            "| C002 | U004 | normative | S001 sec2 | [] | [] | WITHHELD | high |\n",
+        );
+        let res_plan = parse_plan_markdown(research_md, Some(ev_md));
+        validate_plan(&res_plan, "research-only").unwrap();
+        let res_ctx = PlanContractContext::new(&res_plan);
+        let res_prep = PreparedPlanGraph::build(&res_plan, &res_ctx).unwrap();
+        let res_fps = res_ctx.compute_all_task_contract_fps().unwrap();
+
+        let empty: BTreeSet<&str> = BTreeSet::new();
+        // Stage C satisfied on U001 -> U002 moves past prereq to WAITING_ORDER(U004);
+        // U003 stays PREREQ_CLAIM_UNVERIFIED(C001) (unit output never substitutes for claim proof).
+        let v_u1_c = parse_verified_outputs_csv("U001=C:integrated", res_plan.kind).unwrap();
+        let g_c = res_prep.evaluate_into_graph(&res_fps, &v_u1_c, &empty, &empty);
+        assert_eq!(g_c.critical_path, vec!["U001", "U002", "U003"]);
+        assert_eq!(g_c.eligible_ids, vec!["U001", "U004"]);
+        assert_eq!(
+            g_c.tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.status, t.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("U001", "eligible", "READY"),
+                ("U002", "blocked", "WAITING_ORDER(U004)"),
+                ("U003", "blocked", "PREREQ_CLAIM_UNVERIFIED(C001)"),
+                ("U004", "eligible", "READY"),
+                ("U005", "blocked", "WAITING_PREREQ(C002)"),
+            ]
+        );
+
+        // Stage bitmask precision: U001=D:integrated without C keeps U002 in PREREQ_STAGE_UNMET.
+        let v_d_only =
+            parse_verified_outputs_csv("U001=D:integrated,U004=E:integrated", res_plan.kind)
+                .unwrap();
+        assert_eq!(
+            res_prep.evaluate_task_status("U002", &v_d_only, &empty, &empty),
+            (
+                "blocked",
+                "PREREQ_STAGE_UNMET(U001:have=D:integrated,need=C)".to_string()
+            )
+        );
+
+        // Once U001 has C+D:integrated and U004 completes stage E, U002 unblocks from WAITING_ORDER;
+        // C001@D satisfies claim dep so U003 waits specifically on U002; C002=verified_unavailable keeps U005 blocked.
+        let stage2_csv =
+            "U001=C+D:integrated,C001=D:integrated,U004=E:integrated,C002=verified_unavailable";
+        let v_stage2 = parse_verified_outputs_csv(stage2_csv, res_plan.kind).unwrap();
+        let comp2: BTreeSet<&str> = ["U001", "U004"].into_iter().collect();
+        let g_s2 = res_prep.evaluate_into_graph(&res_fps, &v_stage2, &empty, &comp2);
+        assert_eq!(g_s2.eligible_ids, vec!["U002"]);
+        assert_eq!(
+            g_s2.tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.status, t.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("U001", "completed", "COMPLETED"),
+                ("U002", "eligible", "READY"),
+                ("U003", "blocked", "WAITING_PREREQ(U002)"),
+                ("U004", "completed", "COMPLETED"),
+                ("U005", "blocked", "PREREQ_OUTPUT_UNAVAILABLE(C002)"),
+            ]
+        );
+        let g_s2_pub = compute_graph(&res_plan, stage2_csv, "", "U001,U004").unwrap();
+        assert_eq!(g_s2_pub.eligible_ids, vec!["U002"]);
+
+        // Once U002 reaches E:integrated, U003 becomes eligible.
+        let v_stage3 = parse_verified_outputs_csv(
+            "U001=C+D:integrated,C001=D:integrated,U002=E:integrated,U004=E:integrated",
+            res_plan.kind,
+        )
+        .unwrap();
+        let comp3: BTreeSet<&str> = ["U001", "U002", "U004"].into_iter().collect();
+        let g_s3 = res_prep.evaluate_into_graph(&res_fps, &v_stage3, &empty, &comp3);
+        assert_eq!(g_s3.eligible_ids, vec!["U003"]);
+
+        // Dropping U004 alone produces WAITING_ORDER(U004) on U002, which MUST NOT trigger revocation.
+        let mut v_rev = parse_verified_outputs_csv(
+            "U001=C+D:integrated,C001=D:integrated,U002=E:integrated,U003=E:integrated",
+            res_plan.kind,
+        )
+        .unwrap();
+        let (u2_st, u2_rsn) = res_prep.evaluate_task_status("U002", &v_rev, &empty, &empty);
+        assert_eq!(u2_st, "blocked");
+        assert_eq!(u2_rsn, "WAITING_ORDER(U004)");
+
+        // Wave-by-wave transitive revocation when U001 proof is dropped while C001, U002, U003, U004
+        // remain: Wave 1 revokes U002 (WAITING_PREREQ(U001)), Wave 2 revokes U003 (WAITING_PREREQ(U002)),
+        // and independent U004 survives untouched.
+        v_rev = parse_verified_outputs_csv(
+            "C001=D:integrated,U002=E:integrated,U003=E:integrated,U004=E:integrated",
+            res_plan.kind,
+        )
+        .unwrap();
+        let mut revoked: Vec<Vec<(String, String)>> = Vec::new();
+        loop {
+            let mut wave = Vec::new();
+            for tid in res_prep.ids() {
+                if !v_rev.contains_key(tid.as_str()) {
+                    continue;
+                }
+                let (st, rsn) = res_prep.evaluate_task_status(tid, &v_rev, &empty, &empty);
+                if st == "blocked" && !rsn.starts_with("WAITING_ORDER(") {
+                    wave.push((tid.clone(), rsn));
+                }
+            }
+            if wave.is_empty() {
+                break;
+            }
+            for (tid, _) in &wave {
+                v_rev.remove(tid.as_str());
+            }
+            revoked.push(wave);
+        }
+        assert_eq!(
+            revoked,
+            vec![
+                vec![("U002".to_string(), "WAITING_PREREQ(U001)".to_string())],
+                vec![("U003".to_string(), "WAITING_PREREQ(U002)".to_string())],
+            ]
+        );
+        assert!(
+            v_rev.contains_key("U004"),
+            "independent U004 must survive transitive revocation of U001 -> U002 -> U003"
+        );
     }
 }

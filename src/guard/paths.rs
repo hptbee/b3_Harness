@@ -4547,6 +4547,68 @@ pub(crate) fn read_approach_header_checked(
     Ok(header)
 }
 
+/// Validates run `progress.md`, `approach/` directory, and any referenced `approach/<task>.md`
+/// headers without re-reading or re-parsing canonical plan files (PR E F01).
+pub(crate) fn validate_run_approach_artifacts(
+    run_dir: &Path,
+    is_research: bool,
+    err_prefix: &str,
+) -> Result<(), B3Error> {
+    let prog_file = run_dir.join("progress.md");
+    let prog_raw = match fs::symlink_metadata(&prog_file) {
+        Ok(_) => read_nonlink_file_checked(&prog_file, "progress.md", err_prefix)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: failed inspecting progress.md: {e}"),
+                1,
+            ));
+        }
+    };
+    let approach_dir = run_dir.join("approach");
+    match fs::symlink_metadata(&approach_dir) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                return Err(fail(format!("{err_prefix}: unsafe approach directory"), 1));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: failed inspecting approach directory: {e}"),
+                1,
+            ));
+        }
+    }
+    let parsed = parse_progress_markdown(&prog_raw, is_research);
+    for row in &parsed.rows {
+        if !is_valid_task_id(&row.id) {
+            continue;
+        }
+        let app_path = approach_dir.join(format!("{}.md", row.id));
+        match fs::symlink_metadata(&app_path) {
+            Ok(_) => {
+                let _ = read_approach_header_checked(
+                    &app_path,
+                    &format!("approach/{}.md", row.id),
+                    err_prefix,
+                )?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: failed inspecting approach/{}.md: {e}",
+                        row.id
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_dispatch_csv_paths(raw: &str) -> Vec<String> {
     let t = raw.trim();
     if t.is_empty() || t == "none" {

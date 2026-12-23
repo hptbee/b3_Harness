@@ -2944,9 +2944,19 @@ fn capture_run_snapshot_stamp_with_head(
                 .ok_or_else(|| fail("RUN_CHECK_FAIL: unborn or invalid HEAD", 1))?,
         },
     };
+    let sibling_plan_name =
+        if plan_file.file_name().and_then(|n| n.to_str()) == Some("research-plan.md") {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
     let mut stamps = vec![
         stat_file_stamp("progress.md".into(), &run_dir.join("progress.md"))?,
         stat_file_stamp("plan".into(), plan_file)?,
+        stat_file_stamp(
+            format!("sibling-plan:{sibling_plan_name}"),
+            &run_dir.join(sibling_plan_name),
+        )?,
         stat_file_stamp("evidence-index.md".into(), ev_index_file)?,
         stat_file_stamp("findings.md".into(), &run_dir.join("findings.md"))?,
         stat_file_stamp(
@@ -8461,6 +8471,61 @@ mod tests {
         fs::write(&prog, "# Progress\n- run_id: r1\n- run_status: changed\n").unwrap();
         let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
         assert_ne!(s1, s2, "stamp must detect checkpoint mutation");
+    }
+
+    #[test]
+    fn v293_pre_f03_snapshot_stamp_detects_sibling_plan_interleaving() {
+        let (tmp, _state) = init_test_repo("runs-stamp-sibling");
+        let run_dir = tmp.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let prog = run_dir.join("progress.md");
+        let master = run_dir.join("master-plan.md");
+        let research = run_dir.join("research-plan.md");
+        let ev = run_dir.join("evidence-index.md");
+        fs::write(&prog, "# Progress\n- run_id: r1\n").unwrap();
+        fs::write(&master, "# Plan\n- version: 1\n").unwrap();
+
+        // Ship selected plan = master-plan.md; sibling = research-plan.md.
+        let s1 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        fs::write(&research, "# Research Plan: shadow\n- version: 1\n").unwrap();
+        let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s1, s2,
+            "snapshot stamp must detect sibling research-plan.md creation"
+        );
+
+        fs::write(
+            &research,
+            "# Research Plan: shadow\n- version: 2\n- extra: changed\n",
+        )
+        .unwrap();
+        let s3 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s2, s3,
+            "snapshot stamp must detect sibling research-plan.md modification"
+        );
+
+        fs::remove_file(&research).unwrap();
+        let s4 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s3, s4,
+            "snapshot stamp must detect sibling research-plan.md deletion"
+        );
+
+        // Symmetric check for ResearchShip selected plan = research-plan.md; sibling = master-plan.md.
+        fs::write(&research, "# Research Plan: real\n- version: 1\n").unwrap();
+        fs::remove_file(&master).unwrap();
+        let r1 = capture_run_snapshot_stamp(&tmp, &run_dir, &research, &ev).unwrap();
+        fs::write(&master, "# Plan\n- version: 9\n").unwrap();
+        let r2 = capture_run_snapshot_stamp(&tmp, &run_dir, &research, &ev).unwrap();
+        assert_ne!(
+            r1, r2,
+            "snapshot stamp must detect sibling master-plan.md creation in research runs"
+        );
     }
 
     #[test]
