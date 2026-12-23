@@ -1718,6 +1718,74 @@ pub(crate) fn load_optional_dispatch_context(
     } else {
         (run_dir.join("master-plan.md"), "master-plan.md")
     };
+    let prog_file = run_dir.join("progress.md");
+    let prog_opt = match read_optional_nonlink(&prog_file, "progress.md")? {
+        Some(prog_raw) => {
+            let mut p = parse_progress_markdown(&prog_raw, is_research);
+            let approach_dir = run_dir.join("approach");
+            let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
+                Ok(m) => {
+                    if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                        return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
+                        1,
+                    ));
+                }
+            };
+            if has_approach_dir {
+                if let Some(tid) = only_task {
+                    if is_valid_task_id(tid)
+                        && !p.rows.iter().any(|r| r.id == tid)
+                        && fs::symlink_metadata(approach_dir.join(format!("{tid}.md"))).is_ok()
+                    {
+                        p.rows.push(ParsedProgressRow {
+                            id: tid.to_string(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                for row in &mut p.rows {
+                    if !is_valid_task_id(&row.id) || only_task.is_some_and(|id| id != row.id) {
+                        continue;
+                    }
+                    let app_path = approach_dir.join(format!("{}.md", row.id));
+                    match fs::symlink_metadata(&app_path) {
+                        Ok(_) => {
+                            let raw = read_approach_header_checked(
+                                &app_path,
+                                &format!("approach/{}.md", row.id),
+                                "DISPATCH_FAIL",
+                            )?;
+                            apply_approach_file_to_row(
+                                row,
+                                &raw,
+                                &mut p.approach_seen_keys,
+                                &mut p.malformed_reasons,
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(fail(
+                                format!(
+                                    "DISPATCH_FAIL: failed inspecting approach/{}.md: {e}",
+                                    row.id
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
         Some(plan_raw) => {
             // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
@@ -1744,7 +1812,25 @@ pub(crate) fn load_optional_dispatch_context(
                 }
                 None
             } else {
-                if let Err(e) = validate_plan(&plan, "") {
+                let mode_hint = if plan.kind == PlanKind::ResearchShip {
+                    if let Some(ref p) = prog_opt {
+                        if p.malformed_reasons
+                            .iter()
+                            .any(|r| r == "contradictory_header_mode")
+                        {
+                            return Err(fail(
+                                "DISPATCH_FAIL: contradictory_header_mode in progress.md",
+                                1,
+                            ));
+                        }
+                        p.mode.as_str()
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                if let Err(e) = validate_plan(&plan, mode_hint) {
                     return Err(fail(
                         format!("DISPATCH_FAIL: {plan_label} invalid: {}", e.message),
                         1,
@@ -1752,58 +1838,6 @@ pub(crate) fn load_optional_dispatch_context(
                 }
                 Some(plan)
             }
-        }
-        None => None,
-    };
-    let prog_file = run_dir.join("progress.md");
-    let prog_opt = match read_optional_nonlink(&prog_file, "progress.md")? {
-        Some(prog_raw) => {
-            let mut p = parse_progress_markdown(&prog_raw, is_research);
-            let approach_dir = run_dir.join("approach");
-            let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
-                Ok(m) => {
-                    if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
-                        return Err(fail("DISPATCH_FAIL: unsafe approach directory", 1));
-                    }
-                    true
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: failed inspecting approach directory: {e}"),
-                        1,
-                    ));
-                }
-            };
-            if has_approach_dir {
-                for row in &mut p.rows {
-                    if !is_valid_task_id(&row.id) || only_task.is_some_and(|id| id != row.id) {
-                        continue;
-                    }
-                    let app_path = approach_dir.join(format!("{}.md", row.id));
-                    match fs::symlink_metadata(&app_path) {
-                        Ok(_) => {
-                            let raw = read_approach_header_checked(
-                                &app_path,
-                                &format!("approach/{}.md", row.id),
-                                "DISPATCH_FAIL",
-                            )?;
-                            apply_approach_file_to_row(row, &raw);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(fail(
-                                format!(
-                                    "DISPATCH_FAIL: failed inspecting approach/{}.md: {e}",
-                                    row.id
-                                ),
-                                1,
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(p)
         }
         None => None,
     };
@@ -2022,6 +2056,21 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             let case_insensitive = test_repo_case_insensitive(&wt_root);
             let (plan, progress) =
                 load_optional_dispatch_context(&run_dir, is_research, Some(tid))?;
+            if let Some(ref p) = progress {
+                let wp_tag = format!("contradictory_approach_{tid}_watched_paths");
+                let ro_tag = format!("contradictory_approach_{tid}_read_only_deps");
+                if p.malformed_reasons
+                    .iter()
+                    .any(|r| r == &wp_tag || r == &ro_tag)
+                {
+                    return Err(fail(
+                        format!(
+                            "DISPATCH_FAIL: contradictory approach read dependencies for {tid}; resolve progress.md/approach/{tid}.md before completed exit (or exit cancelled/failed)"
+                        ),
+                        1,
+                    ));
+                }
+            }
             let mut reads = active_dispatch_read_inputs(
                 &rec,
                 plan.as_ref(),
@@ -2675,7 +2724,12 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     Ok((out_msg, 0))
 }
 
-fn apply_approach_file_to_row(row: &mut ParsedProgressRow, raw: &str) {
+fn apply_approach_file_to_row(
+    row: &mut ParsedProgressRow,
+    raw: &str,
+    seen_keys: &mut HashMap<(String, String), String>,
+    malformed_reasons: &mut Vec<String>,
+) {
     for line in raw.lines() {
         if line.trim_start().starts_with("## ") {
             break;
@@ -2685,7 +2739,13 @@ fn apply_approach_file_to_row(row: &mut ParsedProgressRow, raw: &str) {
             .strip_prefix("- ")
             .and_then(|r| r.split_once(':'))
         {
-            apply_approach_bullet(row, k, v);
+            crate::guard::paths::apply_approach_bullet_checked(
+                row,
+                k,
+                v,
+                seen_keys,
+                malformed_reasons,
+            );
         }
     }
 }
@@ -3131,6 +3191,7 @@ struct AcceptResultSpec {
 
 fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
     let mut spec = AcceptResultSpec::default();
+    let mut seen: HashMap<&'static str, String> = HashMap::new();
     let body = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -3151,31 +3212,62 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
         } else {
             v.trim().to_string()
         };
-        match key {
-            "run_id" | "run" => spec.run_id = val,
-            "task" | "task_id" | "unit" => spec.task_id = val,
-            "agent" | "agent_id" | "impl_agent" | "subagent_id" => spec.agent_id = val,
-            "attempt_id" | "dispatch_attempt_id" => spec.attempt_id = val,
-            "attempt_seq" => {
-                let seq = parse_canonical_attempt_seq(&val).ok_or_else(|| {
-                    fail(
-                        format!("RUN_CHECK_FAIL: invalid --accept-result attempt_seq '{val}'"),
-                        1,
-                    )
-                })?;
-                spec.attempt_seq = Some(seq);
-            }
-            "version" | "dispatch_plan_version" => spec.version = val,
-            "fp" | "fingerprint" | "dispatch_fingerprint" => spec.fp = val,
-            "stage" | "phase" => spec.stage = val,
-            "worker_root" => spec.worker_root = val,
-            "mode" | "exec_mode" => spec.mode = val,
+        let canon = match key {
+            "run_id" | "run" => "run_id",
+            "task" | "task_id" | "unit" => "task",
+            "agent" | "agent_id" | "impl_agent" | "subagent_id" => "agent",
+            "attempt_id" | "dispatch_attempt_id" => "attempt_id",
+            "attempt_seq" => "attempt_seq",
+            "version" | "dispatch_plan_version" => "version",
+            "fp" | "fingerprint" | "dispatch_fingerprint" => "fp",
+            "stage" | "phase" => "stage",
+            "worker_root" => "worker_root",
+            "mode" | "exec_mode" => "mode",
             other => {
                 return Err(fail(
                     format!("RUN_CHECK_FAIL: unknown --accept-result key '{other}'"),
                     1,
                 ));
             }
+        };
+        let check_val = if canon == "attempt_seq" {
+            parse_canonical_attempt_seq(&val)
+                .ok_or_else(|| {
+                    fail(
+                        format!("RUN_CHECK_FAIL: invalid --accept-result attempt_seq '{val}'"),
+                        1,
+                    )
+                })?
+                .to_string()
+        } else {
+            val.clone()
+        };
+        if let Some(prev) = seen.get(canon) {
+            if prev != &check_val {
+                return Err(fail(
+                    format!(
+                        "RUN_CHECK_FAIL: conflicting duplicate --accept-result field '{canon}'"
+                    ),
+                    1,
+                ));
+            }
+        } else {
+            seen.insert(canon, check_val);
+        }
+        match canon {
+            "run_id" => spec.run_id = val,
+            "task" => spec.task_id = val,
+            "agent" => spec.agent_id = val,
+            "attempt_id" => spec.attempt_id = val,
+            "attempt_seq" => {
+                spec.attempt_seq = Some(parse_canonical_attempt_seq(&val).expect("validated"));
+            }
+            "version" => spec.version = val,
+            "fp" => spec.fp = val,
+            "stage" => spec.stage = val,
+            "worker_root" => spec.worker_root = val,
+            "mode" => spec.mode = val,
+            _ => unreachable!(),
         }
     }
     if !spec.run_id.is_empty() && !valid_run_id(&spec.run_id) {
@@ -7232,7 +7324,12 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     )
                 };
                 match res {
-                    Ok(raw) => apply_approach_file_to_row(row, &raw),
+                    Ok(raw) => apply_approach_file_to_row(
+                        row,
+                        &raw,
+                        &mut p.approach_seen_keys,
+                        &mut malformed_reasons,
+                    ),
                     Err(e) => malformed_reasons.push(e.message),
                 }
             }
@@ -8171,7 +8268,9 @@ mod tests {
             approach_at_sha: String::new(),
         };
         let full_raw = fs::read_to_string(&app).unwrap();
-        apply_approach_file_to_row(&mut row, &full_raw);
+        let mut seen = HashMap::new();
+        let mut malformed = Vec::new();
+        apply_approach_file_to_row(&mut row, &full_raw, &mut seen, &mut malformed);
         assert_eq!(row.watched_paths, vec!["src/a.rs"]);
 
         // Both oversized single-line and oversized-body approach files fail validate_nonlink_regular_file identically.

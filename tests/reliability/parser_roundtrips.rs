@@ -893,8 +893,8 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
             "cycle {cycle}: unknown meta key lost: {cur}"
         );
         assert!(
-            cur.contains(r"| src\\foo.rs \| bar |"),
-            "cycle {cycle}: expected exact escaped cell (no double-escaping): {cur}"
+            cur.contains(r"| src\foo.rs \| bar |"),
+            "cycle {cycle}: expected backslash-run-before-pipe cell (no double-escaping): {cur}"
         );
         let (cc2, co2, ce2) = run_b3_env_combined(
             &[
@@ -1028,10 +1028,12 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
         "{cr_o}\n{cr_e}"
     );
 
-    // Legacy v2.9.2 unescaped Windows/regex backslash `src\foo.rs` still reloads cleanly.
+    // Legacy pre-PR-D serialized ledger fixture with consecutive backslashes (UNC, Windows, regex, trailing).
+    // Reload + unrelated update + reload must preserve ALL literal backslashes verbatim without halving.
+    let legacy_rat = r"\\server\share C:\\Users\\dev\\file regex \\d+\\s+ trail\\";
     write_lf(
         &ledger_path,
-        &good_text.replace(r"| src\\foo.rs \| bar |", r"| src\foo.rs |"),
+        &good_text.replace(r"| src\foo.rs \| bar |", &format!("| {legacy_rat} |")),
     );
     let (lg_c, lg_o, lg_e) = run_b3_env_combined(
         &[
@@ -1052,7 +1054,65 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
     );
     assert_eq!(
         lg_c, 0,
-        "legacy v2.9.2 unescaped backslash in rationale must reload cleanly: {lg_o}\n{lg_e}"
+        "legacy pre-PR-D backslashes in rationale must reload cleanly: {lg_o}\n{lg_e}"
+    );
+    let (lgu_c, lgu_o, lgu_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+            "--unit-id",
+            &unit_id,
+            "--findings",
+            "none",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        lgu_c, 0,
+        "unrelated update on legacy ledger failed: {lgu_o}\n{lgu_e}"
+    );
+    let after_legacy = fs::read_to_string(&ledger_path).unwrap();
+    assert!(
+        after_legacy.contains(&format!("| {legacy_rat} |")),
+        "F04: legacy consecutive backslashes must survive update/reload verbatim:\n{after_legacy}"
+    );
+    // And a\|b encodes as a\\\|b (2*1+1 backslashes before pipe) and round-trips losslessly.
+    let (ap_c, ap_o, ap_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+            "--unit-id",
+            &unit_id,
+            "--rationale",
+            r"a\|b",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(ap_c, 0, "F04 update a\\|b failed: {ap_o}\n{ap_e}");
+    let after_ap = fs::read_to_string(&ledger_path).unwrap();
+    assert!(
+        after_ap.contains(r"| a\\\|b |"),
+        "F04: expected backslash-run-before-pipe encoding a\\\\\\|b:\n{after_ap}"
     );
 }
 
@@ -1222,6 +1282,86 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
         golden_manifest,
         "rejected --write-manifest must leave existing manifest unchanged"
     );
+
+    // F05: repository containing `src/a,b`, `src/a`, `b`, and `src/b` must reject absolute
+    // `<repo>/src/a,b` and relative `src/a,b` (never silently hashing `src/a` and `b`),
+    // while legitimate multi-file CSV `<repo>/src/a,<repo>/src/b` and `src/a,src/b` succeed.
+    write_lf(&repo.join("src/a,b"), "combined comma file\n");
+    write_lf(&repo.join("src/a"), "fragment a\n");
+    write_lf(&repo.join("b"), "fragment b\n");
+    write_lf(&repo.join("src/b"), "file b\n");
+    let repo_slash = repo.to_string_lossy().replace('\\', "/");
+    let abs_comma = format!("{repo_slash}/src/a,b");
+    let abs_pair = format!("{repo_slash}/src/a,{repo_slash}/src/b");
+    for (label, src_arg, write_flag) in [
+        ("abs_comma_write", abs_comma.as_str(), true),
+        ("abs_comma_check", abs_comma.as_str(), false),
+        ("rel_comma_write", "src/a,b", true),
+        ("rel_comma_check", "src/a,b", false),
+    ] {
+        let mut args = vec![
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            src_arg,
+            "--manifest-path",
+            &m_str,
+        ];
+        if write_flag {
+            args.push("--write-manifest");
+        }
+        let (fc, fo, fe) = run_b3_env_combined(&args, None, &envs, &[]);
+        assert_ne!(fc, 0, "F05 {label} must reject comma path: {fo}\n{fe}");
+        assert!(
+            format!("{fo}\n{fe}").contains("unsupported comma path"),
+            "F05 {label} expected unsupported comma path: {fo}\n{fe}"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            golden_manifest,
+            "F05 {label} must not mutate manifest"
+        );
+    }
+    let f05_manifest = run_dir.join("evidence/f05-pair.manifest");
+    let f05_m_str = f05_manifest.to_string_lossy().into_owned();
+    for (label, src_arg) in [("abs_pair", abs_pair.as_str()), ("rel_pair", "src/a,src/b")] {
+        let (pc, po, pe) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r,
+                "--source-paths",
+                src_arg,
+                "--manifest-path",
+                &f05_m_str,
+                "--write-manifest",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(pc, 0, "F05 {label} write must succeed: {po}\n{pe}");
+        let (cc, co, ce) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r,
+                "--source-paths",
+                src_arg,
+                "--manifest-path",
+                &f05_m_str,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(cc, 0, "F05 {label} check must succeed: {co}\n{ce}");
+        assert!(co.contains("EVIDENCE_FRESH:"), "F05 {label}: {co}");
+    }
 
     // Restore valid manifest, then mutate source bytes -> must report stale.
     write_lf(&manifest_path, &golden_manifest);
@@ -1622,12 +1762,28 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
 
     let esc_cell = |raw: &str| -> String {
         let mut out = String::with_capacity(raw.len());
+        let mut bs = 0usize;
         for ch in raw.chars() {
             match ch {
-                '\\' => out.push_str("\\\\"),
-                '|' => out.push_str("\\|"),
-                _ => out.push(ch),
+                '\\' => bs += 1,
+                '|' => {
+                    for _ in 0..(2 * bs + 1) {
+                        out.push('\\');
+                    }
+                    out.push('|');
+                    bs = 0;
+                }
+                _ => {
+                    for _ in 0..bs {
+                        out.push('\\');
+                    }
+                    bs = 0;
+                    out.push(ch);
+                }
             }
+        }
+        for _ in 0..bs {
+            out.push('\\');
         }
         out
     };

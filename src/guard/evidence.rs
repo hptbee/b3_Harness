@@ -318,12 +318,12 @@ pub fn run(
         return Err(fail("EVIDENCE_MISSING: invalid manifest path", 1));
     };
 
-    crate::fs::reject_literal_comma_csv(
-        source_paths,
-        &[repo_root.as_path()],
-        &[],
-        "EVIDENCE_MISSING",
-    )?;
+    let state_root = crate::guard::paths::resolve_repo_state_root_for_wt(&repo_root).ok();
+    let mut comma_bases = vec![repo_root.as_path()];
+    if let Some(ref sr) = state_root {
+        comma_bases.push(sr.as_path());
+    }
+    crate::fs::reject_literal_comma_csv(source_paths, &comma_bases, &[], "EVIDENCE_MISSING")?;
     let src_list = split_path_csv_checked_allow_abs(
         source_paths,
         "EVIDENCE_MISSING",

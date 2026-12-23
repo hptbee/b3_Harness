@@ -536,14 +536,37 @@ pub(crate) fn reject_literal_comma_csv(
         for j in (i + 1)..max_j {
             let joined = segs[i..=j].join(",");
             let norm = normalize_path_value(joined.trim().trim_matches('`').trim());
-            if norm.is_empty() || norm.starts_with('/') || has_dotdot_segment(&norm) {
+            if norm.is_empty()
+                || has_dotdot_segment(&norm)
+                || is_unc_or_network_path(&norm, Path::new(&norm))
+            {
                 continue;
             }
-            let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
-            let matched_fs = bases
-                .iter()
-                .any(|b| b.join(&norm).symlink_metadata().is_ok());
-            if matched_known || matched_fs {
+            let is_abs = norm.starts_with('/') || Path::new(&norm).is_absolute();
+            let matched = if is_abs {
+                bases.iter().any(|b| {
+                    if let Some((full, rel)) = resolve_safe_repo_write_path(b, &norm) {
+                        known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&rel))
+                            || full.symlink_metadata().is_ok()
+                    } else {
+                        let b_eff = expand_windows_long_existing_prefix(b);
+                        let rel = get_repo_relative_path(&b_eff, Path::new(&norm));
+                        !rel.is_empty()
+                            && rel != "."
+                            && !Path::new(&rel).is_absolute()
+                            && !has_dotdot_segment(&rel)
+                            && (known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&rel))
+                                || b_eff.join(&rel).symlink_metadata().is_ok())
+                    }
+                })
+            } else {
+                let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
+                let matched_fs = bases
+                    .iter()
+                    .any(|b| b.join(&norm).symlink_metadata().is_ok());
+                matched_known || matched_fs
+            };
+            if matched {
                 return Err(fail(
                     format!(
                         "{err_prefix}: unsupported comma path '{norm}' cannot be represented in CSV"

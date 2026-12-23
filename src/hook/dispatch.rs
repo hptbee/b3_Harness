@@ -2338,19 +2338,42 @@ mod tests {
             .stderr
             .contains("b3 guard run-check --resume-packet"));
 
-        // 2b. Completed ship run (run_status: PASS) yields active_run=none and does not shadow active research-ship
+        // 2b. Completed ship run (run_status: PASS, PASS/pass, pass/PASS) yields active_run=none
         let ship_dir = crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap();
+        for status_lines in [
+            "- run_status: PASS\n",
+            "- run_status: PASS\n- run_status: pass\n",
+            "- run_status: pass\n- run_status: PASS\n",
+        ] {
+            fs::write(
+                Path::new(&ship_dir).join("progress.md"),
+                format!("# Progress\n{status_lines}"),
+            )
+            .unwrap();
+            let (resp_pass, _) =
+                run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+            assert!(
+                resp_pass.stderr.contains("active_run=none"),
+                "status={status_lines:?}: {resp_pass:?}"
+            );
+        }
+        // Conflicting PASS/running must NOT be treated as completed.
+        fs::write(
+            Path::new(&ship_dir).join("progress.md"),
+            "# Progress\n- run_status: PASS\n- run_status: running\n",
+        )
+        .unwrap();
+        let (resp_conf, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_conf.stderr.contains(&format!("active_run={run_id}")),
+            "conflicting run_status must stay active: {resp_conf:?}"
+        );
         fs::write(
             Path::new(&ship_dir).join("progress.md"),
             "# Progress\n- run_status: PASS\n",
         )
         .unwrap();
-        let (resp_pass, _) =
-            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
-        assert!(
-            resp_pass.stderr.contains("active_run=none"),
-            "{resp_pass:?}"
-        );
 
         let rs_id =
             crate::guard::runs::new_run(&repo_str, "compact-rs", "20261202-0001", "research-ship")

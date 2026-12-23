@@ -16,7 +16,7 @@ use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
-use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
+use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan, PlanKind};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -1532,55 +1532,77 @@ pub fn resolve_artifact_path(
     Some((full, repo_rel))
 }
 
-/// Escapes backslashes and pipe delimiters for canonical Markdown table cells.
+/// Escapes pipe delimiters using backslash-run-before-pipe encoding so literal
+/// backslashes not preceding `|` (Windows paths, UNC, regexes) remain verbatim.
 pub(crate) fn escape_md_table_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    let mut bs = 0usize;
     for ch in raw.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '|' => out.push_str("\\|"),
-            _ => out.push(ch),
+            '\\' => bs += 1,
+            '|' => {
+                for _ in 0..(2 * bs + 1) {
+                    out.push('\\');
+                }
+                out.push('|');
+                bs = 0;
+            }
+            _ => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
         }
+    }
+    for _ in 0..bs {
+        out.push('\\');
     }
     out
 }
 
-/// Splits a Markdown table row on unescaped `|` delimiters, unescaping `\|` -> `|` and
-/// `\\` -> `\` while preserving legacy unescaped `\x` verbatim (for any `x` other than `|`/`\`).
+/// Splits a Markdown table row on unescaped `|` delimiters using backslash-run-before-pipe
+/// decoding: a run of `k` backslashes before `|` yields `k / 2` literal backslashes and treats
+/// `|` as literal when `k` is odd (delimiter when even). Backslash runs not before `|` stay verbatim.
 pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<String>> {
     let after_open = trimmed.strip_prefix('|')?;
     let mut cells: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut chars = after_open.chars().peekable();
+    let mut bs = 0usize;
     let mut ended_with_unescaped_pipe = false;
-    while let Some(ch) = chars.next() {
+    for ch in after_open.chars() {
         match ch {
-            '\\' => match chars.peek().copied() {
-                Some('|') => {
-                    chars.next();
+            '\\' => {
+                bs += 1;
+                ended_with_unescaped_pipe = false;
+            }
+            '|' => {
+                for _ in 0..(bs / 2) {
+                    cur.push('\\');
+                }
+                if bs % 2 == 1 {
                     cur.push('|');
                     ended_with_unescaped_pipe = false;
+                } else {
+                    cells.push(cur.trim().to_string());
+                    cur.clear();
+                    ended_with_unescaped_pipe = true;
                 }
-                Some('\\') => {
-                    chars.next();
-                    cur.push('\\');
-                    ended_with_unescaped_pipe = false;
-                }
-                _ => {
-                    cur.push('\\');
-                    ended_with_unescaped_pipe = false;
-                }
-            },
-            '|' => {
-                cells.push(cur.trim().to_string());
-                cur.clear();
-                ended_with_unescaped_pipe = true;
+                bs = 0;
             }
             _ => {
+                for _ in 0..bs {
+                    cur.push('\\');
+                }
+                bs = 0;
                 cur.push(ch);
                 ended_with_unescaped_pipe = false;
             }
         }
+    }
+    for _ in 0..bs {
+        cur.push('\\');
     }
     if !(ended_with_unescaped_pipe && cur.trim().is_empty()) {
         cells.push(cur.trim().to_string());
@@ -1709,7 +1731,36 @@ pub(crate) fn load_live_plan_task_fps(
         }
         return Ok(None);
     }
-    if let Err(e) = validate_plan(&plan, "") {
+    let mode_hint = if plan.kind == PlanKind::ResearchShip {
+        let prog_path = run_dir.join("progress.md");
+        match fs::symlink_metadata(&prog_path) {
+            Ok(_) => {
+                let raw = read_nonlink_file_checked(&prog_path, "progress.md", "STATE_OWNERSHIP")?;
+                let parsed = parse_progress_markdown(&raw, true);
+                if parsed
+                    .malformed_reasons
+                    .iter()
+                    .any(|r| r == "contradictory_header_mode")
+                {
+                    return Err(fail(
+                        "STATE_OWNERSHIP: contradictory_header_mode in progress.md",
+                        1,
+                    ));
+                }
+                parsed.mode
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: cannot inspect progress.md: {e}"),
+                    1,
+                ));
+            }
+        }
+    } else {
+        String::new()
+    };
+    if let Err(e) = validate_plan(&plan, &mode_hint) {
         return Err(fail(
             format!("STATE_OWNERSHIP: {plan_name} invalid: {}", e.message),
             1,
@@ -2122,6 +2173,17 @@ pub(crate) fn run_dir_for_artifact(repo_root: &Path, full_path: &Path) -> Option
     }
 }
 
+pub(crate) fn canonicalize_run_status(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        String::new()
+    } else if is_terminal_run_status(t) {
+        t.to_ascii_uppercase()
+    } else {
+        t.to_ascii_lowercase()
+    }
+}
+
 pub(crate) fn read_header_run_status(raw: &str) -> Result<Option<String>, ()> {
     let mut found: Option<String> = None;
     for line in raw.lines() {
@@ -2131,13 +2193,13 @@ pub(crate) fn read_header_run_status(raw: &str) -> Result<Option<String>, ()> {
         }
         if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
             if k.trim() == "run_status" {
-                let val = v.trim();
+                let val = canonicalize_run_status(v);
                 if let Some(ref prev) = found {
-                    if !prev.eq_ignore_ascii_case(val) {
+                    if prev != &val {
                         return Err(());
                     }
                 } else {
-                    found = Some(val.to_string());
+                    found = Some(val);
                 }
             }
         }
@@ -4630,6 +4692,7 @@ pub(crate) struct ParsedProgress {
     pub(crate) active_table_rows: Vec<ParsedActiveTableRow>,
     pub(crate) blockers: Vec<String>,
     pub(crate) malformed_reasons: Vec<String>,
+    pub(crate) approach_seen_keys: HashMap<(String, String), String>,
 }
 
 pub(crate) fn clean_opt_cell(raw: &str) -> String {
@@ -4655,6 +4718,89 @@ pub(crate) fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_
     }
 }
 
+/// Applies one `- key: value` bullet to an approach row while detecting conflicts against
+/// `seen_keys`. On conflict, scalar fields are cleared fail-closed while `watched_paths` and
+/// `read_only_deps` are **unioned** so read dependencies are never silently lost.
+pub(crate) fn apply_approach_bullet_checked(
+    row: &mut ParsedProgressRow,
+    key: &str,
+    raw_val: &str,
+    seen_keys: &mut HashMap<(String, String), String>,
+    malformed_reasons: &mut Vec<String>,
+) {
+    let canon_key = match key.trim() {
+        "attempt_id" => "dispatch_attempt_id",
+        other => other,
+    };
+    if !matches!(
+        canon_key,
+        "readiness"
+            | "plan_version"
+            | "approach_at_sha"
+            | "task_spec_fingerprint"
+            | "dispatch_attempt_id"
+            | "watched_paths"
+            | "read_only_deps"
+    ) {
+        return;
+    }
+    let clean_v = clean_opt_cell(raw_val);
+    let is_path_list = matches!(canon_key, "watched_paths" | "read_only_deps");
+    let parsed_paths = is_path_list.then(|| parse_norm_paths(&clean_v));
+    let canon_val = match canon_key {
+        "readiness" => clean_v.to_ascii_lowercase(),
+        "watched_paths" | "read_only_deps" => {
+            let mut sorted = parsed_paths.clone().unwrap_or_default();
+            sorted.sort();
+            sorted.join(",")
+        }
+        _ => clean_v,
+    };
+    let map_key = (row.id.clone(), canon_key.to_string());
+    let tag = format!("contradictory_approach_{}_{canon_key}", row.id);
+    if let Some(prev) = seen_keys.get(&map_key) {
+        if prev != &canon_val {
+            record_contradictory(malformed_reasons, &tag);
+            if is_path_list {
+                let target = if canon_key == "watched_paths" {
+                    &mut row.watched_paths
+                } else {
+                    &mut row.read_only_deps
+                };
+                for p in parsed_paths.unwrap_or_default() {
+                    push_unique_str(target, p);
+                }
+            } else {
+                match canon_key {
+                    "readiness" => row.readiness.clear(),
+                    "plan_version" => row.plan_version.clear(),
+                    "approach_at_sha" => row.approach_at_sha.clear(),
+                    "task_spec_fingerprint" => row.spec_fingerprint.clear(),
+                    "dispatch_attempt_id" => row.dispatch_attempt_id.clear(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+    } else {
+        seen_keys.insert(map_key, canon_val);
+    }
+    if malformed_reasons.iter().any(|r| r == &tag) {
+        if is_path_list {
+            let target = if canon_key == "watched_paths" {
+                &mut row.watched_paths
+            } else {
+                &mut row.read_only_deps
+            };
+            for p in parsed_paths.unwrap_or_default() {
+                push_unique_str(target, p);
+            }
+        }
+        return;
+    }
+    apply_approach_bullet(row, key, raw_val);
+}
+
 fn record_contradictory(malformed: &mut Vec<String>, tag: &str) -> bool {
     if !malformed.iter().any(|r| r == tag) {
         malformed.push(tag.to_string());
@@ -4672,7 +4818,6 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
     let mut table_cols: Vec<String> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_headers: HashMap<String, String> = HashMap::new();
-    let mut seen_approach_keys: HashMap<(String, String), String> = HashMap::new();
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
@@ -4830,8 +4975,9 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                         }
                     }
                     "run_status" => {
-                        if check_header(val, true) {
-                            out.run_status = val.to_string();
+                        let canon = canonicalize_run_status(val);
+                        if check_header(&canon, false) {
+                            out.run_status = canon;
                         } else {
                             out.run_status.clear();
                         }
@@ -4872,59 +5018,14 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
 
         if section == "approach" && !cur_approach_id.is_empty() {
             if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
-                let key = k.trim();
-                let canon_key = match key {
-                    "attempt_id" => "dispatch_attempt_id",
-                    other => other,
-                };
-                if matches!(
-                    canon_key,
-                    "readiness"
-                        | "plan_version"
-                        | "approach_at_sha"
-                        | "task_spec_fingerprint"
-                        | "dispatch_attempt_id"
-                        | "watched_paths"
-                        | "read_only_deps"
-                ) {
-                    let clean_v = clean_opt_cell(v);
-                    let canon_val = match canon_key {
-                        "readiness" => clean_v.to_ascii_lowercase(),
-                        "watched_paths" | "read_only_deps" => {
-                            let mut sorted = parse_norm_paths(&clean_v);
-                            sorted.sort();
-                            sorted.join(",")
-                        }
-                        _ => clean_v,
-                    };
-                    let map_key = (cur_approach_id.clone(), canon_key.to_string());
-                    let tag = format!("contradictory_approach_{cur_approach_id}_{canon_key}");
-                    if let Some(prev) = seen_approach_keys.get(&map_key) {
-                        if prev != &canon_val {
-                            record_contradictory(&mut out.malformed_reasons, &tag);
-                            if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id)
-                            {
-                                match canon_key {
-                                    "readiness" => row.readiness.clear(),
-                                    "plan_version" => row.plan_version.clear(),
-                                    "approach_at_sha" => row.approach_at_sha.clear(),
-                                    "task_spec_fingerprint" => row.spec_fingerprint.clear(),
-                                    "dispatch_attempt_id" => row.dispatch_attempt_id.clear(),
-                                    "watched_paths" => row.watched_paths.clear(),
-                                    "read_only_deps" => row.read_only_deps.clear(),
-                                    _ => {}
-                                }
-                            }
-                            continue;
-                        }
-                    } else {
-                        seen_approach_keys.insert(map_key, canon_val);
-                    }
-                    if !out.malformed_reasons.iter().any(|r| r == &tag) {
-                        if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id) {
-                            apply_approach_bullet(row, k, v);
-                        }
-                    }
+                if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id) {
+                    apply_approach_bullet_checked(
+                        row,
+                        k,
+                        v,
+                        &mut out.approach_seen_keys,
+                        &mut out.malformed_reasons,
+                    );
                 }
             }
             continue;
@@ -5986,6 +6087,9 @@ mod progress_identity_tests {
             r"a\|b",
             r"a\\|b",
             "trail\\",
+            r"\\server\share",
+            r"C:\\Users\\dev\\file",
+            r"regex \\d+\\s+",
             "日本語 | emoji",
             "|leading",
             "trailing|",
@@ -5996,9 +6100,24 @@ mod progress_identity_tests {
             assert_eq!(parsed[0], raw, "raw={raw:?} row={row:?}");
             assert_eq!(parsed[1], "ok");
         }
-        // Legacy unescaped single backslash before non-special char is preserved verbatim.
-        let legacy = split_md_table_cells(r"| src\foo.rs | ok |").unwrap();
-        assert_eq!(legacy[0], r"src\foo.rs");
+        // F04: exact backslash-run-before-pipe encoding (non-pipe backslashes untouched).
+        assert_eq!(
+            escape_md_table_cell(r"src\foo.rs | bar"),
+            r"src\foo.rs \| bar"
+        );
+        assert_eq!(escape_md_table_cell(r"a\|b"), r"a\\\|b");
+        assert_eq!(escape_md_table_cell(r"\\server\share"), r"\\server\share");
+        // Legacy unescaped consecutive backslashes (not before `|`) are preserved verbatim.
+        for legacy_raw in [
+            r"src\foo.rs",
+            r"\\server\share",
+            r"C:\\Users\\dev\\file",
+            r"regex \\d+\\s+",
+            "trail\\",
+        ] {
+            let legacy = split_md_table_cells(&format!("| {legacy_raw} | ok |")).unwrap();
+            assert_eq!(legacy[0], legacy_raw, "legacy verbatim={legacy_raw:?}");
+        }
         assert!(split_md_table_cells("| --- | :---: |").is_none());
 
         // Empty-override duplicate run_status conflicts in both parsers.
@@ -6011,7 +6130,23 @@ mod progress_identity_tests {
             .any(|r| r == "contradictory_header_run_status"));
         assert!(p.run_status.is_empty());
 
-        // Duplicate conflicting approach bullet flags malformed and clears field.
+        // F07: mixed-case PASS/pass and pass/PASS canonicalize to identical "PASS" in both parsers.
+        for status_lines in [
+            "- run_status: PASS\n- run_status: pass\n",
+            "- run_status: pass\n- run_status: PASS\n",
+        ] {
+            let doc = format!("# Progress\n{status_lines}");
+            assert_eq!(
+                read_header_run_status(&doc),
+                Ok(Some("PASS".to_string())),
+                "{status_lines:?}"
+            );
+            let parsed = parse_progress_markdown(&doc, false);
+            assert!(parsed.malformed_reasons.is_empty(), "{status_lines:?}");
+            assert_eq!(parsed.run_status, "PASS", "{status_lines:?}");
+        }
+
+        // Duplicate conflicting approach bullet flags malformed and clears scalar field.
         let dup_app =
             "# Progress\n## Approach\n### T001\n- readiness: READY\n- readiness: BLOCKED\n";
         let pa = parse_progress_markdown(dup_app, false);

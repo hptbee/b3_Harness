@@ -1465,10 +1465,11 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         task.consumed_outputs_normalized = all_ok;
     }
 
-    let (sources, claims) = match evidence_md {
-        Some(em) => parse_evidence_index(em),
-        None => (Vec::new(), Vec::new()),
+    let (sources, claims, ev_errors) = match evidence_md {
+        Some(em) => parse_evidence_index_checked(em),
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
+    plan_malformed_fields.extend(ev_errors);
     if !claims.is_empty() || !sources.is_empty() {
         is_research = true;
     }
@@ -1506,73 +1507,168 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
 
 /// Parses optional `evidence-index.md` `Sources` and `Claims` tables.
 pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
+    let (sources, claims, _errs) = parse_evidence_index_checked(md);
+    (sources, claims)
+}
+
+/// Parses `evidence-index.md` strictly against canonical Sources and Claims schemas,
+/// returning schema/width diagnostics for fail-closed validation.
+pub(crate) fn parse_evidence_index_checked(
+    md: &str,
+) -> (Vec<PlanSource>, Vec<PlanClaim>, Vec<String>) {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum EvTable {
+        None,
+        ExpectSep { kind: EvKind, cols: usize },
+        Sources(usize),
+        Claims(usize),
+        Invalid,
+    }
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum EvKind {
+        Sources,
+        Claims,
+    }
     let mut sources = Vec::new();
     let mut claims = Vec::new();
-    let mut in_sources = false;
-    let mut in_claims = false;
+    let mut errors = Vec::new();
+    let mut state = EvTable::None;
 
     for raw in md.replace("\r\n", "\n").lines() {
         let trim = raw.trim();
-        if trim.starts_with('#') {
-            in_sources = false;
-            in_claims = false;
-            continue;
-        }
-        if !trim.starts_with('|') {
+        if trim.is_empty() || trim.starts_with('#') || !trim.starts_with('|') {
+            state = EvTable::None;
             continue;
         }
         let Some(cols) = crate::guard::paths::split_md_table_cells(trim) else {
+            let sep_cols = trim.trim_matches('|').split('|').count();
+            state = match state {
+                EvTable::ExpectSep { kind, cols } => {
+                    if sep_cols != cols {
+                        errors.push(format!(
+                            "malformed evidence-index separator width (expected {cols}, got {sep_cols})"
+                        ));
+                        EvTable::Invalid
+                    } else if kind == EvKind::Sources {
+                        EvTable::Sources(cols)
+                    } else {
+                        EvTable::Claims(cols)
+                    }
+                }
+                EvTable::Sources(cols) if sep_cols == cols => EvTable::Sources(cols),
+                EvTable::Claims(cols) if sep_cols == cols => EvTable::Claims(cols),
+                EvTable::Invalid => EvTable::Invalid,
+                _ => {
+                    errors.push("unexpected evidence-index table separator row".to_string());
+                    EvTable::Invalid
+                }
+            };
             continue;
         };
-        if cols.is_empty()
-            || cols
-                .iter()
-                .all(|c| c.chars().all(|ch| ch == '-' || ch == ':'))
-        {
-            continue;
-        }
-        if cols.first().map(String::as_str) == Some("source_id") && cols.len() >= 5 {
-            in_sources = true;
-            in_claims = false;
-            continue;
-        }
-        if cols.first().map(String::as_str) == Some("claim_id") && cols.len() >= 7 {
-            in_claims = true;
-            in_sources = false;
-            continue;
-        }
-        if in_sources && cols.len() >= 5 && !cols[0].is_empty() {
-            sources.push(PlanSource {
-                source_id: cols[0].clone(),
-                ref_and_edition: cols[1].clone(),
-                local_path: normalize_path_value(&cols[2]),
-                manifest_ref: cols[3].clone(),
-                freshness_conditions: cols[4].clone(),
-            });
-        } else if in_claims && cols.len() >= 7 && !cols[0].is_empty() {
-            let src_ref = cols[3].clone();
-            let src_id = src_ref
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(',')
-                .to_string();
-            let deps = strip_csv_items_raw(&cols[4]);
-            let conds = strip_csv_items_raw(&cols[5]);
-            claims.push(PlanClaim {
-                claim_id: cols[0].clone(),
-                unit: cols[1].clone(),
-                class: cols[2].clone(),
-                source_id: src_id,
-                source_loc: src_ref,
-                depends_on_claims: deps,
-                conditions: conds,
-                dispute_status: cols[6].clone(),
-                uncertainty: cols.get(7).cloned().unwrap_or_default(),
-            });
+        match state {
+            EvTable::None => {
+                let low: Vec<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                let is_sources = low.len() == 5
+                    && low[0] == "source_id"
+                    && matches!(
+                        low[1].as_str(),
+                        "exact_ref_and_edition" | "ref_and_edition" | "ref"
+                    )
+                    && low[2] == "local_path"
+                    && low[3] == "manifest_ref"
+                    && matches!(low[4].as_str(), "freshness_conditions" | "freshness");
+                let is_claims = (low.len() == 7 || low.len() == 8)
+                    && low[0] == "claim_id"
+                    && low[1] == "unit"
+                    && low[2] == "class"
+                    && low[3] == "source_id_and_location"
+                    && low[4] == "depends_on_claims"
+                    && low[5] == "conditions"
+                    && low[6] == "dispute_status"
+                    && (low.len() == 7 || low[7] == "uncertainty");
+                if is_sources {
+                    state = EvTable::ExpectSep {
+                        kind: EvKind::Sources,
+                        cols: low.len(),
+                    };
+                } else if is_claims {
+                    state = EvTable::ExpectSep {
+                        kind: EvKind::Claims,
+                        cols: low.len(),
+                    };
+                } else {
+                    errors.push(format!(
+                        "unsupported evidence-index table schema: {}",
+                        cols.join(" | ")
+                    ));
+                    state = EvTable::Invalid;
+                }
+            }
+            EvTable::ExpectSep { kind, cols: exp } => {
+                errors.push(format!(
+                    "missing separator row after evidence-index header ({exp} cols)"
+                ));
+                state = if kind == EvKind::Sources {
+                    EvTable::Sources(exp)
+                } else {
+                    EvTable::Claims(exp)
+                };
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                }
+            }
+            EvTable::Sources(exp) => {
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index source row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                    continue;
+                }
+                sources.push(PlanSource {
+                    source_id: cols[0].clone(),
+                    ref_and_edition: cols[1].clone(),
+                    local_path: normalize_path_value(&cols[2]),
+                    manifest_ref: cols[3].clone(),
+                    freshness_conditions: cols[4].clone(),
+                });
+            }
+            EvTable::Claims(exp) => {
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index claim row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                    continue;
+                }
+                let src_ref = cols[3].clone();
+                let src_id = src_ref
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(',')
+                    .to_string();
+                let deps = strip_csv_items_raw(&cols[4]);
+                let conds = strip_csv_items_raw(&cols[5]);
+                claims.push(PlanClaim {
+                    claim_id: cols[0].clone(),
+                    unit: cols[1].clone(),
+                    class: cols[2].clone(),
+                    source_id: src_id,
+                    source_loc: src_ref,
+                    depends_on_claims: deps,
+                    conditions: conds,
+                    dispute_status: cols[6].clone(),
+                    uncertainty: cols.get(7).cloned().unwrap_or_default(),
+                });
+            }
+            EvTable::Invalid => {}
         }
     }
-    (sources, claims)
+    (sources, claims, errors)
 }
 
 pub(crate) fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {

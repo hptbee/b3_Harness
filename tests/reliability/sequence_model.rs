@@ -9482,7 +9482,7 @@ fn v293_prd_canonical_plan_and_progress_contract_consistency() {
         "escaped pipe row must not be malformed: {es_raw}"
     );
 
-    // 6. Research-ship evidence-index.md with escaped pipe cell parses cleanly without column mismatch.
+    // 6. Research-ship evidence-index.md canonical schema with escaped pipe/backslash cells.
     let rhs = RunHarness::new("prd-research-ev", "research-ship");
     let rbase = rhs.head_sha();
     let rwr = rhs.repo_str();
@@ -9490,21 +9490,40 @@ fn v293_prd_canonical_plan_and_progress_contract_consistency() {
     git_in(&rhs.repo, &["add", "docs/src.md"]);
     git_in(&rhs.repo, &["commit", "-qm", "seed research source"]);
     let rplan = concat!(
-        "# Research Plan\n- plan_id: r-plan\n- version: 1\n## Units\n",
+        "# Research Plan: PR D\n- plan_id: test-plan\n- version: 1\n## Units\n",
         "### U001\n- depends_on: []\n- claims: [C001]\n- required_sources: [S001]\n- owned_files: docs/out.md\n- implication: research-only\n- acceptance_criteria:\n  - AC1: claim supported\n- verification: echo ok\n",
     );
     let ev_idx = concat!(
         "# Evidence Index\n\n## Sources\n",
-        "| source_id | class | ref | local_path | note |\n",
+        "| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n",
         "| --- | --- | --- | --- | --- |\n",
-        "| S001 | primary | ref-a\\|b | docs/src.md | ok \\\\ note |\n\n",
+        "| S001 | ref-a\\|b ed.1 | docs/src.md | evidence/s1.manifest | sha256 \\\\ exact |\n\n",
         "## Claims\n",
-        "| claim_id | unit | class | dispute_status | depends_on | sources | statement |\n",
-        "| --- | --- | --- | --- | --- | --- | --- |\n",
-        "| C001 | U001 | established | none | [] | [S001] | a \\| b holds |\n",
+        "| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| C001 | U001 | primary | S001 §1 | [] | a \\| b holds | AGREED | low |\n",
     );
+    let (srcs, clms) = b3::guard::plan::parse_evidence_index(ev_idx);
+    assert_eq!(srcs.len(), 1);
+    assert_eq!(srcs[0].source_id, "S001");
+    assert_eq!(srcs[0].ref_and_edition, "ref-a|b ed.1");
+    assert_eq!(srcs[0].local_path, "docs/src.md");
+    assert_eq!(srcs[0].manifest_ref, "evidence/s1.manifest");
+    assert_eq!(srcs[0].freshness_conditions, r"sha256 \\ exact");
+    assert_eq!(clms.len(), 1);
+    assert_eq!(clms[0].claim_id, "C001");
+    assert_eq!(clms[0].unit, "U001");
+    assert_eq!(clms[0].class, "primary");
+    assert_eq!(clms[0].source_id, "S001");
+    assert_eq!(clms[0].source_loc, "S001 §1");
+    assert!(clms[0].depends_on_claims.is_empty());
+    assert_eq!(clms[0].conditions, vec!["a | b holds"]);
+    assert_eq!(clms[0].dispute_status, "AGREED");
+    assert_eq!(clms[0].uncertainty, "low");
+
     write_lf(&rhs.run_dir.join("research-plan.md"), rplan);
     write_lf(&rhs.run_dir.join("evidence-index.md"), ev_idx);
+    rhs.write_manifest("s1", "docs/src.md");
     let (rp_rc, rp_out, rp_err) = rhs.b3(&[
         "guard",
         "plan-check",
@@ -9517,7 +9536,618 @@ fn v293_prd_canonical_plan_and_progress_contract_consistency() {
     ]);
     assert_eq!(
         rp_rc, 0,
-        "research plan with escaped pipes in evidence-index must pass: {rp_out}\n{rp_err}"
+        "canonical research evidence-index with escaped cells must pass: {rp_out}\n{rp_err}"
     );
-    let _ = rbase;
+    let rfp = rhs.plan_fp_for(
+        &rhs.run_dir.join("research-plan.md"),
+        Some(&rhs.run_dir.join("evidence-index.md")),
+        "U001",
+    );
+    let rhdr = rhs.research_progress_header(&rbase, "1");
+    rhs.write_progress(&format!(
+        "{rhdr}| U001 | pending | C | SHARED_READ_ONLY | {rwr} | {rbase} | docs/out.md | none | none | pending | pending | {rfp} | evidence/s1.manifest | none | none | none |\n"
+    ));
+    let (rck_rc, rck_j, rck_raw) = rhs.run_check_json(&[]);
+    assert_eq!(
+        rck_rc, 0,
+        "canonical research run-check must pass: {rck_raw}"
+    );
+    assert_eq!(
+        rck_j
+            .get("governance")
+            .and_then(|g| g.get("research"))
+            .and_then(|v| v.as_str()),
+        Some("EVIDENCE_VALIDATED"),
+        "{rck_raw}"
+    );
+}
+
+#[test]
+fn v293_prd_r1_corrective_regressions() {
+    // F01: contradictory watched_paths/read_only_deps (inline and approach/<task>.md)
+    // must preserve unioned reads, block completed exit for the affected task only,
+    // allow unrelated sibling completed exit and own cancelled exit, and detect later drift.
+    let hs = RunHarness::new("prd-r1-f01", "ship");
+    write_lf(&hs.repo.join("src/a.txt"), "a\n");
+    write_lf(&hs.repo.join("src/b.txt"), "b\n");
+    write_lf(&hs.repo.join("src/late.txt"), "late v1\n");
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed f01"]);
+    let base = hs.head_sha();
+    let wr = hs.repo_str();
+    let plan = concat!(
+        "# F01 Plan\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n- size: XS\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: []\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n",
+    );
+    hs.write_plan(plan);
+    let fp1 = hs.task_fp("T001");
+    let fp2 = hs.task_fp("T002");
+    let hdr = hs.progress_header(&base, "1");
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "w1",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/a.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        hs.dispatch_record(
+            "T002",
+            "w2",
+            "1",
+            &fp2,
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/b.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    let rows = format!(
+        "{}{}{}",
+        hdr,
+        progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base,
+            "src/a.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp1,
+            "w1",
+            "1",
+            &fp1,
+        ),
+        progress_row(
+            "T002",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base,
+            "src/b.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fp2,
+            "w2",
+            "1",
+            &fp2,
+        ),
+    );
+    // 1a. Inline conflict in progress.md.
+    hs.write_progress(&format!(
+        "{rows}## Approach\n### T001\n- watched_paths: src/a.txt\n- watched_paths: src/late.txt\n"
+    ));
+    let (rc1, j1, raw1) = hs.run_check_json(&[]);
+    assert_eq!(rc1, 2, "F01 inline conflict must block: {raw1}");
+    assert!(
+        raw1.contains("contradictory_approach_T001_watched_paths"),
+        "{raw1}"
+    );
+    let ar1 = j1
+        .get("active_reads")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        ar1.contains("src/late.txt"),
+        "F01 inline conflict must not drop src/late.txt from active_reads: {raw1}"
+    );
+    let disp_dir = hs.run_dir.join("dispatches");
+    let t1_file = fs::read_dir(&disp_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            fs::read_to_string(p)
+                .map(|s| s.contains("task_id=T001\n"))
+                .unwrap_or(false)
+        })
+        .unwrap();
+    let t1_before = fs::read(&t1_file).unwrap();
+    let (ex1_rc, ex1_o, ex1_e) = hs.dispatch_exit("T001", "w1", true, "completed");
+    assert_ne!(
+        ex1_rc, 0,
+        "F01 completed exit must fail closed on conflicting inline reads: {ex1_o}\n{ex1_e}"
+    );
+    assert_eq!(
+        fs::read(&t1_file).unwrap(),
+        t1_before,
+        "F01 failed completed exit must not mutate T001 dispatch record"
+    );
+
+    // 1b. Cross-conflict between inline ## Approach and approach/T001.md.
+    hs.write_progress(&format!(
+        "{rows}## Approach\n### T001\n- read_only_deps: src/a.txt\n"
+    ));
+    write_lf(
+        &hs.run_dir.join("approach/T001.md"),
+        "# T001\n- read_only_deps: src/late.txt\n",
+    );
+    let (rc1b, j1b, raw1b) = hs.run_check_json(&[]);
+    assert_eq!(rc1b, 2, "F01 cross-conflict must block: {raw1b}");
+    assert!(
+        raw1b.contains("contradictory_approach_T001_read_only_deps"),
+        "{raw1b}"
+    );
+    assert!(
+        j1b.get("active_reads")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("src/late.txt"),
+        "F01 cross-conflict must preserve src/late.txt: {raw1b}"
+    );
+    assert_ne!(
+        hs.dispatch_exit("T001", "w1", true, "completed").0,
+        0,
+        "F01 completed exit must fail closed on cross-conflict"
+    );
+    // Unrelated sibling T002 can complete and T001 can cancel cleanly (no stranded lock).
+    assert_eq!(
+        hs.dispatch_exit("T002", "w2", true, "completed").0,
+        0,
+        "F01 sibling T002 completed exit must remain allowed"
+    );
+    assert_eq!(
+        hs.dispatch_exit("T001", "w1", true, "cancelled").0,
+        0,
+        "F01 T001 cancelled exit must remain allowed"
+    );
+
+    // Positive control: resolve conflict to both paths, complete retry, mutate src/late.txt -> stale.
+    fs::remove_file(hs.run_dir.join("approach/T001.md")).unwrap();
+    hs.write_progress(&format!(
+        "{rows}## Approach\n### T001\n- read_only_deps: src/late.txt\n"
+    ));
+    assert_eq!(
+        hs.dispatch_record(
+            "T001",
+            "w1b",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/a.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(hs.dispatch_exit("T001", "w1b", true, "completed").0, 0);
+    let out_c = hs.commit_file("src/a.txt", "a v2\n", "impl a");
+    let _late_c = hs.commit_file("src/late.txt", "late v2\n", "drift late");
+    assert_eq!(hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt").0, 0);
+    hs.write_progress(&format!(
+        "{hdr}{}",
+        done_row(
+            "T001",
+            &wr,
+            &base,
+            "src/a.txt",
+            &out_c,
+            &hs.receipt_path("T001"),
+            &fp1,
+            "w1b",
+        )
+        .replace("| none | 1 |", "| w1b | 1 |")
+    ));
+    let (d_rc, d_j, d_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        d_rc, 2,
+        "F01 positive control must block on drifted src/late.txt: {d_raw}"
+    );
+    assert!(
+        d_j.get("stale_or_unproven_work")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|entry| format!("{entry:?}").contains("src/late.txt"))
+            }),
+        "F01 positive control must record src/late.txt in stale_or_unproven_work: {d_raw}"
+    );
+
+    // F02 negative controls: bad headers, bad row width, and WITHHELD/BLOCKED claims.
+    let rhs = RunHarness::new("prd-r1-f02", "research-ship");
+    let rbase = rhs.head_sha();
+    let rwr = rhs.repo_str();
+    write_lf(&rhs.repo.join("docs/src.md"), "source text\n");
+    git_in(&rhs.repo, &["add", "docs/src.md"]);
+    git_in(&rhs.repo, &["commit", "-qm", "seed f02"]);
+    let rplan = concat!(
+        "# Research Plan: F02\n- plan_id: test-plan\n- version: 1\n## Units\n",
+        "### U001\n- depends_on: []\n- claims: [C001]\n- required_sources: [S001]\n- owned_files: docs/out.md\n- implication: research-only\n- acceptance_criteria:\n  - AC1: claim\n- verification: echo ok\n",
+    );
+    write_lf(&rhs.run_dir.join("research-plan.md"), rplan);
+    rhs.write_manifest("s1", "docs/src.md");
+    let rhdr = rhs.research_progress_header(&rbase, "1");
+    for (label, bad_ev) in [
+        (
+            "wrong_source_header",
+            "# Evidence Index\n| source_id | class | ref | local_path | note |\n| --- | --- | --- | --- | --- |\n| S001 | primary | ref | docs/src.md | ok |\n",
+        ),
+        (
+            "wrong_claim_header",
+            "# Evidence Index\n| claim_id | unit | class | dispute_status | depends_on | sources | statement |\n| --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | AGREED | [] | S001 | ok |\n",
+        ),
+        (
+            "wrong_row_width",
+            "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest |\n",
+        ),
+    ] {
+        write_lf(&rhs.run_dir.join("evidence-index.md"), bad_ev);
+        let (pc, po, pe) = rhs.b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &rwr,
+            "--plan-path",
+            rhs.run_dir.join("research-plan.md").to_str().unwrap(),
+            "--evidence-index",
+            rhs.run_dir.join("evidence-index.md").to_str().unwrap(),
+        ]);
+        assert_ne!(pc, 0, "F02 {label}: plan-check must reject: {po}\n{pe}");
+        rhs.write_progress(&format!(
+            "{rhdr}| U001 | pending | C | SHARED_READ_ONLY | {rwr} | {rbase} | docs/out.md | none | none | pending | pending | {} | evidence/s1.manifest | none | none | none |\n",
+            "0".repeat(64)
+        ));
+        let (rc, _j, raw) = rhs.run_check_json(&[]);
+        assert_eq!(rc, 2, "F02 {label}: run-check must block: {raw}");
+    }
+    for disp in ["WITHHELD", "BLOCKED"] {
+        let ev_disp = format!(
+            "# Evidence Index\n\
+             | source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | S001 | ref | docs/src.md | evidence/s1.manifest | sha256 |\n\n\
+             | claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+             | C001 | U001 | primary | S001 §1 | [] | fresh | {disp} | high |\n"
+        );
+        write_lf(&rhs.run_dir.join("evidence-index.md"), &ev_disp);
+        let rfp = rhs.plan_fp_for(
+            &rhs.run_dir.join("research-plan.md"),
+            Some(&rhs.run_dir.join("evidence-index.md")),
+            "U001",
+        );
+        rhs.write_progress(&format!(
+            "{rhdr}| U001 | pending | C | SHARED_READ_ONLY | {rwr} | {rbase} | docs/out.md | none | none | pending | pending | {rfp} | evidence/s1.manifest | none | none | none |\n"
+        ));
+        let (rc, j, raw) = rhs.run_check_json(&[]);
+        assert_eq!(rc, 0, "F02 {disp} pending run-check must exit 0: {raw}");
+        assert_eq!(
+            j.get("governance")
+                .and_then(|g| g.get("research"))
+                .and_then(|v| v.as_str()),
+            Some("DISPUTED_OR_WITHHELD"),
+            "F02 {disp}: {raw}"
+        );
+        assert_eq!(
+            j.get("eligible_candidates")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "F02 {disp} must not be eligible: {raw}"
+        );
+        assert!(
+            j.get("blocked_tasks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|b| {
+                    b.get("id").and_then(|v| v.as_str()) == Some("U001")
+                        && b.get("reason").and_then(|v| v.as_str())
+                            == Some("CLAIM_DISPUTED_OR_WITHHELD")
+                })),
+            "F02 {disp} must report CLAIM_DISPUTED_OR_WITHHELD: {raw}"
+        );
+        assert!(
+            j.get("evidence")
+                .and_then(|e| e.get("unproven"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|u| {
+                    u.as_str()
+                        .is_some_and(|s| s.starts_with(&format!("U001:claim:C001:{disp}:")))
+                })),
+            "F02 {disp} must record unproven claim evidence: {raw}"
+        );
+    }
+
+    // F03: research-only mode validation parity across dispatch, verify-run, and run-check.
+    let rms = RunHarness::new("prd-r1-f03", "research-ship");
+    let rm_base = rms.head_sha();
+    let rm_wr = rms.repo_str();
+    let rm_plan = concat!(
+        "# Research Plan: F03\n- plan_id: test-plan\n- version: 1\n## Units\n",
+        "### U001\n- depends_on: []\n- owned_files: docs/u1.md\n- implication: impl\n- acceptance_criteria:\n  - AC1: u1\n- verification: echo ok\n\n",
+        "### U002\n- depends_on: [U001@G:integrated]\n- owned_files: docs/u2.md\n- implication: impl\n- acceptance_criteria:\n  - AC1: u2\n- verification: echo ok\n",
+    );
+    write_lf(&rms.run_dir.join("research-plan.md"), rm_plan);
+    let rm_hdr = rms
+        .research_progress_header(&rm_base, "1")
+        .replace("- mode: standard", "- mode: research-only");
+    assert!(rm_hdr.contains("- mode: research-only"), "{rm_hdr}");
+    rms.write_progress(&format!(
+        "{rm_hdr}| U001 | pending | C | SHARED_DISJOINT_WRITES | {rm_wr} | {rm_base} | docs/u1.md | none | none | pending | pending | {} | none | none | none | none |\n",
+        "0".repeat(64)
+    ));
+    let seq_path = rms.run_dir.join(".attempt-seq");
+    let seq_before = fs::read(&seq_path).ok();
+    let (d3, d3o, d3e) =
+        rms.dispatch_with_stage("U001", "rw1", "1", &"0".repeat(64), "C", "docs/u1.md");
+    assert_ne!(
+        d3, 0,
+        "F03 research-only invalid stage G dep must block dispatch: {d3o}\n{d3e}"
+    );
+    assert_eq!(
+        fs::read(&seq_path).ok(),
+        seq_before,
+        "F03 rejected dispatch must not bump .attempt-seq"
+    );
+    let (v3, v3o, v3e) = rms.verify_task(&rms.repo, "U001", ok_cmd(), "docs/u1.md");
+    assert_ne!(
+        v3, 0,
+        "F03 research-only invalid stage G dep must block verify-run: {v3o}\n{v3e}"
+    );
+    assert!(
+        !rms.run_dir.join("evidence/U001.verify").exists(),
+        "F03 must not publish receipt"
+    );
+    let (r3, _j3, raw3) = rms.run_check_json(&[]);
+    assert_eq!(r3, 2, "F03 run-check must block: {raw3}");
+    assert!(raw3.contains("CONTRADICTORY_DEPENDENCY"), "{raw3}");
+
+    // Positive control: research+implement permits stage G dep; switching back to research-only still lets active attempt cancel.
+    let rm_hdr_impl = rm_hdr.replace("- mode: research-only", "- mode: research+implement");
+    let rm_fp1 = rms.plan_fp_for(&rms.run_dir.join("research-plan.md"), None, "U001");
+    rms.write_progress(&format!(
+        "{rm_hdr_impl}| U001 | pending | C | SHARED_DISJOINT_WRITES | {rm_wr} | {rm_base} | docs/u1.md | none | none | pending | pending | {rm_fp1} | none | none | none | none |\n"
+    ));
+    assert_eq!(
+        rms.dispatch_with_stage("U001", "rw1", "1", &rm_fp1, "G", "docs/u1.md")
+            .0,
+        0
+    );
+    assert_eq!(
+        rms.verify_task(&rms.repo, "U001", ok_cmd(), "docs/u1.md").0,
+        0
+    );
+    rms.write_progress(&format!(
+        "{rm_hdr}| U001 | in_progress | G | SHARED_DISJOINT_WRITES | {rm_wr} | {rm_base} | docs/u1.md | none | none | pending | pending | {rm_fp1} | none | rw1 | 1 | {rm_fp1} |\n"
+    ));
+    assert_eq!(
+        rms.dispatch_exit("U001", "rw1", true, "cancelled").0,
+        0,
+        "F03 exit recovery must stay allowed"
+    );
+
+    // F06: duplicate/conflicting --accept-result identities fail closed with exact reason.
+    let ha = RunHarness::new("prd-r1-f06", "ship");
+    write_lf(&ha.repo.join("src/a.txt"), "a\n");
+    git_in(&ha.repo, &["add", "."]);
+    git_in(&ha.repo, &["commit", "-qm", "seed f06"]);
+    let abase = ha.head_sha();
+    let awr = ha.repo_str();
+    let aplan = "# F06\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n- size: XS\n\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n";
+    ha.write_plan(aplan);
+    let afp = ha.task_fp("T001");
+    let ahdr = ha.progress_header(&abase, "1");
+    assert_eq!(
+        ha.dispatch_with_stage("T001", "w1", "1", &afp, "execution", "src/a.txt")
+            .0,
+        0
+    );
+    ha.write_progress(&format!(
+        "{ahdr}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "SHARED_DISJOINT_WRITES",
+            &awr,
+            &abase,
+            "src/a.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &afp,
+            "w1",
+            "1",
+            &afp
+        )
+    ));
+    let base_spec = format!(
+        "run_id={},task=T001,agent=w1,attempt_id=T001#1,version=1,fp={afp},stage=execution,mode=SHARED_DISJOINT_WRITES,worker_root={awr}",
+        ha.run_id
+    );
+    let (ok_rc, ok_j, ok_raw) = ha.run_check_json(&[
+        "--accept-result",
+        &format!("{base_spec},task_id=T001"),
+        "--host-workers",
+        "w1=exited",
+    ]);
+    assert_eq!(
+        ok_rc, 0,
+        "F06 identical duplicate positive control must pass: {ok_raw}"
+    );
+    assert_eq!(
+        ok_j.get("result_acceptance").and_then(|v| v.as_str()),
+        Some("RESULT_ACCEPT")
+    );
+    let other_fp = "f".repeat(64);
+    for (label, extra) in [
+        ("run_alias", "run=other-run"),
+        ("task_id_alias", "task_id=T002"),
+        ("unit_alias", "unit=T002"),
+        ("impl_agent_alias", "impl_agent=w2"),
+        ("subagent_id_alias", "agent_id=w1,subagent_id=w2"),
+        ("attempt_id_alias", "dispatch_attempt_id=T001#2"),
+        ("attempt_seq_dup", "attempt_seq=1,attempt_seq=2"),
+        ("version_alias", "dispatch_plan_version=2"),
+        ("fp_alias", &format!("dispatch_fingerprint={other_fp}")),
+        ("fingerprint_dup", &format!("fingerprint={other_fp}")),
+        ("stage_alias", "phase=review"),
+        ("worker_root_dup", "worker_root=/tmp/other"),
+        ("mode_alias", "exec_mode=ISOLATED_WRITES"),
+        ("task_empty_override", "task="),
+    ] {
+        let spec = format!("{base_spec},{extra}");
+        let r = ha.repo_str();
+        let (rc, o, e) = ha.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r,
+            "--namespace",
+            &ha.namespace,
+            "--run-id",
+            &ha.run_id,
+            "--accept-result",
+            &spec,
+            "--host-workers",
+            "w1=exited",
+        ]);
+        let raw = format!("{o}\n{e}");
+        assert_eq!(rc, 1, "F06 {label} must exit 1: {raw}");
+        assert!(
+            raw.contains("conflicting duplicate --accept-result field"),
+            "F06 {label}: {raw}"
+        );
+    }
+
+    // F07: mixed-case run_status PASS/pass and pass/PASS agree across run-check and prune; conflicts fail closed.
+    let hp = RunHarness::new("prd-r1-f07", "ship");
+    write_lf(&hp.repo.join("src/a.txt"), "a\n");
+    git_in(&hp.repo, &["add", "."]);
+    git_in(&hp.repo, &["commit", "-qm", "seed f07"]);
+    let pbase = hp.head_sha();
+    let pwr = hp.repo_str();
+    hp.write_plan(aplan);
+    let pfp = hp.task_fp("T001");
+    let pc1 = hp.commit_file("src/a.txt", "done\n", "impl f07");
+    assert_eq!(hp.verify_task(&hp.repo, "T001", ok_cmd(), "src/a.txt").0, 0);
+    let phdr_base = hp.progress_header(&pbase, "1");
+    for (label, status_lines) in [
+        ("PASS_then_pass", "- run_status: PASS\n- run_status: pass\n"),
+        ("pass_then_PASS", "- run_status: pass\n- run_status: PASS\n"),
+    ] {
+        let phdr = phdr_base.replace("- run_status: running\n", status_lines);
+        hp.write_progress(&format!(
+            "{phdr}{}",
+            done_row(
+                "T001",
+                &pwr,
+                &pbase,
+                "src/a.txt",
+                &pc1,
+                &hp.receipt_path("T001"),
+                &pfp,
+                "none",
+            )
+        ));
+        let (rc, j, raw) = hp.run_check_json(&[]);
+        assert_eq!(rc, 0, "F07 {label} run-check must pass: {raw}");
+        assert_eq!(
+            j.get("governance")
+                .and_then(|g| g.get("release"))
+                .and_then(|v| v.as_str()),
+            Some("CANDIDATE_READY"),
+            "F07 {label}: {raw}"
+        );
+    }
+    let bad_hdr = phdr_base.replace(
+        "- run_status: running\n",
+        "- run_status: PASS\n- run_status: running\n",
+    );
+    hp.write_progress(&format!(
+        "{bad_hdr}{}",
+        done_row(
+            "T001",
+            &pwr,
+            &pbase,
+            "src/a.txt",
+            &pc1,
+            &hp.receipt_path("T001"),
+            &pfp,
+            "none",
+        )
+    ));
+    let (bc, _bj, braw) = hp.run_check_json(&[]);
+    assert_eq!(bc, 2, "F07 conflicting run_status must exit 2: {braw}");
+    assert!(
+        braw.contains("contradictory_header_run_status"),
+        "F07: {braw}"
+    );
+    let cur_dir = hp
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    if cur_dir.is_dir() {
+        for ent in fs::read_dir(&cur_dir).unwrap().flatten() {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+    let (pr_bad, pr_bo, pr_be) = hp.b3(&["guard", "prune", "--repo-root", &pwr, "--keep", "0"]);
+    assert_eq!(pr_bad, 0, "{pr_bo}\n{pr_be}");
+    assert!(
+        hp.run_dir.exists(),
+        "F07 conflicting run_status must not be pruned: {pr_bo}"
+    );
+
+    let pass_lower = phdr_base.replace(
+        "- run_status: running\n",
+        "- run_status: pass\n- run_status: PASS\n",
+    );
+    hp.write_progress(&format!(
+        "{pass_lower}{}",
+        done_row(
+            "T001",
+            &pwr,
+            &pbase,
+            "src/a.txt",
+            &pc1,
+            &hp.receipt_path("T001"),
+            &pfp,
+            "none",
+        )
+    ));
+    let (pr_ok, pr_oo, pr_oe) = hp.b3(&["guard", "prune", "--repo-root", &pwr, "--keep", "0"]);
+    assert_eq!(pr_ok, 0, "{pr_oo}\n{pr_oe}");
+    assert!(
+        !hp.run_dir.exists(),
+        "F07 mixed-case PASS/pass run must be prunable: {pr_oo}"
+    );
 }
