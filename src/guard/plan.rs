@@ -772,8 +772,7 @@ fn push_interface_entry(task: &mut PlanTask, raw: &str) {
 
 /// Parses a Ship `master-plan.md` or Research Ship `research-plan.md` along with optional `evidence-index.md`.
 pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> CanonicalPlan {
-    let normalized = plan_md.replace("\r\n", "\n");
-    let mut is_research = normalized
+    let mut is_research = plan_md
         .lines()
         .any(|l| l.trim_start().starts_with("# Research Plan:"));
 
@@ -832,7 +831,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut cur_contract: Option<(String, bool)> = None;
     let mut nested = NestedTarget::None;
 
-    for raw_line in normalized.lines() {
+    for raw_line in plan_md.lines() {
         let trim_end = raw_line.trim_end();
         let trim = trim_end.trim();
         let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
@@ -1481,7 +1480,7 @@ pub(crate) fn parse_evidence_index_checked(
         *st = EvTable::None;
     };
 
-    for raw in md.replace("\r\n", "\n").lines() {
+    for raw in md.lines() {
         let trim = raw.trim();
         if trim.is_empty() || trim.starts_with('#') {
             flush_expect_sep(&mut state, &mut errors);

@@ -2385,12 +2385,7 @@ fn is_same_run_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn run_dir_is_research(run_dir: &Path) -> bool {
-    run_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("research-ship"))
+    super::paths::run_dir_is_research_namespace(run_dir)
 }
 
 fn append_v2_receipt_identity_fields(
@@ -7740,11 +7735,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 super::paths::run_dir_for_artifact(&repo_root, &cand_log_full),
                                 super::paths::run_dir_for_artifact(&repo_root, &full_receipt),
                             ) {
-                                (Some(a), Some(b)) => crate::fs::paths_equal_fs(
-                                    &super::paths::exact_worker_root_path(&a.to_string_lossy()),
-                                    &super::paths::exact_worker_root_path(&b.to_string_lossy()),
-                                    cfg!(any(windows, target_os = "macos")),
-                                ),
+                                (Some(a), Some(b)) => is_same_run_dir(&a, &b),
                                 (None, None) => true,
                                 _ => false,
                             };

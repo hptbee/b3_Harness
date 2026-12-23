@@ -1484,22 +1484,43 @@ pub(crate) fn build_trimmed_list(items: &[String], omitted: usize) -> Vec<String
     out
 }
 
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 pub(crate) fn render_packet_with_measured_bytes<F>(render: F) -> (String, usize)
 where
     F: Fn(usize) -> String,
 {
-    let mut bytes = 1000usize;
-    for _ in 0..3 {
+    let probe = 1000usize;
+    let first = render(probe);
+    let actual = first.len();
+    if actual == probe {
+        return (first, actual);
+    }
+    // Single-occurrence algebraic fixed-point jump (`base + digits(cand) == cand`):
+    // converges in 2 renders even across power-of-10 boundaries (999/1000, 9999/10000).
+    let base = actual.saturating_sub(decimal_digits(probe));
+    let mut bytes = (1usize..=20)
+        .map(|d| (d, base + d))
+        .find(|&(d, cand)| decimal_digits(cand) == d)
+        .map_or(actual, |(_, cand)| cand);
+    for _ in 0..2 {
         let out = render(bytes);
-        let actual = out.len();
-        if actual == bytes {
-            return (out, actual);
+        let len = out.len();
+        if len == bytes {
+            return (out, len);
         }
-        bytes = actual;
+        bytes = len;
     }
     let out = render(bytes);
-    let actual = out.len();
-    (out, actual)
+    let len = out.len();
+    (out, len)
 }
 
 pub(crate) fn render_adaptive_packet<const N: usize, F>(
@@ -2019,7 +2040,10 @@ pub(crate) fn has_attention_dag_task(st: &RunState) -> bool {
     })
 }
 
-fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+fn is_run_level_worktree_blocker_entry(
+    st: &RunState,
+    w: &super::worktree::WorktreeHealthEntry,
+) -> bool {
     w.mid_operation.is_some()
         || w.reasons.iter().any(|r| {
             matches!(
@@ -2043,36 +2067,19 @@ fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealt
                     .owner_tasks
                     .iter()
                     .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+}
+
+fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+    is_run_level_worktree_blocker_entry(st, w)
         || w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
         || (w.is_primary && st.has_unexpected_primary_dirty)
 }
 
 pub(crate) fn has_run_level_worktree_blocker(st: &RunState) -> bool {
-    st.wt_report.entries.iter().any(|w| {
-        w.mid_operation.is_some()
-            || w.reasons.iter().any(|r| {
-                matches!(
-                    r.as_str(),
-                    "unsafe_reparse_root"
-                        | "repo_mismatch"
-                        | "invalid_git_worktree"
-                        | "status_check_failed"
-                )
-            })
-            || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
-                && (w.owner_tasks.is_empty()
-                    || w.reasons.iter().any(|r| {
-                        r == "active_dispatch"
-                            || r == "active_pointer"
-                            || r == "prunable"
-                            || r.starts_with("prunable(")
-                            || r.starts_with("unintegrated")
-                    })
-                    || !w
-                        .owner_tasks
-                        .iter()
-                        .all(|tid| st.proofs.valid_completed_work.contains(tid))))
-    })
+    st.wt_report
+        .entries
+        .iter()
+        .any(|w| is_run_level_worktree_blocker_entry(st, w))
 }
 
 pub(crate) fn has_non_integration_dirty_wt_attention(st: &RunState) -> bool {
@@ -2760,5 +2767,25 @@ mod tests {
             !idx.path_matches_exact_case(&run_dir, &ev_dir.join("t2.verify")),
             "SR-04: filename case mismatch must still fail exact-case match"
         );
+    }
+
+    #[test]
+    fn v293_pre_measured_bytes_converges_across_power_of_10_boundaries() {
+        use std::cell::Cell;
+        for pad in [0usize, 85, 90, 91, 988, 989, 990, 9987, 9988, 9990] {
+            let calls = Cell::new(0usize);
+            let filler = "x".repeat(pad);
+            let (out, len) = render_packet_with_measured_bytes(|b| {
+                calls.set(calls.get() + 1);
+                format!("bytes={b};{filler}\n")
+            });
+            assert_eq!(out.len(), len);
+            assert!(out.starts_with(&format!("bytes={len};")));
+            assert!(
+                calls.get() <= 2,
+                "pad={pad} took {} renders instead of <= 2",
+                calls.get()
+            );
+        }
     }
 }
