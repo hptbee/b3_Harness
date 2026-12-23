@@ -1607,10 +1607,12 @@ pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<String>> {
     if !(ended_with_unescaped_pipe && cur.trim().is_empty()) {
         cells.push(cur.trim().to_string());
     }
-    if cells
-        .iter()
-        .all(|c| !c.is_empty() && c.bytes().all(|b| b == b'-' || b == b':'))
-    {
+    let is_md_separator_cell = |c: &str| {
+        let inner = c.strip_prefix(':').unwrap_or(c);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        !inner.is_empty() && inner.bytes().all(|b| b == b'-')
+    };
+    if !cells.is_empty() && cells.iter().all(|c| is_md_separator_cell(c)) {
         return None;
     }
     Some(cells)
@@ -6026,6 +6028,18 @@ mod progress_identity_tests {
             assert_eq!(legacy[0], legacy_raw, "legacy verbatim={legacy_raw:?}");
         }
         assert!(split_md_table_cells("| --- | :---: |").is_none());
+        assert!(split_md_table_cells("| --- | :--- | ---: | :---: |").is_none());
+        assert!(split_md_table_cells("| - | :- | -: | :-: |").is_none());
+        for (bad_sep, exp_cells) in [
+            ("| : | : |", vec![":", ":"]),
+            ("| :: | :: |", vec!["::", "::"]),
+            ("| -:- | -:- |", vec!["-:-", "-:-"]),
+            ("| ::--- | ---:: |", vec!["::---", "---::"]),
+        ] {
+            let got = split_md_table_cells(bad_sep)
+                .unwrap_or_else(|| panic!("invalid separator '{bad_sep}' must not return None"));
+            assert_eq!(got, exp_cells, "bad_sep={bad_sep:?}");
+        }
 
         // Empty-override duplicate run_status conflicts in both parsers.
         let dup_empty = "# Progress\n- run_status: PASS\n- run_status:\n\n## Tasks\n";

@@ -1508,11 +1508,19 @@ pub(crate) fn parse_evidence_index_checked(
     let mut claims = Vec::new();
     let mut errors = Vec::new();
     let mut state = EvTable::None;
+    let flush_expect_sep = |st: &mut EvTable, errs: &mut Vec<String>| {
+        if let EvTable::ExpectSep { cols: exp, .. } = *st {
+            errs.push(format!(
+                "missing separator row after evidence-index header ({exp} cols)"
+            ));
+        }
+        *st = EvTable::None;
+    };
 
     for raw in md.replace("\r\n", "\n").lines() {
         let trim = raw.trim();
         if trim.is_empty() || trim.starts_with('#') {
-            state = EvTable::None;
+            flush_expect_sep(&mut state, &mut errors);
             continue;
         }
         let row_line: std::borrow::Cow<'_, str> = if trim.starts_with('|') {
@@ -1529,7 +1537,7 @@ pub(crate) fn parse_evidence_index_checked(
             errors.push("malformed evidence-index table row missing leading '|'".to_string());
             std::borrow::Cow::Owned(format!("|{trim}"))
         } else {
-            state = EvTable::None;
+            flush_expect_sep(&mut state, &mut errors);
             continue;
         };
         let Some(cols) = crate::guard::paths::split_md_table_cells(&row_line) else {
@@ -1660,6 +1668,7 @@ pub(crate) fn parse_evidence_index_checked(
             EvTable::Invalid => {}
         }
     }
+    flush_expect_sep(&mut state, &mut errors);
     (sources, claims, errors)
 }
 

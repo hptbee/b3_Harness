@@ -9940,6 +9940,22 @@ fn v293_prd_r1_corrective_regressions() {
             "wrong_row_width",
             "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest |\n",
         ),
+        (
+            "eof_after_claim_header",
+            "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest | sha256 |\n\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n",
+        ),
+        (
+            "blank_line_before_sep",
+            "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest | sha256 |\n\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| C001 | U001 | primary | S001 §1 | [] | fresh | WITHHELD | high |\n",
+        ),
+        (
+            "heading_before_sep",
+            "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest | sha256 |\n\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n## Notes\nNo claims yet.\n",
+        ),
+        (
+            "prose_before_sep",
+            "# Evidence Index\n| source_id | exact_ref_and_edition | local_path | manifest_ref | freshness_conditions |\n| --- | --- | --- | --- | --- |\n| S001 | ref | docs/src.md | evidence/s1.manifest | sha256 |\n\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\ninterrupted prose line\n",
+        ),
     ] {
         write_lf(&rhs.run_dir.join("evidence-index.md"), bad_ev);
         let (pc, po, pe) = rhs.b3(&[

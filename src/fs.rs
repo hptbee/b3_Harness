@@ -441,6 +441,14 @@ pub fn has_control_chars(s: &str) -> bool {
 
 /// Strips a single pair of balanced outer `[` and `]` around a CSV list while
 /// preserving inner brackets such as Next.js dynamic routes (`src/app/[id]/page.tsx`).
+///
+/// Grammar contract: in bracket-wrapped CSV surfaces (`split_csv_list`, `split_path_csv_checked`,
+/// and `plan.rs` `strip_csv_items_raw`), a single balanced outer `[...]` is always list-wrapper
+/// syntax (matching `[src]` and `[T001]`). Bare standalone root-level bracketed names (`[id]`,
+/// `[...slug]`, `[[...slug]]`) are therefore unwrapped by one pair; pass a `./` prefix
+/// (`./[id]`, `./[...slug]`, `./[[...slug]]`) to name a standalone root-level dynamic-route
+/// directory unambiguously across plan, dispatch/verify, and context-cache surfaces (`[id]/`
+/// also works in plan and dispatch/verify, whereas `context-cache` rejects trailing slashes).
 fn strip_balanced_outer_brackets(trimmed: &str) -> &str {
     if !(trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2) {
         return trimmed;

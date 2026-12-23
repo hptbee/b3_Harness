@@ -654,6 +654,157 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
     assert_ne!(cs_c, 0, "mutated [id] route must stale context-cache");
     assert!(cs_o.contains("CONTEXT_STALE"), "{cs_o}");
 
+    // 5. Standalone root-level dynamic-route directories (`[id]`, `[...slug]`, `[[...slug]]`):
+    //    - `./`-prefixed form (`./[id]`, `./[...slug]`, `./[[...slug]]`) is unambiguous and yields
+    //      identical canonical paths across plan, dispatch/verify (`fs.rs`), and context-cache.
+    //    - Trailing-slash form (`[id]/`, ...) also works in plan and dispatch/verify (`context-cache`
+    //      intentionally rejects trailing slashes via `test_contained_repo_path`).
+    //    - Bare form (`[id]`, `[...slug]`, `[[...slug]]`) is explicitly list-wrapper syntax in
+    //      bracket-wrapped CSV/plan grammars (`id`, `...slug`, `[...slug]`), whereas `context-cache`
+    //      (`split_strict_paths`) has no list-wrapper stripping and treats them as literal paths.
+    for (dir_name, expected_bare_unwrapped) in [
+        ("[id]", "id"),
+        ("[...slug]", "...slug"),
+        ("[[...slug]]", "[...slug]"),
+    ] {
+        write_lf(
+            &repo.join(format!("{dir_name}/page.tsx")),
+            "export const rootRoute = 1;\n",
+        );
+        // Bare list-wrapper parity between plan parser and CSV path parser.
+        let bare_plan = b3::guard::plan::parse_plan_markdown(
+            &format!(
+                "# Bare\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: {dir_name}\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+            ),
+            None,
+        );
+        let bare_csv =
+            b3::fs::split_path_csv_checked(dir_name, "TEST", false, None).expect("bare csv");
+        assert_eq!(
+            bare_plan.tasks[0].scope,
+            vec![expected_bare_unwrapped.to_string()],
+            "plan parser treats bare {dir_name} as 1-item list wrapper"
+        );
+        assert_eq!(
+            bare_csv,
+            vec![expected_bare_unwrapped.to_string()],
+            "dispatch/verify CSV parser matches plan parser on bare {dir_name}"
+        );
+
+        // Unambiguous `./`-prefixed (and trailing-slash) forms agree across plan and CSV parsers.
+        for unambiguous in [format!("./{dir_name}"), format!("{dir_name}/")] {
+            let p_plan = b3::guard::plan::parse_plan_markdown(
+                &format!(
+                    "# Unambig\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: {unambiguous}\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+                ),
+                None,
+            );
+            let p_csv =
+                b3::fs::split_path_csv_checked(&unambiguous, "TEST", false, None).expect("csv");
+            assert_eq!(
+                p_plan.tasks[0].scope,
+                vec![dir_name.to_string()],
+                "plan parser preserves standalone directory {unambiguous}"
+            );
+            assert_eq!(
+                p_csv,
+                vec![dir_name.to_string()],
+                "dispatch/verify CSV parser preserves standalone directory {unambiguous}"
+            );
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(
+        &repo,
+        &["commit", "-qm", "add standalone root dynamic routes"],
+    );
+
+    for (idx, dir_name) in ["[id]", "[...slug]", "[[...slug]]"].iter().enumerate() {
+        let dot_form = format!("./{dir_name}");
+        let root_rcpt = run_dir.join(format!("evidence/ROOT{idx}.verify"));
+        let (rvc, rvo, rve) = run_b3_env_combined(
+            &[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r,
+                "--task-id",
+                &format!("ROOT{idx}"),
+                "--verify-cmd",
+                ok_cmd(),
+                "--receipt-path",
+                root_rcpt.to_str().unwrap(),
+                "--relevant-paths",
+                &dot_form,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            rvc, 0,
+            "verify-run must accept standalone {dot_form}: {rvo}\n{rve}"
+        );
+        for (tag, cache_arg) in [("dot", dot_form.as_str()), ("bare", *dir_name)] {
+            let cache_p = run_dir.join(format!("context-cache-standalone-{idx}-{tag}.ctx"));
+            let (cc, co, ce) = run_b3_env_combined(
+                &[
+                    "guard",
+                    "context-cache",
+                    "--repo-root",
+                    &r,
+                    "--action",
+                    "record",
+                    "--cache-path",
+                    cache_p.to_str().unwrap(),
+                    "--scope-id",
+                    &format!("standalone_{idx}_{tag}"),
+                    "--anchor-paths",
+                    cache_arg,
+                    "--scope-paths",
+                    cache_arg,
+                    "--summary-ref",
+                    summary_path.to_str().unwrap(),
+                ],
+                None,
+                &envs,
+                &[],
+            );
+            assert_eq!(
+                cc, 0,
+                "context-cache must accept standalone {cache_arg} ({tag}): {co}\n{ce}"
+            );
+            let (kc, ko, ke) = run_b3_env_combined(
+                &[
+                    "guard",
+                    "context-cache",
+                    "--repo-root",
+                    &r,
+                    "--action",
+                    "check",
+                    "--cache-path",
+                    cache_p.to_str().unwrap(),
+                    "--scope-id",
+                    &format!("standalone_{idx}_{tag}"),
+                    "--anchor-paths",
+                    cache_arg,
+                    "--scope-paths",
+                    cache_arg,
+                    "--summary-ref",
+                    summary_path.to_str().unwrap(),
+                ],
+                None,
+                &envs,
+                &[],
+            );
+            assert_eq!(
+                kc, 0,
+                "context-cache check must hit on standalone {cache_arg} ({tag}): {ko}\n{ke}"
+            );
+            assert!(ko.contains("CONTEXT_FRESH:"), "{ko}");
+        }
+    }
+
     let m0 = run_dir.join("evidence/route-0.manifest");
     let (es_c, es_o, _es_e) = run_b3_env_combined(
         &[
