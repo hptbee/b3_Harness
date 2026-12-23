@@ -624,6 +624,7 @@ impl DispatchState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskCheckpointStatus {
     Pending,
+    Incomplete,
     InProgress,
     Verified,
     Completed,
@@ -637,6 +638,7 @@ impl TaskCheckpointStatus {
         let low = raw.trim().to_ascii_lowercase();
         match low.as_str() {
             "" | "pending" => Self::Pending,
+            "incomplete" => Self::Incomplete,
             "in_progress" => Self::InProgress,
             "verified" => Self::Verified,
             "completed" => Self::Completed,
@@ -647,7 +649,7 @@ impl TaskCheckpointStatus {
     }
 
     pub(crate) fn allows_active_dispatch(&self) -> bool {
-        matches!(self, Self::Pending | Self::InProgress)
+        matches!(self, Self::Pending | Self::Incomplete | Self::InProgress)
     }
 
     pub(crate) fn allows_output_integration(&self) -> bool {
@@ -656,14 +658,6 @@ impl TaskCheckpointStatus {
 
     pub(crate) fn requires_review_evidence(&self) -> bool {
         matches!(self, Self::Verified | Self::Completed)
-    }
-
-    pub(crate) fn checkpoint_blocker(&self) -> Option<&'static str> {
-        match self {
-            Self::Blocked => Some("CHECKPOINT_BLOCKED"),
-            Self::Failed => Some("CHECKPOINT_FAILED"),
-            _ => None,
-        }
     }
 
     pub(crate) fn is_completed(&self) -> bool {
@@ -680,10 +674,6 @@ impl TaskCheckpointStatus {
 
     pub(crate) fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
-    }
-
-    pub(crate) fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed)
     }
 }
 
@@ -712,6 +702,17 @@ impl IntegrationState {
         match (status, integration) {
             (TaskCheckpointStatus::Completed, None) => Some(Self::Integrated),
             (_, opt) => opt.cloned(),
+        }
+    }
+
+    pub(crate) fn invalid_for_status<'a>(
+        status: &TaskCheckpointStatus,
+        integration: Option<&'a Self>,
+    ) -> Option<&'a str> {
+        match (status, integration) {
+            (TaskCheckpointStatus::Completed, Some(Self::Invalid(cell))) => Some(cell.as_str()),
+            (_, Some(Self::Invalid(cell))) if !cell.is_empty() => Some(cell.as_str()),
+            _ => None,
         }
     }
 
@@ -775,6 +776,7 @@ impl TaskReviewVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskState {
     Pending,
+    Incomplete,
     Running,
     Verified,
     OutputReady,
@@ -785,6 +787,13 @@ pub(crate) enum TaskState {
 }
 
 impl TaskState {
+    pub(crate) fn from_checkpoint(
+        status: &TaskCheckpointStatus,
+        integration: Option<&IntegrationState>,
+    ) -> Self {
+        Self::from_checkpoint_and_proof(status, integration, false)
+    }
+
     pub(crate) fn from_checkpoint_and_proof(
         status: &TaskCheckpointStatus,
         integration: Option<&IntegrationState>,
@@ -793,8 +802,12 @@ impl TaskState {
         if proof_invalidated {
             return Self::Invalidated;
         }
+        if IntegrationState::invalid_for_status(status, integration).is_some() {
+            return Self::Failed;
+        }
         match status {
             TaskCheckpointStatus::Pending => Self::Pending,
+            TaskCheckpointStatus::Incomplete => Self::Incomplete,
             TaskCheckpointStatus::InProgress => Self::Running,
             TaskCheckpointStatus::Blocked => Self::Blocked,
             TaskCheckpointStatus::Failed | TaskCheckpointStatus::Unknown(_) => Self::Failed,
@@ -806,6 +819,22 @@ impl TaskState {
                 }
             }
         }
+    }
+
+    pub(crate) fn checkpoint_blocker(self) -> Option<&'static str> {
+        match self {
+            Self::Blocked => Some("CHECKPOINT_BLOCKED"),
+            Self::Failed => Some("CHECKPOINT_FAILED"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn admits_new_dispatch(self) -> bool {
+        !matches!(self, Self::Blocked | Self::Failed)
+    }
+
+    pub(crate) fn needs_attention(self) -> bool {
+        matches!(self, Self::Failed)
     }
 
     pub(crate) fn unlocks_dependents_in_mode(&self, mode: Option<DispatchMode>) -> bool {
@@ -2729,7 +2758,12 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
     let owner_fallback = resolve_owner_root_hint(owner_wt_hint, &progress);
     let mut plan_scopes: Option<HashMap<String, Vec<String>>> = None;
 
-    if !progress.malformed_reasons.is_empty() {
+    let has_malformed_row_state = progress.rows.iter().any(|r| {
+        let st = r.checkpoint_status();
+        matches!(st, TaskCheckpointStatus::Unknown(_))
+            || IntegrationState::invalid_for_status(&st, r.integration_state().as_ref()).is_some()
+    });
+    if !progress.malformed_reasons.is_empty() || has_malformed_row_state {
         if recovery_err.is_none() {
             recovery_err = Some(fail("DISPATCH_RECOVERY_REQUIRED: malformed progress.md", 2));
         }
@@ -2769,7 +2803,7 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
             progress
                 .rows
                 .iter()
-                .filter(|r| r.status == "in_progress")
+                .filter(|r| r.checkpoint_status().is_in_progress())
                 .map(|r| r.id.as_str()),
         )
         .chain(active_table_by_task.keys().copied())
@@ -2787,10 +2821,10 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
             .rows
             .iter()
             .filter(|r| {
+                let st = r.checkpoint_status();
                 r.id == tid
-                    && (r.status == "in_progress"
-                        || ((r.status == "pending" || r.status.is_empty())
-                            && (has_active_disp || has_at_rows)))
+                    && (st.is_in_progress()
+                        || (st.allows_active_dispatch() && (has_active_disp || has_at_rows)))
             })
             .map(|r| r.phase.as_str());
         let phase_ok = validate_task_phase_declarations(
@@ -2835,12 +2869,12 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
     }
 
     for row in progress.rows.iter().filter(|row| {
-        row.status == "in_progress"
-            || ((row.status == "pending" || row.status.is_empty())
-                && by_task.contains_key(row.id.as_str()))
+        let st = row.checkpoint_status();
+        st.is_in_progress()
+            || (st.allows_active_dispatch() && by_task.contains_key(row.id.as_str()))
     }) {
         let mut row_unresolved = false;
-        let is_in_progress = row.status == "in_progress";
+        let is_in_progress = row.checkpoint_status().is_in_progress();
         if let Some(rec) = by_task.get(row.id.as_str()) {
             if !progress_matches_dispatch_ci(row, rec, is_research, case_ins) {
                 row_unresolved = true;
@@ -5548,13 +5582,82 @@ mod progress_identity_tests {
         ));
 
         // TaskCheckpointStatus, IntegrationState, TaskReviewVerdict, TaskState
+        for (raw, expected_ts, admits, needs_att, blocker) in [
+            ("pending", TaskState::Pending, true, false, None),
+            ("incomplete", TaskState::Incomplete, true, false, None),
+            ("in_progress", TaskState::Running, true, false, None),
+            ("verified", TaskState::Verified, true, false, None),
+            ("completed", TaskState::Integrated, true, false, None),
+            (
+                "blocked",
+                TaskState::Blocked,
+                false,
+                false,
+                Some("CHECKPOINT_BLOCKED"),
+            ),
+            (
+                "failed",
+                TaskState::Failed,
+                false,
+                true,
+                Some("CHECKPOINT_FAILED"),
+            ),
+            (
+                "typo_done",
+                TaskState::Failed,
+                false,
+                true,
+                Some("CHECKPOINT_FAILED"),
+            ),
+            (
+                "paused",
+                TaskState::Failed,
+                false,
+                true,
+                Some("CHECKPOINT_FAILED"),
+            ),
+        ] {
+            let st = TaskCheckpointStatus::parse(raw);
+            let ts = TaskState::from_checkpoint(&st, None);
+            assert_eq!(ts, expected_ts, "status={raw}");
+            assert_eq!(ts.admits_new_dispatch(), admits, "admits={raw}");
+            assert_eq!(ts.needs_attention(), needs_att, "needs_att={raw}");
+            assert_eq!(ts.checkpoint_blocker(), blocker, "blocker={raw}");
+        }
+        assert!(TaskCheckpointStatus::parse("incomplete").allows_active_dispatch());
+        assert!(!TaskCheckpointStatus::parse("incomplete").allows_output_integration());
+        assert!(!TaskCheckpointStatus::parse("incomplete").requires_review_evidence());
+        let blank_int = IntegrationState::parse_cell("");
+        let bogus_int = IntegrationState::parse_cell("bogus_int");
         assert_eq!(
-            TaskCheckpointStatus::parse("failed").checkpoint_blocker(),
-            Some("CHECKPOINT_FAILED")
+            IntegrationState::invalid_for_status(&TaskCheckpointStatus::Pending, Some(&blank_int)),
+            None
         );
         assert_eq!(
-            TaskCheckpointStatus::parse("blocked").checkpoint_blocker(),
-            Some("CHECKPOINT_BLOCKED")
+            IntegrationState::invalid_for_status(
+                &TaskCheckpointStatus::Incomplete,
+                Some(&blank_int)
+            ),
+            None
+        );
+        assert_eq!(
+            IntegrationState::invalid_for_status(
+                &TaskCheckpointStatus::Completed,
+                Some(&blank_int)
+            ),
+            Some("")
+        );
+        assert_eq!(
+            IntegrationState::invalid_for_status(&TaskCheckpointStatus::Pending, Some(&bogus_int)),
+            Some("bogus_int")
+        );
+        assert_eq!(
+            TaskState::from_checkpoint(&TaskCheckpointStatus::Pending, Some(&bogus_int)),
+            TaskState::Failed
+        );
+        assert_eq!(
+            TaskState::from_checkpoint(&TaskCheckpointStatus::Completed, Some(&blank_int)),
+            TaskState::Failed
         );
         assert!(matches!(
             TaskCheckpointStatus::parse("typo"),

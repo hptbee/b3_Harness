@@ -790,13 +790,48 @@ fn v293_prc_barrier_concurrent_exit_and_claim_preserves_state() {
         }));
     }
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let exit_wins = results
+    let winning_exits: Vec<&str> = results
         .iter()
         .filter(|(k, (c, _, _))| k.starts_with("exit-") && *c == 0)
-        .count();
+        .map(|(k, _)| k.strip_prefix("exit-").unwrap())
+        .collect();
     assert_eq!(
-        exit_wins, 1,
+        winning_exits.len(),
+        1,
         "exactly one concurrent exit may win: {results:?}"
+    );
+    let winning_outcome = winning_exits[0];
+    let (_, (claim_rc, claim_out, claim_err)) = results
+        .iter()
+        .find(|(k, _)| *k == "claim-dup")
+        .expect("claim-dup result");
+
+    // Inspect persisted dispatch files directly.
+    let disp_dir = run_dir.join("dispatches");
+    let mut disp_files: Vec<(String, String)> = fs::read_dir(&disp_dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    disp_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let att1 = disp_files
+        .iter()
+        .find(|(_, body)| body.contains("attempt_id=T001#1\n"))
+        .map(|(_, body)| body.as_str())
+        .expect("persisted T001#1 dispatch record");
+    assert!(
+        att1.contains("state=exited\n")
+            && att1.contains(&format!("exit_outcome={winning_outcome}\n"))
+            && att1
+                .lines()
+                .any(|l| l.starts_with("exited_at_utc=") && l != "exited_at_utc=none"),
+        "T001#1 must persist winning exit outcome '{winning_outcome}':\n{att1}"
     );
 
     // Authoritative dispatch state must remain parseable and consistent across run-check.
@@ -825,4 +860,58 @@ fn v293_prc_barrier_concurrent_exit_and_claim_preserves_state() {
         !chk_out.contains("DISPATCH_CORRUPT"),
         "concurrent race must never corrupt dispatch records: {chk_out}"
     );
+    let chk_j = b3::json::parse_json_strict(&chk_out).expect("valid run-check json");
+    let active_res = chk_j
+        .get("active_reservations")
+        .and_then(|v| v.as_array())
+        .expect("active_reservations array");
+
+    if *claim_rc == 2 {
+        assert!(
+            format!("{claim_out}\n{claim_err}").contains("DISPATCH_TASK_ALREADY_ACTIVE"),
+            "rejected duplicate claim must fail with DISPATCH_TASK_ALREADY_ACTIVE: {claim_out}\n{claim_err}"
+        );
+        assert_eq!(
+            disp_files.len(),
+            1,
+            "rejected duplicate claim must not persist a second dispatch: {disp_files:?}"
+        );
+        assert!(
+            active_res.is_empty(),
+            "active_reservations must be empty when w1 exited and w2 lost: {chk_out}"
+        );
+    } else if *claim_rc == 0 {
+        assert!(
+            claim_out.contains("attempt_id=T001#2"),
+            "serialized post-exit claim must allocate T001#2: {claim_out}\n{claim_err}"
+        );
+        assert_eq!(
+            disp_files.len(),
+            2,
+            "serialized post-exit claim must persist exactly 2 dispatches: {disp_files:?}"
+        );
+        let att2 = disp_files
+            .iter()
+            .find(|(_, body)| body.contains("attempt_id=T001#2\n"))
+            .map(|(_, body)| body.as_str())
+            .expect("persisted T001#2 dispatch record");
+        assert!(
+            att2.contains("state=active\n") && att2.contains("agent_id=w2\n"),
+            "T001#2 must be active for w2:\n{att2}"
+        );
+        assert_eq!(
+            active_res.len(),
+            1,
+            "exactly one active reservation must exist: {chk_out}"
+        );
+        let r0 = &active_res[0];
+        assert_eq!(r0.get("task_id").and_then(|v| v.as_str()), Some("T001"));
+        assert_eq!(r0.get("agent_id").and_then(|v| v.as_str()), Some("w2"));
+        assert_eq!(
+            r0.get("attempt_id").and_then(|v| v.as_str()),
+            Some("T001#2")
+        );
+    } else {
+        panic!("unexpected claim-dup result rc={claim_rc}: {claim_out}\n{claim_err}");
+    }
 }

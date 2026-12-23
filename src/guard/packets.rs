@@ -1271,6 +1271,7 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
                     matches!(
                         t.checkpoint_status(),
                         super::paths::TaskCheckpointStatus::InProgress
+                            | super::paths::TaskCheckpointStatus::Incomplete
                             | super::paths::TaskCheckpointStatus::Blocked
                             | super::paths::TaskCheckpointStatus::Failed
                     )

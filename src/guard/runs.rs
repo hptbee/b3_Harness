@@ -2538,6 +2538,23 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         &dispatches,
         case_insensitive,
     )?;
+    if let Some(ref prog) = disp_prog_opt {
+        for row in prog.rows.iter().filter(|r| r.id == tid) {
+            let ts = TaskState::from_checkpoint(
+                &row.checkpoint_status(),
+                row.integration_state().as_ref(),
+            );
+            if !ts.admits_new_dispatch() {
+                return Err(fail(
+                    format!(
+                        "DISPATCH_BLOCKED: task '{tid}' cannot be dispatched in checkpoint state ({}); reset or recover checkpoint first",
+                        ts.checkpoint_blocker().unwrap_or("INVALID_TASK_STATUS")
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
     // Admission is only a preview. Recheck the run's cap under the reservation lock.
     let cfg = crate::config::resolve_config(Some(&wt_root), None, &[]).config;
     let max_concurrency = super::wave::resolve_wave_concurrency(0, &cfg, "DISPATCH_FAIL")?;
@@ -3297,9 +3314,17 @@ fn row_has_unintegrated_commits(
     row: &ParsedProgressRow,
     repo_wt: &Path,
     owner_head: &str,
+    owner_root: &str,
+    case_ins: bool,
     anc_cache: &mut HashMap<(String, String), bool>,
 ) -> Result<bool, B3Error> {
-    if row.integration.as_deref() != Some("integrated") {
+    if !matches!(
+        IntegrationState::effective_for_status(
+            &row.checkpoint_status(),
+            row.integration_state().as_ref(),
+        ),
+        Some(IntegrationState::Integrated)
+    ) {
         return Ok(false);
     }
     let real_shas: Vec<&str> = row
@@ -3309,7 +3334,17 @@ fn row_has_unintegrated_commits(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         .collect();
     if real_shas.is_empty() {
-        return Ok(row.mode.eq_ignore_ascii_case("ISOLATED_WRITES"));
+        let mode_opt = DispatchMode::parse_ci(&row.mode);
+        let isolated = mode_opt.is_some_and(DispatchMode::is_isolated)
+            || (mode_opt.is_none()
+                && !owner_root.is_empty()
+                && is_safe_abs_worker_root(&row.worker_root)
+                && !paths_equal_fs(
+                    &exact_worker_root_path(&row.worker_root),
+                    owner_root,
+                    case_ins,
+                ));
+        return Ok(isolated);
     }
     for sha in &real_shas {
         if !is_hex40(sha)
@@ -3554,10 +3589,9 @@ fn collect_repo_wide_active_worktree_hints(
                     let is_target = target_ns_and_run.is_some_and(|(tns, trid)| {
                         ns.eq_ignore_ascii_case(tns) && crate::guard::paths::run_id_eq(rid, trid)
                     });
-                    if !is_target
-                        && (!is_run_completed_idle(&rdir)
-                            || res_state.has_active_or_unreconciled_work)
-                    {
+                    let is_active_run =
+                        !is_run_completed_idle(&rdir) || res_state.has_active_or_unreconciled_work;
+                    if !is_target {
                         let prog_file = rdir.join("progress.md");
                         let has_prog = match fs::symlink_metadata(&prog_file) {
                             Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -3576,13 +3610,25 @@ fn collect_repo_wide_active_worktree_hints(
                                 "WORKTREE_FAIL",
                             )?;
                             let parsed = parse_progress_markdown(&raw, is_research_ns);
-                            if res_state.has_active_or_unreconciled_work
+                            if is_active_run
+                                && res_state.has_active_or_unreconciled_work
                                 && is_safe_abs_worker_root(&parsed.product_root)
                             {
                                 let entry = worktree_hint_entry(hints_map, &parsed.product_root);
                                 entry.has_active_pointer = true;
                                 push_unique_str(&mut entry.reasons, "active_run_owner".to_string());
                             }
+                            let owner_root_norm = live_owner_by_run
+                                .get(&crate::guard::paths::run_id_key(rid))
+                                .filter(|owt| !is_worktree_missing(owt))
+                                .map(|owt| exact_worker_root_path(owt))
+                                .or_else(|| {
+                                    is_safe_abs_worker_root(&parsed.product_root)
+                                        .then(|| exact_worker_root_path(&parsed.product_root))
+                                })
+                                .unwrap_or_else(|| {
+                                    exact_worker_root_path(&repo_wt.to_string_lossy())
+                                });
                             let owner_head = live_owner_by_run
                                 .get(&crate::guard::paths::run_id_key(rid))
                                 .filter(|owt| !is_worktree_missing(owt))
@@ -3597,28 +3643,36 @@ fn collect_repo_wide_active_worktree_hints(
                                     .map(|id| id.head)
                                 })
                                 .unwrap_or_else(|| fallback_head.clone());
+                            let case_ins = test_repo_case_insensitive(repo_wt);
                             for row in &parsed.rows {
                                 if !is_safe_abs_worker_root(&row.worker_root) {
                                     continue;
                                 }
-                                let entry = worktree_hint_entry(hints_map, &row.worker_root);
-                                push_unique_str(&mut entry.owner_tasks, row.id.clone());
                                 let cp_status = row.checkpoint_status();
                                 let int_state = row.integration_state();
-                                if cp_status.is_in_progress()
-                                    && !row_has_confirmed_exit(row, &parsed, &disps, is_research_ns)
-                                {
-                                    entry.has_active_dispatch = true;
-                                }
-                                if IntegrationState::is_unintegrated_worktree_row(
+                                let unintegrated = IntegrationState::is_unintegrated_worktree_row(
                                     &cp_status,
                                     int_state.as_ref(),
                                 ) || row_has_unintegrated_commits(
                                     row,
                                     repo_wt,
                                     &owner_head,
+                                    &owner_root_norm,
+                                    case_ins,
                                     &mut anc_cache,
-                                )? {
+                                )?;
+                                if !is_active_run && !unintegrated {
+                                    continue;
+                                }
+                                let entry = worktree_hint_entry(hints_map, &row.worker_root);
+                                push_unique_str(&mut entry.owner_tasks, row.id.clone());
+                                if is_active_run
+                                    && cp_status.is_in_progress()
+                                    && !row_has_confirmed_exit(row, &parsed, &disps, is_research_ns)
+                                {
+                                    entry.has_active_dispatch = true;
+                                }
+                                if unintegrated {
                                     entry.tasks_all_integrated = false;
                                     push_unique_str(
                                         &mut entry.reasons,
@@ -3782,6 +3836,7 @@ fn build_worktree_hints_for_run(
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
 
+    let case_ins = test_repo_case_insensitive(wt_root);
     for row in &progress.rows {
         let wr_raw = row.worker_root.as_str();
         if !is_safe_abs_worker_root(wr_raw) {
@@ -3798,7 +3853,14 @@ fn build_worktree_hints_for_run(
         }
         if IntegrationState::is_unintegrated_worktree_row(&cp_status, int_state.as_ref())
             || unintegrated_tasks.contains(&row.id)
-            || row_has_unintegrated_commits(row, wt_root, &owner_head, &mut anc_cache)?
+            || row_has_unintegrated_commits(
+                row,
+                wt_root,
+                &owner_head,
+                &run_owner_root_norm,
+                case_ins,
+                &mut anc_cache,
+            )?
         {
             entry.tasks_all_integrated = false;
             push_unique_str(&mut entry.reasons, format!("unintegrated_task({})", row.id));
@@ -4601,10 +4663,9 @@ impl<'a> RunEvaluator<'a> {
             }
         }
         match li.state {
-            ReviewState::Ready { .. } => self.ev.valid.push(format!(
-                "review-ledger:PASS(indep={},cross_unit={},units={})",
-                li.review_independence, li.cross_unit_status, li.unit_count
-            )),
+            // Defer publishing `review-ledger:PASS(...)` into `ev.valid` until after
+            // effective risk/size/independence gates run in `run_check` (F04).
+            ReviewState::Ready { .. } => {}
             ReviewState::Stale => self.ev.stale.push(format!("review-ledger:{}", li.detail)),
             ReviewState::Blocked | ReviewState::Corrupt => {
                 self.ev.failed.push(format!("review-ledger:{}", li.detail))
@@ -5427,6 +5488,14 @@ impl<'a> RunEvaluator<'a> {
                 out.changed_task_ids.insert(task.id.clone());
                 continue;
             }
+            if let Some(cell) =
+                IntegrationState::invalid_for_status(&cp_status, integration.as_ref())
+            {
+                out.stale_or_unproven_work
+                    .push(format!("{}:INVALID_INTEGRATION({cell})", task.id));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
             if !is_done_or_ready {
                 if !effective_watched.is_empty()
                     && (active_rec.is_some()
@@ -5450,22 +5519,11 @@ impl<'a> RunEvaluator<'a> {
                 continue;
             }
 
-            if completed {
-                let reason = match integration.as_ref() {
-                    None | Some(IntegrationState::Integrated | IntegrationState::OutputReady) => {
-                        None
-                    }
-                    Some(IntegrationState::Pending) => Some("PENDING_INTEGRATION".to_string()),
-                    Some(IntegrationState::Invalid(cell)) => {
-                        Some(format!("INVALID_INTEGRATION({cell})"))
-                    }
-                };
-                if let Some(reason) = reason {
-                    out.stale_or_unproven_work
-                        .push(format!("{}:{reason}", task.id));
-                    out.changed_task_ids.insert(task.id.clone());
-                    continue;
-                }
+            if completed && matches!(integration, Some(IntegrationState::Pending)) {
+                out.stale_or_unproven_work
+                    .push(format!("{}:PENDING_INTEGRATION", task.id));
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
             }
 
             let mut proof_reasons: Vec<String> = Vec::new();
@@ -6212,10 +6270,10 @@ impl<'a> RunEvaluator<'a> {
                 .rows
                 .iter()
                 .filter(|r| {
+                    let st = r.checkpoint_status();
                     r.id == tid
-                        && (r.status == "in_progress"
-                            || ((r.status == "pending" || r.status.is_empty())
-                                && (has_active_disp || has_at_rows)))
+                        && (st.is_in_progress()
+                            || (st.allows_active_dispatch() && (has_active_disp || has_at_rows)))
                 })
                 .collect();
             if !active_table_identities_consistent_ci(at_rows, self.case_insensitive) {
@@ -6276,7 +6334,7 @@ impl<'a> RunEvaluator<'a> {
 
         for row in &self.progress.rows {
             if let Some(rec) = active_dispatch_for(&row.id) {
-                if matches!(row.status.as_str(), "in_progress" | "pending" | "")
+                if row.checkpoint_status().allows_active_dispatch()
                     && !progress_matches_dispatch_ci(row, rec, is_research, self.case_insensitive)
                 {
                     push_unique_str(
@@ -6286,7 +6344,7 @@ impl<'a> RunEvaluator<'a> {
                 }
                 continue;
             }
-            if row.status == "in_progress" && !reserved_ids.contains(&row.id) {
+            if row.checkpoint_status().is_in_progress() && !reserved_ids.contains(&row.id) {
                 if !row.impl_agent.is_empty() && !row.dispatch_fingerprint.is_empty() {
                     let host_state = lookup_host_state(self.host_map, &row.id, &row.impl_agent);
                     let cur_fp = proofs
@@ -6641,8 +6699,10 @@ impl<'a> RunEvaluator<'a> {
                 has_blocker = true;
             }
             let row_opt = self.progress.rows.iter().find(|r| r.id == g.id);
-            if let Some(blocker) = row_opt.and_then(|r| r.checkpoint_status().checkpoint_blocker())
-            {
+            if let Some(blocker) = row_opt.and_then(|r| {
+                TaskState::from_checkpoint(&r.checkpoint_status(), r.integration_state().as_ref())
+                    .checkpoint_blocker()
+            }) {
                 blocked_tasks.push((g.id.clone(), blocker.to_string()));
                 has_blocker = true;
             }
@@ -6938,7 +6998,12 @@ impl<'a> RunEvaluator<'a> {
             {
                 return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
             }
-            if row.checkpoint_status().is_failed() {
+            if TaskState::from_checkpoint(
+                &row.checkpoint_status(),
+                row.integration_state().as_ref(),
+            )
+            .needs_attention()
+            {
                 return Err("TASK_FAILED".to_string());
             }
             if row.review_verdict().is_negative() {
@@ -7612,7 +7677,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         .as_ref()
         .map(|spec| eval.evaluate_accept_result(spec, snapshot_stable, &dag, &proofs.task_fps));
 
-    let ev = eval.ev;
+    let mut ev = eval.ev;
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
@@ -7641,10 +7706,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         || !identity_blockers.is_empty()
         || !malformed_reasons.is_empty()
         || !progress.blockers.is_empty()
-        || progress
-            .rows
-            .iter()
-            .any(|r| r.checkpoint_status().is_failed())
+        || progress.rows.iter().any(|r| {
+            TaskState::from_checkpoint(&r.checkpoint_status(), r.integration_state().as_ref())
+                .needs_attention()
+        })
         || !proofs.stale_or_unproven_work.is_empty()
         || !ev.stale.is_empty()
         || !ev.missing.is_empty()
@@ -7680,6 +7745,14 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         ledger_inspection.as_ref(),
         eff_gate_state,
     );
+    if matches!(run_review_state, ReviewState::Ready { .. }) {
+        if let Some(ref li) = ledger_inspection {
+            ev.valid.push(format!(
+                "review-ledger:PASS(indep={},cross_unit={},units={})",
+                li.review_independence, li.cross_unit_status, li.unit_count
+            ));
+        }
+    }
     let review_gate_ok = run_review_state.allows_completion();
     let no_unproven_or_stale = ev.stale.is_empty()
         && ev.missing.is_empty()
