@@ -322,6 +322,47 @@ pub(crate) fn sanitize_compact_field(raw: &str) -> String {
     sanitize_line_val(raw).replace(['|', '\t'], " ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReservationClassification {
+    ActiveValid,
+    UnaffectedActiveAcrossBump,
+    AwaitingHostExitRecord,
+    HostFailedAwaitingExit,
+    StaleActiveWriter,
+    ProgressActiveNoDispatchFile,
+    StaleProgressActiveWriter,
+    ActiveTableReservation,
+}
+
+impl ReservationClassification {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveValid => "ACTIVE_VALID",
+            Self::UnaffectedActiveAcrossBump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
+            Self::AwaitingHostExitRecord => "AWAITING_HOST_EXIT_RECORD",
+            Self::HostFailedAwaitingExit => "HOST_FAILED_AWAITING_EXIT",
+            Self::StaleActiveWriter => "STALE_ACTIVE_WRITER",
+            Self::ProgressActiveNoDispatchFile => "PROGRESS_ACTIVE_NO_DISPATCH_FILE",
+            Self::StaleProgressActiveWriter => "STALE_PROGRESS_ACTIVE_WRITER",
+            Self::ActiveTableReservation => "ACTIVE_TABLE_RESERVATION",
+        }
+    }
+
+    pub(crate) fn is_authorized_active(self) -> bool {
+        matches!(self, Self::ActiveValid | Self::UnaffectedActiveAcrossBump)
+    }
+
+    pub(crate) fn is_unhealthy(self) -> bool {
+        matches!(
+            self,
+            Self::HostFailedAwaitingExit
+                | Self::StaleActiveWriter
+                | Self::StaleProgressActiveWriter
+                | Self::ProgressActiveNoDispatchFile
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ReservationSummary {
     pub(crate) task_id: String,
@@ -333,7 +374,7 @@ pub(crate) struct ReservationSummary {
     pub(crate) dispatch_plan_version: String,
     pub(crate) dispatch_fingerprint: String,
     pub(crate) host_state: HostWorkerState,
-    pub(crate) classification: String,
+    pub(crate) classification: ReservationClassification,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
     pub(crate) dispatch_read_paths: Vec<String>,
@@ -342,11 +383,7 @@ pub(crate) struct ReservationSummary {
 
 impl ReservationSummary {
     pub(crate) fn is_authorized_active(&self) -> bool {
-        self.from_dispatch_file
-            && matches!(
-                self.classification.as_str(),
-                "ACTIVE_VALID" | "UNAFFECTED_ACTIVE_ACROSS_BUMP"
-            )
+        self.from_dispatch_file && self.classification.is_authorized_active()
     }
 }
 
@@ -487,6 +524,31 @@ pub(crate) struct DagReconcileOutcome {
     pub(crate) blocked_tasks: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntegrationPrereq {
+    Integrate { task_id: String, sha: String },
+    MarkIntegrated { task_id: String },
+    CommitShared { task_id: String },
+}
+
+impl IntegrationPrereq {
+    pub(crate) fn task_id(&self) -> &str {
+        match self {
+            Self::Integrate { task_id, .. }
+            | Self::MarkIntegrated { task_id }
+            | Self::CommitShared { task_id } => task_id.as_str(),
+        }
+    }
+
+    pub(crate) fn as_wire_string(&self) -> String {
+        match self {
+            Self::Integrate { task_id, sha } => format!("integrate:{task_id}:{sha}"),
+            Self::MarkIntegrated { task_id } => format!("mark_integrated:{task_id}"),
+            Self::CommitShared { task_id } => format!("commit_shared:{task_id}"),
+        }
+    }
+}
+
 pub(crate) struct TaskProofOutcome {
     pub(crate) task_fps: BTreeMap<String, String>,
     pub(crate) changed_task_ids: BTreeSet<String>,
@@ -494,7 +556,7 @@ pub(crate) struct TaskProofOutcome {
     pub(crate) stale_or_unproven_work: Vec<String>,
     pub(crate) proven_verified_outputs: Vec<String>,
     pub(crate) unintegrated_tasks: Vec<String>,
-    pub(crate) integration_prereqs: Vec<String>,
+    pub(crate) integration_prereqs: Vec<IntegrationPrereq>,
     pub(crate) uncommitted_shared_outputs: BTreeMap<String, Vec<String>>,
     pub(crate) next_checks: Vec<String>,
 }
@@ -512,16 +574,8 @@ impl TaskProofOutcome {
         });
         self.unintegrated_tasks
             .retain(|id| !task_ids.contains(id.as_str()));
-        self.integration_prereqs.retain(|prereq| {
-            let tid = if let Some(rest) = prereq.strip_prefix("commit_shared:") {
-                rest
-            } else if let Some(rest) = prereq.strip_prefix("integrate:") {
-                rest.split(':').next().unwrap_or("")
-            } else {
-                ""
-            };
-            tid.is_empty() || !task_ids.contains(tid)
-        });
+        self.integration_prereqs
+            .retain(|prereq| !task_ids.contains(prereq.task_id()));
         self.uncommitted_shared_outputs
             .retain(|id, _| !task_ids.contains(id.as_str()));
     }
@@ -582,7 +636,7 @@ fn render_reservation_json(r: &ReservationSummary, include_paths: bool) -> JsonV
         ("dispatch_plan_version", s(&r.dispatch_plan_version)),
         ("dispatch_fingerprint", s(&r.dispatch_fingerprint)),
         ("host_status", s(r.host_state.as_str())),
-        ("classification", s(&r.classification)),
+        ("classification", s(r.classification.as_str())),
     ];
     if let Some(seq) = r.attempt_seq {
         fields.push(("attempt_seq", JsonValue::num_u64(seq)));
@@ -669,7 +723,13 @@ pub(crate) fn render_run_report(
             ("historical_artifacts", json_arr(&st.historical_artifacts)),
             (
                 "integration_prereqs",
-                json_arr(&st.proofs.integration_prereqs),
+                json_arr(
+                    &st.proofs
+                        .integration_prereqs
+                        .iter()
+                        .map(IntegrationPrereq::as_wire_string)
+                        .collect::<Vec<_>>(),
+                ),
             ),
             ("next_checks", json_arr(&st.proofs.next_checks)),
             ("identity_blockers", json_arr(&st.identity_blockers)),
@@ -750,7 +810,13 @@ pub(crate) fn render_run_report(
         format!("active_reads={}", sanitize_line_val(&active_reads)),
         format!(
             "integration_prereqs={}",
-            join_or_none(&st.proofs.integration_prereqs)
+            join_or_none(
+                &st.proofs
+                    .integration_prereqs
+                    .iter()
+                    .map(IntegrationPrereq::as_wire_string)
+                    .collect::<Vec<_>>()
+            )
         ),
         format!(
             "evidence=valid:{}|stale:{}|missing:{}|failed:{}|unproven:{}|historical:{}",
@@ -799,7 +865,7 @@ pub(crate) fn render_run_report(
             sanitize_line_val(&res.dispatch_plan_version),
             sanitize_line_val(&res.dispatch_fingerprint),
             sanitize_line_val(res.host_state.as_str()),
-            sanitize_line_val(&res.classification)
+            sanitize_line_val(res.classification.as_str())
         );
         if let Some(seq) = res.attempt_seq {
             line.push_str(&format!(
@@ -1201,7 +1267,14 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
             st.progress
                 .rows
                 .iter()
-                .filter(|t| matches!(t.status.as_str(), "in_progress" | "blocked"))
+                .filter(|t| {
+                    matches!(
+                        t.checkpoint_status(),
+                        super::paths::TaskCheckpointStatus::InProgress
+                            | super::paths::TaskCheckpointStatus::Blocked
+                            | super::paths::TaskCheckpointStatus::Failed
+                    )
+                })
                 .map(|t| t.id.as_str()),
         )
         .collect();
@@ -1936,19 +2009,13 @@ pub(crate) fn format_registry_compact(reg: &BTreeMap<String, String>) -> String 
 }
 
 pub(crate) fn is_unhealthy_reservation(r: &ReservationSummary) -> bool {
-    !r.from_dispatch_file
-        || matches!(
-            r.classification.as_str(),
-            "HOST_FAILED_AWAITING_EXIT"
-                | "STALE_ACTIVE_WRITER"
-                | "STALE_PROGRESS_ACTIVE_WRITER"
-                | "PROGRESS_ACTIVE_NO_DISPATCH_FILE"
-        )
+    !r.from_dispatch_file || r.classification.is_unhealthy()
 }
 
 pub(crate) fn has_attention_dag_task(st: &RunState) -> bool {
     st.dag.blocked_tasks.iter().any(|(_, reason)| {
         reason == "CHECKPOINT_BLOCKED"
+            || reason == "CHECKPOINT_FAILED"
             || reason == "CLAIM_DISPUTED_OR_WITHHELD"
             || reason.starts_with("INVALIDATED_NEEDS_RESET(")
     })
@@ -2343,7 +2410,7 @@ pub(crate) fn render_resume_packet_compact(
                 sanitize_compact_field(&res.dispatch_plan_version),
                 sanitize_compact_field(&res.dispatch_fingerprint),
                 sanitize_compact_field(res.host_state.as_str()),
-                sanitize_compact_field(&res.classification),
+                sanitize_compact_field(res.classification.as_str()),
                 sanitize_compact_field(&join_or_none(&res.write_paths)),
                 sanitize_compact_field(&join_or_none(&res.read_paths))
             );

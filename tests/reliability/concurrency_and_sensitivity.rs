@@ -621,3 +621,208 @@ fn v293_pra_sens_production_behavior_adversarial_sensitivity() {
         "mismatched --expected-cmd must fail closed on verify-check"
     );
 }
+
+#[test]
+fn v293_prc_barrier_concurrent_exit_and_claim_preserves_state() {
+    let tmp = TempDirGuard::new("v293-prc-barrier-exit");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    write_lf(&repo.join("src/t1.txt"), "v1\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed t1"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let run_id = run_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let plan_md = concat!(
+        "# Concurrent Exit Plan\n- plan_id: conc-exit\n- version: 1\n- risk: LOW\n- size: S\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/t1.txt\n- acceptance_criteria:\n  - AC1: c1\n- verification: echo ok\n",
+    );
+    let plan_path = run_dir.join("master-plan.md");
+    write_lf(&plan_path, plan_md);
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+    let (pc, po, pe) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &r,
+            "--plan-path",
+            plan_path.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(pc, 0, "plan-check failed: {po}\n{pe}");
+    let fp1 = po
+        .lines()
+        .find_map(|l| l.strip_prefix("task|T001|fp=")?.split('|').next())
+        .expect("task fp")
+        .to_string();
+    write_lf(
+        &run_dir.join("progress.md"),
+        &build_progress_for_tasks(&run_id, &repo, &base_sha, &[("T001", "src/t1.txt", &fp1)]),
+    );
+
+    // Record initial active attempt T001#1.
+    let (rc0, o0, e0) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--action",
+            "record",
+            "--task-id",
+            "T001",
+            "--agent-id",
+            "w1",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp1,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            "src/t1.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(rc0, 0, "{o0}\n{e0}");
+
+    // Race 2 confirmed exits with conflicting outcomes + 1 duplicate active claim on T001.
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for kind in ["exit-completed", "exit-cancelled", "claim-dup"] {
+        let b = Arc::clone(&barrier);
+        let r_c = r.clone();
+        let sd_c = sd.clone();
+        let rid_c = run_id.clone();
+        let fp_c = fp1.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let env_c = [("B3_STATE_DIR", sd_c.as_str())];
+            match kind {
+                "exit-completed" | "exit-cancelled" => {
+                    let outcome = if kind == "exit-completed" {
+                        "completed"
+                    } else {
+                        "cancelled"
+                    };
+                    (
+                        kind,
+                        run_b3_env_combined(
+                            &[
+                                "guard",
+                                "run-dispatch",
+                                "--repo-root",
+                                &r_c,
+                                "--namespace",
+                                "ship",
+                                "--run-id",
+                                &rid_c,
+                                "--action",
+                                "exit",
+                                "--task-id",
+                                "T001",
+                                "--agent-id",
+                                "w1",
+                                "--attempt-id",
+                                "T001#1",
+                                "--outcome",
+                                outcome,
+                                "--host-confirmed",
+                            ],
+                            None,
+                            &env_c,
+                            &[],
+                        ),
+                    )
+                }
+                _ => (
+                    kind,
+                    run_b3_env_combined(
+                        &[
+                            "guard",
+                            "run-dispatch",
+                            "--repo-root",
+                            &r_c,
+                            "--namespace",
+                            "ship",
+                            "--run-id",
+                            &rid_c,
+                            "--action",
+                            "record",
+                            "--task-id",
+                            "T001",
+                            "--agent-id",
+                            "w2",
+                            "--plan-version",
+                            "1",
+                            "--fingerprint",
+                            &fp_c,
+                            "--mode",
+                            "SHARED_DISJOINT_WRITES",
+                            "--worker-root",
+                            &r_c,
+                            "--write-paths",
+                            "src/t1.txt",
+                        ],
+                        None,
+                        &env_c,
+                        &[],
+                    ),
+                ),
+            }
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let exit_wins = results
+        .iter()
+        .filter(|(k, (c, _, _))| k.starts_with("exit-") && *c == 0)
+        .count();
+    assert_eq!(
+        exit_wins, 1,
+        "exactly one concurrent exit may win: {results:?}"
+    );
+
+    // Authoritative dispatch state must remain parseable and consistent across run-check.
+    let (chk_rc, chk_out, chk_err) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--format",
+            "json",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert!(
+        chk_rc == 0 || chk_rc == 2,
+        "run-check must remain healthy after concurrent race (rc={chk_rc}): {chk_out}\n{chk_err}"
+    );
+    assert!(
+        !chk_out.contains("DISPATCH_CORRUPT"),
+        "concurrent race must never corrupt dispatch records: {chk_out}"
+    );
+}

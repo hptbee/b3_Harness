@@ -420,6 +420,403 @@ pub(crate) enum RunWriteAccess<'a> {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchMode {
+    SharedReadOnly,
+    SharedDisjointWrites,
+    IsolatedWrites,
+    Sequential,
+}
+
+impl DispatchMode {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "SHARED_READ_ONLY" => Some(Self::SharedReadOnly),
+            "SHARED_DISJOINT_WRITES" => Some(Self::SharedDisjointWrites),
+            "ISOLATED_WRITES" => Some(Self::IsolatedWrites),
+            "SEQUENTIAL" => Some(Self::Sequential),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse_ci(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SHARED_READ_ONLY" => Some(Self::SharedReadOnly),
+            "SHARED_DISJOINT_WRITES" => Some(Self::SharedDisjointWrites),
+            "ISOLATED_WRITES" => Some(Self::IsolatedWrites),
+            "SEQUENTIAL" => Some(Self::Sequential),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedReadOnly => "SHARED_READ_ONLY",
+            Self::SharedDisjointWrites => "SHARED_DISJOINT_WRITES",
+            Self::IsolatedWrites => "ISOLATED_WRITES",
+            Self::Sequential => "SEQUENTIAL",
+        }
+    }
+
+    pub(crate) fn is_read_only(self) -> bool {
+        matches!(self, Self::SharedReadOnly)
+    }
+
+    pub(crate) fn is_isolated(self) -> bool {
+        matches!(self, Self::IsolatedWrites)
+    }
+
+    pub(crate) fn is_sequential(self) -> bool {
+        matches!(self, Self::Sequential)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchExitOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Rejected,
+}
+
+impl DispatchExitOutcome {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "rejected" => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse_exit_arg(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if t.is_empty() {
+            Some(Self::Completed)
+        } else {
+            Self::parse(t)
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchState {
+    Active,
+    Completed,
+    Failed,
+    Cancelled,
+    Rejected,
+    Superseded,
+}
+
+impl DispatchState {
+    pub(crate) fn parse_record_fields(
+        state: &str,
+        exit_outcome: &str,
+        exited_at_utc: &str,
+    ) -> Result<Self, &'static str> {
+        match state {
+            "active" => {
+                if !exit_outcome.is_empty() || !exited_at_utc.is_empty() {
+                    return Err("active dispatch cannot carry exit_outcome or exited_at_utc");
+                }
+                Ok(Self::Active)
+            }
+            "exited" => {
+                if !valid_timestamp_utc(exited_at_utc) {
+                    return Err("exited dispatch requires valid exited_at_utc");
+                }
+                let outcome = DispatchExitOutcome::parse(exit_outcome)
+                    .ok_or("exited dispatch requires valid exit_outcome")?;
+                Ok(match outcome {
+                    DispatchExitOutcome::Completed => Self::Completed,
+                    DispatchExitOutcome::Failed => Self::Failed,
+                    DispatchExitOutcome::Cancelled => Self::Cancelled,
+                    DispatchExitOutcome::Rejected => Self::Rejected,
+                })
+            }
+            _ => Err("invalid dispatch state"),
+        }
+    }
+
+    pub(crate) fn with_superseded(self, seq: Option<u64>, latest_seq: Option<u64>) -> Self {
+        match (seq, latest_seq) {
+            (Some(s), Some(latest)) if latest > s => Self::Superseded,
+            _ => self,
+        }
+    }
+
+    pub(crate) fn transition_exit(
+        self,
+        outcome: DispatchExitOutcome,
+    ) -> Result<Self, &'static str> {
+        if !self.is_active() {
+            return Err("DISPATCH_ALREADY_EXITED");
+        }
+        Ok(match outcome {
+            DispatchExitOutcome::Completed => Self::Completed,
+            DispatchExitOutcome::Failed => Self::Failed,
+            DispatchExitOutcome::Cancelled => Self::Cancelled,
+            DispatchExitOutcome::Rejected => Self::Rejected,
+        })
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub(crate) fn is_completed(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    pub(crate) fn retains_worker_write_auth(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub(crate) fn is_usable_for_proof(self) -> bool {
+        matches!(self, Self::Active | Self::Completed)
+    }
+
+    pub(crate) fn is_usable_for_reuse_source(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    pub(crate) fn wire_state(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Completed
+            | Self::Failed
+            | Self::Cancelled
+            | Self::Rejected
+            | Self::Superseded => "exited",
+        }
+    }
+
+    pub(crate) fn wire_exit_outcome(self) -> &'static str {
+        match self {
+            Self::Active => "",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    /// Parent verification may bind before worker exit and still finish after `Active -> Completed`
+    /// transition; workers require strict `before == after` (handled by `same_record`).
+    pub(crate) fn parent_lease_compatible(before: Self, after: Self) -> bool {
+        (before == after && after.is_usable_for_proof())
+            || (before == Self::Active && after == Self::Completed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskCheckpointStatus {
+    Pending,
+    InProgress,
+    Verified,
+    Completed,
+    Blocked,
+    Failed,
+    Unknown(String),
+}
+
+impl TaskCheckpointStatus {
+    pub(crate) fn parse(raw: &str) -> Self {
+        let low = raw.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "" | "pending" => Self::Pending,
+            "in_progress" => Self::InProgress,
+            "verified" => Self::Verified,
+            "completed" => Self::Completed,
+            "blocked" => Self::Blocked,
+            "failed" => Self::Failed,
+            _ => Self::Unknown(low),
+        }
+    }
+
+    pub(crate) fn allows_active_dispatch(&self) -> bool {
+        matches!(self, Self::Pending | Self::InProgress)
+    }
+
+    pub(crate) fn allows_output_integration(&self) -> bool {
+        matches!(self, Self::InProgress | Self::Verified | Self::Completed)
+    }
+
+    pub(crate) fn requires_review_evidence(&self) -> bool {
+        matches!(self, Self::Verified | Self::Completed)
+    }
+
+    pub(crate) fn checkpoint_blocker(&self) -> Option<&'static str> {
+        match self {
+            Self::Blocked => Some("CHECKPOINT_BLOCKED"),
+            Self::Failed => Some("CHECKPOINT_FAILED"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    pub(crate) fn is_in_progress(&self) -> bool {
+        matches!(self, Self::InProgress)
+    }
+
+    pub(crate) fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntegrationState {
+    Pending,
+    OutputReady,
+    Integrated,
+    Invalid(String),
+}
+
+impl IntegrationState {
+    pub(crate) fn parse_cell(raw: &str) -> Self {
+        match raw.to_ascii_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "output_ready" => Self::OutputReady,
+            "integrated" => Self::Integrated,
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+
+    pub(crate) fn effective_for_status(
+        status: &TaskCheckpointStatus,
+        integration: Option<&Self>,
+    ) -> Option<Self> {
+        match (status, integration) {
+            (TaskCheckpointStatus::Completed, None) => Some(Self::Integrated),
+            (_, opt) => opt.cloned(),
+        }
+    }
+
+    pub(crate) fn is_unintegrated_worktree_row(
+        status: &TaskCheckpointStatus,
+        integration: Option<&Self>,
+    ) -> bool {
+        if status.is_pending() {
+            return false;
+        }
+        !matches!(
+            Self::effective_for_status(status, integration),
+            Some(Self::Integrated)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskReviewVerdict {
+    Missing,
+    Pass { single_agent_limit: bool },
+    NotApplicable,
+    Negative(String),
+    Incomplete(String),
+}
+
+impl TaskReviewVerdict {
+    pub(crate) fn parse(raw: &str) -> Self {
+        let low = raw.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "" => Self::Missing,
+            "blocked" | "fail" | "failed" | "request_changes" | "changes_needed" | "stuck" => {
+                Self::Negative(low)
+            }
+            "pass" | "reviewed" => Self::Pass {
+                single_agent_limit: false,
+            },
+            "pass(single_agent_limit)" | "reviewed(single_agent_limit)" => Self::Pass {
+                single_agent_limit: true,
+            },
+            "n_a" | "not_applicable" => Self::NotApplicable,
+            _ => Self::Incomplete(low),
+        }
+    }
+
+    pub(crate) fn is_negative(&self) -> bool {
+        matches!(self, Self::Negative(_))
+    }
+
+    pub(crate) fn is_single_agent_limit(&self) -> bool {
+        match self {
+            Self::Pass {
+                single_agent_limit: true,
+            } => true,
+            Self::Incomplete(s) => s.contains("single_agent_limit"),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskState {
+    Pending,
+    Running,
+    Verified,
+    OutputReady,
+    Integrated,
+    Blocked,
+    Invalidated,
+    Failed,
+}
+
+impl TaskState {
+    pub(crate) fn from_checkpoint_and_proof(
+        status: &TaskCheckpointStatus,
+        integration: Option<&IntegrationState>,
+        proof_invalidated: bool,
+    ) -> Self {
+        if proof_invalidated {
+            return Self::Invalidated;
+        }
+        match status {
+            TaskCheckpointStatus::Pending => Self::Pending,
+            TaskCheckpointStatus::InProgress => Self::Running,
+            TaskCheckpointStatus::Blocked => Self::Blocked,
+            TaskCheckpointStatus::Failed | TaskCheckpointStatus::Unknown(_) => Self::Failed,
+            TaskCheckpointStatus::Verified | TaskCheckpointStatus::Completed => {
+                match IntegrationState::effective_for_status(status, integration) {
+                    Some(IntegrationState::Integrated) => Self::Integrated,
+                    Some(IntegrationState::OutputReady) => Self::OutputReady,
+                    _ => Self::Verified,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn unlocks_dependents_in_mode(&self, mode: Option<DispatchMode>) -> bool {
+        match self {
+            Self::Integrated => true,
+            Self::OutputReady => !mode.is_some_and(DispatchMode::is_isolated),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundDispatchRecord {
     pub(crate) file_name: String,
@@ -430,14 +827,14 @@ pub(crate) struct BoundDispatchRecord {
     pub(crate) agent_id: String,
     pub(crate) dispatch_plan_version: String,
     pub(crate) dispatch_fingerprint: String,
-    pub(crate) mode: String,
+    pub(crate) mode: DispatchMode,
     pub(crate) worker_root: String,
     pub(crate) base_sha: String,
     pub(crate) stage: String,
     pub(crate) write_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
     pub(crate) recorded_at_utc: String,
-    pub(crate) is_active: bool,
+    pub(crate) state: DispatchState,
 }
 
 impl BoundDispatchRecord {
@@ -456,18 +853,18 @@ impl BoundDispatchRecord {
             agent_id: rec.agent_id.clone(),
             dispatch_plan_version: rec.dispatch_plan_version.clone(),
             dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
-            mode: rec.mode.clone(),
+            mode: rec.mode,
             worker_root: exact_worker_root_path(&rec.worker_root),
             base_sha: rec.base_sha.clone(),
             stage: rec.stage.clone(),
             write_paths: rec.write_paths.clone(),
             read_paths: rec.read_paths.clone(),
             recorded_at_utc: rec.recorded_at_utc.clone(),
-            is_active: rec.state == "active",
+            state: rec.state,
         }
     }
 
-    pub(crate) fn same_record(&self, other: &Self, case_ins: bool) -> bool {
+    fn same_identity_fields(&self, other: &Self, case_ins: bool) -> bool {
         self.file_name == other.file_name
             && self.run_id == other.run_id
             && self.attempt_seq == other.attempt_seq
@@ -483,6 +880,15 @@ impl BoundDispatchRecord {
             && self.write_paths == other.write_paths
             && self.read_paths == other.read_paths
             && self.recorded_at_utc == other.recorded_at_utc
+    }
+
+    pub(crate) fn same_record(&self, other: &Self, case_ins: bool) -> bool {
+        self.same_identity_fields(other, case_ins) && self.state == other.state
+    }
+
+    pub(crate) fn same_record_for_parent_lease(&self, before: &Self, case_ins: bool) -> bool {
+        self.same_identity_fields(before, case_ins)
+            && DispatchState::parent_lease_compatible(before.state, self.state)
     }
 }
 
@@ -566,7 +972,7 @@ impl VerifyWriteLease {
                     case_ins,
                 );
                 let attempt_ok = match (ba, bb) {
-                    (Some(cur), Some(exp)) => cur.same_record(exp, case_ins),
+                    (Some(cur), Some(exp)) => cur.same_record_for_parent_lease(exp, case_ins),
                     (None, None) => true,
                     _ => false,
                 };
@@ -1270,7 +1676,7 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
         }
     }
     let mut active_task_counts: HashMap<&str, usize> = HashMap::new();
-    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+    for rec in dispatches.iter().filter(|rec| rec.state.is_active()) {
         *active_task_counts.entry(rec.task_id.as_str()).or_insert(0) += 1;
     }
     let mut tasks_with_dispatch_history: HashSet<String> = HashSet::new();
@@ -1278,7 +1684,7 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
         HashMap::new();
     for rec in &dispatches {
         tasks_with_dispatch_history.insert(rec.task_id.clone());
-        if rec.state != "active" {
+        if !rec.state.retains_worker_write_auth() {
             continue;
         }
         if active_task_counts
@@ -1290,7 +1696,7 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
             active_dispatch_owners.insert(rec.task_id.clone(), None);
             continue;
         }
-        let candidate = if rec.mode != "SHARED_READ_ONLY"
+        let candidate = if !rec.mode.is_read_only()
             && fp_matches_live(&rec.task_id, &rec.dispatch_fingerprint)
             && active_dispatch_matches_progress_ci(rec, parsed_prog.as_ref(), is_research, case_ins)
             && is_safe_abs_worker_root(&rec.worker_root)
@@ -1319,8 +1725,8 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
         if let Some(parsed) = parsed_prog {
             if parsed.malformed_reasons.is_empty() && !is_terminal_run_status(&parsed.run_status) {
                 for row in &parsed.rows {
-                    if row.status != "in_progress"
-                        || row.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                    if !row.checkpoint_status().is_in_progress()
+                        || DispatchMode::parse_ci(&row.mode).is_some_and(DispatchMode::is_read_only)
                         || row.impl_agent.eq_ignore_ascii_case("inline")
                         || tasks_with_dispatch_history.contains(&row.id)
                     {
@@ -1344,8 +1750,7 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
                             .rows
                             .iter()
                             .filter(|r| {
-                                r.id == row.id
-                                    && matches!(r.status.as_str(), "in_progress" | "pending" | "")
+                                r.id == row.id && r.checkpoint_status().allows_active_dispatch()
                             })
                             .map(|r| r.phase.as_str())
                             .collect()
@@ -1986,7 +2391,7 @@ pub(crate) fn progress_matches_dispatch_ci(
         && phase_ok
         && (row.impl_agent.is_empty() || row.impl_agent == rec.agent_id)
         && (row.dispatch_attempt_id.is_empty() || row.dispatch_attempt_id == rec.attempt_id)
-        && (row.mode.is_empty() || row.mode.eq_ignore_ascii_case(&rec.mode))
+        && (row.mode.is_empty() || DispatchMode::parse_ci(&row.mode) == Some(rec.mode))
         && worker_roots_match_if_present_ci(&row.worker_root, &rec.worker_root, case_ins)
         && (row.dispatch_plan_version.is_empty()
             || row.dispatch_plan_version == rec.dispatch_plan_version)
@@ -2039,7 +2444,7 @@ pub(crate) fn active_table_matches_dispatch_ci(
             || row.dispatch_plan_version == rec.dispatch_plan_version)
         && (row.dispatch_fingerprint.is_empty()
             || row.dispatch_fingerprint == rec.dispatch_fingerprint)
-        && !(rec.mode == "SHARED_READ_ONLY" && !row.write_paths.is_empty())
+        && !(rec.mode.is_read_only() && !row.write_paths.is_empty())
         && writes_ok
         && reads_ok
 }
@@ -2056,7 +2461,7 @@ pub(crate) fn active_dispatch_matches_progress_ci(
     is_research: bool,
     case_ins: bool,
 ) -> bool {
-    if rec.state != "active" || rec.mode == "SHARED_READ_ONLY" {
+    if !rec.state.is_active() || rec.mode.is_read_only() {
         return false;
     }
     if is_research && canonical_research_stage(&rec.stage).is_none() {
@@ -2070,7 +2475,7 @@ pub(crate) fn active_dispatch_matches_progress_ci(
     }
     let mut row_phases: Vec<&str> = Vec::new();
     for r in p.rows.iter().filter(|r| r.id == rec.task_id) {
-        if r.status == "in_progress" || r.status.is_empty() || r.status == "pending" {
+        if r.checkpoint_status().allows_active_dispatch() {
             if !progress_matches_dispatch_ci(r, rec, is_research, case_ins)
                 || (!r.spec_fingerprint.is_empty()
                     && r.spec_fingerprint != rec.dispatch_fingerprint)
@@ -2129,7 +2534,7 @@ impl EffectiveDispatchClaim {
         Self {
             task_id: rec.task_id.clone(),
             agent_id: rec.agent_id.clone(),
-            mode: rec.mode.clone(),
+            mode: rec.mode.as_str().to_string(),
             worker_root: rec.worker_root.clone(),
             write_paths: rec.write_paths.clone(),
             read_paths,
@@ -2151,7 +2556,7 @@ pub(crate) fn active_table_has_confirmed_exit_ci<'a>(
     case_ins: bool,
 ) -> Option<&'a DispatchRecord> {
     dispatches.iter().find(|rec| {
-        rec.state == "exited"
+        !rec.state.is_active()
             && row.work_id == rec.task_id
             && row.subagent_id == rec.agent_id
             && row.dispatch_plan_version == rec.dispatch_plan_version
@@ -2183,7 +2588,7 @@ pub(crate) fn row_has_confirmed_exit_ci(
     case_ins: bool,
 ) -> bool {
     dispatches.iter().any(|rec| {
-        rec.state == "exited"
+        !rec.state.is_active()
             && row.id == rec.task_id
             && row.impl_agent == rec.agent_id
             && row.dispatch_plan_version == rec.dispatch_plan_version
@@ -2199,7 +2604,7 @@ pub(crate) fn row_has_confirmed_exit_ci(
                 && research_stage_matches(&entry.phase, &row.phase)
                 && active_table_has_confirmed_exit_ci(entry, dispatches, is_research, case_ins)
                     .is_some_and(|rec| {
-                        (row.mode.is_empty() || row.mode == rec.mode)
+                        (row.mode.is_empty() || DispatchMode::parse_ci(&row.mode) == Some(rec.mode))
                             && worker_roots_match_if_present_ci(
                                 &row.worker_root,
                                 &rec.worker_root,
@@ -2284,7 +2689,7 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
     let mut recovery_err: Option<B3Error> = None;
     let mut has_active_dispatch = false;
 
-    for rec in dispatches.iter().filter(|rec| rec.state == "active") {
+    for rec in dispatches.iter().filter(|rec| rec.state.is_active()) {
         has_active_dispatch = true;
         effective_records.push(EffectiveDispatchClaim::from_dispatch(rec));
         if recovery_err.is_none() {
@@ -3021,7 +3426,10 @@ fn check_run_write_target_inner(
                             1,
                         ));
                     };
-                    if latest_seq.is_some_and(|max_s| max_s > exp.seq) {
+                    if matches!(
+                        rec.state.with_superseded(Some(exp.seq), latest_seq),
+                        DispatchState::Superseded
+                    ) {
                         return Err(fail(
                             format!(
                                 "STATE_OWNERSHIP: dispatch attempt {} was superseded by newer attempt #{} in run '{run_id}'",
@@ -3037,7 +3445,7 @@ fn check_run_write_target_inner(
                             format!(
                                 "STATE_OWNERSHIP: dispatch attempt {} exited with non-completed outcome '{}' in run '{run_id}'",
                                 exp.as_string(),
-                                rec.exit_outcome
+                                rec.state.wire_exit_outcome()
                             ),
                             1,
                         ));
@@ -3051,7 +3459,7 @@ fn check_run_write_target_inner(
                         let active_disps: Vec<&DispatchRecord> = task_disps
                             .iter()
                             .copied()
-                            .filter(|r| r.state == "active")
+                            .filter(|r| r.state.is_active())
                             .collect();
                         if active_disps.len() > 1 {
                             return Err(fail(
@@ -3355,12 +3763,6 @@ pub(crate) fn scan_current_pointers(
 }
 
 pub(crate) const MAX_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
-pub(crate) const VALID_DISPATCH_MODES: &[&str] = &[
-    "SHARED_READ_ONLY",
-    "SHARED_DISJOINT_WRITES",
-    "ISOLATED_WRITES",
-    "SEQUENTIAL",
-];
 
 pub(crate) fn parse_norm_paths(raw: &str) -> Vec<String> {
     split_csv_list(raw)
@@ -3376,12 +3778,12 @@ pub(crate) struct DispatchRecord {
     pub(crate) run_id: String,
     pub(crate) attempt_seq: Option<u64>,
     pub(crate) attempt_id: String,
-    pub(crate) state: String,
+    pub(crate) state: DispatchState,
     pub(crate) task_id: String,
     pub(crate) agent_id: String,
     pub(crate) dispatch_plan_version: String,
     pub(crate) dispatch_fingerprint: String,
-    pub(crate) mode: String,
+    pub(crate) mode: DispatchMode,
     pub(crate) worker_root: String,
     pub(crate) base_sha: String,
     pub(crate) write_paths: Vec<String>,
@@ -3390,7 +3792,6 @@ pub(crate) struct DispatchRecord {
     pub(crate) read_snapshot: Option<Vec<String>>,
     pub(crate) stage: String,
     pub(crate) recorded_at_utc: String,
-    pub(crate) exit_outcome: String,
     pub(crate) exited_at_utc: String,
 }
 
@@ -3604,20 +4005,27 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
     }
     let val = |k: &str| kv.get(k).copied().unwrap_or("").to_string();
     let opt = |k: &str| clean_opt_cell(kv.get(k).copied().unwrap_or(""));
-    let (state, task_id, agent_id) = (val("state"), val("task_id"), val("agent_id"));
-    let (pv, fp, mode, wr, stage) = (
+    let (state_raw, task_id, agent_id) = (val("state"), val("task_id"), val("agent_id"));
+    let (pv, fp, mode_raw, wr, stage) = (
         val("dispatch_plan_version"),
         val("dispatch_fingerprint"),
         val("mode"),
         val("worker_root"),
         opt("stage"),
     );
-    if !matches!(state.as_str(), "active" | "exited")
-        || !is_valid_task_id(&task_id)
+    let mode = DispatchMode::parse(&mode_raw).ok_or_else(|| {
+        fail(
+            format!(
+                "DISPATCH_CORRUPT: missing or invalid required fields in {}",
+                path.display()
+            ),
+            1,
+        )
+    })?;
+    if !is_valid_task_id(&task_id)
         || !is_valid_task_id(&agent_id)
         || pv.is_empty()
         || !is_hex64_lower(&fp)
-        || !VALID_DISPATCH_MODES.contains(&mode.as_str())
         || wr.trim().is_empty()
         || has_control_chars(&wr)
         || is_unc_or_network_path(&wr, Path::new(&wr))
@@ -3714,11 +4122,16 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
     let recorded_at_utc = val("recorded_at_utc");
     let exit_outcome = opt("exit_outcome");
     let exited_at_utc = opt("exited_at_utc");
+    let state = DispatchState::parse_record_fields(&state_raw, &exit_outcome, &exited_at_utc)
+        .map_err(|reason| {
+            fail(
+                format!("DISPATCH_CORRUPT: {reason} in {}", path.display()),
+                1,
+            )
+        })?;
     let bad_base = !base_sha.is_empty()
         && !(base_sha.len() == 40 && base_sha.bytes().all(|b| b.is_ascii_hexdigit()));
-    let bad_ts = !valid_timestamp_utc(&recorded_at_utc)
-        || ((state == "exited" || !exited_at_utc.is_empty())
-            && !valid_timestamp_utc(&exited_at_utc));
+    let bad_ts = !valid_timestamp_utc(&recorded_at_utc);
     let bracket_wrapped = |raw: &str| raw.starts_with('[') && raw.ends_with(']');
     let bad_paths = bracket_wrapped(&raw_write_paths)
         || bracket_wrapped(&raw_read_paths)
@@ -3751,7 +4164,6 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
         read_snapshot,
         stage,
         recorded_at_utc,
-        exit_outcome,
         exited_at_utc,
     })
 }
@@ -3846,7 +4258,7 @@ pub(crate) fn load_dispatch_records(run_dir: &Path) -> Result<Vec<DispatchRecord
 
 /// Returns true when a dispatch record represents an active or completed attempt.
 pub(crate) fn is_usable_dispatch(rec: &DispatchRecord) -> bool {
-    rec.state == "active" || (rec.state == "exited" && rec.exit_outcome == "completed")
+    rec.state.is_usable_for_proof()
 }
 
 /// Selects the latest completed dispatch record, breaking ties by monotonic `attempt_seq`
@@ -3857,7 +4269,7 @@ pub(crate) fn select_latest_completed_dispatch<'a>(
     let completed: Vec<&'a DispatchRecord> = records
         .iter()
         .copied()
-        .filter(|r| r.state == "exited" && r.exit_outcome == "completed")
+        .filter(|r| r.state.is_completed())
         .collect();
     if completed.is_empty() {
         return Ok(None);
@@ -4055,6 +4467,22 @@ pub(crate) struct ParsedProgressRow {
     pub(crate) watched_paths: Vec<String>,
     pub(crate) read_only_deps: Vec<String>,
     pub(crate) approach_at_sha: String,
+}
+
+impl ParsedProgressRow {
+    pub(crate) fn checkpoint_status(&self) -> TaskCheckpointStatus {
+        TaskCheckpointStatus::parse(&self.status)
+    }
+
+    pub(crate) fn integration_state(&self) -> Option<IntegrationState> {
+        self.integration
+            .as_deref()
+            .map(IntegrationState::parse_cell)
+    }
+
+    pub(crate) fn review_verdict(&self) -> TaskReviewVerdict {
+        TaskReviewVerdict::parse(&self.review)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4406,7 +4834,7 @@ mod progress_identity_tests {
         );
         std::fs::write(&path, body).unwrap();
         let rec = super::parse_dispatch_file(&path).unwrap();
-        assert_eq!(rec.state, "active");
+        assert!(rec.state.is_active());
         assert_eq!(rec.worker_root, "/tmp/case ");
 
         let ws_path = tmp.join("T002__a1.dispatch");
@@ -4628,15 +5056,15 @@ mod progress_identity_tests {
         let fp2 = "b".repeat(64);
         let receipt = ev_dir.join("T001.verify");
         let write_disp = |name: &str, state: &str, agent: &str, pv: &str, fp: &str| {
-            let exited_ts = if state == "exited" {
-                "2026-12-21T00:00:01Z"
+            let (exit_out, exited_ts) = if state == "exited" {
+                ("completed", "2026-12-21T00:00:01Z")
             } else {
-                "none"
+                ("none", "none")
             };
             fs::write(
                 disp_dir.join(name),
                 format!(
-                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=none\nexited_at_utc={exited_ts}\n"
+                    "schema=b3-dispatch-v1\nstate={state}\ntask_id=T001\nagent_id={agent}\ndispatch_plan_version={pv}\ndispatch_fingerprint={fp}\nmode=SHARED_DISJOINT_WRITES\nworker_root={peer_norm}\nbase_sha={base}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome={exit_out}\nexited_at_utc={exited_ts}\n"
                 ),
             )
             .unwrap();
@@ -4826,12 +5254,12 @@ mod progress_identity_tests {
             run_id: String::new(),
             attempt_seq: None,
             attempt_id: String::new(),
-            state: s("active"),
+            state: super::DispatchState::Active,
             task_id: s("T001"),
             agent_id: s("w1"),
             dispatch_plan_version: s("1"),
             dispatch_fingerprint: "a".repeat(64),
-            mode: s("SHARED_DISJOINT_WRITES"),
+            mode: super::DispatchMode::SharedDisjointWrites,
             worker_root: s("/tmp/wt"),
             base_sha: "0".repeat(40),
             write_paths: vec![s("src")],
@@ -4839,7 +5267,6 @@ mod progress_identity_tests {
             read_snapshot: None,
             stage: s("execution"),
             recorded_at_utc: s("2026-12-21T00:00:00Z"),
-            exit_outcome: s("none"),
             exited_at_utc: s("none"),
         };
         assert!(active_table_matches_dispatch(
@@ -5033,5 +5460,123 @@ mod progress_identity_tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn v293_prc_paths_typed_state_matrix() {
+        use super::{
+            DispatchExitOutcome, DispatchMode, DispatchState, IntegrationState,
+            TaskCheckpointStatus, TaskReviewVerdict, TaskState,
+        };
+
+        // DispatchMode parsing & isolated check
+        for (raw, expected) in [
+            (
+                "SHARED_DISJOINT_WRITES",
+                Some(DispatchMode::SharedDisjointWrites),
+            ),
+            ("shared_read_only", Some(DispatchMode::SharedReadOnly)),
+            ("ISOLATED_WRITES", Some(DispatchMode::IsolatedWrites)),
+            ("bogus", None),
+        ] {
+            assert_eq!(DispatchMode::parse_ci(raw), expected, "mode={raw}");
+        }
+        assert!(DispatchMode::IsolatedWrites.is_isolated());
+        assert!(!DispatchMode::SharedDisjointWrites.is_isolated());
+
+        // DispatchState field parsing + invalid combinations
+        assert_eq!(
+            DispatchState::parse_record_fields("active", "", ""),
+            Ok(DispatchState::Active)
+        );
+        assert!(DispatchState::parse_record_fields("active", "completed", "").is_err());
+        assert!(DispatchState::parse_record_fields("active", "", "2026-01-01T00:00:00Z").is_err());
+        assert!(DispatchState::parse_record_fields("exited", "completed", "").is_err());
+        assert!(
+            DispatchState::parse_record_fields("exited", "bogus", "2026-01-01T00:00:00Z").is_err()
+        );
+        assert!(DispatchState::parse_record_fields("unknown", "", "").is_err());
+        for (wire, st) in [
+            ("completed", DispatchState::Completed),
+            ("failed", DispatchState::Failed),
+            ("cancelled", DispatchState::Cancelled),
+            ("rejected", DispatchState::Rejected),
+        ] {
+            let parsed =
+                DispatchState::parse_record_fields("exited", wire, "2026-01-01T00:00:00Z").unwrap();
+            assert_eq!(parsed, st);
+            assert_eq!(st.wire_state(), "exited");
+            assert_eq!(st.wire_exit_outcome(), wire);
+        }
+
+        // Exit transitions, supersession, write auth, and parent lease compatibility
+        for outcome in [
+            DispatchExitOutcome::Completed,
+            DispatchExitOutcome::Failed,
+            DispatchExitOutcome::Cancelled,
+            DispatchExitOutcome::Rejected,
+        ] {
+            let next = DispatchState::Active.transition_exit(outcome).unwrap();
+            assert!(!next.retains_worker_write_auth());
+            assert_eq!(
+                next.transition_exit(outcome),
+                Err("DISPATCH_ALREADY_EXITED")
+            );
+        }
+        assert!(DispatchState::Active.retains_worker_write_auth());
+        assert!(DispatchState::Completed.is_usable_for_reuse_source());
+        assert!(!DispatchState::Cancelled.is_usable_for_reuse_source());
+        assert_eq!(
+            DispatchState::Completed.with_superseded(Some(1), Some(2)),
+            DispatchState::Superseded
+        );
+        assert_eq!(
+            DispatchState::Active.with_superseded(Some(2), Some(2)),
+            DispatchState::Active
+        );
+        assert!(DispatchState::parent_lease_compatible(
+            DispatchState::Active,
+            DispatchState::Completed
+        ));
+        assert!(!DispatchState::parent_lease_compatible(
+            DispatchState::Active,
+            DispatchState::Cancelled
+        ));
+        assert!(!DispatchState::parent_lease_compatible(
+            DispatchState::Cancelled,
+            DispatchState::Cancelled
+        ));
+
+        // TaskCheckpointStatus, IntegrationState, TaskReviewVerdict, TaskState
+        assert_eq!(
+            TaskCheckpointStatus::parse("failed").checkpoint_blocker(),
+            Some("CHECKPOINT_FAILED")
+        );
+        assert_eq!(
+            TaskCheckpointStatus::parse("blocked").checkpoint_blocker(),
+            Some("CHECKPOINT_BLOCKED")
+        );
+        assert!(matches!(
+            TaskCheckpointStatus::parse("typo"),
+            TaskCheckpointStatus::Unknown(_)
+        ));
+        assert!(TaskReviewVerdict::parse("PASS(SINGLE_AGENT_LIMIT)").is_single_agent_limit());
+        assert!(!TaskReviewVerdict::parse("PASS").is_single_agent_limit());
+        assert_eq!(
+            TaskState::from_checkpoint_and_proof(
+                &TaskCheckpointStatus::Completed,
+                Some(&IntegrationState::OutputReady),
+                true
+            ),
+            TaskState::Invalidated
+        );
+        assert!(TaskState::OutputReady
+            .unlocks_dependents_in_mode(Some(DispatchMode::SharedDisjointWrites)));
+        assert!(
+            !TaskState::OutputReady.unlocks_dependents_in_mode(Some(DispatchMode::IsolatedWrites))
+        );
+        assert!(
+            TaskState::Integrated.unlocks_dependents_in_mode(Some(DispatchMode::IsolatedWrites))
+        );
     }
 }

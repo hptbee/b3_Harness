@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config::RiskTier;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     expand_windows_long_existing_prefix, find_reparse_in_path_hierarchy, format_utc_iso8601_now,
@@ -20,7 +21,10 @@ use crate::git::{is_hex40, run_git, test_repo_case_insensitive, try_rev_parse_co
 use crate::guard::cache::inspect_context_cache_with_maps;
 use crate::guard::evidence::inspect_manifest_with_hash_cache;
 use crate::guard::freshness::{cached_is_ancestor, check_freshness_with_snapshot};
-use crate::guard::ledger::{inspect_review_ledger_readonly, LedgerInspection};
+use crate::guard::ledger::{
+    evaluate_run_review_state, inspect_review_ledger_readonly, LedgerInspection, ReviewState,
+    SizeClass,
+};
 use crate::guard::plan::{
     canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
     is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, producer_supports_stage,
@@ -437,7 +441,7 @@ fn ensure_previous_current_replaceable(
     }
     let active: Vec<String> = load_dispatch_records(&prev_dir)?
         .into_iter()
-        .filter(|d| d.state == "active")
+        .filter(|d| d.state.is_active())
         .map(|d| format!("{}:{}", d.task_id, d.agent_id))
         .collect();
     if !active.is_empty() {
@@ -1521,17 +1525,17 @@ fn serialize_dispatch_record(rec: &DispatchRecord) -> Result<String, B3Error> {
     }
     Ok(format!(
         "schema=b3-dispatch-v1\n{attempt_prefix}state={}\ntask_id={}\nagent_id={}\ndispatch_plan_version={}\ndispatch_fingerprint={}\nmode={}\nworker_root={}\nbase_sha={}\nwrite_paths={w}\nread_paths={r}\n{snapshot}stage={}\nrecorded_at_utc={}\nexit_outcome={}\nexited_at_utc={}\n",
-        rec.state,
+        rec.state.wire_state(),
         rec.task_id,
         rec.agent_id,
         rec.dispatch_plan_version,
         rec.dispatch_fingerprint,
-        rec.mode,
+        rec.mode.as_str(),
         rec.worker_root,
         or_none(&rec.base_sha),
         or_none(&rec.stage),
         rec.recorded_at_utc,
-        or_none(&rec.exit_outcome),
+        or_none(rec.state.wire_exit_outcome()),
         or_none(&rec.exited_at_utc)
     ))
 }
@@ -1860,17 +1864,12 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 1,
             ));
         }
-        let outcome = if opts.outcome.trim().is_empty() {
-            "completed"
-        } else {
-            opts.outcome.trim()
-        };
-        if !matches!(outcome, "completed" | "failed" | "cancelled" | "rejected") {
-            return Err(fail(
-                format!("DISPATCH_FAIL: invalid --outcome '{outcome}'"),
+        let outcome = DispatchExitOutcome::parse_exit_arg(opts.outcome).ok_or_else(|| {
+            fail(
+                format!("DISPATCH_FAIL: invalid --outcome '{}'", opts.outcome.trim()),
                 1,
-            ));
-        }
+            )
+        })?;
         let explicit_attempt = if !opts.attempt_id.trim().is_empty() {
             let parsed = DispatchAttemptId::parse(opts.attempt_id).map_err(|_| {
                 fail(
@@ -1974,21 +1973,24 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             (legacy_disp_path.clone(), r)
         };
         check_run_write_target(&wt_root, &target_path, RunWriteAccess::OwnerOnly)?;
-        if rec.state != "active" {
-            let att_label = if rec.attempt_id.is_empty() {
-                format!("({tid}, {aid})")
-            } else {
-                format!("({tid}, {aid}, {})", rec.attempt_id)
-            };
-            return Err(fail(
-                format!(
-                    "DISPATCH_ALREADY_EXITED: {att_label} already exited ({})",
-                    rec.exit_outcome
-                ),
-                2,
-            ));
-        }
-        if outcome == "completed" {
+        let next_state = match rec.state.transition_exit(outcome) {
+            Ok(s) => s,
+            Err(_) => {
+                let att_label = if rec.attempt_id.is_empty() {
+                    format!("({tid}, {aid})")
+                } else {
+                    format!("({tid}, {aid}, {})", rec.attempt_id)
+                };
+                return Err(fail(
+                    format!(
+                        "DISPATCH_ALREADY_EXITED: {att_label} already exited ({})",
+                        rec.state.wire_exit_outcome()
+                    ),
+                    2,
+                ));
+            }
+        };
+        if outcome == DispatchExitOutcome::Completed {
             let is_research =
                 layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
             let case_insensitive = test_repo_case_insensitive(&wt_root);
@@ -2021,8 +2023,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             }
             rec.read_snapshot = Some(reads);
         }
-        rec.state = "exited".to_string();
-        rec.exit_outcome = outcome.to_string();
+        rec.state = next_state;
         rec.exited_at_utc = format_utc_iso8601_now();
         let record = serialize_dispatch_record(&rec)?;
         if record.len() as u64 > MAX_CHECKPOINT_BYTES {
@@ -2034,18 +2035,20 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         write_atomic_lf(&target_path, &record)?;
         let out_msg = if let Some(seq) = rec.attempt_seq {
             format!(
-                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={} outcome={outcome}",
-                rec.attempt_id
+                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={} outcome={}",
+                rec.attempt_id,
+                outcome.as_str()
             )
         } else {
             format!(
-                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} outcome={outcome}"
+                "DISPATCH_EXITED: run_id={target_run_id} task={tid} agent={aid} outcome={}",
+                outcome.as_str()
             )
         };
         return Ok((out_msg, 0));
     }
 
-    let (pv, fp, mode, wr_raw) = (
+    let (pv, fp, mode_raw, wr_raw) = (
         opts.plan_version.trim(),
         opts.fingerprint.trim(),
         opts.mode.trim(),
@@ -2060,9 +2063,8 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             1,
         ));
     }
-    if !VALID_DISPATCH_MODES.contains(&mode) {
-        return Err(fail(format!("DISPATCH_FAIL: invalid --mode '{mode}'"), 1));
-    }
+    let mode = DispatchMode::parse(mode_raw)
+        .ok_or_else(|| fail(format!("DISPATCH_FAIL: invalid --mode '{mode_raw}'"), 1))?;
     let (_, parent_common_norm) = resolve_repo_name_and_common_key_for_wt(&wt_root)?;
     let (wr_id, wr_canon) = validate_safe_repo_worker_root(wr_raw, &parent_common_norm, true)
         .map_err(|e| {
@@ -2074,7 +2076,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             fail(msg, 1)
         })?;
     let case_insensitive = test_repo_case_insensitive(&wt_root);
-    if mode == "ISOLATED_WRITES" {
+    if mode.is_isolated() {
         let primary_canon = exact_worker_root_path(&wt_root.to_string_lossy());
         let is_linked = !paths_equal_fs(&wr_id.git_dir, &wr_id.common_dir, case_insensitive);
         if !is_linked
@@ -2094,7 +2096,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             .ok_or_else(|| fail("DISPATCH_FAIL: invalid --base-sha commit", 1))?
     };
 
-    let writes = if mode == "SHARED_READ_ONLY" {
+    let writes = if mode.is_read_only() {
         let w = validate_dispatch_paths_csv(opts.write_paths, "DISPATCH_FAIL", true)?;
         if !w.is_empty() {
             return Err(fail(
@@ -2132,7 +2134,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     if schema_mode == RunSchemaMode::LegacyV1 {
         if legacy_disp_path.exists() {
             let prev = parse_dispatch_file(&legacy_disp_path)?;
-            let msg = if prev.state == "active" {
+            let msg = if prev.state.is_active() {
                 format!("DISPATCH_IMMUTABLE: active dispatch already exists for ({tid}, {aid})")
             } else {
                 format!(
@@ -2143,7 +2145,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
     } else if dispatches
         .iter()
-        .any(|r| r.state == "active" && r.task_id == tid && r.agent_id == aid)
+        .any(|r| r.state.is_active() && r.task_id == tid && r.agent_id == aid)
     {
         return Err(fail(
             format!("DISPATCH_IMMUTABLE: active dispatch already exists for ({tid}, {aid})"),
@@ -2154,7 +2156,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         load_optional_dispatch_context(&run_dir, is_research, None)?;
     let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
     let comma_bases = [Path::new(&wr_canon), wt_root.as_path()];
-    if mode != "SHARED_READ_ONLY" {
+    if !mode.is_read_only() {
         crate::fs::reject_literal_comma_csv(
             opts.write_paths,
             &comma_bases,
@@ -2197,16 +2199,16 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             case_insensitive,
         )
     };
-    let active_records = dispatches.iter().filter(|record| record.state == "active");
+    let active_records = dispatches.iter().filter(|record| record.state.is_active());
     let mut active_count = 0;
     let check_worker_conflict = |active: &EffectiveDispatchClaim| -> Result<(), B3Error> {
         let active_wr = exact_worker_root_path(&active.worker_root);
         let same_wr = paths_equal_fs(&active_wr, &wr_canon, case_insensitive);
         let overlaps_wr =
             same_wr || test_worktree_root_overlap(&wr_canon, &active_wr, case_insensitive);
-        if (mode == "ISOLATED_WRITES"
+        if (mode.is_isolated()
             || active.mode == "ISOLATED_WRITES"
-            || mode == "SEQUENTIAL"
+            || mode.is_sequential()
             || active.mode == "SEQUENTIAL")
             && overlaps_wr
         {
@@ -2257,7 +2259,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                 2,
             ));
         }
-        if mode == "SEQUENTIAL" || active.mode == "SEQUENTIAL" {
+        if mode.is_sequential() || active.mode.is_sequential() {
             return Err(fail(
                 format!(
                     "DISPATCH_CONFLICT: sequential exclusivity conflicts with active dispatch ({}/{})",
@@ -2424,7 +2426,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                                 ));
                             }
                             if overlaps_ptr
-                                && mode != "SHARED_READ_ONLY"
+                                && !mode.is_read_only()
                                 && !is_run_completed_idle(&ptr_run_dir)
                             {
                                 return Err(fail(
@@ -2436,7 +2438,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                             }
                         }
                         Err(e) if e.kind() == ErrorKind::NotFound => {
-                            if overlaps_ptr && mode != "SHARED_READ_ONLY" {
+                            if overlaps_ptr && !mode.is_read_only() {
                                 return Err(fail(
                                     format!(
                                         "DISPATCH_FAIL: current pointer '{fname}' references missing run '{ptr_rid}'"
@@ -2576,12 +2578,12 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         run_id: rec_run_id,
         attempt_seq: allocated_seq,
         attempt_id: allocated_attempt_id.clone(),
-        state: "active".to_string(),
+        state: DispatchState::Active,
         task_id: tid.to_string(),
         agent_id: aid.to_string(),
         dispatch_plan_version: pv.to_string(),
         dispatch_fingerprint: fp.to_string(),
-        mode: mode.to_string(),
+        mode,
         worker_root: wr_canon,
         base_sha,
         write_paths: writes,
@@ -2589,7 +2591,6 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         read_snapshot: Some(eff_new_reads),
         stage,
         recorded_at_utc: format_utc_iso8601_now(),
-        exit_outcome: String::new(),
         exited_at_utc: String::new(),
     };
 
@@ -2613,10 +2614,14 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     write_atomic_lf(&disp_path, &record)?;
     let out_msg = if let Some(seq) = allocated_seq {
         format!(
-            "DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={allocated_attempt_id} mode={mode} version={pv} fp={fp}"
+            "DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} attempt_seq={seq} attempt_id={allocated_attempt_id} mode={} version={pv} fp={fp}",
+            mode.as_str()
         )
     } else {
-        format!("DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} mode={mode} version={pv} fp={fp}")
+        format!(
+            "DISPATCH_RECORDED: run_id={target_run_id} task={tid} agent={aid} mode={} version={pv} fp={fp}",
+            mode.as_str()
+        )
     };
     Ok((out_msg, 0))
 }
@@ -3002,9 +3007,12 @@ fn collect_historical_artifacts(run_dir: &Path, dispatches: &[DispatchRecord]) -
             }
         }
     }
-    for d in dispatches.iter().filter(|d| d.state == "exited") {
+    for d in dispatches.iter().filter(|d| !d.state.is_active()) {
         if let Some(leaf) = d.file_path.file_name().and_then(|n| n.to_str()) {
-            out.push(format!("dispatches/{leaf}:exited({})", d.exit_outcome));
+            out.push(format!(
+                "dispatches/{leaf}:exited({})",
+                d.state.wire_exit_outcome()
+            ));
         }
     }
     sort_ordinal(out, false)
@@ -3595,20 +3603,22 @@ fn collect_repo_wide_active_worktree_hints(
                                 }
                                 let entry = worktree_hint_entry(hints_map, &row.worker_root);
                                 push_unique_str(&mut entry.owner_tasks, row.id.clone());
-                                if row.status == "in_progress"
+                                let cp_status = row.checkpoint_status();
+                                let int_state = row.integration_state();
+                                if cp_status.is_in_progress()
                                     && !row_has_confirmed_exit(row, &parsed, &disps, is_research_ns)
                                 {
                                     entry.has_active_dispatch = true;
                                 }
-                                if (row.integration.as_deref() != Some("integrated")
-                                    && row.status != "pending")
-                                    || row_has_unintegrated_commits(
-                                        row,
-                                        repo_wt,
-                                        &owner_head,
-                                        &mut anc_cache,
-                                    )?
-                                {
+                                if IntegrationState::is_unintegrated_worktree_row(
+                                    &cp_status,
+                                    int_state.as_ref(),
+                                ) || row_has_unintegrated_commits(
+                                    row,
+                                    repo_wt,
+                                    &owner_head,
+                                    &mut anc_cache,
+                                )? {
                                     entry.tasks_all_integrated = false;
                                     push_unique_str(
                                         &mut entry.reasons,
@@ -3779,12 +3789,14 @@ fn build_worktree_hints_for_run(
         }
         let entry = worktree_hint_entry(&mut hints_map, wr_raw);
         push_unique_str(&mut entry.owner_tasks, row.id.clone());
-        if row.status == "in_progress"
+        let cp_status = row.checkpoint_status();
+        let int_state = row.integration_state();
+        if cp_status.is_in_progress()
             && !row_has_confirmed_exit(row, progress, dispatches, is_research)
         {
             entry.has_active_dispatch = true;
         }
-        if (row.integration.as_deref() != Some("integrated") && row.status != "pending")
+        if IntegrationState::is_unintegrated_worktree_row(&cp_status, int_state.as_ref())
             || unintegrated_tasks.contains(&row.id)
             || row_has_unintegrated_commits(row, wt_root, &owner_head, &mut anc_cache)?
         {
@@ -4563,8 +4575,8 @@ impl<'a> RunEvaluator<'a> {
             self.combined_ignore,
             Some((self.wt_maps, self.live_head)),
         );
-        if li.status == "PASS"
-            || (li.status == "INCOMPLETE"
+        if matches!(li.state, ReviewState::Ready { .. })
+            || (matches!(li.state, ReviewState::Incomplete)
                 && li.blocking_units.is_empty()
                 && li.detail.contains("checkout HEAD"))
         {
@@ -4572,7 +4584,7 @@ impl<'a> RunEvaluator<'a> {
                 && !li.head_sha.is_empty()
                 && li.head_sha != self.live_head
             {
-                li.status = "STALE";
+                li.state = ReviewState::Stale;
                 li.detail = format!(
                     "LEDGER_STALE: ledger head_sha ({}) does not match live HEAD ({})",
                     li.head_sha, self.live_head
@@ -4581,20 +4593,22 @@ impl<'a> RunEvaluator<'a> {
                 && !li.base_sha.is_empty()
                 && li.base_sha != self.progress.run_base_sha
             {
-                li.status = "STALE";
+                li.state = ReviewState::Stale;
                 li.detail = format!(
                     "LEDGER_STALE: ledger base_sha ({}) does not match run_base_sha ({})",
                     li.base_sha, self.progress.run_base_sha
                 );
             }
         }
-        match li.status {
-            "PASS" => self.ev.valid.push(format!(
+        match li.state {
+            ReviewState::Ready { .. } => self.ev.valid.push(format!(
                 "review-ledger:PASS(indep={},cross_unit={},units={})",
                 li.review_independence, li.cross_unit_status, li.unit_count
             )),
-            "STALE" => self.ev.stale.push(format!("review-ledger:{}", li.detail)),
-            "BLOCKED" | "CORRUPT" => self.ev.failed.push(format!("review-ledger:{}", li.detail)),
+            ReviewState::Stale => self.ev.stale.push(format!("review-ledger:{}", li.detail)),
+            ReviewState::Blocked | ReviewState::Corrupt => {
+                self.ev.failed.push(format!("review-ledger:{}", li.detail))
+            }
             _ => self.ev.unproven.push(format!(
                 "review-ledger:{}(blocking={})",
                 li.detail,
@@ -4646,24 +4660,27 @@ impl<'a> RunEvaluator<'a> {
         let active_list: Vec<&'a DispatchRecord> = usable
             .iter()
             .copied()
-            .filter(|rec| rec.state == "active")
+            .filter(|rec| rec.state.is_active())
             .collect();
         if active_list.len() > 1 {
             return Err("AMBIGUOUS_COMPLETED_DISPATCH");
         }
         let latest_completed = select_latest_completed_dispatch(&usable)?;
+        let cp_status = row.checkpoint_status();
+        let int_state = row.integration_state();
         let authoritative = match (active_list.first().copied(), latest_completed) {
             (Some(active), Some(_)) => {
                 if !has_identity {
                     return Err("AMBIGUOUS_COMPLETED_DISPATCH");
                 }
-                if row.status == "completed" {
+                if cp_status.is_completed() {
                     return Err("UNPROVEN_RESEARCH_DISPATCH");
                 }
-                if (row.status == "verified" || row.integration.as_deref() == Some("output_ready"))
+                if (cp_status.is_verified()
+                    || matches!(int_state, Some(IntegrationState::OutputReady)))
                     && usable
                         .iter()
-                        .any(|r| r.state == "exited" && r.agent_id == active.agent_id)
+                        .any(|r| !r.state.is_active() && r.agent_id == active.agent_id)
                     && row.dispatch_attempt_id.is_empty()
                 {
                     return Err("UNPROVEN_RESEARCH_DISPATCH");
@@ -4736,24 +4753,27 @@ impl<'a> RunEvaluator<'a> {
         let active_list: Vec<&'a DispatchRecord> = usable
             .iter()
             .copied()
-            .filter(|rec| rec.state == "active")
+            .filter(|rec| rec.state.is_active())
             .collect();
         if active_list.len() > 1 {
             return Err("AMBIGUOUS_COMPLETED_DISPATCH");
         }
         let latest_completed = select_latest_completed_dispatch(&usable)?;
+        let cp_status = row.checkpoint_status();
+        let int_state = row.integration_state();
         let authoritative = match (active_list.first().copied(), latest_completed) {
             (Some(active), Some(_)) => {
                 if row.impl_agent.is_empty() {
                     return Err("AMBIGUOUS_COMPLETED_DISPATCH");
                 }
-                if row.status == "completed" {
+                if cp_status.is_completed() {
                     return Err("UNPROVEN_SHIP_DISPATCH");
                 }
-                if (row.status == "verified" || row.integration.as_deref() == Some("output_ready"))
+                if (cp_status.is_verified()
+                    || matches!(int_state, Some(IntegrationState::OutputReady)))
                     && usable
                         .iter()
-                        .any(|r| r.state == "exited" && r.agent_id == active.agent_id)
+                        .any(|r| !r.state.is_active() && r.agent_id == active.agent_id)
                     && row.dispatch_attempt_id.is_empty()
                 {
                     return Err("UNPROVEN_SHIP_DISPATCH");
@@ -4885,8 +4905,7 @@ impl<'a> RunEvaluator<'a> {
             if row.impl_agent.is_empty() {
                 for other in self.dispatches.iter().filter(|other| {
                     other.task_id == task.id
-                        && other.state == "exited"
-                        && other.exit_outcome == "completed"
+                        && other.state.is_completed()
                         && other.dispatch_fingerprint == rec.dispatch_fingerprint
                         && (rec.attempt_seq.is_none()
                             || other.attempt_seq == rec.attempt_seq
@@ -4903,8 +4922,7 @@ impl<'a> RunEvaluator<'a> {
                 };
                 other.task_id == task.id
                     && is_prior_attempt
-                    && other.state == "exited"
-                    && other.exit_outcome == "completed"
+                    && other.state.is_completed()
                     && other.dispatch_fingerprint == rec.dispatch_fingerprint
                     && other.base_sha == rec.base_sha
             }) {
@@ -4937,8 +4955,7 @@ impl<'a> RunEvaluator<'a> {
                     for other in self.dispatches.iter().filter(|other| {
                         other.task_id == task.id
                             && research_stage_matches(&stage, &other.stage)
-                            && other.state == "exited"
-                            && other.exit_outcome == "completed"
+                            && other.state.is_completed()
                             && other.dispatch_fingerprint == rec.dispatch_fingerprint
                             && other.base_sha == rec.base_sha
                     }) {
@@ -4975,7 +4992,7 @@ impl<'a> RunEvaluator<'a> {
             let active_rec = self
                 .dispatches
                 .iter()
-                .find(|r| r.state == "active" && r.task_id == task.id);
+                .find(|r| r.state.is_active() && r.task_id == task.id);
             let active_at = self
                 .progress
                 .active_table_rows
@@ -5009,10 +5026,22 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 row.base_sha.as_str()
             };
-            let completed = row.status == "completed";
-            let integration = row.integration.as_deref();
-            let is_done_or_ready =
-                completed || matches!(integration, Some("output_ready" | "integrated"));
+            let cp_status = row.checkpoint_status();
+            if let TaskCheckpointStatus::Unknown(ref tok) = cp_status {
+                push_unique_str(
+                    &mut self.malformed_reasons,
+                    format!("invalid_task_status({}:{tok})", task.id),
+                );
+                out.changed_task_ids.insert(task.id.clone());
+                continue;
+            }
+            let completed = cp_status.is_completed();
+            let integration = row.integration_state();
+            let is_done_or_ready = completed
+                || matches!(
+                    integration,
+                    Some(IntegrationState::OutputReady | IntegrationState::Integrated)
+                );
             let mut effective_watched = row.watched_paths.clone();
             let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
             for p in filter_safe_rel_paths(&row.read_only_deps)
@@ -5023,7 +5052,7 @@ impl<'a> RunEvaluator<'a> {
                 push_unique_str(&mut effective_watched, p);
             }
             let is_research = self.plan.kind == PlanKind::ResearchShip;
-            let checking_proof = is_done_or_ready || row.status == "verified";
+            let checking_proof = is_done_or_ready || cp_status.is_verified();
             let mut worker_rec = active_rec;
             if is_research && checking_proof {
                 match self.research_proof_dispatch(row, &fp) {
@@ -5047,18 +5076,20 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
             let is_isolated = worker_rec
-                .map(|rec| rec.mode.as_str())
-                .unwrap_or(&row.mode)
-                .eq_ignore_ascii_case("ISOLATED_WRITES");
+                .map(|rec| rec.mode)
+                .or_else(|| DispatchMode::parse_ci(&row.mode))
+                .is_some_and(DispatchMode::is_isolated);
             let effective_owned = if let Some(rec) = worker_rec {
-                if rec.mode == "SHARED_READ_ONLY" {
+                if rec.mode.is_read_only() {
                     Vec::new()
                 } else if !rec.write_paths.is_empty() {
                     filter_safe_rel_paths(&rec.write_paths)
                 } else {
                     filter_safe_rel_paths(&task.scope)
                 }
-            } else if row.mode == "SHARED_READ_ONLY" && !is_done_or_ready {
+            } else if DispatchMode::parse_ci(&row.mode).is_some_and(DispatchMode::is_read_only)
+                && !is_done_or_ready
+            {
                 Vec::new()
             } else {
                 filter_safe_rel_paths(&task.scope)
@@ -5088,7 +5119,7 @@ impl<'a> RunEvaluator<'a> {
                     continue;
                 }
                 if checking_proof && !row.commit_shas.is_empty() {
-                    let lineage_ok = !rec.mode.eq_ignore_ascii_case("SHARED_READ_ONLY")
+                    let lineage_ok = !rec.mode.is_read_only()
                         && is_hex40(&rec.base_sha)
                         && row.commit_shas.iter().all(|csha| {
                             is_hex40(csha)
@@ -5233,9 +5264,9 @@ impl<'a> RunEvaluator<'a> {
                 out.changed_task_ids.insert(task.id.clone());
                 continue;
             }
-            let has_unaffected_active_dispatch = row.status == "in_progress"
+            let has_unaffected_active_dispatch = cp_status.is_in_progress()
                 && self.dispatches.iter().any(|rec| {
-                    rec.state == "active"
+                    rec.state.is_active()
                         && rec.task_id == task.id
                         && rec.dispatch_fingerprint == fp
                         && self.is_valid_active_dispatch_version(&rec.dispatch_plan_version)
@@ -5402,8 +5433,8 @@ impl<'a> RunEvaluator<'a> {
                         || active_at.is_some()
                         || !row.approach_at_sha.is_empty()
                         || row.readiness == "ready"
-                        || row.status == "in_progress"
-                        || row.status == "verified")
+                        || cp_status.is_in_progress()
+                        || cp_status.is_verified())
                 {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         out.stale_or_unproven_work
@@ -5420,10 +5451,14 @@ impl<'a> RunEvaluator<'a> {
             }
 
             if completed {
-                let reason = match integration {
-                    None | Some("integrated" | "output_ready") => None,
-                    Some("pending") => Some("PENDING_INTEGRATION".to_string()),
-                    Some(cell) => Some(format!("INVALID_INTEGRATION({cell})")),
+                let reason = match integration.as_ref() {
+                    None | Some(IntegrationState::Integrated | IntegrationState::OutputReady) => {
+                        None
+                    }
+                    Some(IntegrationState::Pending) => Some("PENDING_INTEGRATION".to_string()),
+                    Some(IntegrationState::Invalid(cell)) => {
+                        Some(format!("INVALID_INTEGRATION({cell})"))
+                    }
                 };
                 if let Some(reason) = reason {
                     out.stale_or_unproven_work
@@ -5439,55 +5474,51 @@ impl<'a> RunEvaluator<'a> {
             if blocked_claim.is_some() {
                 proof_reasons.push("BLOCKED_RESEARCH_CLAIM".to_string());
             }
-            let rev_low = row.review.trim().to_ascii_lowercase();
-            let is_explicit_neg_review = matches!(
-                rev_low.as_str(),
-                "blocked" | "fail" | "failed" | "request_changes" | "changes_needed" | "stuck"
-            );
-            if is_explicit_neg_review {
-                proof_reasons.push(format!("REVIEW_{}", rev_low.to_ascii_uppercase()));
-            } else if completed || row.status == "verified" {
-                if rev_low.is_empty() {
-                    proof_reasons.push("MISSING_REVIEW_EVIDENCE".to_string());
-                } else if matches!(
-                    rev_low.as_str(),
-                    "pass"
-                        | "reviewed"
-                        | "pass(single_agent_limit)"
-                        | "reviewed(single_agent_limit)"
-                ) {
-                    // Valid positive task review token.
-                } else if matches!(rev_low.as_str(), "n_a" | "not_applicable") {
-                    let phase_check = row.phase.trim().to_ascii_uppercase();
-                    let docs_or_tests_only = !task.scope.is_empty()
-                        && task.scope.iter().all(|p| {
-                            p != "."
-                                && (crate::guard::scope::test_doc_or_asset_path(p)
-                                    || crate::fs::test_test_path(p))
-                        });
-                    if !(self.plan.kind == PlanKind::ResearchShip
-                        && matches!(phase_check.as_str(), "C" | "D")
-                        && docs_or_tests_only)
-                    {
-                        proof_reasons.push(format!(
-                            "REVIEW_INCOMPLETE({})",
-                            rev_low.to_ascii_uppercase()
-                        ));
-                    }
-                } else {
-                    proof_reasons.push(format!(
-                        "REVIEW_INCOMPLETE({})",
-                        rev_low.to_ascii_uppercase()
-                    ));
+            match row.review_verdict() {
+                TaskReviewVerdict::Negative(tok) => {
+                    proof_reasons.push(format!("REVIEW_{}", tok.to_ascii_uppercase()));
                 }
+                verdict if cp_status.requires_review_evidence() => match verdict {
+                    TaskReviewVerdict::Missing => {
+                        proof_reasons.push("MISSING_REVIEW_EVIDENCE".to_string());
+                    }
+                    TaskReviewVerdict::Pass { .. } => {
+                        // Valid positive task review token.
+                    }
+                    TaskReviewVerdict::NotApplicable => {
+                        let phase_check = row.phase.trim().to_ascii_uppercase();
+                        let docs_or_tests_only = !task.scope.is_empty()
+                            && task.scope.iter().all(|p| {
+                                p != "."
+                                    && (crate::guard::scope::test_doc_or_asset_path(p)
+                                        || crate::fs::test_test_path(p))
+                            });
+                        if !(self.plan.kind == PlanKind::ResearchShip
+                            && matches!(phase_check.as_str(), "C" | "D")
+                            && docs_or_tests_only)
+                        {
+                            proof_reasons.push(format!(
+                                "REVIEW_INCOMPLETE({})",
+                                row.review.trim().to_ascii_uppercase()
+                            ));
+                        }
+                    }
+                    TaskReviewVerdict::Incomplete(tok) => {
+                        proof_reasons
+                            .push(format!("REVIEW_INCOMPLETE({})", tok.to_ascii_uppercase()));
+                    }
+                    TaskReviewVerdict::Negative(_) => unreachable!(),
+                },
+                _ => {}
             }
-            if integration == Some("integrated") && !completed {
+            if matches!(integration, Some(IntegrationState::Integrated)) && !completed {
                 proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_COMPLETED".to_string());
             }
-            if !matches!(
-                row.status.as_str(),
-                "completed" | "in_progress" | "verified"
-            ) && matches!(integration, Some("output_ready" | "integrated"))
+            if !cp_status.allows_output_integration()
+                && matches!(
+                    integration,
+                    Some(IntegrationState::OutputReady | IntegrationState::Integrated)
+                )
             {
                 proof_reasons.push(format!(
                     "CONTRADICTORY_{}_WITH_OUTPUT",
@@ -5563,8 +5594,10 @@ impl<'a> RunEvaluator<'a> {
                     if is_isolated {
                         isolated_unintegrated = true;
                         out.unintegrated_tasks.push(task.id.clone());
-                        out.integration_prereqs
-                            .push(format!("integrate:{}:{csha}", task.id));
+                        out.integration_prereqs.push(IntegrationPrereq::Integrate {
+                            task_id: task.id.clone(),
+                            sha: csha.clone(),
+                        });
                     } else {
                         proof_reasons.push(format!("COMMIT_NOT_ANCESTOR_OF_HEAD({csha})"));
                     }
@@ -5574,7 +5607,7 @@ impl<'a> RunEvaluator<'a> {
             if !effective_watched.is_empty() {
                 if row.commit_shas.is_empty()
                     || isolated_unintegrated
-                    || worker_rec.is_some_and(|rec| rec.state == "active")
+                    || worker_rec.is_some_and(|rec| rec.state.is_active())
                 {
                     if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
                         if e.code == 2 {
@@ -5650,7 +5683,7 @@ impl<'a> RunEvaluator<'a> {
             if isolated_unintegrated {
                 match integration {
                     None => proof_reasons.push("LEGACY_INTEGRATION_NOT_IN_CHECKOUT".to_string()),
-                    Some("integrated") => {
+                    Some(IntegrationState::Integrated) => {
                         proof_reasons.push("CONTRADICTORY_INTEGRATED_NOT_IN_CHECKOUT".to_string())
                     }
                     _ => {}
@@ -5786,84 +5819,101 @@ impl<'a> RunEvaluator<'a> {
                     Some(self.live_head),
                     &parsed_task_req_cases,
                 );
-                if vr.code == 0 {
-                    let chronology_ok = match worker_rec {
-                        Some(rec) => sum_opt.as_ref().is_some_and(|s| {
-                            is_hex40(&rec.base_sha)
-                                && is_hex40(&s.head_sha)
-                                && cached_is_ancestor(
-                                    self.wt_root,
-                                    &rec.base_sha,
-                                    &s.head_sha,
-                                    &mut self.ancestry_cache,
-                                )
-                                .unwrap_or(false)
-                        }),
-                        None => true,
-                    };
-                    match evaluate_receipt_binding(
-                        &task.id,
-                        self.target_run_id,
-                        &fp,
-                        self.schema_mode,
-                        worker_rec,
-                        sum_opt.as_ref(),
-                        chronology_ok,
-                    ) {
-                        ReceiptBindingVerdict::Valid => {
-                            self.ev
-                                .valid
-                                .push(format!("{}:verify:{}", task.id, rcpt_str));
-                        }
-                        ReceiptBindingVerdict::TaskMismatch(got_id) => {
-                            proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
-                            self.ev
-                                .unproven
-                                .push(format!("{}:verify:task_mismatch({got_id})", task.id));
-                        }
-                        ReceiptBindingVerdict::RunMismatch { got, expected } => {
-                            proof_reasons
-                                .push(format!("VERIFY_RUN_MISMATCH(got={got},need={expected})"));
-                            self.ev
-                                .unproven
-                                .push(format!("{}:verify:run_mismatch({got})", task.id));
-                        }
-                        ReceiptBindingVerdict::AttemptMissing(expected) => {
-                            proof_reasons.push(format!("VERIFY_ATTEMPT_MISSING(need={expected})"));
-                            self.ev
-                                .unproven
-                                .push(format!("{}:verify:attempt_missing({expected})", task.id));
-                        }
-                        ReceiptBindingVerdict::AttemptMismatch { got, expected } => {
-                            proof_reasons.push(format!(
-                                "VERIFY_ATTEMPT_MISMATCH(got={got},need={expected})"
-                            ));
-                            self.ev.unproven.push(format!(
-                                "{}:verify:attempt_mismatch({got}!={expected})",
-                                task.id
-                            ));
-                        }
-                        ReceiptBindingVerdict::ContractMismatch => {
-                            proof_reasons.push("VERIFY_CONTRACT_MISMATCH".to_string());
-                            self.ev
-                                .stale
-                                .push(format!("{}:VERIFY_CONTRACT_MISMATCH", task.id));
-                            out.changed_task_ids.insert(task.id.clone());
-                        }
-                        ReceiptBindingVerdict::PredatesDispatch(got_head) => {
-                            proof_reasons.push(format!(
-                                "VERIFY_STALE: receipt_predates_dispatch(head={got_head})"
-                            ));
-                            self.ev.stale.push(format!(
-                                "{}:VERIFY_STALE: receipt_predates_dispatch",
-                                task.id
-                            ));
-                            out.changed_task_ids.insert(task.id.clone());
+                match vr.state {
+                    crate::guard::verify::VerificationState::FreshPass
+                    | crate::guard::verify::VerificationState::ValidatedReuse => {
+                        let chronology_ok = match worker_rec {
+                            Some(rec) => sum_opt.as_ref().is_some_and(|s| {
+                                is_hex40(&rec.base_sha)
+                                    && is_hex40(&s.head_sha)
+                                    && cached_is_ancestor(
+                                        self.wt_root,
+                                        &rec.base_sha,
+                                        &s.head_sha,
+                                        &mut self.ancestry_cache,
+                                    )
+                                    .unwrap_or(false)
+                            }),
+                            None => true,
+                        };
+                        match evaluate_receipt_binding(
+                            &task.id,
+                            self.target_run_id,
+                            &fp,
+                            self.schema_mode,
+                            worker_rec,
+                            sum_opt.as_ref(),
+                            chronology_ok,
+                        ) {
+                            ReceiptBindingVerdict::Valid => {
+                                self.ev
+                                    .valid
+                                    .push(format!("{}:verify:{}", task.id, rcpt_str));
+                            }
+                            ReceiptBindingVerdict::TaskMismatch(got_id) => {
+                                proof_reasons.push(format!("VERIFY_TASK_MISMATCH(got={got_id})"));
+                                self.ev
+                                    .unproven
+                                    .push(format!("{}:verify:task_mismatch({got_id})", task.id));
+                            }
+                            ReceiptBindingVerdict::RunMismatch { got, expected } => {
+                                proof_reasons.push(format!(
+                                    "VERIFY_RUN_MISMATCH(got={got},need={expected})"
+                                ));
+                                self.ev
+                                    .unproven
+                                    .push(format!("{}:verify:run_mismatch({got})", task.id));
+                            }
+                            ReceiptBindingVerdict::AttemptMissing(expected) => {
+                                proof_reasons
+                                    .push(format!("VERIFY_ATTEMPT_MISSING(need={expected})"));
+                                self.ev.unproven.push(format!(
+                                    "{}:verify:attempt_missing({expected})",
+                                    task.id
+                                ));
+                            }
+                            ReceiptBindingVerdict::AttemptMismatch { got, expected } => {
+                                proof_reasons.push(format!(
+                                    "VERIFY_ATTEMPT_MISMATCH(got={got},need={expected})"
+                                ));
+                                self.ev.unproven.push(format!(
+                                    "{}:verify:attempt_mismatch({got}!={expected})",
+                                    task.id
+                                ));
+                            }
+                            ReceiptBindingVerdict::ContractMismatch => {
+                                proof_reasons.push("VERIFY_CONTRACT_MISMATCH".to_string());
+                                self.ev
+                                    .stale
+                                    .push(format!("{}:VERIFY_CONTRACT_MISMATCH", task.id));
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
+                            ReceiptBindingVerdict::PredatesDispatch(got_head) => {
+                                proof_reasons.push(format!(
+                                    "VERIFY_STALE: receipt_predates_dispatch(head={got_head})"
+                                ));
+                                self.ev.stale.push(format!(
+                                    "{}:VERIFY_STALE: receipt_predates_dispatch",
+                                    task.id
+                                ));
+                                out.changed_task_ids.insert(task.id.clone());
+                            }
                         }
                     }
-                } else {
-                    proof_reasons.push(vr.message.clone());
-                    if vr.message.starts_with("VERIFY_FAILED") {
+                    crate::guard::verify::VerificationState::Stale => {
+                        proof_reasons.push(vr.message.clone());
+                        self.ev.stale.push(format!("{}:{}", task.id, vr.message));
+                        out.changed_task_ids.insert(task.id.clone());
+                    }
+                    crate::guard::verify::VerificationState::Missing => {
+                        proof_reasons.push(vr.message.clone());
+                        self.ev.missing.push(format!("{}:{}", task.id, vr.message));
+                    }
+                    crate::guard::verify::VerificationState::Failed
+                    | crate::guard::verify::VerificationState::Timeout
+                    | crate::guard::verify::VerificationState::InputMutated
+                    | crate::guard::verify::VerificationState::Corrupt => {
+                        proof_reasons.push(vr.message.clone());
                         if let Some(sum) = sum_opt {
                             self.ev.failed.push(format!(
                                 "{}:{}(receipt_task={},status={},exit={},kind={},log={})",
@@ -5885,10 +5935,9 @@ impl<'a> RunEvaluator<'a> {
                         } else {
                             self.ev.failed.push(format!("{}:{}", task.id, vr.message));
                         }
-                    } else if vr.code == 2 {
-                        self.ev.stale.push(format!("{}:{}", task.id, vr.message));
-                        out.changed_task_ids.insert(task.id.clone());
-                    } else {
+                    }
+                    crate::guard::verify::VerificationState::Unproven => {
+                        proof_reasons.push(vr.message.clone());
                         self.ev.unproven.push(format!("{}:{}", task.id, vr.message));
                         if vr.message.starts_with("VERIFY_CASE_UNPROVEN")
                             && !parsed_task_req_cases.is_empty()
@@ -5942,8 +5991,20 @@ impl<'a> RunEvaluator<'a> {
                 }
             }
 
-            if proof_reasons.is_empty() {
-                if isolated_unintegrated || (is_isolated && integration == Some("output_ready")) {
+            let task_state = TaskState::from_checkpoint_and_proof(
+                &cp_status,
+                integration.as_ref(),
+                !proof_reasons.is_empty(),
+            );
+            if task_state != TaskState::Invalidated {
+                let row_mode = DispatchMode::parse_ci(&row.mode).or(if is_isolated {
+                    Some(DispatchMode::IsolatedWrites)
+                } else {
+                    None
+                });
+                if isolated_unintegrated
+                    || (is_isolated && !task_state.unlocks_dependents_in_mode(row_mode))
+                {
                     // Isolated output must be both `integrated` and current before satisfying
                     // ordinary [A] or [A@output_ready] dependencies. Keep it out of
                     // `proven_verified_outputs` and `stale_or_unproven_work` so unrelated tasks
@@ -5951,10 +6012,12 @@ impl<'a> RunEvaluator<'a> {
                     if !isolated_unintegrated {
                         out.unintegrated_tasks.push(task.id.clone());
                         out.integration_prereqs
-                            .push(format!("mark_integrated:{}", task.id));
+                            .push(IntegrationPrereq::MarkIntegrated {
+                                task_id: task.id.clone(),
+                            });
                     }
                 } else {
-                    let eff_int = if integration == Some("output_ready") {
+                    let eff_int = if matches!(integration, Some(IntegrationState::OutputReady)) {
                         "output_ready"
                     } else {
                         "integrated"
@@ -5977,10 +6040,14 @@ impl<'a> RunEvaluator<'a> {
                     }
                     if eff_int == "integrated" {
                         out.valid_completed_work.push(task.id.clone());
-                    } else if integration == Some("output_ready") {
+                    } else if matches!(integration, Some(IntegrationState::OutputReady)) {
                         out.integration_prereqs
-                            .push(format!("commit_shared:{}", task.id));
-                        if row.commit_shas.is_empty() && row.mode != "ISOLATED_WRITES" {
+                            .push(IntegrationPrereq::CommitShared {
+                                task_id: task.id.clone(),
+                            });
+                        if row.commit_shas.is_empty()
+                            && !row_mode.is_some_and(DispatchMode::is_isolated)
+                        {
                             let safe_scope: Vec<String> = task
                                 .scope
                                 .iter()
@@ -6015,7 +6082,7 @@ impl<'a> RunEvaluator<'a> {
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
         let is_research = self.plan.kind == PlanKind::ResearchShip;
-        for rec in self.dispatches.iter().filter(|r| r.state == "active") {
+        for rec in self.dispatches.iter().filter(|r| r.state.is_active()) {
             if is_research && canonical_research_stage(&rec.stage).is_none() {
                 push_unique_str(
                     &mut self.malformed_reasons,
@@ -6052,19 +6119,19 @@ impl<'a> RunEvaluator<'a> {
                     !producer_supports_stage(&self.progress.mode, imp, stg.as_bytes()[0] as char)
                 });
             let cls = match host_state {
-                HostWorkerState::Failed => "HOST_FAILED_AWAITING_EXIT",
+                HostWorkerState::Failed => ReservationClassification::HostFailedAwaitingExit,
                 _ if !fp_matches
                     || (!same_ver && !valid_bump)
                     || task_stale
                     || stage_unsupported =>
                 {
-                    "STALE_ACTIVE_WRITER"
+                    ReservationClassification::StaleActiveWriter
                 }
-                HostWorkerState::Exited => "AWAITING_HOST_EXIT_RECORD",
-                _ if valid_bump => "UNAFFECTED_ACTIVE_ACROSS_BUMP",
-                _ => "ACTIVE_VALID",
+                HostWorkerState::Exited => ReservationClassification::AwaitingHostExitRecord,
+                _ if valid_bump => ReservationClassification::UnaffectedActiveAcrossBump,
+                _ => ReservationClassification::ActiveValid,
             };
-            let eff_writes = if rec.mode == "SHARED_READ_ONLY" {
+            let eff_writes = if rec.mode.is_read_only() {
                 Vec::new()
             } else if !rec.write_paths.is_empty() {
                 rec.write_paths.clone()
@@ -6088,12 +6155,12 @@ impl<'a> RunEvaluator<'a> {
                 agent_id: rec.agent_id.clone(),
                 attempt_seq: rec.attempt_seq,
                 attempt_id: rec.attempt_id.clone(),
-                mode: rec.mode.clone(),
+                mode: rec.mode.as_str().to_string(),
                 worker_root: exact_worker_root_path(&rec.worker_root),
                 dispatch_plan_version: rec.dispatch_plan_version.clone(),
                 dispatch_fingerprint: rec.dispatch_fingerprint.clone(),
                 host_state,
-                classification: cls.to_string(),
+                classification: cls,
                 write_paths: eff_writes,
                 read_paths: eff_reads,
                 dispatch_read_paths: rec.read_paths.clone(),
@@ -6105,7 +6172,7 @@ impl<'a> RunEvaluator<'a> {
         let active_dispatch_for = |tid: &str| {
             self.dispatches
                 .iter()
-                .find(|r| r.state == "active" && r.task_id == tid)
+                .find(|r| r.state.is_active() && r.task_id == tid)
         };
 
         let mut active_table_by_task: HashMap<&str, Vec<&ParsedActiveTableRow>> = HashMap::new();
@@ -6119,13 +6186,13 @@ impl<'a> RunEvaluator<'a> {
         for tid in self
             .dispatches
             .iter()
-            .filter(|r| r.state == "active")
+            .filter(|r| r.state.is_active())
             .map(|r| r.task_id.as_str())
             .chain(
                 self.progress
                     .rows
                     .iter()
-                    .filter(|r| r.status == "in_progress")
+                    .filter(|r| r.checkpoint_status().is_in_progress())
                     .map(|r| r.id.as_str()),
             )
             .chain(active_table_by_task.keys().copied())
@@ -6234,9 +6301,9 @@ impl<'a> RunEvaluator<'a> {
                         && ver_ok
                         && !proofs.changed_task_ids.contains(&row.id)
                     {
-                        "PROGRESS_ACTIVE_NO_DISPATCH_FILE"
+                        ReservationClassification::ProgressActiveNoDispatchFile
                     } else {
-                        "STALE_PROGRESS_ACTIVE_WRITER"
+                        ReservationClassification::StaleProgressActiveWriter
                     };
                     // F04: Prefer canonical task.scope over untrusted row.scope.
                     let canonical_writes = self
@@ -6283,7 +6350,7 @@ impl<'a> RunEvaluator<'a> {
                         dispatch_plan_version: row.dispatch_plan_version.clone(),
                         dispatch_fingerprint: row.dispatch_fingerprint.clone(),
                         host_state,
-                        classification: cls.to_string(),
+                        classification: cls,
                         write_paths: canonical_writes,
                         read_paths: eff_reads,
                         dispatch_read_paths: explicit_reads,
@@ -6355,7 +6422,7 @@ impl<'a> RunEvaluator<'a> {
                     dispatch_plan_version: at.dispatch_plan_version.clone(),
                     dispatch_fingerprint: at.dispatch_fingerprint.clone(),
                     host_state: lookup_host_state(self.host_map, &at.work_id, &at.subagent_id),
-                    classification: "ACTIVE_TABLE_RESERVATION".to_string(),
+                    classification: ReservationClassification::ActiveTableReservation,
                     write_paths: safe_writes,
                     read_paths: eff_reads,
                     dispatch_read_paths: safe_reads,
@@ -6574,8 +6641,9 @@ impl<'a> RunEvaluator<'a> {
                 has_blocker = true;
             }
             let row_opt = self.progress.rows.iter().find(|r| r.id == g.id);
-            if row_opt.is_some_and(|r| r.status == "blocked") {
-                blocked_tasks.push((g.id.clone(), "CHECKPOINT_BLOCKED".to_string()));
+            if let Some(blocker) = row_opt.and_then(|r| r.checkpoint_status().checkpoint_blocker())
+            {
+                blocked_tasks.push((g.id.clone(), blocker.to_string()));
                 has_blocker = true;
             }
             if let Some(task) = self.plan.tasks.iter().find(|t| t.id == g.id) {
@@ -6586,7 +6654,7 @@ impl<'a> RunEvaluator<'a> {
                 let task_wr_norm = own_active_wr
                     .or_else(|| {
                         row_opt
-                            .filter(|r| r.status.eq_ignore_ascii_case("in_progress"))
+                            .filter(|r| r.checkpoint_status().is_in_progress())
                             .map(|r| r.worker_root.as_str())
                             .filter(|w| !w.trim().is_empty())
                             .map(exact_worker_root_path)
@@ -6599,7 +6667,9 @@ impl<'a> RunEvaluator<'a> {
                     .find(|at| at.work_id == g.id)
                     .map(|at| at.read_paths.as_slice())
                     .unwrap_or(&[]);
-                let cand_writes = if row_opt.is_some_and(|r| r.mode == "SHARED_READ_ONLY") {
+                let cand_writes = if row_opt.is_some_and(|r| {
+                    DispatchMode::parse_ci(&r.mode) == Some(DispatchMode::SharedReadOnly)
+                }) {
                     Vec::new()
                 } else {
                     filter_safe_rel_paths(&task.scope)
@@ -6770,7 +6840,7 @@ impl<'a> RunEvaluator<'a> {
             } else if self
                 .dispatches
                 .iter()
-                .any(|r| r.state == "active" && r.task_id == spec.task_id)
+                .any(|r| r.state.is_active() && r.task_id == spec.task_id)
             {
                 return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
             } else {
@@ -6788,7 +6858,7 @@ impl<'a> RunEvaluator<'a> {
             if self.schema_mode == RunSchemaMode::AttemptAwareV2 && matching_pair.len() > 1 {
                 return Err("AMBIGUOUS_ATTEMPT_IDENTITY".to_string());
             }
-            if let Some(&r) = matching_pair.iter().find(|r| r.state == "active") {
+            if let Some(&r) = matching_pair.iter().find(|r| r.state.is_active()) {
                 r
             } else if let Some(&r) = matching_pair
                 .iter()
@@ -6798,14 +6868,14 @@ impl<'a> RunEvaluator<'a> {
             } else if self
                 .dispatches
                 .iter()
-                .any(|r| r.state == "active" && r.task_id == spec.task_id)
+                .any(|r| r.state.is_active() && r.task_id == spec.task_id)
             {
                 return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
             } else {
                 return Err("NO_DISPATCH_RECORD".to_string());
             }
         };
-        if rec.state != "active" {
+        if !rec.state.is_active() {
             return Err("DISPATCH_ALREADY_EXITED".to_string());
         }
         if spec.mode.is_empty() {
@@ -6839,7 +6909,7 @@ impl<'a> RunEvaluator<'a> {
         };
         if rec.dispatch_plan_version != spec.version
             || rec.dispatch_fingerprint != spec.fp
-            || rec.mode != spec.mode
+            || DispatchMode::parse(&spec.mode) != Some(rec.mode)
             || !stage_ok
         {
             return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
@@ -6868,13 +6938,10 @@ impl<'a> RunEvaluator<'a> {
             {
                 return Err("DISPATCH_IDENTITY_MISMATCH".to_string());
             }
-            if row.status == "failed" {
+            if row.checkpoint_status().is_failed() {
                 return Err("TASK_FAILED".to_string());
             }
-            if matches!(
-                row.review.trim().to_ascii_lowercase().as_str(),
-                "fail" | "failed" | "blocked" | "request_changes" | "changes_needed" | "stuck"
-            ) {
+            if row.review_verdict().is_negative() {
                 return Err("REVIEW_FAILED".to_string());
             }
         }
@@ -7135,36 +7202,19 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let mut proofs = eval.evaluate_task_proofs()?;
     let mut ledger_required = ledger_inspection.is_some();
     let mut needs_independent_review = false;
-    let mut eff_ledger_gate_ok = true;
+    let mut has_task_single_agent_limit = false;
+    let mut eff_gate_state: Option<ReviewState> = None;
     if !is_packet_mode {
-        let risk_rank = |r: &str| -> u8 {
-            match r.trim().to_ascii_uppercase().as_str() {
-                "LOW" => 1,
-                "MEDIUM" => 2,
-                "HIGH" => 3,
-                "CRITICAL" => 4,
-                _ => 0,
-            }
-        };
-        let size_rank = |s: &str| -> u8 {
-            match s.trim().to_ascii_uppercase().as_str() {
-                "XS" => 1,
-                "S" => 2,
-                "M" => 3,
-                "L" => 4,
-                "XL" => 5,
-                "XXL" => 6,
-                _ => 0,
-            }
-        };
+        let risk_rank = |r: &str| -> u8 { RiskTier::parse(r).map_or(0, |t| t as u8) };
+        let size_rank = |s: &str| -> u8 { SizeClass::parse(s).map_or(0, |sc| (sc as u8) + 1) };
         let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
-        if !plan.declared_risk.is_empty() && risk_rank(&plan.declared_risk) == 0 {
+        if !plan.declared_risk.is_empty() && RiskTier::parse(&plan.declared_risk).is_err() {
             eval.ev.failed.push(format!(
                 "plan-risk:INVALID_DECLARED_RISK: {}",
                 plan.declared_risk
             ));
         }
-        if !plan.declared_size.is_empty() && size_rank(&plan.declared_size) == 0 {
+        if !plan.declared_size.is_empty() && SizeClass::parse(&plan.declared_size).is_none() {
             eval.ev.failed.push(format!(
                 "plan-size:INVALID_DECLARED_SIZE: {}",
                 plan.declared_size
@@ -7334,27 +7384,34 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     push_unique(&mut tracked_paths, rnf.clone());
                 }
                 tracked_paths.sort();
-                let high_or_critical_run = matches!(effective_risk.as_str(), "HIGH" | "CRITICAL");
+                let high_or_critical_run = matches!(
+                    RiskTier::parse(&effective_risk),
+                    Ok(RiskTier::High | RiskTier::Critical)
+                );
                 needs_independent_review =
                     high_or_critical_run || eff_guidance.final_review_required;
+                has_task_single_agent_limit = progress.rows.iter().any(|r| {
+                    r.checkpoint_status().requires_review_evidence()
+                        && r.review_verdict().is_single_agent_limit()
+                });
                 if needs_independent_review
-                    && (progress.rows.iter().any(|r| {
-                        matches!(r.status.as_str(), "completed" | "verified")
-                            && r.review.to_ascii_lowercase().contains("single_agent_limit")
-                    }) || ledger_inspection.as_ref().is_some_and(|l| {
-                        l.status == "PASS" && l.review_independence != "INDEPENDENT"
-                    }))
+                    && (has_task_single_agent_limit
+                        || ledger_inspection.as_ref().is_some_and(|l| {
+                            matches!(l.state, ReviewState::Ready { .. })
+                                && !l.independence.satisfies_mandatory_independent()
+                        }))
                 {
                     eval.ev.unproven.push(
                         "review-independence:SINGLE_AGENT_LIMIT_BLOCKS_HIGH_RISK: HIGH/CRITICAL or final-review-triggered runs require independent review"
                             .to_string(),
                     );
                 }
+                let broad_size = SizeClass::parse(&effective_size).is_some_and(SizeClass::is_large);
                 let bugbot_required =
                     cfg_res.config.review.bugbot == crate::config::ReviewBugbotMode::Required;
                 ledger_required = bugbot_required
                     || high_or_critical_run
-                    || matches!(effective_size.as_str(), "L" | "XL" | "XXL")
+                    || broad_size
                     || eff_guidance.final_review_required
                     || ledger_inspection.is_some();
                 if ledger_required && ledger_inspection.is_none() {
@@ -7365,10 +7422,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                     ));
                 } else if ledger_inspection
                     .as_ref()
-                    .is_some_and(|l| l.status == "PASS")
+                    .is_some_and(|l| matches!(l.state, ReviewState::Ready { .. }))
                     && (high_or_critical_run
                         || eff_guidance.final_review_required
-                        || matches!(effective_size.as_str(), "L" | "XL" | "XXL")
+                        || broad_size
                         || committed_ignored_overlap)
                 {
                     let live_code_paths: Vec<&String> = tracked_paths
@@ -7411,29 +7468,34 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                 run_verified_code_receipt_ok,
                                 Some((&wt_maps, &live_head)),
                             ) {
-                                eff_ledger_gate_ok = false;
-                                if e.message.starts_with("LEDGER_STALE:") {
-                                    eval.ev.stale.push(format!("review-ledger:{}", e.message));
-                                } else if e.message.starts_with("LEDGER_BLOCKED:")
-                                    || e.message.starts_with("LEDGER_CORRUPT:")
-                                {
-                                    eval.ev.failed.push(format!("review-ledger:{}", e.message));
-                                } else {
-                                    eval.ev
-                                        .unproven
-                                        .push(format!("review-ledger:{}", e.message));
+                                let st = ReviewState::from_ledger_error_msg(&e.message);
+                                eff_gate_state = Some(st);
+                                match st {
+                                    ReviewState::Stale => {
+                                        eval.ev.stale.push(format!("review-ledger:{}", e.message));
+                                    }
+                                    ReviewState::Blocked | ReviewState::Corrupt => {
+                                        eval.ev.failed.push(format!("review-ledger:{}", e.message));
+                                    }
+                                    _ => {
+                                        eval.ev
+                                            .unproven
+                                            .push(format!("review-ledger:{}", e.message));
+                                    }
                                 }
                             }
                         }
                         Ok(None) => {
-                            eff_ledger_gate_ok = false;
+                            eff_gate_state = Some(ReviewState::Missing {
+                                has_ledger_file: true,
+                            });
                             eval.ev.missing.push(
                                 "review-ledger:LEDGER_MISSING: active review ledger missing during effective gate check"
                                     .to_string(),
                             );
                         }
                         Err(msg) => {
-                            eff_ledger_gate_ok = false;
+                            eff_gate_state = Some(ReviewState::Corrupt);
                             eval.malformed_reasons.push(msg);
                         }
                     }
@@ -7579,6 +7641,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         || !identity_blockers.is_empty()
         || !malformed_reasons.is_empty()
         || !progress.blockers.is_empty()
+        || progress
+            .rows
+            .iter()
+            .any(|r| r.checkpoint_status().is_failed())
         || !proofs.stale_or_unproven_work.is_empty()
         || !ev.stale.is_empty()
         || !ev.missing.is_empty()
@@ -7607,15 +7673,14 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else {
         "UNVERIFIED"
     };
-    let review_gate_ok = if ledger_required {
-        eff_ledger_gate_ok
-            && ledger_inspection.as_ref().is_some_and(|l| {
-                l.status == "PASS"
-                    && (!needs_independent_review || l.review_independence == "INDEPENDENT")
-            })
-    } else {
-        true
-    };
+    let run_review_state = evaluate_run_review_state(
+        ledger_required,
+        needs_independent_review,
+        has_task_single_agent_limit,
+        ledger_inspection.as_ref(),
+        eff_gate_state,
+    );
+    let review_gate_ok = run_review_state.allows_completion();
     let no_unproven_or_stale = ev.stale.is_empty()
         && ev.missing.is_empty()
         && ev.unproven.iter().all(|e| is_claim_unproven_entry(e))
@@ -7637,14 +7702,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     } else {
         "IN_PROGRESS_OR_UNVERIFIED"
     };
-    let editorial_authority_state = match ledger_inspection.as_ref() {
-        Some(l) if l.status == "PASS" && l.review_independence == "SINGLE_AGENT_LIMIT" => {
-            "LEDGER_SINGLE_AGENT_LIMIT"
-        }
-        Some(l) if l.status == "PASS" => "LEDGER_PASS",
-        Some(l) => l.status,
-        None => "UNREVIEWED",
-    };
+    let editorial_authority_state = run_review_state.editorial_authority_label();
     let merge_state = if progress.merge_status.is_empty() {
         "NONE".to_string()
     } else {
@@ -8027,12 +8085,12 @@ mod tests {
                 run_id: String::new(),
                 attempt_seq: None,
                 attempt_id: String::new(),
-                state: "exited".to_string(),
+                state: DispatchState::Completed,
                 task_id: "T001".to_string(),
                 agent_id: "w1".to_string(),
                 dispatch_plan_version: "1".to_string(),
                 dispatch_fingerprint: fp.clone(),
-                mode: "SHARED_DISJOINT_WRITES".to_string(),
+                mode: DispatchMode::SharedDisjointWrites,
                 worker_root: "/repo".to_string(),
                 base_sha: good_sha.clone(),
                 write_paths: writes,
@@ -8040,7 +8098,6 @@ mod tests {
                 read_snapshot: snap,
                 stage: String::new(),
                 recorded_at_utc: "2026-01-01T00:00:00Z".to_string(),
-                exit_outcome: "completed".to_string(),
                 exited_at_utc: "2026-01-01T00:00:01Z".to_string(),
             };
 

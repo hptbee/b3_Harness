@@ -270,8 +270,22 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                         .map(|(k, v)| (k.clone(), v.clone()))
                     {
                         let confirmed = rng.gen_bool(2, 3);
-                        let outcome = *rng.choose(&["completed", "cancelled", "failed"]);
+                        let outcome =
+                            *rng.choose(&["completed", "cancelled", "failed", "rejected"]);
                         let expect_ok = model.expected_exit_ok(&active_t, &active_a, confirmed);
+                        let disp_dir = hs.run_dir.join("dispatches");
+                        let snap_before: BTreeMap<String, Vec<u8>> = fs::read_dir(&disp_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.ok())
+                            .map(|e| {
+                                (
+                                    e.file_name().to_string_lossy().into_owned(),
+                                    fs::read(e.path()).unwrap_or_default(),
+                                )
+                            })
+                            .collect();
                         let (code, out, err) = dispatch_exit_attempt(
                             &hs,
                             &active_t,
@@ -283,10 +297,68 @@ fn v293_pra_sequence_independent_reference_model_vs_native_cli() {
                         assert_eq!(
                             code == 0,
                             expect_ok,
-                            "step={step} Exit({active_t},{active_a},confirmed={confirmed}): model={expect_ok}, cli={code}\n{out}\n{err}"
+                            "step={step} Exit({active_t},{active_a},outcome={outcome},confirmed={confirmed}): model={expect_ok}, cli={code}\n{out}\n{err}"
                         );
                         if expect_ok {
                             model.apply_exit(&active_t);
+                            // Rejected double-exit must fail closed and leave dispatch bytes unchanged.
+                            let after_first: BTreeMap<String, Vec<u8>> = fs::read_dir(&disp_dir)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| e.ok())
+                                .map(|e| {
+                                    (
+                                        e.file_name().to_string_lossy().into_owned(),
+                                        fs::read(e.path()).unwrap_or_default(),
+                                    )
+                                })
+                                .collect();
+                            let (rc2, o2, e2) = dispatch_exit_attempt(
+                                &hs,
+                                &active_t,
+                                &active_a,
+                                &active_att,
+                                true,
+                                "completed",
+                            );
+                            assert_ne!(
+                                rc2, 0,
+                                "step={step} double-exit must fail closed: {o2}\n{e2}"
+                            );
+                            let after_second: BTreeMap<String, Vec<u8>> = fs::read_dir(&disp_dir)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| e.ok())
+                                .map(|e| {
+                                    (
+                                        e.file_name().to_string_lossy().into_owned(),
+                                        fs::read(e.path()).unwrap_or_default(),
+                                    )
+                                })
+                                .collect();
+                            assert_eq!(
+                                after_second, after_first,
+                                "step={step} rejected double-exit must not mutate dispatch files"
+                            );
+                        } else {
+                            let after_rej: BTreeMap<String, Vec<u8>> = fs::read_dir(&disp_dir)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| e.ok())
+                                .map(|e| {
+                                    (
+                                        e.file_name().to_string_lossy().into_owned(),
+                                        fs::read(e.path()).unwrap_or_default(),
+                                    )
+                                })
+                                .collect();
+                            assert_eq!(
+                                after_rej, snap_before,
+                                "step={step} rejected exit must not mutate dispatch files"
+                            );
                         }
                     }
                 }
@@ -6669,5 +6741,900 @@ fn v293_prb_r4_03_split_freshness_anchor_preserves_dest_reads() {
             .iter()
             .any(|s| s.starts_with("T001:") && s.contains("src/unrelated.txt")),
         "R5-1: expected T001 stale on src/unrelated.txt: {vun_raw}"
+    );
+}
+
+#[test]
+fn v293_prc_failed_and_unknown_task_status_fail_closed_across_consumers() {
+    let hs = RunHarness::new("prc-red-task-status", "ship");
+    let base = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &base);
+    let wr = hs.repo_str();
+    let hdr = hs.progress_header(&base, "1");
+
+    // 1. status=failed must NOT be eligible in run-check or resume-packet, and must reject --accept-result.
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}",
+        progress_row(
+            "T001",
+            "failed",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base,
+            "src/f1.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fps["T001"],
+            "w1",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &wr, &base, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &wr, &base, "src/f3.txt", &fps["T003"]),
+    ));
+    let (rc_f, j_f, raw_f) = hs.run_check_json(&[]);
+    assert_eq!(rc_f, 2, "failed task must not return RUN_OK: {raw_f}");
+    assert!(
+        !json_str_array(&j_f, "eligible_candidates")
+            .iter()
+            .any(|s| s == "T001"),
+        "failed task T001 must not be eligible: {raw_f}"
+    );
+    let blocked_has_failed = j_f
+        .get("blocked_tasks")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|o| {
+                o.get("id").and_then(|v| v.as_str()) == Some("T001")
+                    && o.get("reason").and_then(|v| v.as_str()) == Some("CHECKPOINT_FAILED")
+            })
+        });
+    assert!(
+        blocked_has_failed,
+        "failed task T001 must be reported in blocked_tasks with CHECKPOINT_FAILED: {raw_f}"
+    );
+
+    // 2. Unrecognized task status token must fail closed with RUN_BLOCKED / malformed_reasons.
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}",
+        progress_row(
+            "T001",
+            "typo_done",
+            "SHARED_DISJOINT_WRITES",
+            &wr,
+            &base,
+            "src/f1.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fps["T001"],
+            "",
+            "",
+            "",
+        ),
+        pending_row("T002", &wr, &base, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &wr, &base, "src/f3.txt", &fps["T003"]),
+    ));
+    let (rc_u, j_u, raw_u) = hs.run_check_json(&[]);
+    assert_eq!(rc_u, 2, "unknown task status must fail closed: {raw_u}");
+    assert_eq!(
+        j_u.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+        "RUN_BLOCKED",
+        "unknown task status must produce RUN_BLOCKED: {raw_u}"
+    );
+    assert!(
+        !json_str_array(&j_u, "eligible_candidates")
+            .iter()
+            .any(|s| s == "T001"),
+        "unknown task status T001 must not be eligible: {raw_u}"
+    );
+}
+
+#[test]
+fn v293_prc_prune_tasks_clears_mark_integrated_prereq_on_invalidation() {
+    let hs = RunHarness::new("prc-red-mark-integrated", "ship");
+    let base = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &base);
+    let wt_iso = TempDirGuard::new("prc-red-iso");
+    let iso_path = wt_iso.path.join("wt");
+    let iso_str = iso_path.to_string_lossy().into_owned();
+    git_in(
+        &hs.repo,
+        &["worktree", "add", "-qb", "iso-t1", &iso_str, &base],
+    );
+    let wr = hs.repo_str();
+    let (r0, o0, e0) = hs.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--action",
+        "record",
+        "--task-id",
+        "T001",
+        "--agent-id",
+        "w-iso",
+        "--plan-version",
+        "1",
+        "--fingerprint",
+        &fps["T001"],
+        "--mode",
+        "ISOLATED_WRITES",
+        "--worker-root",
+        &iso_str,
+        "--write-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(r0, 0, "{o0}\n{e0}");
+    let out_sha = {
+        fs::create_dir_all(iso_path.join("src")).unwrap();
+        write_lf(&iso_path.join("src/f1.txt"), "hello\n");
+        git_in(&iso_path, &["add", "src/f1.txt"]);
+        git_in(&iso_path, &["commit", "-qm", "T001 isolated"]);
+        git_in(&iso_path, &["rev-parse", "HEAD"])
+    };
+    let hdr = hs.progress_header(&base, "1");
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}",
+        progress_row(
+            "T001",
+            "in_progress",
+            "ISOLATED_WRITES",
+            &iso_str,
+            &base,
+            "src/f1.txt",
+            "none",
+            "pending",
+            "pending",
+            "pending",
+            &fps["T001"],
+            "w-iso",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &wr, &base, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &wr, &base, "src/f3.txt", &fps["T003"]),
+    ));
+    let iso_arg = iso_path.to_string_lossy().into_owned();
+    let rcpt = hs.receipt_path("T001");
+    let (vrc, vo, ve) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &iso_arg,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        ok_cmd(),
+        "--receipt-path",
+        &rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--attempt-id",
+        "T001#1",
+    ]);
+    assert_eq!(vrc, 0, "verify_task failed: {vo}\n{ve}");
+    let (ex0, exo0, exe0) =
+        dispatch_exit_attempt(&hs, "T001", "w-iso", "T001#1", true, "completed");
+    assert_eq!(ex0, 0, "{exo0}\n{exe0}");
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}",
+        progress_row(
+            "T001",
+            "completed",
+            "ISOLATED_WRITES",
+            &iso_str,
+            &base,
+            "src/f1.txt",
+            &out_sha,
+            &rcpt,
+            "pass",
+            "output_ready",
+            &fps["T001"],
+            "w-iso",
+            "1",
+            &fps["T001"],
+        ),
+        pending_row("T002", &wr, &base, "src/f2.txt", &fps["T002"]),
+        pending_row("T003", &wr, &base, "src/f3.txt", &fps["T003"]),
+    ));
+    // Fast-forward merge iso-t1 into parent while keeping checkpoint at output_ready so
+    // run-check emits mark_integrated:T001 before T001 is re-reserved.
+    git_in(&hs.repo, &["merge", "--ff-only", "iso-t1"]);
+    let (_, j_pre, raw_pre) = hs.run_check_json(&[]);
+    assert!(
+        json_str_array(&j_pre, "integration_prereqs")
+            .iter()
+            .any(|p| p == "mark_integrated:T001"),
+        "expected mark_integrated:T001 before re-reserve: {raw_pre}"
+    );
+    // Re-record an active dispatch for T001 so reconcile_reservations prunes T001.
+    let (dr_rc, dr_out, dr_err) = hs.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--action",
+        "record",
+        "--task-id",
+        "T001",
+        "--agent-id",
+        "w-iso-2",
+        "--plan-version",
+        "1",
+        "--fingerprint",
+        &fps["T001"],
+        "--mode",
+        "ISOLATED_WRITES",
+        "--worker-root",
+        &iso_str,
+        "--write-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(dr_rc, 0, "{dr_out}\n{dr_err}");
+    let (_, j, raw) = hs.run_check_json(&[]);
+    assert!(
+        !json_str_array(&j, "integration_prereqs")
+            .iter()
+            .any(|p| p == "mark_integrated:T001"),
+        "pruned task T001 must not leak mark_integrated:T001: {raw}"
+    );
+    let _ = git_in(&hs.repo, &["worktree", "remove", "--force", &iso_str]);
+}
+
+#[test]
+fn v293_prc_corrupt_dispatch_state_and_contract_mismatch_stale_invalidation() {
+    let hs = RunHarness::new("prc-red-disp-corrupt", "ship");
+    let base = hs.head_sha();
+    let fps = write_three_task_plan(&hs, &base);
+    let wr = hs.repo_str();
+
+    // 1a. Active dispatch carrying exit_outcome=completed must fail closed as DISPATCH_CORRUPT.
+    let disp_dir = hs.run_dir.join("dispatches");
+    fs::create_dir_all(&disp_dir).unwrap();
+    let bad_active = disp_dir.join("T001__w1__0001.dispatch");
+    write_lf(
+        &bad_active,
+        &format!(
+            "schema=b3-dispatch-v1\nrun_id={}\nattempt_seq=1\nattempt_id=T001#1\nstate=active\ntask_id=T001\nagent_id=w1\ndispatch_plan_version=1\ndispatch_fingerprint={}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=src/f1.txt\nread_paths=none\nstage=\nrecorded_at_utc=2026-12-22T00:00:00Z\nexit_outcome=completed\n",
+            hs.run_id, fps["T001"]
+        ),
+    );
+    let (rc_a, out_a, err_a) = hs.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+    ]);
+    assert_ne!(
+        rc_a, 0,
+        "corrupt active dispatch must fail closed: {out_a}\n{err_a}"
+    );
+    assert!(
+        out_a.contains("DISPATCH_CORRUPT") || err_a.contains("DISPATCH_CORRUPT"),
+        "expected DISPATCH_CORRUPT for active+exit_outcome: {out_a}\n{err_a}"
+    );
+
+    // 1b. Exited dispatch carrying bogus exit_outcome must fail closed as DISPATCH_CORRUPT.
+    write_lf(
+        &bad_active,
+        &format!(
+            "schema=b3-dispatch-v1\nrun_id={}\nattempt_seq=1\nattempt_id=T001#1\nstate=exited\ntask_id=T001\nagent_id=w1\ndispatch_plan_version=1\ndispatch_fingerprint={}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=src/f1.txt\nread_paths=none\nstage=\nrecorded_at_utc=2026-12-22T00:00:00Z\nexit_outcome=bogus\nexited_at_utc=2026-12-22T00:01:00Z\n",
+            hs.run_id, fps["T001"]
+        ),
+    );
+    let (rc_b, out_b, err_b) = hs.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+    ]);
+    assert_ne!(
+        rc_b, 0,
+        "corrupt exited dispatch must fail closed: {out_b}\n{err_b}"
+    );
+    assert!(
+        out_b.contains("DISPATCH_CORRUPT") || err_b.contains("DISPATCH_CORRUPT"),
+        "expected DISPATCH_CORRUPT for exited+bogus: {out_b}\n{err_b}"
+    );
+    fs::remove_file(&bad_active).unwrap();
+
+    // 2. VERIFY_CONTRACT_MISMATCH returned directly by verify-check (code=1) must classify into
+    //    stale_evidence and transitively block dependent T002 while keeping independent T003 eligible.
+    let plan = concat!(
+        "# Dep Plan\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n- size: S\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/f1.txt\n- acceptance_criteria:\n  - AC1: v1\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: [T001]\n- scope: src/f2.txt\n- acceptance_criteria:\n  - AC1: f2\n- verification: echo ok\n\n",
+        "### T003\n- depends_on: []\n- scope: src/f3.txt\n- acceptance_criteria:\n  - AC1: f3\n- verification: echo ok\n",
+    );
+    hs.write_plan(plan);
+    let fp1_v1 = hs.task_fp("T001");
+    let fp2 = hs.task_fp("T002");
+    let fp3 = hs.task_fp("T003");
+    let (rec_rc, rec_out, rec_err) = hs.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--action",
+        "record",
+        "--task-id",
+        "T001",
+        "--agent-id",
+        "w1",
+        "--plan-version",
+        "1",
+        "--fingerprint",
+        &fp1_v1,
+        "--mode",
+        "SHARED_DISJOINT_WRITES",
+        "--worker-root",
+        &wr,
+        "--write-paths",
+        "src/f1.txt",
+    ]);
+    assert_eq!(rec_rc, 0, "{rec_out}\n{rec_err}");
+    let c1 = hs.commit_file("src/f1.txt", "f1\n", "T001");
+    let (vrc, vo, ve) = hs.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        ok_cmd(),
+        "--receipt-path",
+        &hs.receipt_path("T001"),
+        "--relevant-paths",
+        "src/f1.txt",
+        "--attempt-id",
+        "T001#1",
+    ]);
+    assert_eq!(vrc, 0, "{vo}\n{ve}");
+    let (erc, eo, ee) = dispatch_exit_attempt(&hs, "T001", "w1", "T001#1", true, "completed");
+    assert_eq!(erc, 0, "{eo}\n{ee}");
+
+    // Change only T001 acceptance criteria (version stays 1) so verify-check returns VERIFY_CONTRACT_MISMATCH (code=1).
+    hs.write_plan(&plan.replace("AC1: v1", "AC1: v2"));
+    let fp1_v2 = hs.task_fp("T001");
+    let hdr = hs.progress_header(&base, "1");
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}",
+        done_row(
+            "T001",
+            &wr,
+            &base,
+            "src/f1.txt",
+            &c1,
+            &hs.receipt_path("T001"),
+            &fp1_v2,
+            "w1",
+        ),
+        pending_row("T002", &wr, &base, "src/f2.txt", &fp2),
+        pending_row("T003", &wr, &base, "src/f3.txt", &fp3),
+    ));
+    let (rc_vc, o_vc, e_vc) = hs.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &wr,
+        "--receipt-path",
+        &hs.receipt_path("T001"),
+        "--relevant-paths",
+        "src/f1.txt",
+    ]);
+    assert_ne!(
+        rc_vc, 0,
+        "mutated contract must fail verify-check: {o_vc}\n{e_vc}"
+    );
+    assert!(
+        o_vc.contains("VERIFY_CONTRACT_MISMATCH") || e_vc.contains("VERIFY_CONTRACT_MISMATCH"),
+        "expected VERIFY_CONTRACT_MISMATCH from verify-check: {o_vc}\n{e_vc}"
+    );
+    let (rc_c, j_c, raw_c) = hs.run_check_json(&[]);
+    assert_eq!(rc_c, 2, "{raw_c}");
+    assert!(
+        json_str_array(&j_c, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.starts_with("T001:")),
+        "T001 must be reported in stale_or_unproven_work: {raw_c}"
+    );
+    assert!(
+        !json_str_array(&j_c, "eligible_candidates")
+            .iter()
+            .any(|s| s == "T002"),
+        "dependent T002 must stay blocked on T001 contract mismatch: {raw_c}"
+    );
+    assert!(
+        json_str_array(&j_c, "eligible_candidates")
+            .iter()
+            .any(|s| s == "T003"),
+        "independent T003 must remain eligible: {raw_c}"
+    );
+}
+
+#[test]
+fn v293_prc_effective_high_risk_review_state_never_emits_ledger_pass() {
+    let hs = RunHarness::new("prc-red-high-review", "ship");
+    let base = hs.head_sha();
+    let plan = concat!(
+        "# High Risk Plan\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: S (~1f,~5L,1a)\n- risk: HIGH\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: docs/note.md\n- acceptance_criteria:\n  - AC1: doc\n- verification: echo ok\n",
+    );
+    hs.write_plan(plan);
+    let c1 = hs.commit_file("docs/note.md", "note\n", "T001");
+    assert_eq!(
+        hs.verify_task(&hs.repo, "T001", ok_cmd(), "docs/note.md").0,
+        0
+    );
+    let wr = hs.repo_str();
+    let fp1 = hs.task_fp("T001");
+    let hdr = hs
+        .progress_header(&base, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    hs.write_progress(&format!(
+        "{hdr}{}",
+        done_row(
+            "T001",
+            &wr,
+            &base,
+            "docs/note.md",
+            &c1,
+            &hs.receipt_path("T001"),
+            &fp1,
+            "a1",
+        )
+    ));
+    let led_path = hs.run_dir.join("review-loop/final/ledger.md");
+    let led_str = led_path.to_string_lossy().into_owned();
+    assert_eq!(
+        hs.b3(&[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--repo-root",
+            &wr,
+            "--ledger-path",
+            &led_str,
+            "--base-sha",
+            &base,
+            "--max-passes",
+            "5",
+            "--review-independence",
+            "INDEPENDENT",
+        ])
+        .0,
+        0
+    );
+    let (u_rc, u_out, u_err) = hs.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "update",
+        "--repo-root",
+        &wr,
+        "--ledger-path",
+        &led_str,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--findings",
+        "none",
+        "--cross-unit-status",
+        "REVIEWED",
+        "--review-independence",
+        "INDEPENDENT",
+    ]);
+    assert_eq!(u_rc, 0, "{u_out}\n{u_err}");
+    // Remove final_review_status / behavioral_coverage so base ledger check passes on LOW live diff
+    // while effective HIGH declared-risk gate fails.
+    let raw_led = fs::read_to_string(&led_path).unwrap();
+    let stripped: String = raw_led
+        .lines()
+        .filter(|l| {
+            !l.starts_with("final_review_status=")
+                && !l.starts_with("final_review_tree_hash=")
+                && !l.starts_with("behavioral_coverage=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(&led_path, &stripped);
+    let (rc, j, raw) = hs.run_check_json(&[]);
+    assert_eq!(rc, 2, "effective HIGH gate must block completion: {raw}");
+    let gov = j.get("governance").expect("governance object");
+    assert_ne!(
+        gov.get("engineering")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        "VERIFIED_AND_REVIEWED",
+        "effective HIGH gate failure must block VERIFIED_AND_REVIEWED: {raw}"
+    );
+    assert_ne!(
+        gov.get("editorial_authority")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        "LEDGER_PASS",
+        "editorial_authority must NOT report LEDGER_PASS when effective HIGH gate fails: {raw}"
+    );
+}
+
+#[test]
+fn v293_prc_cross_consumer_lifecycle_consistency() {
+    // 1. A -> B -> C invalidation preserves independent D across run-check, resume-packet, and --accept-result.
+    let hs = RunHarness::new("prc-xconsumer-chain", "ship");
+    for f in ["src/a.txt", "src/b.txt", "src/c.txt", "src/d.txt"] {
+        write_lf(&hs.repo.join(f), "v1\n");
+    }
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed abcd"]);
+    let base = hs.head_sha();
+    let plan = concat!(
+        "# Chain Plan\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n- size: S\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: [T001]\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n\n",
+        "### T003\n- depends_on: [T002]\n- scope: src/c.txt\n- acceptance_criteria:\n  - AC1: c\n- verification: echo ok\n\n",
+        "### T004\n- depends_on: []\n- scope: src/d.txt\n- acceptance_criteria:\n  - AC1: d\n- verification: echo ok\n",
+    );
+    hs.write_plan(plan);
+    let wr = hs.repo_str();
+    let fp1 = hs.task_fp("T001");
+    let fp2 = hs.task_fp("T002");
+    let fp3 = hs.task_fp("T003");
+    let fp4 = hs.task_fp("T004");
+    let c1 = hs.commit_file("src/a.txt", "a2\n", "T001");
+    assert_eq!(hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt").0, 0);
+    let c2 = hs.commit_file("src/b.txt", "b2\n", "T002");
+    assert_eq!(hs.verify_task(&hs.repo, "T002", ok_cmd(), "src/b.txt").0, 0);
+    let c3 = hs.commit_file("src/c.txt", "c2\n", "T003");
+    assert_eq!(hs.verify_task(&hs.repo, "T003", ok_cmd(), "src/c.txt").0, 0);
+    let hdr = hs.progress_header(&base, "1");
+    hs.write_progress(&format!(
+        "{hdr}{}{}{}{}",
+        done_row(
+            "T001",
+            &wr,
+            &base,
+            "src/a.txt",
+            &c1,
+            &hs.receipt_path("T001"),
+            &fp1,
+            "w1"
+        ),
+        done_row(
+            "T002",
+            &wr,
+            &base,
+            "src/b.txt",
+            &c2,
+            &hs.receipt_path("T002"),
+            &fp2,
+            "w2"
+        ),
+        done_row(
+            "T003",
+            &wr,
+            &base,
+            "src/c.txt",
+            &c3,
+            &hs.receipt_path("T003"),
+            &fp3,
+            "w3"
+        ),
+        pending_row("T004", &wr, &base, "src/d.txt", &fp4),
+    ));
+
+    // Mutate T001 contract -> T001 invalidated, T002/T003 transitively blocked, T004 still eligible.
+    hs.write_plan(&plan.replace("AC1: a", "AC1: a-v2"));
+    let (rc_chk, j_chk, raw_chk) = hs.run_check_json(&[]);
+    assert_eq!(rc_chk, 2, "{raw_chk}");
+    let elig = json_str_array(&j_chk, "eligible_candidates");
+    assert!(
+        elig.iter().any(|t| t == "T004"),
+        "independent T004 must remain eligible: {raw_chk}"
+    );
+    assert!(
+        !elig.iter().any(|t| t == "T002" || t == "T003"),
+        "T002/T003 must not be eligible: {raw_chk}"
+    );
+    let trans = json_str_array(&j_chk, "affected_transitive_deps");
+    assert!(
+        trans.iter().any(|t| t.starts_with("T002:"))
+            && trans.iter().any(|t| t.starts_with("T003:")),
+        "expected T002 & T003 in affected_transitive_deps: {raw_chk}"
+    );
+
+    // resume-packet agrees with run-check on eligible T004 and attention status.
+    let (rc_res, o_res, e_res) = hs.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--resume-packet",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(rc_res, 2, "{o_res}\n{e_res}");
+    assert!(
+        o_res.contains("T004"),
+        "resume-packet must preserve eligible T004: {o_res}"
+    );
+
+    // Rejected --accept-result for invalidated T001 leaves progress.md bytes untouched.
+    let prog_path = hs.run_dir.join("progress.md");
+    let prog_before = fs::read(&prog_path).unwrap();
+    let (rc_acc, o_acc, e_acc) = hs.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        &hs.namespace,
+        "--run-id",
+        &hs.run_id,
+        "--accept-result",
+        "task=T001,agent=w1,fp=0000000000000000,plan_version=1,status=completed,mode=SHARED_DISJOINT_WRITES,worker_root=.,output=none",
+    ]);
+    assert_ne!(
+        rc_acc, 0,
+        "stale/mismatched --accept-result must fail closed: {o_acc}\n{e_acc}"
+    );
+    assert_eq!(
+        fs::read(&prog_path).unwrap(),
+        prog_before,
+        "rejected --accept-result must not mutate progress.md"
+    );
+
+    // 2. SINGLE_AGENT_LIMIT blocks HIGH declared risk across both run-check and merge-policy-check.
+    let hs_hi = RunHarness::new("prc-xconsumer-sal", "ship");
+    let b_hi = hs_hi.head_sha();
+    let plan_hi = concat!(
+        "# High Risk SAL\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: XS (~1f,~2L,1a)\n- risk: HIGH\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: docs/sal.md\n- acceptance_criteria:\n  - AC1: doc\n- verification: echo ok\n",
+    );
+    hs_hi.write_plan(plan_hi);
+    let c_hi = hs_hi.commit_file("docs/sal.md", "sal\n", "T001");
+    assert_eq!(
+        hs_hi
+            .verify_task(&hs_hi.repo, "T001", ok_cmd(), "docs/sal.md")
+            .0,
+        0
+    );
+    let wr_hi = hs_hi.repo_str();
+    let fp_hi = hs_hi.task_fp("T001");
+    let hdr_hi = hs_hi
+        .progress_header(&b_hi, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    hs_hi.write_progress(&format!(
+        "{hdr_hi}{}",
+        done_row(
+            "T001",
+            &wr_hi,
+            &b_hi,
+            "docs/sal.md",
+            &c_hi,
+            &hs_hi.receipt_path("T001"),
+            &fp_hi,
+            "w1"
+        )
+    ));
+    let led_hi = hs_hi.run_dir.join("review-loop/final/ledger.md");
+    let led_hi_str = led_hi.to_string_lossy().into_owned();
+    assert_eq!(
+        hs_hi
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                &wr_hi,
+                "--ledger-path",
+                &led_hi_str,
+                "--base-sha",
+                &b_hi,
+                "--max-passes",
+                "5",
+                "--review-independence",
+                "SINGLE_AGENT_LIMIT",
+            ])
+            .0,
+        0
+    );
+    assert_eq!(
+        hs_hi
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                &wr_hi,
+                "--ledger-path",
+                &led_hi_str,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--cross-unit-status",
+                "REVIEWED",
+                "--review-independence",
+                "SINGLE_AGENT_LIMIT",
+            ])
+            .0,
+        0
+    );
+    let (rc_sal, j_sal, raw_sal) = hs_hi.run_check_json(&[]);
+    assert_eq!(
+        rc_sal, 2,
+        "SINGLE_AGENT_LIMIT must block HIGH declared risk: {raw_sal}"
+    );
+    assert_eq!(
+        j_sal
+            .get("governance")
+            .and_then(|g| g.get("editorial_authority"))
+            .and_then(|v| v.as_str()),
+        Some("LEDGER_SINGLE_AGENT_LIMIT"),
+        "expected LEDGER_SINGLE_AGENT_LIMIT: {raw_sal}"
+    );
+    let (rc_rl, o_rl, e_rl) = hs_hi.b3(&[
+        "guard",
+        "review-ledger",
+        "--action",
+        "check",
+        "--repo-root",
+        &wr_hi,
+        "--ledger-path",
+        &led_hi_str,
+    ]);
+    assert_eq!(
+        rc_rl, 0,
+        "review-ledger check should report PASS(indep=SINGLE_AGENT_LIMIT): {o_rl}\n{e_rl}"
+    );
+    assert!(
+        o_rl.contains("review_independence=SINGLE_AGENT_LIMIT"),
+        "expected review_independence=SINGLE_AGENT_LIMIT from review-ledger check: {o_rl}\n{e_rl}"
+    );
+    let (rc_mp, o_mp, e_mp) = hs_hi.b3(&[
+        "guard",
+        "merge-policy-check",
+        "--repo-root",
+        &wr_hi,
+        "--ledger-path",
+        &led_hi_str,
+        "--base-sha",
+        &b_hi,
+        "--head-sha",
+        &c_hi,
+        "--local-only",
+    ]);
+    assert_ne!(
+        rc_mp, 0,
+        "merge-policy-check must not authorize merge for SINGLE_AGENT_LIMIT: {o_mp}\n{e_mp}"
+    );
+
+    // 3. Stale ledger (head_sha != live_head) must report editorial_authority=STALE, never LEDGER_PASS (Finding 1).
+    let hs_st = RunHarness::new("prc-xconsumer-stale-led", "ship");
+    let b_st = hs_st.head_sha();
+    let plan_st = concat!(
+        "# Low Risk Stale Ledger\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: XS (~1f,~2L,1a)\n- risk: LOW\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: docs/st.md\n- acceptance_criteria:\n  - AC1: doc\n- verification: echo ok\n",
+    );
+    hs_st.write_plan(plan_st);
+    let c_st = hs_st.commit_file("docs/st.md", "v1\n", "T001");
+    assert_eq!(
+        hs_st
+            .verify_task(&hs_st.repo, "T001", ok_cmd(), "docs/st.md")
+            .0,
+        0
+    );
+    let wr_st = hs_st.repo_str();
+    let fp_st = hs_st.task_fp("T001");
+    let hdr_st = hs_st
+        .progress_header(&b_st, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    hs_st.write_progress(&format!(
+        "{hdr_st}{}",
+        done_row(
+            "T001",
+            &wr_st,
+            &b_st,
+            "docs/st.md",
+            &c_st,
+            &hs_st.receipt_path("T001"),
+            &fp_st,
+            "w1",
+        )
+    ));
+    let led_st = hs_st.run_dir.join("review-loop/final/ledger.md");
+    let led_st_str = led_st.to_string_lossy().into_owned();
+    assert_eq!(
+        hs_st
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--repo-root",
+                &wr_st,
+                "--ledger-path",
+                &led_st_str,
+                "--base-sha",
+                &b_st,
+                "--max-passes",
+                "5",
+                "--review-independence",
+                "INDEPENDENT",
+            ])
+            .0,
+        0
+    );
+    assert_eq!(
+        hs_st
+            .b3(&[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                &wr_st,
+                "--ledger-path",
+                &led_st_str,
+                "--unit-id",
+                "U01",
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--cross-unit-status",
+                "REVIEWED",
+                "--review-independence",
+                "INDEPENDENT",
+            ])
+            .0,
+        0
+    );
+    // Advance live HEAD after ledger was recorded so li.head_sha != live_head.
+    let _c_st2 = hs_st.commit_file("docs/other.md", "advance\n", "advance head");
+    let (rc_st, j_st, raw_st) = hs_st.run_check_json(&[]);
+    assert_eq!(rc_st, 2, "stale ledger must block completion: {raw_st}");
+    assert_eq!(
+        j_st.get("governance")
+            .and_then(|g| g.get("editorial_authority"))
+            .and_then(|v| v.as_str()),
+        Some("STALE"),
+        "stale ledger with head_sha != live_head must emit editorial_authority=STALE: {raw_st}"
     );
 }

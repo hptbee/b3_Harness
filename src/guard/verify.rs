@@ -101,7 +101,10 @@ pub(crate) fn peek_receipt_attempt_binding(
             .ok()?;
     let kv = parse_receipt_kv(&raw).ok()?;
     if kv.get("schema").map(String::as_str) != Some("b3-verify-v1")
-        || kv.get("status").map(String::as_str) != Some("PASS")
+        || !kv
+            .get("status")
+            .and_then(|s| ReceiptStatus::parse(s))
+            .is_some_and(ReceiptStatus::is_pass)
         || kv.get("exit_code").map(String::as_str) != Some("0")
         || kv.get("task_id").map(String::as_str) != Some(expected_task_id)
     {
@@ -172,9 +175,123 @@ pub(crate) fn peek_receipt_attempt_binding(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    Pass,
+    Fail,
+    Timeout,
+    InputMutated,
+    Unproven,
+}
+
+impl ReceiptStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "PASS" => Some(Self::Pass),
+            "FAIL" => Some(Self::Fail),
+            "TIMEOUT" => Some(Self::Timeout),
+            "INPUT_MUTATED" => Some(Self::InputMutated),
+            "UNPROVEN" => Some(Self::Unproven),
+            _ => None,
+        }
+    }
+
+    pub fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    CommandFailed,
+    ToolUnavailable,
+    Timeout,
+    InputMutated,
+    CaseUnproven,
+}
+
+impl FailureKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "command_failed" => Some(Self::CommandFailed),
+            "tool_unavailable" => Some(Self::ToolUnavailable),
+            "timeout" => Some(Self::Timeout),
+            "input_mutated" => Some(Self::InputMutated),
+            "case_unproven" => Some(Self::CaseUnproven),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifierKind {
+    Fresh,
+    ReusedReceipt,
+}
+
+impl VerifierKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "fresh" => Some(Self::Fresh),
+            "reused_receipt" => Some(Self::ReusedReceipt),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationState {
+    Missing,
+    FreshPass,
+    ValidatedReuse,
+    Unproven,
+    Failed,
+    Timeout,
+    InputMutated,
+    Stale,
+    Corrupt,
+}
+
+impl VerificationState {
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::FreshPass | Self::ValidatedReuse)
+    }
+
+    pub fn from_valid_verifier_kind(kind_raw: Option<&str>) -> Self {
+        match kind_raw.and_then(VerifierKind::parse) {
+            Some(VerifierKind::ReusedReceipt) => Self::ValidatedReuse,
+            _ => Self::FreshPass,
+        }
+    }
+
+    pub fn from_check_failure(code: i32, msg: &str, receipt_status: Option<&str>) -> Self {
+        if code == 2
+            || msg.starts_with("VERIFY_STALE:")
+            || msg.starts_with("VERIFY_CONTRACT_MISMATCH:")
+        {
+            return Self::Stale;
+        }
+        if msg.starts_with("VERIFY_MISSING:") {
+            return Self::Missing;
+        }
+        if msg.starts_with("VERIFY_CORRUPT:") {
+            return Self::Corrupt;
+        }
+        if msg.starts_with("VERIFY_FAILED") {
+            return match receipt_status.and_then(ReceiptStatus::parse) {
+                Some(ReceiptStatus::Timeout) => Self::Timeout,
+                Some(ReceiptStatus::InputMutated) => Self::InputMutated,
+                _ => Self::Failed,
+            };
+        }
+        Self::Unproven
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyReceiptResult {
     pub code: i32,
+    pub state: VerificationState,
     pub message: String,
     pub relevant_paths_csv: String,
     pub unstaged_in_scope: Vec<String>,
@@ -2524,7 +2641,7 @@ fn validate_v2_receipt_attempt_and_provenance(
             if !super::paths::is_usable_dispatch(d) {
                 return Err(format!(
                     "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' exited with non-completed outcome '{}'",
-                    d.exit_outcome
+                    d.state.wire_exit_outcome()
                 ));
             }
             if rec_contract_fp.is_empty() || rec_contract_fp != d.dispatch_fingerprint {
@@ -2540,7 +2657,7 @@ fn validate_v2_receipt_attempt_and_provenance(
                 }
             }
             if let Some(dest) = reuse_dest {
-                if d.state == "active" {
+                if d.state.is_active() {
                     let same_active_self = dest
                         .dest_run_dir
                         .is_some_and(|dd| is_same_run_dir(dd, rdir))
@@ -2569,12 +2686,14 @@ fn validate_v2_receipt_attempt_and_provenance(
                     .filter(|x| super::paths::is_usable_dispatch(x))
                     .filter_map(|x| x.attempt_seq)
                     .max();
-                if let Some(max_s) = latest_usable_seq {
-                    if max_s > seq {
-                        return Err(format!(
-                            "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' was superseded by newer attempt '{task_id}#{max_s}'"
-                        ));
-                    }
+                if matches!(
+                    d.state.with_superseded(d.attempt_seq, latest_usable_seq),
+                    super::paths::DispatchState::Superseded
+                ) {
+                    let max_s = latest_usable_seq.unwrap();
+                    return Err(format!(
+                        "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' was superseded by newer attempt '{task_id}#{max_s}'"
+                    ));
                 }
             }
         } else {
@@ -2792,10 +2911,11 @@ fn validate_v2_receipt_attempt_and_provenance(
                     "VERIFY_ATTEMPT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' not found"
                 ));
             };
-            if hrec.state != "exited" || hrec.exit_outcome != "completed" {
+            if !hrec.state.is_usable_for_reuse_source() {
                 return Err(format!(
                     "VERIFY_ATTEMPT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' is not completed (state={}, outcome={})",
-                    hrec.state, hrec.exit_outcome
+                    hrec.state.wire_state(),
+                    hrec.state.wire_exit_outcome()
                 ));
             }
             if reuse_dest.is_some() {
@@ -2843,9 +2963,15 @@ fn test_verify_receipt_inner(
     Option<ReceiptSummary>,
 ) {
     let fail_res_with_summary = |code: i32, msg: String, summary: Option<ReceiptSummary>| {
+        let state = VerificationState::from_check_failure(
+            code,
+            &msg,
+            summary.as_ref().map(|s| s.status.as_str()),
+        );
         (
             VerifyReceiptResult {
                 code,
+                state,
                 message: msg,
                 relevant_paths_csv: String::new(),
                 unstaged_in_scope: Vec::new(),
@@ -2926,23 +3052,17 @@ fn test_verify_receipt_inner(
     if !valid_exit_code_str(&kv["exit_code"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid exit_code".to_string());
     }
-    if !matches!(
-        kv["status"].as_str(),
-        "PASS" | "FAIL" | "TIMEOUT" | "INPUT_MUTATED" | "UNPROVEN"
-    ) {
+    let Some(parsed_status) = ReceiptStatus::parse(&kv["status"]) else {
         return fail_res(
             1,
             format!("VERIFY_CORRUPT: invalid status '{}'", kv["status"]),
         );
-    }
+    };
     if let Some(fk) = kv.get("failure_kind") {
-        if !matches!(
-            fk.as_str(),
-            "command_failed" | "tool_unavailable" | "timeout" | "input_mutated" | "case_unproven"
-        ) {
+        if FailureKind::parse(fk).is_none() {
             return fail_res(1, format!("VERIFY_CORRUPT: invalid failure_kind '{fk}'"));
         }
-        if kv["status"] == "PASS" {
+        if parsed_status.is_pass() {
             return fail_res(
                 1,
                 "VERIFY_CORRUPT: PASS receipt cannot set failure_kind".to_string(),
@@ -3632,9 +3752,12 @@ fn test_verify_receipt_inner(
         kv["scope"],
         &kv["tree_hash"][..12]
     );
+    let state =
+        VerificationState::from_valid_verifier_kind(kv.get("verifier_kind").map(String::as_str));
     (
         VerifyReceiptResult {
             code: 0,
+            state,
             message: msg,
             relevant_paths_csv: rel_csv,
             unstaged_in_scope: cur.unstaged_in_scope,
@@ -5686,7 +5809,7 @@ fn prefilter_reuse_candidate(
     let scope = get("scope");
     let rel_paths = get("relevant_paths");
     if schema != "b3-verify-v1"
-        || status != "PASS"
+        || !ReceiptStatus::parse(status).is_some_and(ReceiptStatus::is_pass)
         || exit_code != "0"
         || cmd_sha != expected_cmd_sha
         || env_hash != cur_env_hash
@@ -7410,7 +7533,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 == Some(super::fingerprint::CANONICAL_FINGERPRINT_VERSION)
                             && kv.get("verifier_kind").is_some_and(|v| !v.is_empty()));
                     let cand_is_active_self = bound_dispatch_rec.as_ref().is_some_and(|b| {
-                        b.is_active
+                        b.state.is_active()
                             && b.attempt_seq.is_some()
                             && existing_task == eff_task_id
                             && kv
@@ -12505,5 +12628,86 @@ mod tests {
             super::resolve_temp_candidate_path(win_root, std::ffi::OsStr::new("D:tmp_work")),
             std::path::PathBuf::from("D:tmp_work")
         );
+    }
+
+    #[test]
+    fn v293_prc_verification_state_matrix() {
+        use super::{FailureKind, ReceiptStatus, VerificationState, VerifierKind};
+
+        assert_eq!(
+            VerificationState::from_valid_verifier_kind(Some("fresh")),
+            VerificationState::FreshPass
+        );
+        assert_eq!(
+            VerificationState::from_valid_verifier_kind(Some("reused_receipt")),
+            VerificationState::ValidatedReuse
+        );
+        assert_eq!(
+            VerificationState::from_valid_verifier_kind(None),
+            VerificationState::FreshPass
+        );
+        assert!(VerificationState::FreshPass.is_valid());
+        assert!(VerificationState::ValidatedReuse.is_valid());
+        assert!(ReceiptStatus::parse("PASS").is_some_and(ReceiptStatus::is_pass));
+        assert!(FailureKind::parse("timeout").is_some());
+        assert_eq!(
+            VerifierKind::parse("reused_receipt"),
+            Some(VerifierKind::ReusedReceipt)
+        );
+
+        for (code, msg, status, expected) in [
+            (
+                2,
+                "VERIFY_STALE: tree changed",
+                None,
+                VerificationState::Stale,
+            ),
+            (
+                1,
+                "VERIFY_CONTRACT_MISMATCH: ac changed",
+                None,
+                VerificationState::Stale,
+            ),
+            (
+                1,
+                "VERIFY_MISSING: absent",
+                None,
+                VerificationState::Missing,
+            ),
+            (
+                1,
+                "VERIFY_CORRUPT: bad json",
+                None,
+                VerificationState::Corrupt,
+            ),
+            (
+                1,
+                "VERIFY_FAILED: timeout",
+                Some("TIMEOUT"),
+                VerificationState::Timeout,
+            ),
+            (
+                1,
+                "VERIFY_FAILED: mutated",
+                Some("INPUT_MUTATED"),
+                VerificationState::InputMutated,
+            ),
+            (
+                1,
+                "VERIFY_FAILED: exit 1",
+                Some("FAIL"),
+                VerificationState::Failed,
+            ),
+            (
+                1,
+                "VERIFY_CASE_UNPROVEN: missing",
+                Some("UNPROVEN"),
+                VerificationState::Unproven,
+            ),
+        ] {
+            let st = VerificationState::from_check_failure(code, msg, status);
+            assert_eq!(st, expected, "code={code} msg={msg} status={status:?}");
+            assert!(!st.is_valid());
+        }
     }
 }
