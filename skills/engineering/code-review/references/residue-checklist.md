@@ -6,14 +6,14 @@ Reference for [`../SKILL.md`](../SKILL.md) (local-diff simplification/residue; s
 
 ## Implementation residue (risk-based)
 
-- Duplicated business logic, state, derived state, validation, mappings, conditions, or configuration
+- Duplicated authoritative logic, business rules, state, derived state, validation (parallel validators/decision points), mappings, conditions, or configuration
 - Unreachable paths, obsolete fallback behavior, or stale compatibility shims
 - Dead feature flags, leftover migration logic, or temporary workarounds turned permanent
 - Unnecessary defensive layers, wrappers, React effects, or duplicate subscriptions
 - Pass-through wrappers or abstractions whose original consumer disappeared
 - Obsolete overloads, stale DTO/model fields, duplicated API contracts, or obsolete cache layers
 - Defensive guards for states proven impossible or irrelevant by current contracts
-- Complexity or residue introduced by previous fix iterations (superseded guards, layered workarounds)
+- Complexity or residue accumulated across previous remediation rounds (superseded guards, layered workarounds)
 - Comments describing removed behavior, completed TODOs, or obsolete tests for removed behavior
 - Old code paths retained after a replacement became canonical
 
@@ -24,18 +24,18 @@ Reference for [`../SKILL.md`](../SKILL.md) (local-diff simplification/residue; s
 - Excessive validation or schema machinery for low-risk convenience features
 - Reimplementation of standard library or native platform/tool functionality
 - Unnecessary configuration layers or indirection for simple options
-- Implementation and test scaffolding disproportionate to actual requirements (render-only padding, mock-echo, test-only hooks)
+- Excessive regression fixture duplication (copy-pasted harnesses, giant-test accretion) or disproportionate scaffolding (render-only padding, mock-echo, test-only hooks)
 
 ## Classification & Fix Order
 
 | Class | Meaning | Action |
 | --- | --- | --- |
-| **CONFIRMED** (`CONFIRMED REDUNDANCY` / evidenced `CONFIRMED` overengineering) | Repo evidence proves no remaining responsibility, full duplication, or a concrete simpler alternative meeting all criteria below (never LOC alone) | Map to `simplification` + `CONFIRMED`; fix via **Delete → Simplify → Optimize** |
+| **CONFIRMED** (`CONFIRMED REDUNDANCY` / evidenced `CONFIRMED` overengineering) | Provides all four: (1) concrete evidence, (2) the unnecessary behavior or implementation, (3) a simpler viable alternative, and (4) evidence that required invariants remain preserved | Map to `simplification` + `CONFIRMED`; fix via **Delete → Simplify → Optimize** |
 | **SPECULATIVE** (`LIKELY REDUNDANT`) | Strong signal, but a dependency, requirement, or simpler alternative remains unproven | Keep `SPECULATIVE` / non-blocking; do not delete without proof |
-| **INTENTIONAL COMPLEXITY** | Concrete requirement holds (security, correctness, portability, compatibility, explicit spec, verified perf, external consumer) | Accept / preserve; do not flag or simplify away |
+| **INTENTIONAL COMPLEXITY** | Concrete requirement holds (correctness, security, reliability, concurrency, portability, compatibility, explicit spec, verified perf, external consumer) | Accept / preserve; do not flag or simplify away |
 | **UNKNOWN** | Insufficient evidence to judge safety | Do not convert uncertainty into deletion |
 
-Require a concrete simpler alternative meeting ALL security, correctness, portability, compatibility, and verified performance requirements—and **production-consumer verification** (`unit tests != runtime/production caller`, checking runtime entrypoints separately from tests) for unused/orphan symbols—before classifying overengineering or dead code as `CONFIRMED`. Fix confirmed overengineering using **Delete → Simplify → Optimize** (remove dead/redundant code first, simplify remaining logic/layers, optimize only with bottleneck evidence); never sacrifice correctness or security for lower LOC, never flag on line count alone, and never perform aesthetic line-count golf or unrelated refactors.
+Every blocking complexity finding requires **all four elements** above plus **production-consumer verification** (`unit tests != runtime/production caller`, checking runtime entrypoints separately from tests) for unused/orphan symbols. Do **not** block on personal style, file length, LOC alone, or hypothetical future simplification. Fix confirmed overengineering using **Delete → Simplify → Optimize** (remove dead/redundant code first, simplify remaining logic/layers, optimize only with bottleneck evidence); never sacrifice correctness, security, reliability, or concurrency for brevity, and never perform aesthetic line-count golf or unrelated refactors.
 
 ## Review passes: invariants, outside-diff & test/scaffolding gates
 

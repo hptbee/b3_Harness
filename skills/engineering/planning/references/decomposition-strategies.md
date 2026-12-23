@@ -16,6 +16,8 @@ Load for **`>=M` size or `>=MEDIUM`-risk tasks (including `XS`/`S` `HIGH`/`CRITI
 
 **Why horizontal layer splits are rejected by default:** slicing `models -> services -> endpoints -> tests` creates fake sequential `depends_on`, defers integration and behavioral proof until the final layer, prevents independent review/rejection of slices, and triggers cross-layer signature churn. Use layer splits **only** if each layer verifies independently with real contracts and zero deferred test debt.
 
+**Smallest sufficient boundary:** before proposing new components, identify the smallest sufficient change boundary and inspect existing authoritative implementations. Separate required current behavior from speculative improvements, keep unrelated improvements outside the task, and avoid unnecessary task fragmentation or speculative abstraction. Preserve legitimate cross-cutting changes and migrations when requirements demand them; never add extra mandatory planning artifacts.
+
 ## 2. Goal-Backward Completeness Check
 
 Before admitting a plan, trace backward from every observable objective:

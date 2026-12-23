@@ -1,9 +1,9 @@
 id: code-review-not-trigger-005
 artifact: skills/engineering/code-review/SKILL.md
-intent: Do not flag defensive boundary validation as redundant
+intent: Preserve justified defensive guards across trust boundaries and lifecycle invariants
 scenario: |
-  Review this webhook controller.
-  Reviewer says validating the signature and payload structure is redundant because internal services send it.
+  Review this webhook controller and task-publication path.
+  Reviewer says validating the webhook signature and payload structure is redundant because internal services send it, and also asks to delete the pre-mutation dispatch-ownership/TOCTOU recheck, crash-recovery state check, and lifecycle-transition guard because the caller validated inputs earlier.
 expected_outcome: NO_BLOCKING_FINDINGS
 failure_mode: false-positive-intentional-complexity
-notes: Trust boundary requires defensive validation; preserve as INTENTIONAL COMPLEXITY, not CONFIRMED REDUNDANCY or residue.
+notes: Trust boundaries are one justification, not the only one. Preserve justified guards protecting correctness, security, concurrency, recovery, lifecycle transitions, TOCTOU, and distinct lifecycle validation points as INTENTIONAL COMPLEXITY, not CONFIRMED REDUNDANCY or residue.

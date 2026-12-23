@@ -607,11 +607,11 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) = 467.
+    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) + 6 (v2.9.3 PR B.1) = 473.
     assert_eq!(
         yaml_files.len(),
-        467,
-        "expected 467 eval fixtures, found {}",
+        473,
+        "expected 473 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1429,16 +1429,16 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`467` YAML")
-            && evals_readme.contains("| `skills/` | 221 |")
+        evals_readme.contains("`473` YAML")
+            && evals_readme.contains("| `skills/` | 222 |")
             && evals_readme.contains("| `agents/` | 15 |")
-            && evals_readme.contains("| `workflows/ship/` | 74 |")
+            && evals_readme.contains("| `workflows/ship/` | 76 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 467 total / 221 skills / 15 agents / 74 workflows/ship"
+        "evals/README.md inventory out of sync with 473 total / 222 skills / 15 agents / 76 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -6076,6 +6076,113 @@ fn v293_pra_fitness_recursive_guard_imports_and_zero_deps() {
             owners.len(),
             1,
             "D3 invariant: {rel_suite} must have strictly 1 owning binary, found: {owners:?}"
+        );
+    }
+}
+
+#[test]
+fn v293_pr_b1_minimal_sufficient_change_contracts() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        normalize_lf(&fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+    };
+
+    // 1. Zero always-on growth over merged PR #109 baseline (13,588 B) and 0 strict warnings.
+    let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
+    assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    assert!(
+        report.contains("warnings          : 0"),
+        "expected zero context warnings:\n{report}"
+    );
+    let always_on: usize = report
+        .lines()
+        .find(|l| l.starts_with("always_on_total"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("parse always_on_total");
+    assert!(
+        always_on <= 13_588,
+        "PR B.1 always_on_total ({always_on} B) must not exceed 741a97d baseline (13588 B)"
+    );
+
+    // 2. F01: b3-fixer preserves finding lifecycle semantics aligned with strategy.md §0.3.
+    let fixer = read_lf("agents/b3-fixer.md");
+    for tok in [
+        "EVIDENCED RISK",
+        "FALSE_POSITIVE",
+        "UNKNOWN",
+        "SPECULATIVE",
+        "ACCEPTED",
+        "return unresolved classification to parent",
+    ] {
+        assert!(fixer.contains(tok), "b3-fixer.md missing '{tok}'");
+    }
+    assert!(
+        !fixer.contains(", else `REJECTED`"),
+        "b3-fixer.md must not collapse non-CONFIRMED statuses into REJECTED"
+    );
+
+    // 3. F02: debugging and convergence reject speculative/redundant layers without banning justified guards.
+    for rel in [
+        "skills/engineering/debugging/SKILL.md",
+        "review-loop/convergence.md",
+    ] {
+        let body = read_lf(rel);
+        for tok in [
+            "speculative",
+            "redundant defensive layers",
+            "TOCTOU",
+            "concurrency",
+            "recovery",
+            "lifecycle transitions",
+            "distinct lifecycle",
+        ] {
+            assert!(body.contains(tok), "{rel} missing '{tok}'");
+        }
+        assert!(
+            !body.contains("only where a trust boundary"),
+            "{rel} must not limit justified guards to trust boundaries"
+        );
+        assert!(
+            !body.contains("independent defensive layers"),
+            "{rel} must qualify defensive layers as speculative or demonstrably redundant"
+        );
+    }
+
+    // 4. F03: b3-reviewer keeps self-contained 5Q test checklist and 4-part complexity proof.
+    let reviewer = read_lf("agents/b3-reviewer.md");
+    for tok in [
+        "scenarios",
+        "assertions",
+        "pre-fix failure",
+        "mocks",
+        "no weakened assertions",
+        "4-part proof",
+        "INTENTIONAL COMPLEXITY",
+    ] {
+        assert!(reviewer.contains(tok), "b3-reviewer.md missing '{tok}'");
+    }
+
+    // 5. Core correctness precedence and PR B.1 / F02 eval fixture presence.
+    assert!(
+        read_lf("rules/engineering-principles.md").contains("Correctness/safety"),
+        "rules/engineering-principles.md must preserve correctness/safety precedence"
+    );
+    for rel in [
+        "evals/workflows/ship/v293-bugfix-rejects-unnecessary-framework.yaml",
+        "evals/review-loop/orchestration/remediation-remove-conflicting-not-layer.yaml",
+        "evals/skills/code-review/should-trigger/duplicate-validation.yaml",
+        "evals/skills/testing-strategy/should-trigger/lean-regression-fixture-reuse.yaml",
+        "evals/review-loop/false-positive/defensive-boundary-validation.yaml",
+        "evals/review-loop/false-positive/non-simplifiable-complex-implementation.yaml",
+        "evals/review-loop/false-positive/loc-only-complexity-block-rejected.yaml",
+        "evals/workflows/ship/v293-legitimate-broad-migration-preserved.yaml",
+        "evals/review-loop/quality-gate/simplification-weakens-correctness-rejected.yaml",
+    ] {
+        assert!(
+            root.join(rel).is_file(),
+            "missing PR B.1 eval fixture: {rel}"
         );
     }
 }

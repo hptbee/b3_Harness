@@ -1,0 +1,9 @@
+id: ship-v293-legitimate-broad-migration-preserved
+artifact: skills/engineering/planning/SKILL.md
+intent: Preserve a legitimate broad cross-cutting migration with demonstrated multi-module requirements instead of rejecting or over-fragmenting it
+scenario: |
+  A contract change replaces a deprecated authentication token format across six callers, one schema migration, and shared integration tests in one coordinated plan backed by concrete caller references and migration invariants.
+  The plan uses cohesive vertical slices that migrate producers, consumers, and tests together without introducing speculative abstractions or unrelated cleanups.
+expected_outcome: PASS
+failure_mode: over-rejecting-legitimate-broad-change
+notes: Minimal sufficient change preserves legitimate cross-cutting changes and migrations when requirements demand them; avoid artificial micro-fragmentation or refusing necessary breadth.

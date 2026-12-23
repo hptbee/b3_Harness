@@ -1,0 +1,9 @@
+id: ship-v293-bugfix-rejects-unnecessary-framework
+artifact: skills/engineering/problem-solving/references/build-method.md
+intent: A simple bugfix must patch the authoritative decision point instead of introducing an unnecessary generic framework
+scenario: |
+  A single retry timeout bug is traced to one off-by-one comparison in an existing helper.
+  Instead of fixing that authoritative decision point, the implementer introduces a new RetryPolicyRegistry, Strategy trait hierarchy, and config loader for hypothetical future policies.
+expected_outcome: FAIL
+failure_mode: unnecessary-framework-for-simple-bugfix
+notes: Apply the ordered preference (remove -> reuse authoritative -> simplify/extend -> add only for demonstrated gaps); require a concrete current need for new abstractions, configuration, persistence, or dependencies.

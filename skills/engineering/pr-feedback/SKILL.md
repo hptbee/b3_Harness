@@ -18,7 +18,7 @@ SCM-neutral method for `resolve`, `reply`, and `comment` reusing B3 review, fix,
 
 ### `resolve` (`b3-pr-resolve`)
 - Validate feedback against requirements, callers, and tests; assign `SHARED_READ_ONLY` analyzers distinct root causes, classify per `thread-lifecycle.md`, group duplicates, and clarify coupled ambiguous asks before edits.
-- Fix each `CONFIRMED` root cause once via `problem-solving`, `verification`, and `b3-reviewer`; admit disjoint fixes via `check-wave --partition` (`dispatch-naming.md`), reuse repros, and batch checks cleanly.
+- Fix each `CONFIRMED` root cause once via `problem-solving`, `b3-fixer` (remove conflicting logic over layering guards), `verification`, and `b3-reviewer`; admit disjoint fixes via `check-wave --partition` (`dispatch-naming.md`), reuse repros, and batch checks.
 - Resolve eligible `review_thread` items only with exact-commit receipts and proven fix relevance per `thread-lifecycle.md` §3; general comments get permalink replies.
 
 ### `reply` (`b3-pr-reply`)

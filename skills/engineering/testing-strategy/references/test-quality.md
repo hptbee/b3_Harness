@@ -20,6 +20,14 @@ Every meaningful test establishes:
 - Arbitrary `sleep` delays as concurrency proof (prefer deterministic barriers/latches).
 - Blind deletion of skipped/ignored tests without unskipping/running or proving removal.
 
+### Regression Fixture Efficiency
+
+- Reuse existing fixtures, builders, and setup helpers before creating new harness copies.
+- Parameterize genuinely equivalent behavioral variants; avoid redundant tests proving the same behavior.
+- Prefer small independent regression scenarios over continuously appending unrelated cases to giant tests.
+- Preserve positive controls, meaningful negative controls, boundary coverage, and independent expectations.
+- Never weaken assertions or coverage to reduce LOC, and avoid introducing abstract test infrastructure prematurely.
+
 ## 3. Discriminating Controls (Choose Only Applicable)
 
 Protect both the newly corrected behavior and relevant previously valid behavior using controlled event ordering (deferred promises/barriers/latches) over sleeps. Pick only controls matching the task's risk:

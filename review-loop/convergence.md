@@ -28,9 +28,9 @@ Reuse existing B3 statuses (`OPEN`, `FIXED`, `VERIFIED`, `REJECTED`, `ACCEPTED`,
 When fixing `CONFIRMED` findings (only inside fix-enabled workflows):
 1. State the violated invariant and root cause before editing.
 2. Search affected scope across all applicable sibling surfaces (`review-quality.md` §5) for equivalent defects before patching; escalate explicit scope expansion when siblings lie outside owned files.
-3. Consolidate symptoms sharing one root cause, batch compatible non-conflicting edits cleanly, and keep distinct defect locations independently verified.
+3. Consolidate symptoms sharing one root cause, fix at the authoritative decision point (prefer removing conflicting logic over adding exceptions), batch compatible non-conflicting edits cleanly, and keep distinct defect locations independently verified.
 4. Allow parallel fixes only under verified disjoint ownership (`check-wave --partition`) and verify integrated post-merge behavior rather than assuming unit passes compose.
-5. Reject symptom-only patches, partial caller fixes, unrelated refactoring, speculative defensive layers, lowered test assertions, or unmeasured performance/complexity regressions.
+5. Reassess previous fixes that became redundant and review the cumulative remediation diff when complexity grows; reject symptom-only patches, partial caller fixes, unrelated refactoring, speculative or demonstrably redundant defensive layers, lowered test assertions, or unmeasured performance/complexity regressions (preserve justified guards protecting correctness, security, concurrency, recovery, lifecycle transitions, TOCTOU, trust boundaries, and necessary validation at distinct lifecycle points).
 
 ## 4. Adaptive Convergence & Trajectory Control
 
@@ -38,7 +38,7 @@ Evaluate iteration progress across **multiple signals**: open confirmed blockers
 
 - **Non-linear interpretation:** Flat blocker counts do not automatically indicate stagnation if coverage is expanding and old bugs are retiring; falling counts do not indicate safety if a `CRITICAL` issue appears or fix-induced regressions churn.
 - **Ordered adaptation within existing budgets:**
-  - *Repeated findings / late `S0` bugs / unmasked paths:* stop re-running identical prompts; reassess root cause and design assumptions, trace the complete affected execution path end-to-end, expand missing perspectives/behavioral dimensions, and switch partitioning or remediation strategy.
+  - *Repeated findings / late `S0` bugs / unmasked paths / expanding decision tree:* stop re-running identical prompts or layering fixes onto the same decision tree; reassess root cause and design assumptions, trace the complete affected execution path end-to-end, expand missing perspectives/behavioral dimensions, and switch partitioning or remediation strategy.
   - *Fix A introduces B / `A -> B -> A` oscillation:* diff pre-fix vs post-fix snapshots, freeze opposing edits, add a distinguishing behavior/regression test, and switch approach or escalate before burning turns.
   - *Fixer no-op / recurring finding / missing tool:* trigger `strategy.md` §1 breakers (fresh fixer, bounded `models.rs` escalation, design reassessment) or stop `STUCK` / `INCOMPLETE`.
 - **Immutable budget discipline:** Preserve `review.max_iterations` (`5`) and hierarchical ledger `max_passes` (`12`/`24`+); never extend limits, switch commands, reset counters, or suppress findings to fabricate `PASS`. Reserve sufficient budget for final verification + fresh independent review.

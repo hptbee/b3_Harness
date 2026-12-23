@@ -1,0 +1,9 @@
+id: review-orchestration-013
+artifact: agents/b3-fixer.md
+intent: Repeated remediation rounds must remove conflicting logic and reassess superseded fixes instead of layering speculative or demonstrably redundant defensive guards
+scenario: |
+  Across three review/fix rounds on one authorization helper, each round leaves the prior condition intact and adds another special-case exception and defensive guard in front of it.
+  The cumulative remediation diff expands the same decision tree without confirming whether the earlier guard conflicted with the root cause.
+expected_outcome: FAIL
+failure_mode: remediation-layers-redundant-guards
+notes: Fix the root cause at its authoritative decision point, prefer removing conflicting logic over adding exceptions, reassess redundant prior fixes, review the cumulative remediation diff when complexity grows, and reconsider the approach if fixes keep expanding the same decision tree. Preserve justified guards protecting correctness, security, concurrency, recovery, lifecycle transitions, TOCTOU, trust boundaries, and distinct lifecycle validation points.

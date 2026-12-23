@@ -27,9 +27,9 @@ Check only applicable items inline (no separate per-task report required):
 4. Important failure, retry, timeout, and cleanup/rollback paths handled explicitly?
 5. Planning assumptions still valid (or selectively replanned)?
 6. Key tests capable of catching the intended bug (independent expectations, not mirrored prod logic)?
-7. No missed entrypoints or equivalent sibling implementations?
-8. No unnecessary layers, abstractions, caches, or speculative future-proofing?
-9. No obsolete code, temporary scaffolding, or stray mutations left behind?
+7. No missed entrypoints, equivalent siblings, or parallel/duplicated invariant implementations?
+8. No unnecessary layers, abstractions, caches, speculative fallbacks/compat shims, or future-proofing?
+9. No obsolete code, superseded fix residue, temporary scaffolding, or stray mutations left behind?
 10. Delivered candidate (`HEAD` + tree) matches the verified candidate?
 
 Return a compact criterion-mapped handoff: criteria -> observed outcomes, evidence refs, changed scope, resolved convergence fixes, remaining gaps, `pending_shared_checks`, and relevant failure delta + log ref.
