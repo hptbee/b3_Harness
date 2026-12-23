@@ -1340,7 +1340,7 @@ fn receipt_scope_covers_edited_paths(
     if rec_scope == "ALL" {
         !rel_paths.is_empty()
     } else {
-        let patterns = crate::fs::split_csv_list_as_paths(rec_scope);
+        let patterns = crate::fs::split_canonical_path_csv(rec_scope);
         rel_paths.iter().any(|p| test_path_match(p, &patterns))
     }
 }
@@ -1459,21 +1459,6 @@ fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     check_receipt_freshness_advisory(&root, &receipt_path)
 }
 
-fn parse_run_status_from_progress(raw: &str) -> Option<&str> {
-    for line in raw.lines() {
-        if let Some(after_dash) = line.strip_prefix('-') {
-            let trimmed = after_dash.trim_start_matches([' ', '\t']);
-            if let Some(after_key) = trimmed.strip_prefix("run_status:") {
-                let val = after_key.trim();
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn current_pointer_mtime(
     state_root: &Path,
     wt_root: &Path,
@@ -1521,7 +1506,11 @@ fn inspect_active_run_readonly(event: &NormalizedEvent) -> Option<(String, &'sta
                 continue;
             }
             if let Some(prog_raw) = read_bounded_nonlink_file(&prog_path, 65_536) {
-                if parse_run_status_from_progress(&prog_raw) == Some("PASS") {
+                if crate::guard::paths::read_header_run_status(&prog_raw)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| st.eq_ignore_ascii_case("PASS"))
+                {
                     continue;
                 }
             }
@@ -2349,19 +2338,42 @@ mod tests {
             .stderr
             .contains("b3 guard run-check --resume-packet"));
 
-        // 2b. Completed ship run (run_status: PASS) yields active_run=none and does not shadow active research-ship
+        // 2b. Completed ship run (run_status: PASS, PASS/pass, pass/PASS) yields active_run=none
         let ship_dir = crate::guard::runs::resolve_run(&repo_str, &run_id, "ship", false).unwrap();
+        for status_lines in [
+            "- run_status: PASS\n",
+            "- run_status: PASS\n- run_status: pass\n",
+            "- run_status: pass\n- run_status: PASS\n",
+        ] {
+            fs::write(
+                Path::new(&ship_dir).join("progress.md"),
+                format!("# Progress\n{status_lines}"),
+            )
+            .unwrap();
+            let (resp_pass, _) =
+                run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+            assert!(
+                resp_pass.stderr.contains("active_run=none"),
+                "status={status_lines:?}: {resp_pass:?}"
+            );
+        }
+        // Conflicting PASS/running must NOT be treated as completed.
+        fs::write(
+            Path::new(&ship_dir).join("progress.md"),
+            "# Progress\n- run_status: PASS\n- run_status: running\n",
+        )
+        .unwrap();
+        let (resp_conf, _) =
+            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
+        assert!(
+            resp_conf.stderr.contains(&format!("active_run={run_id}")),
+            "conflicting run_status must stay active: {resp_conf:?}"
+        );
         fs::write(
             Path::new(&ship_dir).join("progress.md"),
             "# Progress\n- run_status: PASS\n",
         )
         .unwrap();
-        let (resp_pass, _) =
-            run_hook("claude", None, Some(&repo_str), None, &claude_payload).unwrap();
-        assert!(
-            resp_pass.stderr.contains("active_run=none"),
-            "{resp_pass:?}"
-        );
 
         let rs_id =
             crate::guard::runs::new_run(&repo_str, "compact-rs", "20261202-0001", "research-ship")

@@ -5279,7 +5279,10 @@ fn pr104r12_2_validate_plan_rejects_comma_scope_and_keeps_readonly_comma() {
         &run_dir.join("master-plan.md"),
         "# R12m\n- plan_id: p\n- version: 1\n## Tasks\n\
          ### T001\n- depends_on: []\n- scope: src/ok.rs\n\
-         - consumed_outputs: `docs/missing, file.md`, T001:`docs/qual, miss.md`\n\
+         - consumed_outputs: `docs/missing, file.md`\n\
+         - acceptance_criteria: AC1: ok\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/t2.rs\n\
+         - consumed_outputs: T001:`docs/qual, miss.md`\n\
          - acceptance_criteria: AC1: ok\n- verification: echo ok\n",
     );
     let fp = "0".repeat(64);

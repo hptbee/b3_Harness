@@ -439,6 +439,42 @@ pub fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
+/// Strips a single pair of balanced outer `[` and `]` around a CSV list while
+/// preserving inner brackets such as Next.js dynamic routes (`src/app/[id]/page.tsx`).
+///
+/// Grammar contract: in bracket-wrapped CSV surfaces (`split_csv_list`, `split_path_csv_checked`,
+/// and `plan.rs` `strip_csv_items_raw`), a single balanced outer `[...]` is always list-wrapper
+/// syntax (matching `[src]` and `[T001]`). Bare standalone root-level bracketed names (`[id]`,
+/// `[...slug]`, `[[...slug]]`) are therefore unwrapped by one pair; pass a `./` prefix
+/// (`./[id]`, `./[...slug]`, `./[[...slug]]`) to name a standalone root-level dynamic-route
+/// directory unambiguously across plan, dispatch/verify, and context-cache surfaces (`[id]/`
+/// also works in plan and dispatch/verify, whereas `context-cache` rejects trailing slashes).
+fn strip_balanced_outer_brackets(trimmed: &str) -> &str {
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2) {
+        return trimmed;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 && idx + ch.len_utf8() < trimmed.len() {
+                    // Outer `[` closes before the end (e.g. `[id]/a.tsx,[slug]/b.tsx`),
+                    // so the brackets belong to items rather than wrapping the list.
+                    return trimmed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
 /// Splits a CSV list (optionally wrapped in `[...]`) into deduplicated items,
 /// preserving first-seen order and skipping empty/`none` items.
 pub fn split_csv_list(csv: &str) -> Vec<String> {
@@ -447,11 +483,7 @@ pub fn split_csv_list(csv: &str) -> Vec<String> {
     if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
         return out;
     }
-    let cleaned = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let cleaned = strip_balanced_outer_brackets(trimmed);
     for part in cleaned.split(',') {
         let item = part.trim();
         if item.is_empty() || item == "none" {
@@ -493,11 +525,7 @@ pub(crate) fn reject_literal_comma_csv(
     if !trimmed.contains(',') {
         return Ok(());
     }
-    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let inner = strip_balanced_outer_brackets(trimmed);
     let segs: Vec<&str> = inner.split(',').collect();
     if segs.len() < 2 {
         return Ok(());
@@ -516,14 +544,41 @@ pub(crate) fn reject_literal_comma_csv(
         for j in (i + 1)..max_j {
             let joined = segs[i..=j].join(",");
             let norm = normalize_path_value(joined.trim().trim_matches('`').trim());
-            if norm.is_empty() || norm.starts_with('/') || has_dotdot_segment(&norm) {
+            if norm.is_empty()
+                || has_dotdot_segment(&norm)
+                || is_unc_or_network_path(&norm, Path::new(&norm))
+            {
                 continue;
             }
-            let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
-            let matched_fs = bases
-                .iter()
-                .any(|b| b.join(&norm).symlink_metadata().is_ok());
-            if matched_known || matched_fs {
+            let is_abs = norm.starts_with('/') || Path::new(&norm).is_absolute();
+            let matched = if is_abs {
+                bases.iter().any(|b| {
+                    if let Some((full, rel)) = resolve_safe_repo_write_path(b, &norm) {
+                        known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&rel))
+                            || full.symlink_metadata().is_ok()
+                    } else {
+                        let b_eff = expand_windows_long_existing_prefix(b);
+                        let rel = get_repo_relative_path(&b_eff, Path::new(&norm));
+                        !rel.is_empty()
+                            && rel != "."
+                            && !rel.starts_with('/')
+                            && !rel.contains(':')
+                            && !Path::new(&rel).is_absolute()
+                            && !has_dotdot_segment(&rel)
+                            && (known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&rel))
+                                || b_eff.join(&rel).symlink_metadata().is_ok())
+                    }
+                })
+            } else if norm.contains(':') {
+                false
+            } else {
+                let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
+                let matched_fs = bases
+                    .iter()
+                    .any(|b| b.join(&norm).symlink_metadata().is_ok());
+                matched_known || matched_fs
+            };
+            if matched {
                 return Err(fail(
                     format!(
                         "{err_prefix}: unsupported comma path '{norm}' cannot be represented in CSV"
@@ -557,11 +612,7 @@ fn split_path_csv_inner(
     if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
         return Ok(list);
     }
-    let cleaned = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let cleaned = strip_balanced_outer_brackets(trimmed);
 
     for part in cleaned.split(',') {
         let tok = part.trim();
@@ -726,6 +777,28 @@ pub fn split_csv_list_as_paths(csv: &str) -> Vec<String> {
     let mut out = Vec::new();
     for item in split_csv_list(csv) {
         let norm = normalize_path_value(&item);
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Splits a canonical persisted CSV path list (never bracket-wrapped, e.g. receipt
+/// `relevant_paths` or ledger `files_csv`) into deduplicated normalized paths, preserving
+/// standalone root-level dynamic-route directories such as `[id]`, `[...slug]`, and `[[...slug]]`.
+pub(crate) fn split_canonical_path_csv(csv: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = csv.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
+        return out;
+    }
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() || item == "none" {
+            continue;
+        }
+        let norm = normalize_path_value(item);
         if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
             out.push(norm);
         }
@@ -1168,17 +1241,20 @@ pub fn resolve_safe_repo_write_path(root: &Path, path_arg: &str) -> Option<(Path
 }
 
 /// Validates a repo-relative path strictly contained in `root` (blocks wildcards,
-/// brackets, `.git`, reparse segments), matching `Test-ContainedRepoPath`.
+/// backticks, leading/trailing spaces, `.git`, reparse segments). Allows
+/// dynamic-route brackets such as `src/app/[id]/page.tsx`.
 pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf, String)> {
     if path_arg.is_empty()
         || has_control_chars(path_arg)
         || path_arg.trim().is_empty()
+        || path_arg.starts_with(' ')
+        || path_arg.starts_with('\t')
         || path_arg.ends_with(' ')
     {
         return None;
     }
     let trimmed = path_arg.trim();
-    if trimmed.contains(':') {
+    if trimmed.contains(':') || trimmed.contains('`') {
         return None;
     }
     let raw_slash = trimmed.replace('\\', "/");
@@ -1186,7 +1262,7 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
         return None;
     }
     let p = normalize_path_value(trimmed);
-    if p.contains('[') || !test_safe_repo_path_segments(&p, true) {
+    if !test_safe_repo_path_segments(&p, true) {
         return None;
     }
     // C3: Expand Windows 8.3 short-name aliases on existing prefixes and re-validate segments
@@ -1199,7 +1275,6 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
     let rel = get_repo_relative_path(&root_eff, &full);
     if rel.is_empty()
         || rel == "."
-        || rel.contains('[')
         || Path::new(&rel).is_absolute()
         || !test_safe_repo_path_segments(&rel, true)
     {
@@ -2503,7 +2578,8 @@ mod unix_tests {
 
 #[cfg(test)]
 mod common_tests {
-    use super::is_valid_task_id;
+    use super::{is_valid_task_id, reject_literal_comma_csv};
+    use std::fs;
 
     #[test]
     fn sec7_is_valid_task_id_rejects_dot_segments() {
@@ -2513,5 +2589,79 @@ mod common_tests {
         assert!(!is_valid_task_id("..."));
         assert!(is_valid_task_id("T001"));
         assert!(is_valid_task_id("task.1_a-b"));
+    }
+
+    #[test]
+    fn reject_literal_comma_csv_bounds_probing_to_bases() {
+        let root = std::env::temp_dir().join(format!(
+            "b3-fs-comma-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let base = root.join("base");
+        let outside = root.join("outside");
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("src/a,b.rs"), "in base\n").unwrap();
+        fs::write(outside.join("x,y.rs"), "outside\n").unwrap();
+
+        // In-base comma path is rejected.
+        let err = reject_literal_comma_csv("src/a,b.rs", &[base.as_path()], &[], "ERR")
+            .expect_err("in-base comma path must fail");
+        assert!(
+            err.message.contains("unsupported comma path"),
+            "{}",
+            err.message
+        );
+
+        // Root-relative path without drive letter (e.g. "/dir/x,y.rs") and Windows drive-relative
+        // ("C:x,y.rs") must never probe outside `bases`.
+        assert!(reject_literal_comma_csv(
+            "/nonexistent_root/x,y.rs",
+            &[base.as_path()],
+            &[],
+            "ERR"
+        )
+        .is_ok());
+        let outside_no_drive = outside
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start_matches(':')
+            .to_string();
+        if outside_no_drive.starts_with('/') {
+            let root_rel = format!("{outside_no_drive}/x,y.rs");
+            assert!(
+                reject_literal_comma_csv(&root_rel, &[base.as_path()], &[], "ERR").is_ok(),
+                "root-relative path outside base must not be probed: {root_rel}"
+            );
+        }
+        let colon_known = ["C:x,y.rs".to_string()];
+        assert!(
+            reject_literal_comma_csv("C:x,y.rs", &[base.as_path()], &colon_known, "ERR").is_ok(),
+            "drive-relative path must not probe cwd or match via colon-bearing rel"
+        );
+        let base_slash = base.to_string_lossy().replace('\\', "/");
+        let abs_with_colon_rel = format!("{base_slash}/C:x,y.rs");
+        assert!(
+            reject_literal_comma_csv(&abs_with_colon_rel, &[base.as_path()], &colon_known, "ERR")
+                .is_ok(),
+            "abs path whose repo-relative suffix contains ':' must not probe or match: {abs_with_colon_rel}"
+        );
+        // Positive control: safe in-base known_comma_paths still rejects even if file does not exist on disk.
+        let safe_known = ["src/known,only.rs".to_string()];
+        let known_err =
+            reject_literal_comma_csv("src/known,only.rs", &[base.as_path()], &safe_known, "ERR")
+                .expect_err("safe in-base known comma path must fail");
+        assert!(
+            known_err.message.contains("unsupported comma path"),
+            "{}",
+            known_err.message
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

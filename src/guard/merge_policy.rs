@@ -5,7 +5,7 @@ use crate::config::RiskTier;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_reparse_or_symlink, normalize_repo_root, resolve_unresolved_path,
-    sort_ordinal, split_csv_list_as_paths, split_path_csv_checked, test_checkpoint_path,
+    sort_ordinal, split_canonical_path_csv, split_path_csv_checked, test_checkpoint_path,
     test_contained_repo_path, test_wave_path_overlap, WaveOverlap,
 };
 use crate::git::{
@@ -624,7 +624,7 @@ fn assert_local_ci_evidence(
                 if rel_csv == "ALL" {
                     has_all_scope = true;
                 } else {
-                    for rp in split_csv_list_as_paths(&rel_csv) {
+                    for rp in split_canonical_path_csv(&rel_csv) {
                         if !rp.is_empty() {
                             push_unique_str(&mut covered_list, rp);
                         }

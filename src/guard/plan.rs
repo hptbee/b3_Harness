@@ -38,6 +38,7 @@ pub struct PlanTask {
     pub scope: Vec<String>,
     pub watched_paths: Vec<String>,
     pub depends_on: Vec<DepEdge>,
+    pub(crate) depends_on_explicit_empty: bool,
     pub raw_depends_on_errors: Vec<String>,
     pub order_after: Vec<String>,
     pub reqs: Vec<String>,
@@ -90,6 +91,7 @@ pub struct CanonicalPlan {
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
     duplicate_registry_id: Option<(String, &'static str)>,
+    pub(crate) plan_malformed_fields: Vec<String>,
     pub unindexed_reqs: Vec<String>,
     pub unindexed_invariants: Vec<String>,
     pub unindexed_contracts: Vec<String>,
@@ -823,6 +825,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
     let mut duplicate_registry_id = None;
+    let mut plan_malformed_fields: Vec<String> = Vec::new();
+    let mut seen_header_fields: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut seen_task_keys: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut unindexed_reqs = Vec::new();
     let mut unindexed_invariants = Vec::new();
     let mut unindexed_contracts = Vec::new();
@@ -956,31 +961,75 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                     id: tid,
                     ..Default::default()
                 });
+                seen_task_keys.clear();
                 continue;
             }
             continue;
         }
 
-        match section {
-            Section::Header => {
-                if let Some(pid) = is_bullet_key(trim, "plan_id") {
-                    plan_id = pid;
-                } else if let Some(v) = is_bullet_key(trim, "version") {
-                    version = v;
-                } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
-                    canonical_checks = cc;
-                } else if let Some(rk) = is_bullet_key(trim, "risk") {
-                    declared_risk = merge_declared_risk(&declared_risk, &rk);
-                } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    declared_size = merge_declared_size(&declared_size, &sz);
+        let record_unique_header = |seen: &mut BTreeMap<&'static str, String>,
+                                    malformed: &mut Vec<String>,
+                                    slot: &mut String,
+                                    key: &'static str,
+                                    canon_val: String| {
+            if let Some(prev) = seen.get(key) {
+                if prev != &canon_val {
+                    let msg = format!("conflicting plan field '{key}'");
+                    if !malformed.iter().any(|m| m == &msg) {
+                        malformed.push(msg);
+                    }
+                    slot.clear();
                 }
-                continue;
+            } else {
+                seen.insert(key, canon_val.clone());
+                *slot = canon_val;
             }
-            Section::SizeCheck => {
+        };
+
+        match section {
+            Section::Header | Section::SizeCheck => {
                 if let Some(rk) = is_bullet_key(trim, "risk") {
-                    declared_risk = merge_declared_risk(&declared_risk, &rk);
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_risk,
+                        "risk",
+                        rk.trim().to_ascii_uppercase(),
+                    );
                 } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    declared_size = merge_declared_size(&declared_size, &sz);
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_size,
+                        "estimate",
+                        normalize_declared_size(&sz),
+                    );
+                } else if section == Section::Header {
+                    if let Some(pid) = is_bullet_key(trim, "plan_id") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut plan_id,
+                            "plan_id",
+                            pid,
+                        );
+                    } else if let Some(v) = is_bullet_key(trim, "version") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut version,
+                            "version",
+                            v,
+                        );
+                    } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut canonical_checks,
+                            "canonical_checks",
+                            cc,
+                        );
+                    }
                 }
                 continue;
             }
@@ -994,7 +1043,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::TechnicalContext => {
                 if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
-                    canonical_checks = cc;
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut canonical_checks,
+                        "canonical_checks",
+                        cc,
+                    );
                 }
                 continue;
             }
@@ -1084,7 +1139,12 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                         task.acceptance_criteria.push(item.to_string());
                     }
                     NestedTarget::Interfaces => {
-                        push_interface_entry(task, item);
+                        if task.interfaces_explicit_empty {
+                            task.malformed_fields
+                                .push("contradictory interfaces".to_string());
+                        } else {
+                            push_interface_entry(task, item);
+                        }
                     }
                     NestedTarget::ConsumedOutputs => {
                         push_consumed_raw_entry(&mut task.consumed_outputs, item);
@@ -1111,6 +1171,36 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         }
         nested = NestedTarget::None;
 
+        let record_unique_task = |seen: &mut BTreeMap<&'static str, String>,
+                                  malformed: &mut Vec<String>,
+                                  key: &'static str,
+                                  val: &str|
+         -> bool {
+            if let Some(prev) = seen.get(key) {
+                let msg = format!("conflicting task field '{key}'");
+                if prev != val {
+                    if !malformed.iter().any(|m| m == &msg) {
+                        malformed.push(msg);
+                    }
+                    return false;
+                }
+                return !malformed.iter().any(|m| m == &msg);
+            }
+            seen.insert(key, val.to_string());
+            true
+        };
+        let set_unique_task = |seen: &mut BTreeMap<&'static str, String>,
+                               malformed: &mut Vec<String>,
+                               slot: &mut String,
+                               key: &'static str,
+                               val: String| {
+            if record_unique_task(seen, malformed, key, &val) {
+                *slot = val;
+            } else {
+                slot.clear();
+            }
+        };
+
         if let Some(val) =
             is_bullet_key(trim, "scope").or_else(|| is_bullet_key(trim, "owned_files"))
         {
@@ -1135,10 +1225,26 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else if let Some(val) = is_bullet_key(trim, "depends_on") {
             let trimmed_v = val.trim();
             if is_tbd_placeholder(trimmed_v) {
-                task.raw_depends_on_errors
-                    .push(format!("malformed dependency '{trimmed_v}'"));
+                if task.depends_on_explicit_empty {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                } else {
+                    task.raw_depends_on_errors
+                        .push(format!("malformed dependency '{trimmed_v}'"));
+                }
+            } else if trimmed_v == "none" || trimmed_v == "[]" || trimmed_v == "()" {
+                task.depends_on_explicit_empty = true;
+                if !task.depends_on.is_empty() {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                }
             } else {
-                for item in task_id_list(trimmed_v) {
+                let items = task_id_list(trimmed_v);
+                if !items.is_empty() && task.depends_on_explicit_empty {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                }
+                for item in items {
                     match parse_dep_item(&item) {
                         Ok(edge) => {
                             if !task.depends_on.iter().any(|e| e == &edge) {
@@ -1189,16 +1295,37 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
         } else if let Some(val) = is_bullet_key(trim, "question") {
             is_research = true;
-            task.question = val;
+            set_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                &mut task.question,
+                "question",
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "current_knowledge") {
             is_research = true;
-            task.current_knowledge = val;
+            set_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                &mut task.current_knowledge,
+                "current_knowledge",
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
             let vtrim = val.trim();
             if vtrim.eq_ignore_ascii_case("none") || vtrim == "[]" {
                 task.interfaces_explicit_empty = true;
+                if !task.interfaces.is_empty() {
+                    task.malformed_fields
+                        .push("contradictory interfaces".to_string());
+                }
             } else if !vtrim.is_empty() {
-                push_interface_entry(task, vtrim);
+                if task.interfaces_explicit_empty {
+                    task.malformed_fields
+                        .push("contradictory interfaces".to_string());
+                } else {
+                    push_interface_entry(task, vtrim);
+                }
             }
             nested = NestedTarget::Interfaces;
         } else if let Some(val) = is_bullet_key(trim, "consumed_outputs") {
@@ -1224,7 +1351,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             nested = NestedTarget::AcceptanceCriteria;
         } else if let Some(val) = is_bullet_key(trim, "verification") {
-            task.verification = val;
+            set_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                &mut task.verification,
+                "verification",
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "required_cases") {
             let vtrim = val.trim();
             if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
@@ -1244,11 +1377,27 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             nested = NestedTarget::RequiredCases;
         } else if let Some(val) = is_bullet_key(trim, "implication") {
             is_research = true;
-            task.implication = val;
+            set_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                &mut task.implication,
+                "implication",
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "duration_ms") {
-            match val.trim().parse::<u64>() {
-                Ok(ms) if ms > 0 => task.duration_ms = Some(ms),
-                _ => task.malformed_fields.push(format!("duration_ms:{val}")),
+            let dv = val.trim();
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "duration_ms",
+                dv,
+            ) {
+                match dv.parse::<u64>() {
+                    Ok(ms) if ms > 0 => task.duration_ms = Some(ms),
+                    _ => task.malformed_fields.push(format!("duration_ms:{val}")),
+                }
+            } else {
+                task.duration_ms = None;
             }
         }
     }
@@ -1291,10 +1440,11 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         task.consumed_outputs_normalized = all_ok;
     }
 
-    let (sources, claims) = match evidence_md {
-        Some(em) => parse_evidence_index(em),
-        None => (Vec::new(), Vec::new()),
+    let (sources, claims, ev_errors) = match evidence_md {
+        Some(em) => parse_evidence_index_checked(em),
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
+    plan_malformed_fields.extend(ev_errors);
     if !claims.is_empty() || !sources.is_empty() {
         is_research = true;
     }
@@ -1314,6 +1464,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         invariants_registry,
         shared_contracts,
         duplicate_registry_id,
+        plan_malformed_fields,
         unindexed_reqs,
         unindexed_invariants,
         unindexed_contracts,
@@ -1331,75 +1482,194 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
 
 /// Parses optional `evidence-index.md` `Sources` and `Claims` tables.
 pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
+    let (sources, claims, _errs) = parse_evidence_index_checked(md);
+    (sources, claims)
+}
+
+/// Parses `evidence-index.md` strictly against canonical Sources and Claims schemas,
+/// returning schema/width diagnostics for fail-closed validation.
+pub(crate) fn parse_evidence_index_checked(
+    md: &str,
+) -> (Vec<PlanSource>, Vec<PlanClaim>, Vec<String>) {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum EvTable {
+        None,
+        ExpectSep { kind: EvKind, cols: usize },
+        Sources(usize),
+        Claims(usize),
+        Invalid,
+    }
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum EvKind {
+        Sources,
+        Claims,
+    }
     let mut sources = Vec::new();
     let mut claims = Vec::new();
-    let mut in_sources = false;
-    let mut in_claims = false;
+    let mut errors = Vec::new();
+    let mut state = EvTable::None;
+    let flush_expect_sep = |st: &mut EvTable, errs: &mut Vec<String>| {
+        if let EvTable::ExpectSep { cols: exp, .. } = *st {
+            errs.push(format!(
+                "missing separator row after evidence-index header ({exp} cols)"
+            ));
+        }
+        *st = EvTable::None;
+    };
 
     for raw in md.replace("\r\n", "\n").lines() {
         let trim = raw.trim();
-        if trim.starts_with('#') {
-            in_sources = false;
-            in_claims = false;
+        if trim.is_empty() || trim.starts_with('#') {
+            flush_expect_sep(&mut state, &mut errors);
             continue;
         }
-        if !trim.starts_with('|') {
-            continue;
-        }
-        let cols: Vec<String> = trim
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
-        if cols.is_empty()
-            || cols
-                .iter()
-                .all(|c| c.chars().all(|ch| ch == '-' || ch == ':'))
+        let row_line: std::borrow::Cow<'_, str> = if trim.starts_with('|') {
+            std::borrow::Cow::Borrowed(trim)
+        } else if (!matches!(state, EvTable::None | EvTable::Invalid) && trim.contains('|'))
+            || (matches!(state, EvTable::None)
+                && trim.split_once('|').is_some_and(|(first, _)| {
+                    matches!(
+                        first.trim().to_ascii_lowercase().as_str(),
+                        "source_id" | "claim_id"
+                    )
+                }))
         {
+            errors.push("malformed evidence-index table row missing leading '|'".to_string());
+            std::borrow::Cow::Owned(format!("|{trim}"))
+        } else {
+            flush_expect_sep(&mut state, &mut errors);
             continue;
-        }
-        if cols.first().map(String::as_str) == Some("source_id") && cols.len() >= 5 {
-            in_sources = true;
-            in_claims = false;
+        };
+        let Some(cols) = crate::guard::paths::split_md_table_cells(&row_line) else {
+            let sep_cols = row_line.trim_matches('|').split('|').count();
+            state = match state {
+                EvTable::ExpectSep { kind, cols } => {
+                    if sep_cols != cols {
+                        errors.push(format!(
+                            "malformed evidence-index separator width (expected {cols}, got {sep_cols})"
+                        ));
+                        EvTable::Invalid
+                    } else if kind == EvKind::Sources {
+                        EvTable::Sources(cols)
+                    } else {
+                        EvTable::Claims(cols)
+                    }
+                }
+                EvTable::Sources(cols) if sep_cols == cols => EvTable::Sources(cols),
+                EvTable::Claims(cols) if sep_cols == cols => EvTable::Claims(cols),
+                EvTable::Invalid => EvTable::Invalid,
+                _ => {
+                    errors.push("unexpected evidence-index table separator row".to_string());
+                    EvTable::Invalid
+                }
+            };
             continue;
-        }
-        if cols.first().map(String::as_str) == Some("claim_id") && cols.len() >= 7 {
-            in_claims = true;
-            in_sources = false;
-            continue;
-        }
-        if in_sources && cols.len() >= 5 && !cols[0].is_empty() {
-            sources.push(PlanSource {
-                source_id: cols[0].clone(),
-                ref_and_edition: cols[1].clone(),
-                local_path: normalize_path_value(&cols[2]),
-                manifest_ref: cols[3].clone(),
-                freshness_conditions: cols[4].clone(),
-            });
-        } else if in_claims && cols.len() >= 7 && !cols[0].is_empty() {
-            let src_ref = cols[3].clone();
-            let src_id = src_ref
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(',')
-                .to_string();
-            let deps = strip_csv_items_raw(&cols[4]);
-            let conds = strip_csv_items_raw(&cols[5]);
-            claims.push(PlanClaim {
-                claim_id: cols[0].clone(),
-                unit: cols[1].clone(),
-                class: cols[2].clone(),
-                source_id: src_id,
-                source_loc: src_ref,
-                depends_on_claims: deps,
-                conditions: conds,
-                dispute_status: cols[6].clone(),
-                uncertainty: cols.get(7).cloned().unwrap_or_default(),
-            });
+        };
+        match state {
+            EvTable::None => {
+                let low: Vec<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                let is_sources = low.len() == 5
+                    && low[0] == "source_id"
+                    && matches!(
+                        low[1].as_str(),
+                        "exact_ref_and_edition" | "ref_and_edition" | "ref"
+                    )
+                    && low[2] == "local_path"
+                    && low[3] == "manifest_ref"
+                    && matches!(low[4].as_str(), "freshness_conditions" | "freshness");
+                let is_claims = (low.len() == 7 || low.len() == 8)
+                    && low[0] == "claim_id"
+                    && low[1] == "unit"
+                    && low[2] == "class"
+                    && low[3] == "source_id_and_location"
+                    && low[4] == "depends_on_claims"
+                    && low[5] == "conditions"
+                    && low[6] == "dispute_status"
+                    && (low.len() == 7 || low[7] == "uncertainty");
+                if is_sources {
+                    state = EvTable::ExpectSep {
+                        kind: EvKind::Sources,
+                        cols: low.len(),
+                    };
+                } else if is_claims {
+                    state = EvTable::ExpectSep {
+                        kind: EvKind::Claims,
+                        cols: low.len(),
+                    };
+                } else {
+                    errors.push(format!(
+                        "unsupported evidence-index table schema: {}",
+                        cols.join(" | ")
+                    ));
+                    state = EvTable::Invalid;
+                }
+            }
+            EvTable::ExpectSep { kind, cols: exp } => {
+                errors.push(format!(
+                    "missing separator row after evidence-index header ({exp} cols)"
+                ));
+                state = if kind == EvKind::Sources {
+                    EvTable::Sources(exp)
+                } else {
+                    EvTable::Claims(exp)
+                };
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                }
+            }
+            EvTable::Sources(exp) => {
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index source row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                    continue;
+                }
+                sources.push(PlanSource {
+                    source_id: cols[0].clone(),
+                    ref_and_edition: cols[1].clone(),
+                    local_path: normalize_path_value(&cols[2]),
+                    manifest_ref: cols[3].clone(),
+                    freshness_conditions: cols[4].clone(),
+                });
+            }
+            EvTable::Claims(exp) => {
+                if cols.len() != exp || cols[0].is_empty() {
+                    errors.push(format!(
+                        "malformed evidence-index claim row width (expected {exp}, got {})",
+                        cols.len()
+                    ));
+                    continue;
+                }
+                let src_ref = cols[3].clone();
+                let src_id = src_ref
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(',')
+                    .to_string();
+                let deps = strip_csv_items_raw(&cols[4]);
+                let conds = strip_csv_items_raw(&cols[5]);
+                claims.push(PlanClaim {
+                    claim_id: cols[0].clone(),
+                    unit: cols[1].clone(),
+                    class: cols[2].clone(),
+                    source_id: src_id,
+                    source_loc: src_ref,
+                    depends_on_claims: deps,
+                    conditions: conds,
+                    dispute_status: cols[6].clone(),
+                    uncertainty: cols.get(7).cloned().unwrap_or_default(),
+                });
+            }
+            EvTable::Invalid => {}
         }
     }
-    (sources, claims)
+    flush_expect_sep(&mut state, &mut errors);
+    (sources, claims, errors)
 }
 
 pub(crate) fn producer_supports_stage(mode_hint: &str, producer_imp: &str, stage: char) -> bool {
@@ -1430,58 +1700,19 @@ fn tshirt_size_rank(s: &str) -> Option<u8> {
     }
 }
 
-fn merge_declared_risk(existing: &str, raw: &str) -> String {
-    let next = raw.trim().to_ascii_uppercase();
-    if next.is_empty() {
-        return existing.to_string();
-    }
-    if existing.is_empty() {
-        return next;
-    }
-    match (
-        crate::guard::scope::risk_tier_rank(existing),
-        crate::guard::scope::risk_tier_rank(&next),
-    ) {
-        (Some(er), Some(nr)) => {
-            if nr > er {
-                next
-            } else {
-                existing.to_string()
-            }
-        }
-        (None, _) => existing.to_string(),
-        (_, None) => next,
-    }
-}
-
-fn merge_declared_size(existing: &str, raw: &str) -> String {
-    let next = raw
-        .split('(')
+fn normalize_declared_size(raw: &str) -> String {
+    raw.split('(')
         .next()
         .unwrap_or(raw)
         .trim()
-        .to_ascii_uppercase();
-    if next.is_empty() {
-        return existing.to_string();
-    }
-    if existing.is_empty() {
-        return next;
-    }
-    match (tshirt_size_rank(existing), tshirt_size_rank(&next)) {
-        (Some(er), Some(nr)) => {
-            if nr > er {
-                next
-            } else {
-                existing.to_string()
-            }
-        }
-        (None, _) => existing.to_string(),
-        (_, None) => next,
-    }
+        .to_ascii_uppercase()
 }
 
 /// Validates plan structure, unique identities, DAG integrity, stages, and declared references.
 pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Error> {
+    if let Some(mf) = plan.plan_malformed_fields.first() {
+        return Err(plan_err("MALFORMED_FIELD", "plan", mf));
+    }
     if !plan.declared_risk.is_empty()
         && crate::guard::scope::risk_tier_rank(&plan.declared_risk).is_none()
     {
@@ -1590,6 +1821,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             }
         }
         for p in &t.watched_paths {
+            if p.contains(',') {
+                return Err(plan_err(
+                    "MALFORMED_FIELD",
+                    &t.id,
+                    &format!("unsupported comma in watched path '{p}'"),
+                ));
+            }
             if !is_safe_plan_rel_path(p) {
                 return Err(plan_err(
                     "MALFORMED_FIELD",

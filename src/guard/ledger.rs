@@ -7,7 +7,7 @@ use crate::config::{resolve_config, ReviewBugbotMode};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     is_reparse_or_symlink_meta, normalize_path_value, normalize_repo_root, sha256_bytes_hex,
-    sort_ordinal, split_csv_list, split_csv_list_as_paths, split_path_csv_checked,
+    sort_ordinal, split_canonical_path_csv, split_csv_list, split_path_csv_checked,
     test_checkpoint_path, test_path_match, test_test_path, write_atomic_lf,
 };
 use crate::git::{
@@ -598,7 +598,24 @@ fn rationale_waives_exact_path(
     false
 }
 
-fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
+fn is_valid_ledger_meta_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn validate_ledger_single_line(label: &str, val: &str) -> Result<(), B3Error> {
+    if val.contains('\r') || val.contains('\n') || crate::fs::has_control_chars(val) {
+        return Err(fail(
+            format!("LEDGER_FAIL: {label} cannot contain newlines or control characters"),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+fn serialize_review_ledger(ledger: &ReviewLedger) -> Result<String, B3Error> {
     const KEYS: &[&str] = &[
         "schema",
         "base_sha",
@@ -643,42 +660,80 @@ fn serialize_review_ledger(ledger: &ReviewLedger) -> String {
         "bugbot_dispatched_at",
         "unit_count",
     ];
+    for (k, v) in &ledger.meta {
+        if !is_valid_ledger_meta_key(k) {
+            return Err(fail(format!("LEDGER_FAIL: invalid metadata key '{k}'"), 1));
+        }
+        validate_ledger_single_line(&format!("metadata '{k}'"), v)?;
+    }
     let mut out = String::from("# B3 Review Coverage Ledger\n");
     for k in KEYS {
         if let Some(v) = ledger.meta.get(*k) {
             out.push_str(&format!("{k}={v}\n"));
         }
     }
+    let mut extra_keys: Vec<&String> = ledger
+        .meta
+        .keys()
+        .filter(|k| !KEYS.contains(&k.as_str()))
+        .collect();
+    extra_keys.sort();
+    for k in extra_keys {
+        out.push_str(&format!("{k}={}\n", ledger.meta[k]));
+    }
     out.push_str("\n## Units\n");
     out.push_str("| unit_id | group | files_cnt | lines_cnt | risk | specialists | rationale | status | findings | verify_receipt | unit_tree_hash | files_csv |\n");
     out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for u in &ledger.units {
+        for (lbl, val) in [
+            ("unit_id", u.unit_id.as_str()),
+            ("group", u.group.as_str()),
+            ("risk", u.risk.as_str()),
+            ("specialists", u.specialists.as_str()),
+            ("rationale", u.rationale.as_str()),
+            ("status", u.status.as_str()),
+            ("findings", u.findings.as_str()),
+            ("verify_receipt", u.verify_receipt.as_str()),
+            ("unit_tree_hash", u.unit_tree_hash.as_str()),
+            ("files_csv", u.files_csv.as_str()),
+        ] {
+            validate_ledger_single_line(&format!("unit {} {lbl}", u.unit_id), val)?;
+        }
+        let esc = crate::guard::paths::escape_md_table_cell;
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            u.unit_id,
-            u.group,
+            esc(&u.unit_id),
+            esc(&u.group),
             u.files_cnt,
             u.lines_cnt,
-            u.risk,
-            u.specialists,
-            u.rationale,
-            u.status,
-            u.findings,
-            u.verify_receipt,
-            u.unit_tree_hash,
-            u.files_csv
+            esc(&u.risk),
+            esc(&u.specialists),
+            esc(&u.rationale),
+            esc(&u.status),
+            esc(&u.findings),
+            esc(&u.verify_receipt),
+            esc(&u.unit_tree_hash),
+            esc(&u.files_csv)
         ));
     }
     if !ledger.pass_entries.is_empty() {
         out.push_str("\n## Pass Log\n");
         for p in &ledger.pass_entries {
+            validate_ledger_single_line("pass log scope", &p.scope)?;
+            validate_ledger_single_line("pass log kind", &p.kind)?;
+            if p.scope.contains('|') || p.kind.contains('|') {
+                return Err(fail(
+                    "LEDGER_FAIL: pass log scope/kind cannot contain '|'",
+                    1,
+                ));
+            }
             out.push_str(&format!(
                 "pass|{}|{}|{}|{}\n",
                 p.seq, p.scope, p.kind, p.delta
             ));
         }
     }
-    out
+    Ok(out)
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -1308,7 +1363,7 @@ fn reconcile_owner_blockers(
         let unit_files_all: Vec<String> = ledger
             .units
             .iter()
-            .flat_map(|u| split_csv_list_as_paths(&u.files_csv))
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
             .collect();
         let has_instruction_unit = unit_files_all
             .iter()
@@ -1851,7 +1906,8 @@ fn persist_abandoned_bugbot_exhausted(
             });
         }
     }
-    write_atomic_lf(ledger_full, &serialize_review_ledger(ledger))?;
+    let rendered = serialize_review_ledger(ledger)?;
+    write_atomic_lf(ledger_full, &rendered)?;
     flush_pending_coord_writes(pending, true, eff_max_chk)?;
     update_active_ledger_pointer(ledger_full)?;
     Ok(())
@@ -1982,25 +2038,37 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
     }
     let raw = std::fs::read_to_string(full_path)
         .map_err(|e| fail(format!("LEDGER_FAIL: failed reading ledger: {e}"), 1))?;
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized.contains('\r') {
+        return Err(fail("LEDGER_CORRUPT: bare carriage return", 1));
+    }
     let mut meta: HashMap<String, String> = HashMap::new();
     let mut units: Vec<LedgerUnit> = Vec::new();
     let mut pass_entries: Vec<PassLogEntry> = Vec::new();
 
-    for raw_ln in raw.lines() {
+    for raw_ln in normalized.split('\n') {
         let ln = raw_ln.trim();
         if ln.is_empty() || ln.starts_with('#') {
             continue;
         }
+        if crate::fs::has_control_chars(ln) {
+            return Err(fail("LEDGER_CORRUPT: control character in ledger", 1));
+        }
         if ln.starts_with('|') {
-            let trimmed_bars = ln.trim_matches('|');
-            let cols: Vec<&str> = trimmed_bars.split('|').map(|c| c.trim()).collect();
+            let Some(cols) = crate::guard::paths::split_md_table_cells(ln) else {
+                // Separator row: still require canonical 12-column width.
+                if ln.trim_matches('|').split('|').count() != 12 {
+                    return Err(fail("LEDGER_CORRUPT: malformed unit row column count", 1));
+                }
+                continue;
+            };
             if cols.len() != 12 {
                 return Err(fail("LEDGER_CORRUPT: malformed unit row column count", 1));
             }
-            if cols[0] == "unit_id" || cols[0] == "---" {
+            if cols[0] == "unit_id" {
                 continue;
             }
-            if !is_valid_unit_id_str(cols[0]) {
+            if !is_valid_unit_id_str(&cols[0]) {
                 return Err(fail(
                     format!("LEDGER_CORRUPT: invalid unit_id '{}'", cols[0]),
                     1,
@@ -2020,22 +2088,22 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
                 return Err(fail("LEDGER_CORRUPT: invalid unit row numeric field", 1));
             }
             units.push(LedgerUnit {
-                unit_id: cols[0].to_string(),
-                group: cols[1].to_string(),
+                unit_id: cols[0].clone(),
+                group: cols[1].clone(),
                 files_cnt: cols[2]
                     .parse()
                     .map_err(|_| fail("LEDGER_CORRUPT: invalid unit row numeric field", 1))?,
                 lines_cnt: cols[3]
                     .parse()
                     .map_err(|_| fail("LEDGER_CORRUPT: invalid unit row numeric field", 1))?,
-                risk: cols[4].to_string(),
-                specialists: cols[5].to_string(),
-                rationale: cols[6].to_string(),
-                status: cols[7].to_string(),
-                findings: cols[8].to_string(),
-                verify_receipt: cols[9].to_string(),
-                unit_tree_hash: cols[10].to_string(),
-                files_csv: cols[11].to_string(),
+                risk: cols[4].clone(),
+                specialists: cols[5].clone(),
+                rationale: cols[6].clone(),
+                status: cols[7].clone(),
+                findings: cols[8].clone(),
+                verify_receipt: cols[9].clone(),
+                unit_tree_hash: cols[10].clone(),
+                files_csv: cols[11].clone(),
             });
             continue;
         }
@@ -2074,6 +2142,9 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
             return Err(fail(format!("LEDGER_CORRUPT: unexpected line '{ln}'"), 1));
         }
         let k = ln[..eq].trim().to_string();
+        if !is_valid_ledger_meta_key(&k) {
+            return Err(fail(format!("LEDGER_CORRUPT: invalid key '{k}'"), 1));
+        }
         let v = ln[eq + 1..].trim().to_string();
         if meta.contains_key(&k) {
             return Err(fail(format!("LEDGER_CORRUPT: duplicate key '{k}'"), 1));
@@ -2951,7 +3022,7 @@ fn invoke_review_ledger_check_inner(
 
     let mut assigned_set = HashSet::new();
     for u in &ledger.units {
-        for uf in split_csv_list_as_paths(&u.files_csv) {
+        for uf in split_canonical_path_csv(&u.files_csv) {
             assigned_set.insert(uf);
         }
     }
@@ -3031,7 +3102,7 @@ fn invoke_review_ledger_check_inner(
             ));
         }
 
-        let u_files = split_csv_list_as_paths(&u.files_csv);
+        let u_files = split_canonical_path_csv(&u.files_csv);
         let live_u_risk = eval_risk_for_subset(
             &u_files,
             Some(&live_scope.file_signals),
@@ -3218,7 +3289,7 @@ fn invoke_review_ledger_check_inner(
             !assigned_set.contains(p.as_str()) && !(test_doc_or_asset_path(p) || test_test_path(p))
         });
         let all_code_units_have_receipt = ledger.units.iter().all(|u| {
-            let u_files = split_csv_list_as_paths(&u.files_csv);
+            let u_files = split_canonical_path_csv(&u.files_csv);
             let has_code = u_files
                 .iter()
                 .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
@@ -3926,13 +3997,13 @@ pub(crate) fn check_ledger_effective_run_gates(
         let assigned_set: HashSet<String> = ledger
             .units
             .iter()
-            .flat_map(|u| split_csv_list_as_paths(&u.files_csv))
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
             .collect();
         let has_unassigned_tracked_code = tracked_paths.iter().any(|p| {
             !assigned_set.contains(p.as_str()) && !(test_doc_or_asset_path(p) || test_test_path(p))
         });
         let all_code_units_have_receipt = ledger.units.iter().all(|u| {
-            let u_files = split_csv_list_as_paths(&u.files_csv);
+            let u_files = split_canonical_path_csv(&u.files_csv);
             let has_code = u_files
                 .iter()
                 .any(|f| !(test_doc_or_asset_path(f) || test_test_path(f)));
@@ -4422,12 +4493,10 @@ pub fn run(
         meta.insert("cross_unit_tree_hash".to_string(), cross_hash);
         let bc_init = behavioral_coverage.trim();
         if !bc_init.is_empty() {
+            validate_ledger_single_line("--behavioral-coverage", bc_init)?;
             let _ = parse_behavioral_coverage_entries(bc_init)
                 .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
-            meta.insert(
-                "behavioral_coverage".to_string(),
-                replace_run_chars(bc_init, &['\r', '\n', '|'], ";"),
-            );
+            meta.insert("behavioral_coverage".to_string(), bc_init.to_string());
         }
         let fr_init = final_review_status.trim().to_ascii_uppercase();
         if !fr_init.is_empty() {
@@ -4481,8 +4550,9 @@ pub fn run(
             pass_entries: Vec::new(),
             verified_receipts: Vec::new(),
         };
+        let rendered = serialize_review_ledger(&ledger)?;
         flush_pending_coord_writes(init_pending_coord, false, 0)?;
-        write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
+        write_atomic_lf(&ledger_full, &rendered)?;
         update_active_ledger_pointer(&ledger_full)?;
         return Ok((
             format!(
@@ -4754,12 +4824,12 @@ pub fn run(
         };
         let bc_val = behavioral_coverage.trim();
         if !bc_val.is_empty() {
+            validate_ledger_single_line("--behavioral-coverage", bc_val)?;
             let _ = parse_behavioral_coverage_entries(bc_val)
                 .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
-            ledger.meta.insert(
-                "behavioral_coverage".to_string(),
-                replace_run_chars(bc_val, &['\r', '\n', '|'], ";"),
-            );
+            ledger
+                .meta
+                .insert("behavioral_coverage".to_string(), bc_val.to_string());
         }
         let bb_val = if !bugbot_status.trim().is_empty() {
             let norm = bugbot_status.trim().to_ascii_lowercase();
@@ -4803,7 +4873,8 @@ pub fn run(
             let u = &mut ledger.units[idx];
 
             if !findings.trim().is_empty() {
-                u.findings = replace_run_chars(findings.trim(), &['\r', '\n', '|'], ";");
+                validate_ledger_single_line("--findings", findings)?;
+                u.findings = findings.trim().to_string();
             }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
@@ -4828,6 +4899,7 @@ pub fn run(
                 u.status = st_val.clone();
             }
             if !specialists.trim().is_empty() {
+                validate_ledger_single_line("--specialists", specialists)?;
                 let old_sp_list: Vec<&str> = u
                     .specialists
                     .split(',')
@@ -4835,7 +4907,7 @@ pub fn run(
                     .collect();
                 let sp_arr: Vec<String> = split_csv_list(specialists)
                     .into_iter()
-                    .map(|item| replace_run_chars(item.trim(), &['\r', '\n', '|'], ""))
+                    .map(|item| item.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 if sp_arr
@@ -4851,7 +4923,8 @@ pub fn run(
                 };
             }
             if !rationale.trim().is_empty() {
-                u.rationale = replace_run_chars(rationale.trim(), &['\r', '\n', '|'], " ");
+                validate_ledger_single_line("--rationale", rationale)?;
+                u.rationale = rationale.trim().to_string();
             }
             if !receipt_path.trim().is_empty() {
                 if receipt_path.trim() == "none" {
@@ -4873,6 +4946,7 @@ pub fn run(
         let mut refreshed_ledger_sp = false;
         if target_u.is_empty() {
             if !specialists.trim().is_empty() {
+                validate_ledger_single_line("--specialists", specialists)?;
                 let old_sp_list: Vec<String> = ledger
                     .meta
                     .get("reviewed_specialists")
@@ -4885,7 +4959,7 @@ pub fn run(
                     .unwrap_or_default();
                 let sp_arr: Vec<String> = split_csv_list(specialists)
                     .into_iter()
-                    .map(|item| replace_run_chars(item.trim(), &['\r', '\n', '|'], ""))
+                    .map(|item| item.trim().to_string())
                     .filter(|s| !s.is_empty() && s != "none")
                     .collect();
                 if sp_arr.is_empty() {
@@ -4907,8 +4981,9 @@ pub fn run(
                 }
             }
             if !rationale.trim().is_empty() {
-                let r_clean = replace_run_chars(rationale.trim(), &['\r', '\n', '|'], " ");
-                if r_clean.trim().is_empty() || r_clean.trim().eq_ignore_ascii_case("none") {
+                validate_ledger_single_line("--rationale", rationale)?;
+                let r_clean = rationale.trim().to_string();
+                if r_clean.is_empty() || r_clean.eq_ignore_ascii_case("none") {
                     ledger.meta.remove("specialist_rationale");
                     ledger.meta.remove("specialist_rationale_tree_hash");
                 } else {
@@ -5095,7 +5170,7 @@ pub fn run(
                 let ls = live_scope_upd
                     .as_ref()
                     .expect("live_scope_upd populated when need_unit_drift_check");
-                let u_files = split_csv_list_as_paths(&ledger.units[idx].files_csv);
+                let u_files = split_canonical_path_csv(&ledger.units[idx].files_csv);
                 let live_u_lines: usize = u_files.iter().filter_map(|f| ls.file_lines.get(f)).sum();
                 let live_u_risk =
                     eval_risk_for_subset(&u_files, Some(&ls.file_signals), Some(&ls.file_lines));
@@ -6221,7 +6296,7 @@ pub fn run(
                 let sync_risk_noise = risk_bearing_noise_paths(sync_ls);
                 let mut unit_hashes = HashMap::with_capacity(ledger.units.len());
                 for u in &ledger.units {
-                    let mut paths = split_csv_list_as_paths(&u.files_csv);
+                    let mut paths = split_canonical_path_csv(&u.files_csv);
                     paths.extend(sync_contracts.iter().cloned());
                     paths.extend(sync_risk_noise.iter().cloned());
                     let uh = sync_tree.scope_paths_tree_hash(&repo_root, &paths, &ignored)?;
@@ -6358,9 +6433,11 @@ pub fn run(
         let ledger_exhausted = ledger.meta.get("budget_status").map(String::as_str)
             == Some("EXHAUSTED")
             || (eff_max_p > 0 && new_passes >= eff_max_p);
+        // Validate/serialize before flushing coord state so serialization errors never mutate state.
+        let rendered = serialize_review_ledger(&ledger)?;
         // Flush coord state before mutating ledger so a crash never drops blocker updates.
         flush_pending_coord_writes(pending_coord_writes, ledger_exhausted, eff_max_p)?;
-        write_atomic_lf(&ledger_full, &serialize_review_ledger(&ledger))?;
+        write_atomic_lf(&ledger_full, &rendered)?;
         update_active_ledger_pointer(&ledger_full)?;
         let mut msg = format!("LEDGER_UPDATED: path={ledger_rel}");
         if let Some(dec) = bb_decision {
@@ -6922,7 +6999,11 @@ mod tests {
         led_after_first
             .meta
             .insert("bugbot_dispatched_at".to_string(), "1".to_string());
-        write_atomic_lf(&led_full, &serialize_review_ledger(&led_after_first)).unwrap();
+        write_atomic_lf(
+            &led_full,
+            &serialize_review_ledger(&led_after_first).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(
             ledger_run(
