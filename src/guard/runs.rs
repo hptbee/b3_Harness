@@ -34,7 +34,7 @@ use crate::guard::push_unique_str;
 use crate::guard::test_proof::parse_required_cases;
 use crate::guard::verify::{
     collect_tree_fingerprint_maps, read_compact_log_excerpt, scope_satisfies,
-    test_verify_receipt_with_maps_and_cases, TreeFingerprintMaps,
+    test_verify_receipt_with_maps_and_cases, RunVerifyPreload, TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, inspect_worktrees_health_scoped,
@@ -5207,10 +5207,44 @@ impl<'a> RunEvaluator<'a> {
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
         let mut unverifiable_commit_diffs = HashSet::new();
 
-        let empty_row = ParsedProgressRow::default();
         for task in &self.plan.tasks {
             let fp = compute_task_contract_fp(self.plan, task)?;
-            out.task_fps.insert(task.id.clone(), fp.clone());
+            out.task_fps.insert(task.id.clone(), fp);
+        }
+        let other_plan_name = if self.is_research_ns {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
+        let other_plan_exists = self.run_dir.join(other_plan_name).exists();
+        let preloaded_known_ids: Option<Vec<String>> = if other_plan_exists {
+            None
+        } else {
+            let mut ids = Vec::with_capacity(self.plan.tasks.len());
+            for rec in self.dispatches {
+                push_unique_str(&mut ids, rec.task_id.clone());
+            }
+            for row in &self.progress.rows {
+                push_unique_str(&mut ids, row.id.clone());
+            }
+            for task in &self.plan.tasks {
+                push_unique_str(&mut ids, task.id.clone());
+            }
+            Some(ids)
+        };
+        let verify_preload = RunVerifyPreload {
+            run_dir: self.run_dir,
+            schema_mode: self.schema_mode,
+            known_ids: preloaded_known_ids.as_deref(),
+            dispatches: self.dispatches,
+            task_fps: (self.malformed_reasons.is_empty() && !out.task_fps.is_empty())
+                .then_some(&out.task_fps),
+            case_insensitive: self.case_insensitive,
+        };
+
+        let empty_row = ParsedProgressRow::default();
+        for task in &self.plan.tasks {
+            let fp = out.task_fps.get(&task.id).cloned().unwrap_or_default();
 
             let active_rec = self
                 .dispatches
@@ -6065,6 +6099,7 @@ impl<'a> RunEvaluator<'a> {
                     target_sha.is_empty().then_some(self.wt_maps),
                     Some(self.live_head),
                     &parsed_task_req_cases,
+                    Some(&verify_preload),
                 );
                 match vr.state {
                     crate::guard::verify::VerificationState::FreshPass
