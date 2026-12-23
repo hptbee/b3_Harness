@@ -6,9 +6,9 @@
 
 | Test Group | Classification | Canonical Owner | Kept in Scripts / Non-Rust? |
 | --- | --- | --- | --- |
-| `b3` deterministic core (`fingerprint`, `snapshot`, `precommit`, `diff-scope`, `review-inventory`, `review-ledger`, `check-wave`, `check-worktree`, `mechanical-check`, `symbol-check`, `context-cache`, `evidence-check`, `merge-policy-check`, `runs`, `verify-*`) | `UNIQUE_REQUIRED` | `src/` unit tests + `tests/native_core_behaviors.rs` + `tests/guard_security_and_behavior.rs` | No — all deterministic checks run natively via `cargo test` |
-| Planning intelligence (`plan-check`, `fingerprint`, `check-wave` admission) | `UNIQUE_REQUIRED` | `src/guard/plan.rs` + `tests/plan_intelligence.rs` | No — native Rust |
-| Run intelligence (`run-dispatch`, `run-check`, `check-worktree --health`, `b3 hook run` safety) | `UNIQUE_REQUIRED` | `src/guard/runs.rs` + `src/guard/worktree.rs` + `tests/run_intelligence.rs` | No — native Rust |
+| `b3` deterministic core (`fingerprint`, `snapshot`, `precommit`, `diff-scope`, `review-inventory`, `review-ledger`, `check-wave`, `check-worktree`, `mechanical-check`, `symbol-check`, `context-cache`, `evidence-check`, `merge-policy-check`, `runs`, `verify-*`, `test_proof`) | `UNIQUE_REQUIRED` | `src/` unit tests + `tests/native_core_behaviors.rs` + `tests/guard_security_and_behavior.rs` (mounts `tests/reliability/parser_roundtrips.rs`) | No — all deterministic checks run natively via `cargo test` |
+| Planning intelligence (`plan-check`, `fingerprint`, `check-wave` admission) | `UNIQUE_REQUIRED` | `src/guard/plan.rs` + `tests/plan_intelligence.rs` (mounts `tests/reliability/concurrency_and_sensitivity.rs`) | No — native Rust |
+| Run intelligence (`run-dispatch`, `run-check`, `check-worktree --health`, `b3 hook run` safety) | `UNIQUE_REQUIRED` | `src/guard/runs.rs` + `src/guard/worktree.rs` + `tests/run_intelligence.rs` (mounts `tests/reliability/sequence_model.rs`) | No — native Rust |
 | Canonical state & linked worktree isolation (`~/.b3/state/<repo-key>/`) | `UNIQUE_REQUIRED` | `src/guard/runs.rs` + `tests/state_home_worktrees.rs` | No — native Rust |
 | Unified TOML config, 5-layer precedence & adaptive routing (`b3 config`) | `UNIQUE_REQUIRED` | `src/config.rs` + `tests/config_and_routing.rs` | No — native Rust |
 | Event hook protocol, Git shim `v3` & installer lifecycle (`b3 hook`) | `UNIQUE_REQUIRED` + `PLATFORM_SPECIFIC` | `src/hook/*` + `tests/hook_integration.rs` | No — native Rust |
@@ -17,6 +17,7 @@
 | `bootstrap-b3.{ps1,sh}` SHA-256, in-use upgrade, rollback, lock, symlink/junction guards | `UNIQUE_REQUIRED` | `tests/bootstrap_lifecycle.rs` | Sole zero-Rust bootstrapper tested end-to-end |
 | Markdown/YAML/eval/context-budget contracts (`AGENTS.md`, `rules/`, `workflows/`, `skills/`, [`evals/README.md`](../evals/README.md) `evals/*.yaml`) | `UNIQUE_REQUIRED` | `b3 context measure --strict` + `tests/eval_contracts.rs` | No — native Rust fast gate |
 | Adversarial `merge-policy-check` + `b3 pr verify` + mock-`gh` | `UNIQUE_REQUIRED` | `tests/merge_policy_security.rs` | No — native Rust |
+| Review convergence, ledger state machine & acceptance checks | `UNIQUE_REQUIRED` | `tests/review_convergence_acceptance.rs` | No — native Rust |
 
 ## 2. Current Dependency-Aware CI & Release Pipeline
 
