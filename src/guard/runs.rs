@@ -1724,11 +1724,17 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
     out
 }
 
+struct OptionalDispatchContext {
+    plan: Option<CanonicalPlan>,
+    progress: Option<ParsedProgress>,
+    raw_progress: Option<ParsedProgress>,
+}
+
 fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
     only_task: Option<&str>,
-) -> Result<(Option<CanonicalPlan>, Option<ParsedProgress>), B3Error> {
+) -> Result<OptionalDispatchContext, B3Error> {
     let read_optional_nonlink = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
         match fs::symlink_metadata(path) {
             Ok(_) => read_nonlink_file_checked(path, label, "DISPATCH_FAIL").map(Some),
@@ -1742,6 +1748,7 @@ fn load_optional_dispatch_context(
     let prog_file = run_dir.join("progress.md");
     let mut prog_opt = read_optional_nonlink(&prog_file, "progress.md")?
         .map(|prog_raw| parse_progress_markdown(&prog_raw, is_research));
+    let mut raw_prog_opt: Option<ParsedProgress> = None;
     if prog_opt.is_some() || only_task.is_some() {
         let approach_dir = run_dir.join("approach");
         let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
@@ -1760,6 +1767,9 @@ fn load_optional_dispatch_context(
             }
         };
         if has_approach_dir {
+            if let Some(ref p) = prog_opt {
+                raw_prog_opt = Some(p.clone());
+            }
             if let Some(tid) = only_task {
                 if is_valid_task_id(tid)
                     && !prog_opt
@@ -1889,7 +1899,11 @@ fn load_optional_dispatch_context(
         }
         loaded.map(|(plan, _)| plan)
     };
-    Ok((plan_opt, prog_opt))
+    Ok(OptionalDispatchContext {
+        plan: plan_opt,
+        progress: prog_opt,
+        raw_progress: raw_prog_opt,
+    })
 }
 
 fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) -> Option<String> {
@@ -2113,7 +2127,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             let is_research =
                 layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
             let case_insensitive = test_repo_case_insensitive(&wt_root);
-            let (plan, progress) =
+            let OptionalDispatchContext { plan, progress, .. } =
                 load_optional_dispatch_context(&run_dir, is_research, Some(tid))?;
             if let Some(ref p) = progress {
                 let wp_tag = format!("contradictory_approach_{tid}_watched_paths");
@@ -2286,8 +2300,11 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             2,
         ));
     }
-    let (disp_plan_opt, disp_prog_opt) =
-        load_optional_dispatch_context(&run_dir, is_research, None)?;
+    let OptionalDispatchContext {
+        plan: disp_plan_opt,
+        progress: disp_prog_opt,
+        raw_progress: disp_raw_prog_opt,
+    } = load_optional_dispatch_context(&run_dir, is_research, None)?;
     let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
     let comma_bases = [Path::new(&wr_canon), wt_root.as_path()];
     if !mode.is_read_only() {
@@ -2666,12 +2683,23 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
     }
 
+    let other_plan_name = if is_research {
+        "master-plan.md"
+    } else {
+        "research-plan.md"
+    };
+    let has_other_plan = !matches!(
+        fs::symlink_metadata(run_dir.join(other_plan_name)),
+        Err(e) if e.kind() == ErrorKind::NotFound
+    );
     check_dispatch_recovery(
         &run_dir,
-        layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
+        is_research,
         &dispatches,
-        Some(disp_prog_opt.as_ref()),
-        disp_plan_opt.as_ref(),
+        Some(disp_raw_prog_opt.as_ref().or(disp_prog_opt.as_ref())),
+        (!has_other_plan)
+            .then_some(disp_plan_opt.as_ref())
+            .flatten(),
         case_insensitive,
     )?;
     if let Some(ref prog) = disp_prog_opt {
@@ -5297,7 +5325,10 @@ impl<'a> RunEvaluator<'a> {
         } else {
             "research-plan.md"
         };
-        let other_plan_exists = self.run_dir.join(other_plan_name).exists();
+        let other_plan_exists = !matches!(
+            fs::symlink_metadata(self.run_dir.join(other_plan_name)),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        );
         let preloaded_known_ids: Option<Vec<String>> = if other_plan_exists {
             None
         } else {
@@ -5318,8 +5349,10 @@ impl<'a> RunEvaluator<'a> {
             schema_mode: self.schema_mode,
             known_ids: preloaded_known_ids.as_deref(),
             dispatches: self.dispatches,
-            task_fps: (self.malformed_reasons.is_empty() && !out.task_fps.is_empty())
-                .then_some(&out.task_fps),
+            task_fps: (!other_plan_exists
+                && self.malformed_reasons.is_empty()
+                && !out.task_fps.is_empty())
+            .then_some(&out.task_fps),
             case_insensitive: self.case_insensitive,
         };
 
@@ -7510,10 +7543,14 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
 
     let mut malformed_reasons: Vec<String> = Vec::new();
     let prog_exists = prog_file.is_file();
+    let mut raw_progress_opt: Option<ParsedProgress> = None;
     let progress = if prog_exists {
         let prog_raw = read_nonlink_file_checked(&prog_file, "progress.md", "RUN_CHECK_FAIL")?;
         let mut p = parse_progress_markdown(&prog_raw, is_research_ns);
         malformed_reasons.extend(p.malformed_reasons.iter().cloned());
+        if run_dir.join("approach").is_dir() {
+            raw_progress_opt = Some(p.clone());
+        }
         for row in &mut p.rows {
             if !is_valid_task_id(&row.id) {
                 malformed_reasons.push(format!("invalid_approach_task_id:{}", row.id));
@@ -8042,13 +8079,22 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let wt_report = if is_packet_mode {
         WorktreeHealthReport::default()
     } else {
+        let sibling_plan_name = if is_research_ns {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
+        let has_sibling_plan = !matches!(
+            fs::symlink_metadata(run_dir.join(sibling_plan_name)),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        );
         let wt_hints = build_worktree_hints_for_run(
             &layout,
             &wt_root,
             &run_dir,
             &target_run_id,
-            Some(prog_exists.then_some(&progress)),
-            Some(&plan),
+            Some(prog_exists.then_some(raw_progress_opt.as_ref().unwrap_or(&progress))),
+            (!has_sibling_plan).then_some(&plan),
             Some(&dispatches),
             &proofs.unintegrated_tasks,
             Some(case_insensitive),

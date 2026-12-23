@@ -51,7 +51,7 @@ impl EvidenceDirIndex {
     ) -> Self {
         let mut idx = Self {
             known_ids,
-            case_insensitive,
+            case_insensitive: cfg!(any(windows, target_os = "macos")) || case_insensitive,
             ..Self::default()
         };
         let ev_dir = run_dir.join("evidence");

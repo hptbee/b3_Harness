@@ -2674,6 +2674,8 @@ fn validate_v2_receipt_attempt_and_provenance(
             .any(|d| super::paths::is_usable_dispatch(d));
         if preload_hit.is_none() {
             loaded_dispatches_for_hops = Some(dispatches.to_vec());
+        }
+        if preload_hit.and_then(|p| p.task_fps).is_none() {
             loaded_live_fps_for_hops = Some(owned_live_plan.map(|(_, _, fps)| fps));
         }
         let preloaded_fps_opt = preload_hit.and_then(|p| p.task_fps);
@@ -6240,12 +6242,14 @@ fn resolve_dest_log_owner(
     log_rel: &str,
     pre_existing_own_receipt: Option<&HashMap<String, String>>,
     strict_malformed: bool,
-    case_ins: bool,
 ) -> Result<Option<String>, B3Error> {
     const MAX_LOG_OWNER_SCAN_DIRS: usize = 4096;
     let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
         return Ok(None);
     };
+    // State-dir log/receipt ownership comparisons must follow OS/state-dir case sensitivity,
+    // never repository `core.ignorecase` (SEC-4).
+    let case_ins = cfg!(any(windows, target_os = "macos"));
     let norm_target_log = {
         let s = normalize_path_value(log_rel);
         if case_ins {
@@ -6585,7 +6589,6 @@ fn check_dest_log_ownership(
     log_rel: &str,
     pre_existing_own_receipt: Option<&HashMap<String, String>>,
     strict_malformed: bool,
-    case_ins: bool,
 ) -> Result<Option<String>, B3Error> {
     let owner_opt = resolve_dest_log_owner(
         repo_root,
@@ -6594,7 +6597,6 @@ fn check_dest_log_ownership(
         log_rel,
         pre_existing_own_receipt,
         strict_malformed,
-        case_ins,
     )?;
     if let Some(ref owner) = owner_opt {
         if owner != eff_task_id {
@@ -7773,7 +7775,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                     &cand_log_rel,
                                     Some(&kv),
                                     false,
-                                    repo_case_ins,
                                 )?;
                                 (kv["log_path"].clone(), resolved_owner)
                             } else {
@@ -7809,7 +7810,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                     &log_rel,
                                     pre_own.as_ref(),
                                     dest_log_existed,
-                                    repo_case_ins,
                                 )?;
                                 cross_run_log_existed = dest_log_existed;
                                 let mut src_file = match super::paths::open_nonlink_file_unbounded(
@@ -8041,7 +8041,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 &log_rel,
                 None,
                 log_existed_pre,
-                repo_case_ins,
             )?;
             own_kv
         } else {
@@ -8441,7 +8440,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 &log_rel,
                 pre_existing_own_receipt.as_ref(),
                 log_existed_now,
-                repo_case_ins,
             )?;
         }
 
@@ -8548,7 +8546,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         &log_rel,
                         pre_existing_own_receipt.as_ref(),
                         log_existed_now,
-                        repo_case_ins,
                     )?;
                 }
             }

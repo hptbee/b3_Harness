@@ -1676,9 +1676,6 @@ pub(crate) fn empty_plan_is_malformed_or_shadowing(
         || (has_research_colon && !saw_table_row)
 }
 
-/// Loads live per-task contract fingerprints from the canonical plan (`research-plan.md` or
-/// `master-plan.md`) and optional `evidence-index.md`, matching `run-check` parity while failing
-/// closed on symlinks, read errors, or duplicate task IDs. Returns `Ok(None)` when no canonical
 /// Loads and validates the canonical plan file (`research-plan.md` or `master-plan.md`) and
 /// optional `evidence-index.md` for a run directory. Returns `Ok(None)` when no plan file exists
 /// or when the file contains no task/unit sections (preserving pre-plan init and table-only stub
@@ -1827,6 +1824,9 @@ pub(crate) fn load_live_plan_task_fps_with_plan(
     Ok(Some((plan, plan_name, fps)))
 }
 
+/// Loads live per-task contract fingerprints from the canonical plan (`research-plan.md` or
+/// `master-plan.md`) and optional `evidence-index.md`, matching `run-check` parity while failing
+/// closed on symlinks, read errors, or duplicate task IDs. Returns `Ok(None)` when no canonical
 /// plan file exists or when the file contains no task/unit sections (preserving pre-plan init and
 /// table-only stub fixtures).
 pub(crate) fn load_live_plan_task_fps(
@@ -1939,7 +1939,11 @@ fn assigned_in_progress_identities_for_worktree_with_schema(
     // write ownership from `progress.md`. Once an `AttemptAwareV2` run has recorded any dispatch
     // or allocated an attempt sequence, `LegacyProgress` fallback is disabled run-wide (SEC-02).
     let v2_has_dispatch_state = schema_mode == RunSchemaMode::AttemptAwareV2
-        && (!dispatches.is_empty() || run_dir.join(".attempt-seq").is_file());
+        && (!dispatches.is_empty()
+            || !matches!(
+                fs::symlink_metadata(run_dir.join(".attempt-seq")),
+                Err(e) if e.kind() == ErrorKind::NotFound
+            ));
     let mut legacy_progress_owners: HashMap<String, Option<(String, BoundDispatchIdentity)>> =
         HashMap::new();
     if peer_owns_target && !v2_has_dispatch_state {
@@ -3222,11 +3226,16 @@ pub(crate) fn collect_run_reservation_state_with_parsed(
                 if !wr.is_empty() && (delegated_worker || peer_worker_root) {
                     let mut write_paths = filter_safe_rel_paths(&row.scope);
                     let scopes_map = plan_scopes.get_or_insert_with(|| match preloaded_plan {
-                        Some(plan) => plan
-                            .tasks
-                            .iter()
-                            .map(|t| (t.id.clone(), t.scope.clone()))
-                            .collect(),
+                        Some(plan) => {
+                            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                            for t in &plan.tasks {
+                                let entry = map.entry(t.id.clone()).or_default();
+                                for s in &t.scope {
+                                    push_unique_str(entry, s.clone());
+                                }
+                            }
+                            map
+                        }
                         None => read_run_plan_scopes(run_dir),
                     });
                     if let Some(p_scopes) = scopes_map.get(&row.id) {
@@ -3358,7 +3367,7 @@ pub(crate) fn verify_run_lock_dir(
         return Ok(None);
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if (ns != ns_lower || runs_seg != "runs") && !test_repo_case_insensitive(&wt_root) {
+    if (ns != ns_lower || runs_seg != "runs") && !cfg!(any(windows, target_os = "macos")) {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
@@ -3432,20 +3441,21 @@ pub(crate) fn authorize_verify_write_targets_with_attempt(
     let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
     let rec_tup = resolve_artifact_run_tuple(&state_root, full_receipt);
     let log_tup = resolve_artifact_run_tuple(&state_root, full_log);
-    let same_run = match (&rec_tup, &log_tup) {
-        (Some((rr, r_ns, r_runs, _)), Some((lr, l_ns, l_runs, _))) => {
-            let paths_match = if repo_case_ins {
-                rr.to_string_lossy()
-                    .eq_ignore_ascii_case(&lr.to_string_lossy())
-            } else {
-                rr == lr
-            };
-            paths_match && r_ns == l_ns && r_runs == l_runs
+    let state_case_ins = cfg!(any(windows, target_os = "macos"));
+    let (can_coalesce, paths_match) = match (&rec_tup, &log_tup) {
+        (Some((rr, r_ns, r_runs, r_rid)), Some((lr, l_ns, l_runs, l_rid))) => {
+            let exact = r_ns == l_ns && r_runs == l_runs && r_rid == l_rid;
+            let same = exact
+                || (state_case_ins
+                    && rr
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&lr.to_string_lossy()));
+            (exact, same)
         }
-        (None, None) => true,
-        _ => false,
+        (None, None) => (true, true),
+        _ => (false, false),
     };
-    let auth = if same_run {
+    let auth = if can_coalesce {
         check_run_write_target_inner(
             &wt_root,
             full_receipt,
@@ -3477,7 +3487,7 @@ pub(crate) fn authorize_verify_write_targets_with_attempt(
             },
             Some(repo_case_ins),
         )?;
-        r_auth.same_canonical_run = false;
+        r_auth.same_canonical_run = paths_match;
         r_auth
     };
     if let Some(bound) = expected {
@@ -3581,7 +3591,7 @@ fn check_run_write_target_inner(
         }
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if (ns != ns_lower || runs_seg != "runs") && !get_case_ins() {
+    if (ns != ns_lower || runs_seg != "runs") && !cfg!(any(windows, target_os = "macos")) {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
