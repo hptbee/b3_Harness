@@ -940,40 +940,23 @@ fn is_canonical_unit_id(s: &str) -> bool {
 ///   text inside parentheses like `(v2, replaces src/other.rs)`).
 /// - Forwards plain paths (`src/order_schema.rs`) and unsafe/ADS/drive strings (`README:ads`)
 ///   intact so callers validate or fail closed on them.
-pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
-    let declared_ids: HashSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
-    let owned_all: Vec<String> = plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
-        .collect();
-    let mut logical_contracts: HashSet<String> = plan
-        .shared_contracts
-        .keys()
-        .map(|k| k.to_ascii_lowercase())
-        .collect();
-    for t in &plan.tasks {
-        for tok in crate::guard::plan::task_declared_produced_tokens(plan, t) {
-            let bare = tok
-                .split_once(':')
-                .filter(|(lhs, _)| declared_ids.contains(*lhs) || is_canonical_unit_id(lhs))
-                .map(|(_, rhs)| rhs)
-                .unwrap_or(&tok);
-            if !bare.contains('/') && !bare.contains('\\') && !bare.contains('.') {
-                logical_contracts.insert(bare.to_ascii_lowercase());
-            }
-        }
-    }
+pub(crate) fn collect_task_consumed_fs_paths_with_context(
+    ctx: &crate::guard::plan::PlanContractContext<'_>,
+    task: &PlanTask,
+) -> Vec<String> {
     let is_owned_bare = |name: &str| {
-        owned_all
+        ctx.owned_all
             .iter()
             .any(|o| !o.contains('/') && o.eq_ignore_ascii_case(name))
     };
     let mut out = Vec::new();
     let push_tok = |out: &mut Vec<String>, tok: &str| {
-        if let Some(p) =
-            extract_consumed_output_fs_path(tok, &declared_ids, &logical_contracts, &is_owned_bare)
-        {
+        if let Some(p) = extract_consumed_output_fs_path(
+            tok,
+            &ctx.declared_ids,
+            &ctx.logical_contracts,
+            &is_owned_bare,
+        ) {
             push_unique_str(out, p);
         }
     };
@@ -984,8 +967,8 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
         }
         if let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
             raw_co,
-            Some(&declared_ids),
-            Some(&owned_all),
+            Some(&ctx.declared_ids),
+            Some(&ctx.owned_all),
             false,
         ) {
             for tok in toks {
@@ -1002,6 +985,11 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
         push_entry(raw_co, task.consumed_outputs_normalized);
     }
     out
+}
+
+pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let ctx = crate::guard::plan::PlanContractContext::new(plan);
+    collect_task_consumed_fs_paths_with_context(&ctx, task)
 }
 
 fn extract_consumed_output_fs_path(

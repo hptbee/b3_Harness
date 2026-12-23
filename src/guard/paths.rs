@@ -16,7 +16,7 @@ use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
-use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan, PlanKind};
+use crate::guard::plan::{parse_plan_markdown, validate_plan, PlanContractContext, PlanKind};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -1808,9 +1808,10 @@ pub(crate) fn load_live_plan_task_fps_with_plan(
     else {
         return Ok(None);
     };
+    let ctx = PlanContractContext::new(&plan);
     let mut fps = HashMap::with_capacity(plan.tasks.len());
     for task in &plan.tasks {
-        let fp = compute_task_contract_fp(&plan, task)?;
+        let fp = ctx.compute_task_contract_fp(task)?;
         if fps.insert(task.id.clone(), fp).is_some() {
             return Err(fail(
                 format!(

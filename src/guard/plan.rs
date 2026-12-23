@@ -557,42 +557,6 @@ fn is_unresolved_source_record(src: &PlanSource) -> bool {
     is_unresolved_marker(&src.local_path) || is_unresolved_marker(&src.manifest_ref)
 }
 
-fn task_unresolved_sources(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
-    let src_map: BTreeMap<&str, &PlanSource> = plan
-        .sources
-        .iter()
-        .map(|s| (s.source_id.as_str(), s))
-        .collect();
-    let mut candidates = task.sources.clone();
-    for cl in &plan.claims {
-        if (cl.unit == task.id || task.claims.contains(&cl.claim_id))
-            && !cl.source_id.trim().is_empty()
-            && !cl.source_id.eq_ignore_ascii_case("none")
-            && !candidates.contains(&cl.source_id)
-        {
-            candidates.push(cl.source_id.clone());
-        }
-    }
-    let mut out = Vec::new();
-    for sid in candidates {
-        let trim = sid.trim();
-        if trim.is_empty() {
-            continue;
-        }
-        if !is_source_id(trim) {
-            out.push(trim.to_string());
-        } else if let Some(rec) = src_map.get(trim) {
-            if is_unresolved_source_record(rec) {
-                out.push(trim.to_string());
-            }
-        } else if plan.sources.is_empty() {
-            // Bare S001 with no evidence-index manifest cannot prove source resolution beyond C.
-            out.push(trim.to_string());
-        }
-    }
-    out
-}
-
 fn push_checked_paths(
     dest: &mut Vec<String>,
     malformed: &mut Vec<String>,
@@ -2629,12 +2593,15 @@ fn contract_tokens_in_rhs(
         .unwrap_or_default()
 }
 
-pub(crate) fn task_declared_produced_tokens(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
-    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
+pub(crate) fn task_declared_produced_tokens_with_context(
+    task: &PlanTask,
+    declared_ids: &std::collections::HashSet<&str>,
+    owned_all: &[String],
+) -> Vec<String> {
     let mut out = Vec::new();
     for iface in &task.interfaces {
         if let Some((true, rhs)) = split_interface_directive(iface) {
-            for tok in contract_tokens_in_rhs(rhs, Some(&declared_ids), Some(&owned_all)) {
+            for tok in contract_tokens_in_rhs(rhs, Some(declared_ids), Some(owned_all)) {
                 if !out.contains(&tok) {
                     out.push(tok);
                 }
@@ -2963,6 +2930,17 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         .iter()
         .map(|c| (c.claim_id.as_str(), c.unit.as_str()))
         .collect();
+    let mut claims_by_unit: BTreeMap<&str, Vec<&PlanClaim>> = BTreeMap::new();
+    for c in &plan.claims {
+        if !c.unit.is_empty() {
+            claims_by_unit.entry(c.unit.as_str()).or_default().push(c);
+        }
+    }
+    let claim_by_id: BTreeMap<&str, &PlanClaim> = plan
+        .claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c))
+        .collect();
     let mut hard_prereqs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &plan.tasks {
         let mut deps = Vec::new();
@@ -2976,13 +2954,22 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 deps.push(target);
             }
         }
-        for c in &plan.claims {
-            if c.unit == t.id || t.claims.contains(&c.claim_id) {
-                for dc in &c.depends_on_claims {
-                    if let Some(&u) = claim_unit.get(dc.as_str()) {
-                        if task_ids.contains(u) && u != t.id.as_str() && !deps.contains(&u) {
-                            deps.push(u);
-                        }
+        let mut unit_claims: Vec<&PlanClaim> = claims_by_unit
+            .get(t.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        for cid in &t.claims {
+            if let Some(&c) = claim_by_id.get(cid.as_str()) {
+                if c.unit != t.id {
+                    unit_claims.push(c);
+                }
+            }
+        }
+        for c in unit_claims {
+            for dc in &c.depends_on_claims {
+                if let Some(&u) = claim_unit.get(dc.as_str()) {
+                    if task_ids.contains(u) && u != t.id.as_str() && !deps.contains(&u) {
+                        deps.push(u);
                     }
                 }
             }
@@ -2990,10 +2977,12 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
         hard_prereqs.insert(t.id.as_str(), deps);
     }
 
-    let reachable_prereqs = |start: &str| -> BTreeSet<&str> {
+    let mut hard_reach_by_task: std::collections::HashMap<&str, BTreeSet<&str>> =
+        std::collections::HashMap::with_capacity(plan.tasks.len());
+    for t in &plan.tasks {
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
-        if let Some(direct) = hard_prereqs.get(start) {
+        if let Some(direct) = hard_prereqs.get(t.id.as_str()) {
             for &p in direct {
                 if seen.insert(p) {
                     queue.push_back(p);
@@ -3009,12 +2998,15 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                 }
             }
         }
-        seen
-    };
+        hard_reach_by_task.insert(t.id.as_str(), seen);
+    }
+    let empty_reach: BTreeSet<&str> = BTreeSet::new();
 
     // 6. Validate structured `Consumes:` and `consumed_outputs` references against producers and `depends_on` edges.
     for t in &plan.tasks {
-        let reach = reachable_prereqs(t.id.as_str());
+        let reach = hard_reach_by_task
+            .get(t.id.as_str())
+            .unwrap_or(&empty_reach);
         for cref in consumes_by_task.get(t.id.as_str()).into_iter().flatten() {
             let tok = cref.token.as_str();
             if let Some((up_id, artifact)) = tok.split_once(':') {
@@ -3131,7 +3123,9 @@ fn validate_plan_traceability_and_contracts(plan: &CanonicalPlan) -> Result<(), 
                     if other.id == producer_id {
                         return false;
                     }
-                    let reach_other = reachable_prereqs(other.id.as_str());
+                    let reach_other = hard_reach_by_task
+                        .get(other.id.as_str())
+                        .unwrap_or(&empty_reach);
                     if !reach_other.contains(producer_id) {
                         return false;
                     }
@@ -3268,193 +3262,324 @@ fn task_resolved_claim_ids<'a>(plan: &'a CanonicalPlan, task: &'a PlanTask) -> V
     sort_ordinal(ids, false)
 }
 
-/// Computes the deterministic canonical SHA-256 contract fingerprint for a single plan task/unit.
-pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result<String, B3Error> {
-    let deps: Vec<String> = task
-        .depends_on
-        .iter()
-        .map(|d| match &d.required_stage {
-            Some(st) => {
-                let norm = canonical_stage_token(plan.kind, st).unwrap_or_else(|| st.clone());
-                format!("{}@{norm}", d.target_id)
-            }
-            None => d.target_id.clone(),
-        })
-        .collect();
+/// Precomputed plan-wide indices reused across per-task contract fingerprinting,
+/// consumed-path resolution, unresolved-source checks, and DAG evaluation so callers
+/// avoid $O(V^2 \cdot P)$ / $O(V^3 \cdot P)$ repeated scans of `CanonicalPlan`.
+pub(crate) struct PlanContractContext<'a> {
+    pub plan: &'a CanonicalPlan,
+    pub declared_ids: std::collections::HashSet<&'a str>,
+    pub owned_all: Vec<String>,
+    pub logical_contracts: std::collections::HashSet<String>,
+    claim_map: BTreeMap<&'a str, &'a PlanClaim>,
+    claims_by_unit: BTreeMap<&'a str, Vec<&'a PlanClaim>>,
+    source_map: BTreeMap<&'a str, &'a PlanSource>,
+    global_reqs: Vec<String>,
+}
 
-    let mut reqs = Vec::new();
-    for r in &task.reqs {
-        if let Some(txt) = plan.reqs_registry.get(r) {
-            reqs.push(format!("{r}:{txt}"));
-        } else if let Some(txt) = plan.invariants_registry.get(r) {
-            reqs.push(format!("{r}:{txt}"));
-        } else {
-            reqs.push(r.clone());
+impl<'a> PlanContractContext<'a> {
+    pub(crate) fn new(plan: &'a CanonicalPlan) -> Self {
+        let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
+        let claim_map: BTreeMap<&'a str, &'a PlanClaim> = plan
+            .claims
+            .iter()
+            .map(|c| (c.claim_id.as_str(), c))
+            .collect();
+        let mut claims_by_unit: BTreeMap<&'a str, Vec<&'a PlanClaim>> = BTreeMap::new();
+        for c in &plan.claims {
+            if !c.unit.is_empty() {
+                claims_by_unit.entry(c.unit.as_str()).or_default().push(c);
+            }
+        }
+        for t in &plan.tasks {
+            for cid in &t.claims {
+                if let Some(&c) = claim_map.get(cid.as_str()) {
+                    if c.unit != t.id {
+                        let list = claims_by_unit.entry(t.id.as_str()).or_default();
+                        if !list.iter().any(|existing| existing.claim_id == c.claim_id) {
+                            list.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        let source_map: BTreeMap<&'a str, &'a PlanSource> = plan
+            .sources
+            .iter()
+            .map(|s| (s.source_id.as_str(), s))
+            .collect();
+        let mut global_reqs = Vec::with_capacity(
+            plan.invariants_registry.len()
+                + plan.unindexed_invariants.len()
+                + plan.research_questions.len(),
+        );
+        for (id, txt) in &plan.invariants_registry {
+            global_reqs.push(format!("global_inv:{id}:{txt}"));
+        }
+        for txt in &plan.unindexed_invariants {
+            global_reqs.push(format!("global_inv_unindexed:{txt}"));
+        }
+        for rq in &plan.research_questions {
+            global_reqs.push(format!("plan_question:{rq}"));
+        }
+        let mut logical_contracts: std::collections::HashSet<String> = plan
+            .shared_contracts
+            .keys()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        for t in &plan.tasks {
+            for tok in task_declared_produced_tokens_with_context(t, &declared_ids, &owned_all) {
+                let bare = tok
+                    .split_once(':')
+                    .filter(|(lhs, _)| declared_ids.contains(*lhs) || is_task_ref_like(lhs))
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or(&tok);
+                if !bare.contains('/') && !bare.contains('\\') && !bare.contains('.') {
+                    logical_contracts.insert(bare.to_ascii_lowercase());
+                }
+            }
+        }
+        Self {
+            plan,
+            declared_ids,
+            owned_all,
+            logical_contracts,
+            claim_map,
+            claims_by_unit,
+            source_map,
+            global_reqs,
         }
     }
-    for (id, txt) in &plan.invariants_registry {
-        reqs.push(format!("global_inv:{id}:{txt}"));
-    }
-    for txt in &plan.unindexed_invariants {
-        reqs.push(format!("global_inv_unindexed:{txt}"));
-    }
-    if !task.question.trim().is_empty() {
-        reqs.push(format!("unit_question:{}", task.question.trim()));
-    }
-    if !task.current_knowledge.trim().is_empty() {
-        reqs.push(format!(
-            "current_knowledge:{}",
-            task.current_knowledge.trim()
-        ));
-    }
-    for rq in &plan.research_questions {
-        reqs.push(format!("plan_question:{rq}"));
+
+    pub(crate) fn claims_for_unit(&self, task_id: &str) -> &[&'a PlanClaim] {
+        self.claims_by_unit
+            .get(task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    let mut interfaces = Vec::with_capacity(task.interfaces.len() + 2);
-    let mut saw_explicit_empty_prod = task.interfaces_explicit_empty;
-    let mut saw_real_prod = false;
-    for raw_iface in &task.interfaces {
-        if let Some((is_prod, rhs)) = split_interface_directive(raw_iface) {
-            let items = split_structured_contract_items(rhs);
-            let is_empty_sentinel = rhs.eq_ignore_ascii_case("none")
-                || rhs == "[]"
-                || (!items.is_empty()
-                    && items
-                        .iter()
-                        .all(|it| it.trim().eq_ignore_ascii_case("none") || it.trim() == "[]"));
-            if is_prod {
-                if is_empty_sentinel {
-                    saw_explicit_empty_prod = true;
-                    continue;
+    pub(crate) fn task_resolved_claim_ids(&self, task: &PlanTask) -> Vec<String> {
+        let mut ids: Vec<String> = task.claims.clone();
+        for c in self.claims_for_unit(&task.id) {
+            if !ids.contains(&c.claim_id) {
+                ids.push(c.claim_id.clone());
+            }
+        }
+        sort_ordinal(ids, false)
+    }
+
+    pub(crate) fn resolve_task_claim_details(
+        &self,
+        task: &PlanTask,
+    ) -> (Vec<String>, BTreeSet<String>, Vec<String>) {
+        let mut claims = Vec::new();
+        let mut source_ids: BTreeSet<String> = task.sources.iter().cloned().collect();
+        let mut conditions: Vec<String> = task.evidence_conditions.clone();
+
+        for cid in self.task_resolved_claim_ids(task) {
+            if let Some(cl) = self.claim_map.get(cid.as_str()) {
+                let deps_c = sort_ordinal(cl.depends_on_claims.clone(), false).join(",");
+                let conds_c = sort_ordinal(cl.conditions.clone(), false).join(",");
+                claims.push(format!(
+                    "{}|{}|{}|{}|{}|[{}]|[{}]",
+                    cl.claim_id,
+                    cl.class,
+                    cl.source_loc,
+                    cl.dispute_status,
+                    cl.uncertainty,
+                    deps_c,
+                    conds_c
+                ));
+                if !cl.source_id.is_empty() {
+                    source_ids.insert(cl.source_id.clone());
                 }
-                saw_real_prod = true;
-            } else if is_empty_sentinel {
-                interfaces.push("Consumes: none".to_string());
+                conditions.extend(cl.conditions.iter().cloned());
+            } else {
+                claims.push(cid);
+            }
+        }
+        (
+            sort_ordinal(claims, false),
+            source_ids,
+            sort_ordinal(conditions, false),
+        )
+    }
+
+    pub(crate) fn resolve_task_source_records(&self, source_ids: &BTreeSet<String>) -> Vec<String> {
+        let mut sources = Vec::new();
+        for sid in source_ids {
+            if let Some(src) = self.source_map.get(sid.as_str()) {
+                sources.push(format!(
+                    "{}|{}|{}|{}|{}",
+                    src.source_id,
+                    src.ref_and_edition,
+                    src.local_path,
+                    src.manifest_ref,
+                    src.freshness_conditions
+                ));
+            } else {
+                sources.push(sid.clone());
+            }
+        }
+        sort_ordinal(sources, false)
+    }
+
+    pub(crate) fn task_unresolved_sources(&self, task: &PlanTask) -> Vec<String> {
+        let mut candidates = task.sources.clone();
+        for cl in self.claims_for_unit(&task.id) {
+            if !cl.source_id.trim().is_empty()
+                && !cl.source_id.eq_ignore_ascii_case("none")
+                && !candidates.contains(&cl.source_id)
+            {
+                candidates.push(cl.source_id.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for sid in candidates {
+            let trim = sid.trim();
+            if trim.is_empty() {
                 continue;
             }
-        }
-        interfaces.push(raw_iface.clone());
-    }
-    if saw_explicit_empty_prod && !saw_real_prod {
-        interfaces.push("Produces: none".to_string());
-    }
-    if !task.implication.trim().is_empty() {
-        interfaces.push(format!("implication:{}", task.implication.trim()));
-    }
-    let (declared_ids, owned_all) = plan_declared_ids_and_owned(plan);
-    for (cname, cbody) in &plan.shared_contracts {
-        let referenced = task.reqs.contains(cname)
-            || task.interfaces.iter().any(|i| {
-                interface_mentions_contract_structured(
-                    i,
-                    cname,
-                    Some(&declared_ids),
-                    Some(&owned_all),
-                )
-            })
-            || task.consumed_outputs.iter().any(|o| {
-                consumed_output_mentions_contract_structured(
-                    o,
-                    cname,
-                    task.consumed_outputs_normalized,
-                    Some(&declared_ids),
-                    Some(&owned_all),
-                )
-            });
-        if referenced {
-            interfaces.push(format!("{cname}:{cbody}"));
-        }
-    }
-
-    let (claims, source_ids, conditions) = resolve_task_claim_details(plan, task);
-    let sources = resolve_task_source_records(plan, &source_ids);
-
-    let input = ContractFingerprintInput {
-        depends_on: deps,
-        scope: task.scope.clone(),
-        acceptance_criteria: task.acceptance_criteria.clone(),
-        reqs,
-        interfaces,
-        consumed_outputs: task.consumed_outputs.clone(),
-        watched_paths: task.watched_paths.clone(),
-        claims,
-        sources,
-        evidence_conditions: conditions,
-        verification: vec![task.verification.clone()],
-        required_cases: task.required_cases.clone(),
-    };
-    hash_contract(&input)
-}
-
-fn resolve_task_claim_details(
-    plan: &CanonicalPlan,
-    task: &PlanTask,
-) -> (Vec<String>, BTreeSet<String>, Vec<String>) {
-    let claim_map: BTreeMap<&str, &PlanClaim> = plan
-        .claims
-        .iter()
-        .map(|c| (c.claim_id.as_str(), c))
-        .collect();
-    let mut claims = Vec::new();
-    let mut source_ids: BTreeSet<String> = task.sources.iter().cloned().collect();
-    let mut conditions: Vec<String> = task.evidence_conditions.clone();
-
-    for cid in task_resolved_claim_ids(plan, task) {
-        if let Some(cl) = claim_map.get(cid.as_str()) {
-            let deps_c = sort_ordinal(cl.depends_on_claims.clone(), false).join(",");
-            let conds_c = sort_ordinal(cl.conditions.clone(), false).join(",");
-            claims.push(format!(
-                "{}|{}|{}|{}|{}|[{}]|[{}]",
-                cl.claim_id,
-                cl.class,
-                cl.source_loc,
-                cl.dispute_status,
-                cl.uncertainty,
-                deps_c,
-                conds_c
-            ));
-            if !cl.source_id.is_empty() {
-                source_ids.insert(cl.source_id.clone());
+            if !is_source_id(trim) {
+                out.push(trim.to_string());
+            } else if let Some(rec) = self.source_map.get(trim) {
+                if is_unresolved_source_record(rec) {
+                    out.push(trim.to_string());
+                }
+            } else if self.plan.sources.is_empty() {
+                out.push(trim.to_string());
             }
-            conditions.extend(cl.conditions.iter().cloned());
-        } else {
-            claims.push(cid);
         }
+        out
     }
-    (
-        sort_ordinal(claims, false),
-        source_ids,
-        sort_ordinal(conditions, false),
-    )
+
+    pub(crate) fn compute_task_contract_fp(&self, task: &PlanTask) -> Result<String, B3Error> {
+        let plan = self.plan;
+        let deps: Vec<String> = task
+            .depends_on
+            .iter()
+            .map(|d| match &d.required_stage {
+                Some(st) => {
+                    let norm = canonical_stage_token(plan.kind, st).unwrap_or_else(|| st.clone());
+                    format!("{}@{norm}", d.target_id)
+                }
+                None => d.target_id.clone(),
+            })
+            .collect();
+
+        let mut reqs = Vec::with_capacity(task.reqs.len() + self.global_reqs.len() + 2);
+        for r in &task.reqs {
+            if let Some(txt) = plan.reqs_registry.get(r) {
+                reqs.push(format!("{r}:{txt}"));
+            } else if let Some(txt) = plan.invariants_registry.get(r) {
+                reqs.push(format!("{r}:{txt}"));
+            } else {
+                reqs.push(r.clone());
+            }
+        }
+        reqs.extend(self.global_reqs.iter().cloned());
+        if !task.question.trim().is_empty() {
+            reqs.push(format!("unit_question:{}", task.question.trim()));
+        }
+        if !task.current_knowledge.trim().is_empty() {
+            reqs.push(format!(
+                "current_knowledge:{}",
+                task.current_knowledge.trim()
+            ));
+        }
+
+        let mut interfaces = Vec::with_capacity(task.interfaces.len() + 2);
+        let mut saw_explicit_empty_prod = task.interfaces_explicit_empty;
+        let mut saw_real_prod = false;
+        for raw_iface in &task.interfaces {
+            if let Some((is_prod, rhs)) = split_interface_directive(raw_iface) {
+                let items = split_structured_contract_items(rhs);
+                let is_empty_sentinel = rhs.eq_ignore_ascii_case("none")
+                    || rhs == "[]"
+                    || (!items.is_empty()
+                        && items
+                            .iter()
+                            .all(|it| it.trim().eq_ignore_ascii_case("none") || it.trim() == "[]"));
+                if is_prod {
+                    if is_empty_sentinel {
+                        saw_explicit_empty_prod = true;
+                        continue;
+                    }
+                    saw_real_prod = true;
+                } else if is_empty_sentinel {
+                    interfaces.push("Consumes: none".to_string());
+                    continue;
+                }
+            }
+            interfaces.push(raw_iface.clone());
+        }
+        if saw_explicit_empty_prod && !saw_real_prod {
+            interfaces.push("Produces: none".to_string());
+        }
+        if !task.implication.trim().is_empty() {
+            interfaces.push(format!("implication:{}", task.implication.trim()));
+        }
+        for (cname, cbody) in &plan.shared_contracts {
+            let referenced = task.reqs.contains(cname)
+                || task.interfaces.iter().any(|i| {
+                    interface_mentions_contract_structured(
+                        i,
+                        cname,
+                        Some(&self.declared_ids),
+                        Some(&self.owned_all),
+                    )
+                })
+                || task.consumed_outputs.iter().any(|o| {
+                    consumed_output_mentions_contract_structured(
+                        o,
+                        cname,
+                        task.consumed_outputs_normalized,
+                        Some(&self.declared_ids),
+                        Some(&self.owned_all),
+                    )
+                });
+            if referenced {
+                interfaces.push(format!("{cname}:{cbody}"));
+            }
+        }
+
+        let (claims, source_ids, conditions) = self.resolve_task_claim_details(task);
+        let sources = self.resolve_task_source_records(&source_ids);
+
+        let input = ContractFingerprintInput {
+            depends_on: deps,
+            scope: task.scope.clone(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+            reqs,
+            interfaces,
+            consumed_outputs: task.consumed_outputs.clone(),
+            watched_paths: task.watched_paths.clone(),
+            claims,
+            sources,
+            evidence_conditions: conditions,
+            verification: vec![task.verification.clone()],
+            required_cases: task.required_cases.clone(),
+        };
+        hash_contract(&input)
+    }
+
+    pub(crate) fn compute_all_task_contract_fps(
+        &self,
+    ) -> Result<BTreeMap<String, String>, B3Error> {
+        let mut out = BTreeMap::new();
+        for task in &self.plan.tasks {
+            out.insert(task.id.clone(), self.compute_task_contract_fp(task)?);
+        }
+        Ok(out)
+    }
 }
 
-fn resolve_task_source_records(plan: &CanonicalPlan, source_ids: &BTreeSet<String>) -> Vec<String> {
-    let source_map: BTreeMap<&str, &PlanSource> = plan
-        .sources
-        .iter()
-        .map(|s| (s.source_id.as_str(), s))
-        .collect();
-    let mut sources = Vec::new();
-    for sid in source_ids {
-        if let Some(src) = source_map.get(sid.as_str()) {
-            sources.push(format!(
-                "{}|{}|{}|{}|{}",
-                src.source_id,
-                src.ref_and_edition,
-                src.local_path,
-                src.manifest_ref,
-                src.freshness_conditions
-            ));
-        } else {
-            sources.push(sid.clone());
-        }
-    }
-    sort_ordinal(sources, false)
+/// Computes the deterministic canonical SHA-256 contract fingerprint for a single plan task/unit.
+pub fn compute_task_contract_fp(plan: &CanonicalPlan, task: &PlanTask) -> Result<String, B3Error> {
+    PlanContractContext::new(plan).compute_task_contract_fp(task)
 }
 
 #[derive(Debug, Clone, Default)]
-struct VerifiedOutputRecord {
+pub(crate) struct VerifiedOutputRecord {
     ship_avail: Option<Availability>,
     stage_avail: [Option<Availability>; 9],
     raw_entries: Vec<String>,
@@ -3583,7 +3708,7 @@ impl VerifiedOutputRecord {
     }
 }
 
-fn parse_verified_outputs_csv(
+pub(crate) fn parse_verified_outputs_csv(
     csv: &str,
     kind: PlanKind,
 ) -> Result<BTreeMap<String, VerifiedOutputRecord>, B3Error> {
@@ -3655,41 +3780,54 @@ pub struct GraphComputation {
     pub eligible_ids: Vec<String>,
 }
 
-/// Computes prerequisites, dependents, unlock counts, critical path, and dependency eligibility.
-pub fn compute_graph(
-    plan: &CanonicalPlan,
-    verified_outputs_csv: &str,
-    active_tasks_csv: &str,
-    completed_tasks_csv: &str,
-) -> Result<GraphComputation, B3Error> {
-    let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv, plan.kind)?;
-    let active_set: BTreeSet<String> = task_id_list(active_tasks_csv).into_iter().collect();
-    let completed_set: BTreeSet<String> = task_id_list(completed_tasks_csv).into_iter().collect();
+/// Immutable plan topology & static scheduling metadata built once per `CanonicalPlan` so
+/// repeated eligibility probes (e.g. wave-by-wave fixed-point revocation) execute in $O(V + E)$
+/// without rebuilding DAG edges, transitive closures, Kahn's topological sort, critical path, or
+/// SHA-256 contract fingerprints.
+pub(crate) struct PreparedPlanGraph<'a> {
+    plan: &'a CanonicalPlan,
+    ids: Vec<String>,
+    task_map: BTreeMap<&'a str, &'a PlanTask>,
+    claim_to_unit: BTreeMap<String, String>,
+    prereq_edges: BTreeMap<String, Vec<String>>,
+    dep_edges: BTreeMap<String, Vec<String>>,
+    trans_prereqs: BTreeMap<String, Vec<String>>,
+    trans_deps: BTreeMap<String, Vec<String>>,
+    critical_path: Vec<String>,
+    critical_path_metric: &'static str,
+    cp_set: BTreeSet<String>,
+    unresolved_sources_by_task: BTreeMap<String, Vec<String>>,
+    check_edges_by_task: BTreeMap<String, Vec<DepEdge>>,
+}
 
-    let claim_to_unit: BTreeMap<String, String> = plan
-        .claims
-        .iter()
-        .map(|c| (c.claim_id.clone(), c.unit.clone()))
-        .collect();
+impl<'a> PreparedPlanGraph<'a> {
+    pub(crate) fn build(
+        plan: &'a CanonicalPlan,
+        ctx: &PlanContractContext<'a>,
+    ) -> Result<Self, B3Error> {
+        let claim_to_unit: BTreeMap<String, String> = plan
+            .claims
+            .iter()
+            .map(|c| (c.claim_id.clone(), c.unit.clone()))
+            .collect();
 
-    let mut prereq_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut task_map: BTreeMap<String, &PlanTask> = BTreeMap::new();
+        let mut prereq_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut task_map: BTreeMap<&'a str, &'a PlanTask> = BTreeMap::new();
 
-    for t in &plan.tasks {
-        task_map.insert(t.id.clone(), t);
-        let mut all_p = Vec::new();
-        for d in &t.depends_on {
-            if let Some(u) = claim_to_unit.get(&d.target_id) {
-                if !u.is_empty() && u != &t.id && !all_p.contains(u) {
-                    all_p.push(u.clone());
+        for t in &plan.tasks {
+            task_map.insert(t.id.as_str(), t);
+            let mut all_p = Vec::new();
+            for d in &t.depends_on {
+                if let Some(u) = claim_to_unit.get(&d.target_id) {
+                    if !u.is_empty() && u != &t.id && !all_p.contains(u) {
+                        all_p.push(u.clone());
+                    }
+                } else if !all_p.contains(&d.target_id) {
+                    all_p.push(d.target_id.clone());
                 }
-            } else if !all_p.contains(&d.target_id) {
-                all_p.push(d.target_id.clone());
             }
-        }
-        for c in &plan.claims {
-            if c.unit == t.id || t.claims.contains(&c.claim_id) {
+            for c in ctx.claims_for_unit(&t.id) {
                 for dep in &c.depends_on_claims {
                     if let Some(u) = claim_to_unit.get(dep) {
                         if !u.is_empty() && u != &t.id && !all_p.contains(u) {
@@ -3698,143 +3836,135 @@ pub fn compute_graph(
                     }
                 }
             }
-        }
-        for o in &t.order_after {
-            if !all_p.contains(o) {
-                all_p.push(o.clone());
+            for o in &t.order_after {
+                if !all_p.contains(o) {
+                    all_p.push(o.clone());
+                }
             }
+            all_p = sort_ordinal(all_p, false);
+            for p in &all_p {
+                dep_edges.entry(p.clone()).or_default().push(t.id.clone());
+            }
+            prereq_edges.insert(t.id.clone(), all_p);
         }
-        all_p = sort_ordinal(all_p, false);
-        for p in &all_p {
-            dep_edges.entry(p.clone()).or_default().push(t.id.clone());
+        for deps in dep_edges.values_mut() {
+            *deps = sort_ordinal(std::mem::take(deps), false);
         }
-        prereq_edges.insert(t.id.clone(), all_p);
-    }
 
-    let mut ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
-    ids = sort_ordinal(ids, false);
+        let mut ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
+        ids = sort_ordinal(ids, false);
 
-    let mut trans_prereqs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut trans_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for id in &ids {
-        let dp = prereq_edges.get(id).cloned().unwrap_or_default();
-        trans_prereqs.insert(id.clone(), collect_reachable(&dp, &prereq_edges));
-        let dd = sort_ordinal(dep_edges.get(id).cloned().unwrap_or_default(), false);
-        trans_deps.insert(id.clone(), collect_reachable(&dd, &dep_edges));
-    }
-
-    // Grounded duration weights if all tasks specify `duration_ms`, else unit hop counts.
-    let use_durations = plan.tasks.iter().all(|t| t.duration_ms.is_some());
-    let weight_of = |id: &str| -> u64 {
-        if use_durations {
-            task_map[id].duration_ms.unwrap_or(1)
-        } else {
-            1
+        let mut trans_prereqs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut trans_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in &ids {
+            let dp = prereq_edges.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            trans_prereqs.insert(id.clone(), collect_reachable(dp, &prereq_edges));
+            let dd = dep_edges.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            trans_deps.insert(id.clone(), collect_reachable(dd, &dep_edges));
         }
-    };
 
-    // Topological order via Kahn's algorithm
-    let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
-    for id in &ids {
-        indeg.insert(id.clone(), prereq_edges.get(id).map(Vec::len).unwrap_or(0));
-    }
-    let mut ready_kahn: BTreeSet<String> = indeg
-        .iter()
-        .filter(|(_, &deg)| deg == 0)
-        .map(|(k, _)| k.clone())
-        .collect();
-    let mut topo = Vec::with_capacity(ids.len());
-    while let Some(u) = ready_kahn.pop_first() {
-        topo.push(u.clone());
-        if let Some(nexts) = dep_edges.get(&u) {
-            for v in nexts {
-                if let Some(d) = indeg.get_mut(v) {
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        ready_kahn.insert(v.clone());
+        // Grounded duration weights if all tasks specify `duration_ms`, else unit hop counts.
+        let use_durations = plan.tasks.iter().all(|t| t.duration_ms.is_some());
+        let weight_of = |id: &str| -> u64 {
+            if use_durations {
+                task_map[id].duration_ms.unwrap_or(1)
+            } else {
+                1
+            }
+        };
+
+        // Topological order via Kahn's algorithm
+        let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
+        for id in &ids {
+            indeg.insert(id.clone(), prereq_edges.get(id).map(Vec::len).unwrap_or(0));
+        }
+        let mut ready_kahn: BTreeSet<String> = indeg
+            .iter()
+            .filter(|(_, &deg)| deg == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut topo = Vec::with_capacity(ids.len());
+        while let Some(u) = ready_kahn.pop_first() {
+            topo.push(u.clone());
+            if let Some(nexts) = dep_edges.get(&u) {
+                for v in nexts {
+                    if let Some(d) = indeg.get_mut(v) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            ready_kahn.insert(v.clone());
+                        }
                     }
                 }
             }
         }
-    }
 
-    if topo.len() != ids.len() {
-        return Err(plan_err(
-            "DEPENDENCY_CYCLE",
-            ids.first().map(String::as_str).unwrap_or("plan"),
-            "cycle detected in dependency graph",
-        ));
-    }
+        if topo.len() != ids.len() {
+            return Err(plan_err(
+                "DEPENDENCY_CYCLE",
+                ids.first().map(String::as_str).unwrap_or("plan"),
+                "cycle detected in dependency graph",
+            ));
+        }
 
-    let mut best_dist: BTreeMap<String, u64> = BTreeMap::new();
-    let mut prev_on_cp: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for id in &topo {
-        let w = weight_of(id);
-        let mut max_p: Option<(u64, String)> = None;
-        for p in prereq_edges.get(id).into_iter().flatten() {
-            let pd = best_dist[p];
-            let cand_better = match &max_p {
-                None => true,
-                Some((cur_d, cur_p)) => pd > *cur_d || (pd == *cur_d && p < cur_p),
-            };
-            if cand_better {
-                max_p = Some((pd, p.clone()));
+        let mut best_dist: BTreeMap<String, u64> = BTreeMap::new();
+        let mut prev_on_cp: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for id in &topo {
+            let w = weight_of(id);
+            let mut max_p: Option<(u64, String)> = None;
+            for p in prereq_edges.get(id).into_iter().flatten() {
+                let pd = best_dist[p];
+                let cand_better = match &max_p {
+                    None => true,
+                    Some((cur_d, cur_p)) => pd > *cur_d || (pd == *cur_d && p < cur_p),
+                };
+                if cand_better {
+                    max_p = Some((pd, p.clone()));
+                }
+            }
+            match max_p {
+                Some((pd, pp)) => {
+                    let distance = pd.checked_add(w).ok_or_else(|| {
+                        plan_err(
+                            "DURATION_OVERFLOW",
+                            id,
+                            "critical path duration exceeds u64::MAX milliseconds",
+                        )
+                    })?;
+                    best_dist.insert(id.clone(), distance);
+                    prev_on_cp.insert(id.clone(), Some(pp));
+                }
+                None => {
+                    best_dist.insert(id.clone(), w);
+                    prev_on_cp.insert(id.clone(), None);
+                }
             }
         }
-        match max_p {
-            Some((pd, pp)) => {
-                let distance = pd.checked_add(w).ok_or_else(|| {
-                    plan_err(
-                        "DURATION_OVERFLOW",
-                        id,
-                        "critical path duration exceeds u64::MAX milliseconds",
-                    )
-                })?;
-                best_dist.insert(id.clone(), distance);
-                prev_on_cp.insert(id.clone(), Some(pp));
-            }
-            None => {
-                best_dist.insert(id.clone(), w);
-                prev_on_cp.insert(id.clone(), None);
-            }
+
+        let sink = ids
+            .iter()
+            .max_by(|a, b| {
+                let da = best_dist.get(*a).copied().unwrap_or(0);
+                let db = best_dist.get(*b).copied().unwrap_or(0);
+                let ua = trans_deps.get(*a).map(Vec::len).unwrap_or(0);
+                let ub = trans_deps.get(*b).map(Vec::len).unwrap_or(0);
+                da.cmp(&db).then_with(|| ua.cmp(&ub)).then_with(|| b.cmp(a))
+            })
+            .cloned();
+        let mut critical_path = Vec::new();
+        let mut cur_cp = sink;
+        while let Some(node) = cur_cp {
+            critical_path.push(node.clone());
+            cur_cp = prev_on_cp.get(&node).and_then(|o| o.clone());
         }
-    }
+        critical_path.reverse();
+        let cp_set: BTreeSet<String> = critical_path.iter().cloned().collect();
 
-    let sink = ids
-        .iter()
-        .max_by(|a, b| {
-            let da = best_dist.get(*a).copied().unwrap_or(0);
-            let db = best_dist.get(*b).copied().unwrap_or(0);
-            let ua = trans_deps.get(*a).map(Vec::len).unwrap_or(0);
-            let ub = trans_deps.get(*b).map(Vec::len).unwrap_or(0);
-            da.cmp(&db).then_with(|| ua.cmp(&ub)).then_with(|| b.cmp(a))
-        })
-        .cloned();
-    let mut critical_path = Vec::new();
-    let mut cur_cp = sink;
-    while let Some(node) = cur_cp {
-        critical_path.push(node.clone());
-        cur_cp = prev_on_cp.get(&node).and_then(|o| o.clone());
-    }
-    critical_path.reverse();
-    let cp_set: BTreeSet<String> = critical_path.iter().cloned().collect();
-
-    let mut infos = Vec::with_capacity(plan.tasks.len());
-    for id in &ids {
-        let t = task_map[id];
-        let fp = compute_task_contract_fp(plan, t)?;
-        let direct_p = prereq_edges.get(id).cloned().unwrap_or_default();
-        let trans_p = trans_prereqs.get(id).cloned().unwrap_or_default();
-        let trans_d = trans_deps.get(id).cloned().unwrap_or_default();
-        let unlocks = trans_d.len();
-
-        let (status, reason) = if active_set.contains(id) {
-            ("active", "ACTIVE_WORKER".to_string())
-        } else if completed_set.contains(id) {
-            ("completed", "COMPLETED".to_string())
-        } else {
+        let mut unresolved_sources_by_task = BTreeMap::new();
+        let mut check_edges_by_task = BTreeMap::new();
+        for id in &ids {
+            let t = task_map[id.as_str()];
             let unres = if plan.kind == PlanKind::ResearchShip {
-                task_unresolved_sources(plan, t)
+                ctx.task_unresolved_sources(t)
             } else {
                 Vec::new()
             };
@@ -3842,17 +3972,15 @@ pub fn compute_graph(
             // Enforce cross-unit claim dependencies once source discovery is resolved (preserve Stage C discovery).
             if plan.kind == PlanKind::ResearchShip && unres.is_empty() {
                 let mut claim_deps = Vec::new();
-                for c in &plan.claims {
-                    if c.unit == t.id || t.claims.contains(&c.claim_id) {
-                        for dep in &c.depends_on_claims {
-                            if claim_to_unit.get(dep).map(String::as_str) != Some(t.id.as_str())
-                                && !check_edges.iter().any(|e| {
-                                    &e.target_id == dep && e.required_stage.as_deref() == Some("E")
-                                })
-                                && !claim_deps.contains(dep)
-                            {
-                                claim_deps.push(dep.clone());
-                            }
+                for c in ctx.claims_for_unit(&t.id) {
+                    for dep in &c.depends_on_claims {
+                        if claim_to_unit.get(dep).map(String::as_str) != Some(t.id.as_str())
+                            && !check_edges.iter().any(|e| {
+                                &e.target_id == dep && e.required_stage.as_deref() == Some("E")
+                            })
+                            && !claim_deps.contains(dep)
+                        {
+                            claim_deps.push(dep.clone());
                         }
                     }
                 }
@@ -3863,129 +3991,213 @@ pub fn compute_graph(
                     });
                 }
             }
-            let mut blocked_reason: Option<String> = None;
-            for edge in &check_edges {
-                let is_claim_dep = claim_to_unit.contains_key(&edge.target_id);
-                let out_key = &edge.target_id;
-                let parent_unit = claim_to_unit
-                    .get(&edge.target_id)
-                    .filter(|u| !u.is_empty())
-                    .map(String::as_str)
-                    .unwrap_or(&edge.target_id);
+            unresolved_sources_by_task.insert(id.clone(), unres);
+            check_edges_by_task.insert(id.clone(), check_edges);
+        }
 
-                // Never substitute unit-level output for claim-specific proof.
-                match verified_outputs.get(out_key.as_str()) {
-                    None => {
-                        if is_claim_dep
-                            && (completed_set.contains(parent_unit)
-                                || verified_outputs.contains_key(parent_unit))
-                        {
-                            blocked_reason =
-                                Some(format!("PREREQ_CLAIM_UNVERIFIED({})", edge.target_id));
-                        } else if completed_set.contains(parent_unit)
-                            || completed_set.contains(out_key)
-                        {
-                            blocked_reason =
-                                Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
-                        } else {
-                            blocked_reason = Some(format!("WAITING_PREREQ({})", edge.target_id));
-                        }
-                        break;
-                    }
-                    Some(rec) if rec.is_unavailable(plan.kind, edge.required_stage.as_deref()) => {
-                        blocked_reason =
-                            Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
-                        break;
-                    }
-                    Some(rec) => {
-                        if plan.kind == PlanKind::ResearchShip {
-                            let req_mask = edge
-                                .required_stage
-                                .as_deref()
-                                .and_then(|s| parse_qualified_state(plan.kind, s))
-                                .map(|qs| qs.stage_mask)
-                                .unwrap_or(0);
-                            if req_mask == 0 || (req_mask & !stage_bit('C')) != 0 {
-                                if let Some(pt) = task_map.get(parent_unit) {
-                                    if !task_unresolved_sources(plan, pt).is_empty() {
-                                        blocked_reason = Some(format!(
-                                            "PREREQ_SOURCE_UNRESOLVED({})",
-                                            edge.target_id
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !rec.satisfies(plan.kind, edge.required_stage.as_deref()) {
-                            let req_disp = edge.required_stage.as_deref().unwrap_or("verified");
-                            blocked_reason = Some(format!(
-                                "PREREQ_STAGE_UNMET({}:have={},need={req_disp})",
-                                edge.target_id,
-                                rec.describe()
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
-            if blocked_reason.is_none() {
-                for ord in &t.order_after {
-                    let ord_done = completed_set.contains(ord)
-                        || verified_outputs
-                            .get(ord)
-                            .is_some_and(|r| r.satisfies(plan.kind, None));
-                    if !ord_done {
-                        blocked_reason = Some(format!("WAITING_ORDER({ord})"));
-                        break;
-                    }
-                }
-            }
-            match blocked_reason {
-                Some(r) => ("blocked", r),
-                None => {
-                    if unres.is_empty() {
-                        ("eligible", "READY".to_string())
-                    } else {
-                        (
-                            "eligible",
-                            format!("READY_STAGE_C(unresolved_sources={})", unres.join(",")),
-                        )
-                    }
-                }
-            }
-        };
-
-        infos.push(TaskGraphInfo {
-            id: id.clone(),
-            fingerprint: fp,
-            prereqs_direct: direct_p,
-            prereqs_transitive: trans_p,
-            dependents_direct: sort_ordinal(dep_edges.get(id).cloned().unwrap_or_default(), false),
-            dependents_transitive: trans_d,
-            unlock_count: unlocks,
-            status,
-            reason,
-            on_critical_path: cp_set.contains(id),
-        });
+        Ok(Self {
+            plan,
+            ids,
+            task_map,
+            claim_to_unit,
+            prereq_edges,
+            dep_edges,
+            trans_prereqs,
+            trans_deps,
+            critical_path,
+            critical_path_metric: if use_durations { "duration_ms" } else { "hops" },
+            cp_set,
+            unresolved_sources_by_task,
+            check_edges_by_task,
+        })
     }
 
-    let mut eligible: Vec<&TaskGraphInfo> =
-        infos.iter().filter(|i| i.status == "eligible").collect();
-    eligible.sort_by(|a, b| {
-        b.on_critical_path
-            .cmp(&a.on_critical_path)
-            .then_with(|| b.unlock_count.cmp(&a.unlock_count))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let eligible_ids = eligible.into_iter().map(|i| i.id.clone()).collect();
+    pub(crate) fn ids(&self) -> &[String] {
+        &self.ids
+    }
 
-    Ok(GraphComputation {
-        tasks: infos,
-        critical_path,
-        critical_path_metric: if use_durations { "duration_ms" } else { "hops" },
-        eligible_ids,
-    })
+    pub(crate) fn evaluate_task_status(
+        &self,
+        id: &str,
+        verified_outputs: &BTreeMap<String, VerifiedOutputRecord>,
+        active_set: &BTreeSet<&str>,
+        completed_set: &BTreeSet<&str>,
+    ) -> (&'static str, String) {
+        if active_set.contains(id) {
+            return ("active", "ACTIVE_WORKER".to_string());
+        }
+        if completed_set.contains(id) {
+            return ("completed", "COMPLETED".to_string());
+        }
+        let t = self.task_map[id];
+        let unres = self
+            .unresolved_sources_by_task
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let check_edges = self
+            .check_edges_by_task
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut blocked_reason: Option<String> = None;
+        for edge in check_edges {
+            let is_claim_dep = self.claim_to_unit.contains_key(&edge.target_id);
+            let out_key = &edge.target_id;
+            let parent_unit = self
+                .claim_to_unit
+                .get(&edge.target_id)
+                .filter(|u| !u.is_empty())
+                .map(String::as_str)
+                .unwrap_or(&edge.target_id);
+
+            // Never substitute unit-level output for claim-specific proof.
+            match verified_outputs.get(out_key.as_str()) {
+                None => {
+                    if is_claim_dep
+                        && (completed_set.contains(parent_unit)
+                            || verified_outputs.contains_key(parent_unit))
+                    {
+                        blocked_reason =
+                            Some(format!("PREREQ_CLAIM_UNVERIFIED({})", edge.target_id));
+                    } else if completed_set.contains(parent_unit)
+                        || completed_set.contains(out_key.as_str())
+                    {
+                        blocked_reason =
+                            Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
+                    } else {
+                        blocked_reason = Some(format!("WAITING_PREREQ({})", edge.target_id));
+                    }
+                    break;
+                }
+                Some(rec) if rec.is_unavailable(self.plan.kind, edge.required_stage.as_deref()) => {
+                    blocked_reason = Some(format!("PREREQ_OUTPUT_UNAVAILABLE({})", edge.target_id));
+                    break;
+                }
+                Some(rec) => {
+                    if self.plan.kind == PlanKind::ResearchShip {
+                        let req_mask = edge
+                            .required_stage
+                            .as_deref()
+                            .and_then(|s| parse_qualified_state(self.plan.kind, s))
+                            .map(|qs| qs.stage_mask)
+                            .unwrap_or(0);
+                        if req_mask == 0 || (req_mask & !stage_bit('C')) != 0 {
+                            let parent_unres = self
+                                .unresolved_sources_by_task
+                                .get(parent_unit)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !parent_unres.is_empty() {
+                                blocked_reason =
+                                    Some(format!("PREREQ_SOURCE_UNRESOLVED({})", edge.target_id));
+                                break;
+                            }
+                        }
+                    }
+                    if !rec.satisfies(self.plan.kind, edge.required_stage.as_deref()) {
+                        let req_disp = edge.required_stage.as_deref().unwrap_or("verified");
+                        blocked_reason = Some(format!(
+                            "PREREQ_STAGE_UNMET({}:have={},need={req_disp})",
+                            edge.target_id,
+                            rec.describe()
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if blocked_reason.is_none() {
+            for ord in &t.order_after {
+                let ord_done = completed_set.contains(ord.as_str())
+                    || verified_outputs
+                        .get(ord)
+                        .is_some_and(|r| r.satisfies(self.plan.kind, None));
+                if !ord_done {
+                    blocked_reason = Some(format!("WAITING_ORDER({ord})"));
+                    break;
+                }
+            }
+        }
+        match blocked_reason {
+            Some(r) => ("blocked", r),
+            None => {
+                if unres.is_empty() {
+                    ("eligible", "READY".to_string())
+                } else {
+                    (
+                        "eligible",
+                        format!("READY_STAGE_C(unresolved_sources={})", unres.join(",")),
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_into_graph(
+        &self,
+        task_fps: &BTreeMap<String, String>,
+        verified_outputs: &BTreeMap<String, VerifiedOutputRecord>,
+        active_set: &BTreeSet<&str>,
+        completed_set: &BTreeSet<&str>,
+    ) -> GraphComputation {
+        let mut infos = Vec::with_capacity(self.ids.len());
+        for id in &self.ids {
+            let fp = task_fps.get(id).cloned().unwrap_or_default();
+            let direct_p = self.prereq_edges.get(id).cloned().unwrap_or_default();
+            let trans_p = self.trans_prereqs.get(id).cloned().unwrap_or_default();
+            let direct_d = self.dep_edges.get(id).cloned().unwrap_or_default();
+            let trans_d = self.trans_deps.get(id).cloned().unwrap_or_default();
+            let unlocks = trans_d.len();
+            let (status, reason) =
+                self.evaluate_task_status(id, verified_outputs, active_set, completed_set);
+            infos.push(TaskGraphInfo {
+                id: id.clone(),
+                fingerprint: fp,
+                prereqs_direct: direct_p,
+                prereqs_transitive: trans_p,
+                dependents_direct: direct_d,
+                dependents_transitive: trans_d,
+                unlock_count: unlocks,
+                status,
+                reason,
+                on_critical_path: self.cp_set.contains(id),
+            });
+        }
+        let mut eligible: Vec<&TaskGraphInfo> =
+            infos.iter().filter(|i| i.status == "eligible").collect();
+        eligible.sort_by(|a, b| {
+            b.on_critical_path
+                .cmp(&a.on_critical_path)
+                .then_with(|| b.unlock_count.cmp(&a.unlock_count))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let eligible_ids = eligible.into_iter().map(|i| i.id.clone()).collect();
+        GraphComputation {
+            tasks: infos,
+            critical_path: self.critical_path.clone(),
+            critical_path_metric: self.critical_path_metric,
+            eligible_ids,
+        }
+    }
+}
+
+/// Computes prerequisites, dependents, unlock counts, critical path, and dependency eligibility.
+pub fn compute_graph(
+    plan: &CanonicalPlan,
+    verified_outputs_csv: &str,
+    active_tasks_csv: &str,
+    completed_tasks_csv: &str,
+) -> Result<GraphComputation, B3Error> {
+    let verified_outputs = parse_verified_outputs_csv(verified_outputs_csv, plan.kind)?;
+    let active_owned = task_id_list(active_tasks_csv);
+    let completed_owned = task_id_list(completed_tasks_csv);
+    let active_set: BTreeSet<&str> = active_owned.iter().map(String::as_str).collect();
+    let completed_set: BTreeSet<&str> = completed_owned.iter().map(String::as_str).collect();
+    let ctx = PlanContractContext::new(plan);
+    let prepared = PreparedPlanGraph::build(plan, &ctx)?;
+    let task_fps = ctx.compute_all_task_contract_fps()?;
+    Ok(prepared.evaluate_into_graph(&task_fps, &verified_outputs, &active_set, &completed_set))
 }
 
 pub struct InvalidationReport {
@@ -4034,6 +4246,24 @@ pub fn compute_invalidation(
     baseline: Option<&CanonicalPlan>,
     opts: &PlanCheckOptions<'_>,
 ) -> Result<InvalidationReport, B3Error> {
+    let all_ids: Vec<String> = graph.tasks.iter().map(|t| t.id.clone()).collect();
+    let fp_by_id: BTreeMap<&str, &str> = graph
+        .tasks
+        .iter()
+        .map(|g| (g.id.as_str(), g.fingerprint.as_str()))
+        .collect();
+    compute_invalidation_with_fps(plan, &all_ids, &fp_by_id, baseline, opts)
+}
+
+/// Same as [`compute_invalidation`] reusing caller-computed task contract fingerprints and
+/// sorted task IDs without requiring a throwaway `GraphComputation`.
+pub(crate) fn compute_invalidation_with_fps(
+    plan: &CanonicalPlan,
+    all_ids: &[String],
+    fp_by_id: &BTreeMap<&str, &str>,
+    baseline: Option<&CanonicalPlan>,
+    opts: &PlanCheckOptions<'_>,
+) -> Result<InvalidationReport, B3Error> {
     let has_seeds = baseline.is_some()
         || !opts.changed_tasks_csv.trim().is_empty()
         || !opts.changed_reqs_csv.trim().is_empty()
@@ -4042,23 +4272,17 @@ pub fn compute_invalidation(
         || !opts.changed_claims_csv.trim().is_empty()
         || !opts.changed_paths_csv.trim().is_empty();
 
-    let all_ids: Vec<String> = graph.tasks.iter().map(|t| t.id.clone()).collect();
     if !has_seeds {
         return Ok(InvalidationReport {
             items: Vec::new(),
             added: Vec::new(),
-            unaffected: all_ids,
+            unaffected: all_ids.to_vec(),
             widened_reason: None,
         });
     }
 
     let task_by_id: BTreeMap<&str, &PlanTask> =
         plan.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    let fp_by_id: BTreeMap<&str, &str> = graph
-        .tasks
-        .iter()
-        .map(|g| (g.id.as_str(), g.fingerprint.as_str()))
-        .collect();
     let claim_map: BTreeMap<&str, &PlanClaim> = plan
         .claims
         .iter()
@@ -4150,7 +4374,7 @@ pub fn compute_invalidation(
     let seed_req_hits =
         |seeds: &mut BTreeMap<String, (String, &'static str)>, rk: &str, reason: String| -> bool {
             if plan.invariants_registry.contains_key(rk) {
-                for id in &all_ids {
+                for id in all_ids {
                     record_task_seed(seeds, id, reason.clone(), global_stage);
                 }
                 return true;
@@ -4276,7 +4500,7 @@ pub fn compute_invalidation(
         if base.invariants_registry != plan.invariants_registry
             || base.unindexed_invariants != plan.unindexed_invariants
         {
-            for id in &all_ids {
+            for id in all_ids {
                 record_task_seed(
                     &mut direct_seeds,
                     id,
@@ -4286,7 +4510,7 @@ pub fn compute_invalidation(
             }
         }
         if base.research_questions != plan.research_questions {
-            for id in &all_ids {
+            for id in all_ids {
                 record_task_seed(
                     &mut direct_seeds,
                     id,
@@ -4316,17 +4540,19 @@ pub fn compute_invalidation(
 
         let base_map: BTreeMap<&str, &PlanTask> =
             base.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let base_ctx = PlanContractContext::new(base);
+        let cur_ctx = (plan.kind == PlanKind::ResearchShip).then(|| PlanContractContext::new(plan));
         for t in &plan.tasks {
             let Some(bt) = base_map.get(t.id.as_str()) else {
                 added_set.insert(t.id.clone());
                 continue;
             };
-            if compute_task_contract_fp(base, bt)? != fp_by_id[t.id.as_str()] {
-                let stage = if plan.kind == PlanKind::ResearchShip {
-                    let (cur_claims, cur_sids, _) = resolve_task_claim_details(plan, t);
-                    let (base_claims, base_sids, _) = resolve_task_claim_details(base, bt);
-                    if resolve_task_source_records(plan, &cur_sids)
-                        != resolve_task_source_records(base, &base_sids)
+            if base_ctx.compute_task_contract_fp(bt)? != fp_by_id[t.id.as_str()] {
+                let stage = if let Some(ref c_ctx) = cur_ctx {
+                    let (cur_claims, cur_sids, _) = c_ctx.resolve_task_claim_details(t);
+                    let (base_claims, base_sids, _) = base_ctx.resolve_task_claim_details(bt);
+                    if c_ctx.resolve_task_source_records(&cur_sids)
+                        != base_ctx.resolve_task_source_records(&base_sids)
                         || t.question != bt.question
                         || t.current_knowledge != bt.current_knowledge
                     {
@@ -4444,7 +4670,7 @@ pub fn compute_invalidation(
 
     let widened_reason = if !widen_reasons.is_empty() {
         let why = format!("CONSERVATIVE_WIDEN({})", widen_reasons.join("; "));
-        for id in &all_ids {
+        for id in all_ids {
             record_task_seed(&mut direct_seeds, id, why.clone(), global_stage);
         }
         Some(why)
@@ -4563,13 +4789,39 @@ pub fn compute_invalidation(
         "execution"
     };
 
+    let mut claim_dependents: BTreeMap<&str, Vec<&PlanClaim>> = BTreeMap::new();
+    for dep_c in &plan.claims {
+        for upstream in &dep_c.depends_on_claims {
+            claim_dependents
+                .entry(upstream.as_str())
+                .or_default()
+                .push(dep_c);
+        }
+    }
+    let mut tasks_depending_on_claim: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in &plan.tasks {
+        for d in &t.depends_on {
+            if claim_map.contains_key(d.target_id.as_str()) {
+                let list = tasks_depending_on_claim
+                    .entry(d.target_id.as_str())
+                    .or_default();
+                if !list.contains(&t.id.as_str()) {
+                    list.push(t.id.as_str());
+                }
+            }
+        }
+    }
+    for deps in hard_dependents.values_mut() {
+        *deps = sort_ordinal(std::mem::take(deps), false);
+    }
+
     while let Some((node, depth)) = q.pop_front() {
         let next_depth = depth + 1;
         let next_kind = if depth == 0 { "consumer" } else { "transitive" };
         match node {
             PropNode::Claim(c) => {
-                for dep_c in &plan.claims {
-                    if dep_c.depends_on_claims.contains(&c) {
+                if let Some(dep_claims) = claim_dependents.get(c.as_str()) {
+                    for dep_c in dep_claims {
                         enqueue_claim(
                             dep_c.claim_id.clone(),
                             dep_stage,
@@ -4591,13 +4843,13 @@ pub fn compute_invalidation(
                         }
                     }
                 }
-                for t in &plan.tasks {
-                    if t.depends_on.iter().any(|d| d.target_id == c) {
+                if let Some(dep_tasks) = tasks_depending_on_claim.get(c.as_str()) {
+                    for &tid in dep_tasks {
                         relax_task(
                             &mut invalid_map,
                             &mut claim_best,
                             &mut q,
-                            t.id.clone(),
+                            tid.to_string(),
                             next_kind,
                             dep_stage,
                             format!("UPSTREAM_CLAIM_INVALIDATED({c})"),
@@ -4608,12 +4860,12 @@ pub fn compute_invalidation(
             }
             PropNode::Task(u) => {
                 if let Some(deps) = hard_dependents.get(&u) {
-                    for v in sort_ordinal(deps.clone(), false) {
+                    for v in deps {
                         relax_task(
                             &mut invalid_map,
                             &mut claim_best,
                             &mut q,
-                            v,
+                            v.clone(),
                             next_kind,
                             dep_stage,
                             format!("UPSTREAM_INVALIDATED({u})"),
@@ -4629,8 +4881,9 @@ pub fn compute_invalidation(
     let invalid_ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
     let added: Vec<String> = sort_ordinal(added_set.iter().cloned(), false);
     let unaffected: Vec<String> = all_ids
-        .into_iter()
-        .filter(|id| !invalid_ids.contains(id) && !added_set.contains(id))
+        .iter()
+        .filter(|id| !invalid_ids.contains(*id) && !added_set.contains(*id))
+        .cloned()
         .collect();
 
     Ok(InvalidationReport {
@@ -5007,8 +5260,10 @@ mod tests {
 #[cfg(test)]
 mod task_identity_list_tests {
     use super::{
-        compute_graph, compute_invalidation, parse_plan_markdown, task_id_list, PlanCheckOptions,
+        compute_graph, compute_invalidation, parse_plan_markdown, parse_verified_outputs_csv,
+        task_id_list, validate_plan, PlanCheckOptions, PlanContractContext, PreparedPlanGraph,
     };
+    use std::collections::BTreeSet;
 
     #[test]
     fn explicit_none_task_is_preserved_in_task_lists() {
@@ -5158,5 +5413,51 @@ mod task_identity_list_tests {
         };
         let inv_empty = compute_invalidation(&plan, &g_done, None, &opts_empty).unwrap();
         assert!(inv_empty.items.is_empty(), "{:?}", inv_empty.items);
+    }
+
+    #[test]
+    fn v293_pre_prepared_plan_graph_matches_compute_graph_on_diamond_order_after_and_research() {
+        let ship_md = concat!(
+            "# Diamond + OrderAfter\n- plan_id: dia-ord\n- version: 1\n\n## Tasks\n",
+            "### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\n",
+            "### T002\n- depends_on: [T001@integrated]\n- scope: src/b.rs\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n\n",
+            "### T003\n- depends_on: [T002@integrated, T001@integrated]\n- order_after: [T004]\n- scope: src/c.rs\n- acceptance_criteria:\n  - AC1: c\n- verification: echo ok\n\n",
+            "### T004\n- depends_on: []\n- scope: src/d.rs\n- acceptance_criteria:\n  - AC1: d\n- verification: echo ok\n",
+        );
+        let plan = parse_plan_markdown(ship_md, None);
+        validate_plan(&plan, "").unwrap();
+        let ctx = PlanContractContext::new(&plan);
+        let prep = PreparedPlanGraph::build(&plan, &ctx).unwrap();
+        let fps = ctx.compute_all_task_contract_fps().unwrap();
+        for (v_csv, act_csv, comp_csv) in [
+            ("", "", ""),
+            ("T001=integrated", "", "T001"),
+            ("T001=integrated,T002=integrated", "", "T001,T002"),
+            ("T002=integrated,T003=integrated", "", ""),
+            (
+                "T001=integrated,T002=integrated,T004=integrated",
+                "T003",
+                "T001,T002,T004",
+            ),
+        ] {
+            let expected = compute_graph(&plan, v_csv, act_csv, comp_csv).unwrap();
+            let v_map = parse_verified_outputs_csv(v_csv, plan.kind).unwrap();
+            let act_owned = task_id_list(act_csv);
+            let comp_owned = task_id_list(comp_csv);
+            let act_set: BTreeSet<&str> = act_owned.iter().map(String::as_str).collect();
+            let comp_set: BTreeSet<&str> = comp_owned.iter().map(String::as_str).collect();
+            let actual = prep.evaluate_into_graph(&fps, &v_map, &act_set, &comp_set);
+            assert_eq!(actual.critical_path, expected.critical_path);
+            assert_eq!(actual.eligible_ids, expected.eligible_ids);
+            assert_eq!(actual.tasks.len(), expected.tasks.len());
+            for (a, e) in actual.tasks.iter().zip(expected.tasks.iter()) {
+                assert_eq!(a.id, e.id);
+                assert_eq!(a.fingerprint, e.fingerprint);
+                assert_eq!(a.status, e.status);
+                assert_eq!(a.reason, e.reason);
+                assert_eq!(a.unlock_count, e.unlock_count);
+                assert_eq!(a.on_critical_path, e.on_critical_path);
+            }
+        }
     }
 }

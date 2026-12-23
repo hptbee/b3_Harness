@@ -26,9 +26,10 @@ use crate::guard::ledger::{
     SizeClass,
 };
 use crate::guard::plan::{
-    canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
-    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, producer_supports_stage,
-    validate_plan, CanonicalPlan, PlanCheckOptions, PlanKind,
+    canonical_research_output_stage, compute_invalidation_with_fps, is_safe_plan_rel_path,
+    is_unresolved_marker, parse_plan_markdown, parse_verified_outputs_csv, producer_supports_stage,
+    validate_plan, CanonicalPlan, PlanCheckOptions, PlanContractContext, PlanKind,
+    PreparedPlanGraph,
 };
 use crate::guard::push_unique_str;
 use crate::guard::test_proof::parse_required_cases;
@@ -1600,6 +1601,29 @@ fn collect_effective_task_read_inputs(
     effective_writes: &[String],
     case_insensitive: bool,
 ) -> Vec<String> {
+    collect_effective_task_read_inputs_with_ctx(
+        plan,
+        None,
+        task_id,
+        row_opt,
+        explicit_reads,
+        active_table_reads,
+        effective_writes,
+        case_insensitive,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_effective_task_read_inputs_with_ctx(
+    plan: Option<&CanonicalPlan>,
+    plan_ctx: Option<&PlanContractContext<'_>>,
+    task_id: &str,
+    row_opt: Option<&ParsedProgressRow>,
+    explicit_reads: &[String],
+    active_table_reads: &[String],
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_safe = |paths: &[String]| {
         for p in filter_safe_rel_paths(paths) {
@@ -1617,7 +1641,10 @@ fn collect_effective_task_read_inputs(
     if let Some(p) = plan {
         if let Some(task) = p.tasks.iter().find(|t| t.id == task_id) {
             push_safe(&task.watched_paths);
-            let consumed = collect_task_consumed_fs_paths(p, task);
+            let consumed = match plan_ctx {
+                Some(ctx) => collect_task_consumed_fs_paths_with_context(ctx, task),
+                None => collect_task_consumed_fs_paths(p, task),
+            };
             push_safe(&consumed);
         }
     }
@@ -1664,6 +1691,7 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
     let Some(p) = plan else {
         return Vec::new();
     };
+    let ctx = PlanContractContext::new(p);
     let mut out = Vec::new();
     for t in &p.tasks {
         for s in t
@@ -1672,7 +1700,7 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
             .chain(t.watched_paths.iter())
             .chain(t.consumed_outputs.iter())
             .cloned()
-            .chain(collect_task_consumed_fs_paths(p, t))
+            .chain(collect_task_consumed_fs_paths_with_context(&ctx, t))
         {
             if s.contains(',') {
                 push_unique_str(&mut out, s);
@@ -5207,10 +5235,8 @@ impl<'a> RunEvaluator<'a> {
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
         let mut unverifiable_commit_diffs = HashSet::new();
 
-        for task in &self.plan.tasks {
-            let fp = compute_task_contract_fp(self.plan, task)?;
-            out.task_fps.insert(task.id.clone(), fp);
-        }
+        let plan_ctx = PlanContractContext::new(self.plan);
+        out.task_fps = plan_ctx.compute_all_task_contract_fps()?;
         let other_plan_name = if self.is_research_ns {
             "master-plan.md"
         } else {
@@ -5267,10 +5293,11 @@ impl<'a> RunEvaluator<'a> {
                 continue;
             }
 
-            let blocked_claim = self.plan.claims.iter().find(|c| {
-                (c.unit == task.id || task.claims.contains(&c.claim_id))
-                    && is_claim_blocked(&c.dispute_status, &c.class)
-            });
+            let blocked_claim = plan_ctx
+                .claims_for_unit(&task.id)
+                .iter()
+                .copied()
+                .find(|c| is_claim_blocked(&c.dispute_status, &c.class));
             if let Some(bc) = blocked_claim {
                 self.ev.unproven.push(format!(
                     "{}:claim:{}:{}:{}",
@@ -5300,7 +5327,7 @@ impl<'a> RunEvaluator<'a> {
                     Some(IntegrationState::OutputReady | IntegrationState::Integrated)
                 );
             let mut effective_watched = row.watched_paths.clone();
-            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
+            let consumed_fs = collect_task_consumed_fs_paths_with_context(&plan_ctx, task);
             for p in filter_safe_rel_paths(&row.read_only_deps)
                 .into_iter()
                 .chain(filter_safe_rel_paths(&task.watched_paths))
@@ -6356,10 +6383,7 @@ impl<'a> RunEvaluator<'a> {
         Ok(out)
     }
 
-    fn reconcile_reservations(
-        &mut self,
-        proofs: &mut TaskProofOutcome,
-    ) -> (Vec<ReservationSummary>, BTreeSet<String>) {
+    fn reconcile_reservations(&mut self, proofs: &mut TaskProofOutcome) -> Vec<ReservationSummary> {
         let mut reservations: Vec<ReservationSummary> = Vec::new();
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -6724,13 +6748,12 @@ impl<'a> RunEvaluator<'a> {
                 !reserved_claims.contains(tid)
             });
         }
-        (reservations, reserved_ids)
+        reservations
     }
 
     fn reconcile_dag_and_blockers(
         &self,
         reservations: &[ReservationSummary],
-        reserved_ids: &BTreeSet<String>,
         changed_source_ids: BTreeSet<String>,
         proofs: &mut TaskProofOutcome,
     ) -> Result<DagReconcileOutcome, B3Error> {
@@ -6759,10 +6782,6 @@ impl<'a> RunEvaluator<'a> {
             None
         };
 
-        let active_tasks_csv = format!(
-            "[{}]",
-            reserved_ids.iter().cloned().collect::<Vec<_>>().join(",")
-        );
         let changed_tasks_joined = format!(
             "[{}]",
             proofs
@@ -6774,12 +6793,8 @@ impl<'a> RunEvaluator<'a> {
         );
         let changed_sources_joined: String =
             changed_source_ids.into_iter().collect::<Vec<_>>().join(",");
-        let graph_init = match compute_graph(
-            self.plan,
-            &proofs.proven_verified_outputs.join(","),
-            &active_tasks_csv,
-            &format!("[{}]", proofs.valid_completed_work.join(",")),
-        ) {
+        let plan_ctx = PlanContractContext::new(self.plan);
+        let prepared = match PreparedPlanGraph::build(self.plan, &plan_ctx) {
             Ok(g) => g,
             Err(_) if !self.malformed_reasons.is_empty() => {
                 return Ok(DagReconcileOutcome {
@@ -6796,6 +6811,11 @@ impl<'a> RunEvaluator<'a> {
             }
             Err(e) => return Err(e),
         };
+        let fp_by_id: BTreeMap<&str, &str> = proofs
+            .task_fps
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let plan_opts = PlanCheckOptions {
             changed_tasks_csv: &changed_tasks_joined,
             changed_reqs_csv: self.opts.changed_reqs_csv,
@@ -6806,7 +6826,13 @@ impl<'a> RunEvaluator<'a> {
             mode: &self.progress.mode,
             ..Default::default()
         };
-        let inv = compute_invalidation(self.plan, &graph_init, baseline.as_ref(), &plan_opts)?;
+        let inv = compute_invalidation_with_fps(
+            self.plan,
+            prepared.ids(),
+            &fp_by_id,
+            baseline.as_ref(),
+            &plan_opts,
+        )?;
 
         // F02: Revoke all directly/transitively invalidated completions & outputs BEFORE final DAG eligibility.
         let inv_by_id: BTreeMap<&str, (&str, &str)> = inv
@@ -6850,71 +6876,115 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
-        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`compute_graph`)
-        // so research stages (C/E), cross-unit claim dependencies, claim-level proofs, and shared
-        // `output_ready` edges follow the exact same rules as DAG eligibility. `WAITING_ORDER`
-        // (order_after) never triggers revocation; independent tasks remain unaffected.
-        loop {
-            let valid_comp_set: HashSet<&str> = proofs
-                .valid_completed_work
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let valid_out_set: HashSet<&str> = proofs
-                .proven_verified_outputs
-                .iter()
-                .filter_map(|e| e.split('=').next())
-                .collect();
-            let probe =
-                compute_graph(self.plan, &proofs.proven_verified_outputs.join(","), "", "")?;
-            let mut to_revoke: Vec<(String, String)> = Vec::new();
-            for g in &probe.tasks {
-                let tid = g.id.as_str();
-                if !valid_comp_set.contains(tid) && !valid_out_set.contains(tid) {
-                    continue;
-                }
-                if g.status == "blocked" && !g.reason.starts_with("WAITING_ORDER(") {
-                    to_revoke.push((g.id.clone(), g.reason.clone()));
-                }
-            }
-            if to_revoke.is_empty() {
-                break;
-            }
-            let revoke_set: HashSet<&str> = to_revoke.iter().map(|(id, _)| id.as_str()).collect();
-            let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
-            proofs.prune_tasks(&revoke_set);
-            if !revoke_claims.is_empty() {
-                proofs.proven_verified_outputs.retain(|entry| {
-                    let key = entry.split('=').next().unwrap_or("");
-                    !revoke_claims.contains(key)
-                });
-            }
-            for (tid, reason) in to_revoke {
-                let colon_prefix = format!("{tid}:");
-                if !proofs
-                    .stale_or_unproven_work
+        // Parse verified outputs once and update the map in place during wave-by-wave revocation.
+        let mut verified_map =
+            parse_verified_outputs_csv(&proofs.proven_verified_outputs.join(","), self.plan.kind)?;
+        let empty_set: BTreeSet<&str> = BTreeSet::new();
+
+        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`PreparedPlanGraph`)
+        // wave-by-wave so research stages (C/E), cross-unit claim dependencies, claim-level proofs,
+        // diamond reasons/ordering, and shared `output_ready` edges follow the exact same rules as
+        // DAG eligibility. `WAITING_ORDER` (order_after) never triggers revocation.
+        if !proofs.valid_completed_work.is_empty() || !verified_map.is_empty() {
+            loop {
+                let valid_comp_set: HashSet<&str> = proofs
+                    .valid_completed_work
                     .iter()
-                    .any(|s| s.starts_with(&colon_prefix))
-                {
-                    proofs
+                    .map(String::as_str)
+                    .collect();
+                let mut to_revoke: Vec<(String, String)> = Vec::new();
+                for tid in prepared.ids() {
+                    if !valid_comp_set.contains(tid.as_str())
+                        && !verified_map.contains_key(tid.as_str())
+                    {
+                        continue;
+                    }
+                    let (status, reason) =
+                        prepared.evaluate_task_status(tid, &verified_map, &empty_set, &empty_set);
+                    if status == "blocked" && !reason.starts_with("WAITING_ORDER(") {
+                        to_revoke.push((tid.clone(), reason));
+                    }
+                }
+                if to_revoke.is_empty() {
+                    break;
+                }
+                let revoke_set: HashSet<&str> =
+                    to_revoke.iter().map(|(id, _)| id.as_str()).collect();
+                let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
+                for &rt in &revoke_set {
+                    verified_map.remove(rt);
+                }
+                for rc in &revoke_claims {
+                    verified_map.remove(rc.as_str());
+                }
+                proofs.prune_tasks(&revoke_set);
+                if !revoke_claims.is_empty() {
+                    proofs.proven_verified_outputs.retain(|entry| {
+                        let key = entry.split('=').next().unwrap_or("");
+                        !revoke_claims.contains(key)
+                    });
+                }
+                for (tid, reason) in to_revoke {
+                    let colon_prefix = format!("{tid}:");
+                    if !proofs
                         .stale_or_unproven_work
-                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
+                        .iter()
+                        .any(|s| s.starts_with(&colon_prefix))
+                    {
+                        proofs
+                            .stale_or_unproven_work
+                            .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
+                    }
                 }
             }
         }
 
-        let graph = compute_graph(
-            self.plan,
-            &proofs.proven_verified_outputs.join(","),
-            "",
-            &format!("[{}]", proofs.valid_completed_work.join(",")),
-        )?;
+        let completed_set: BTreeSet<&str> = proofs
+            .valid_completed_work
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let graph = prepared.evaluate_into_graph(
+            &proofs.task_fps,
+            &verified_map,
+            &empty_set,
+            &completed_set,
+        );
+
+        let res_by_task: HashMap<&str, _> = reservations
+            .iter()
+            .map(|r| (r.task_id.as_str(), r))
+            .collect();
+        let row_by_id: HashMap<&str, &ParsedProgressRow> = self
+            .progress
+            .rows
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        let task_by_id: HashMap<&str, &crate::guard::plan::PlanTask> =
+            self.plan.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let unintegrated_set: HashSet<&str> = proofs
+            .unintegrated_tasks
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let output_ready_tasks: HashSet<&str> = proofs
+            .proven_verified_outputs
+            .iter()
+            .filter_map(|e| {
+                if e.ends_with("=output_ready") || e.ends_with(":output_ready") {
+                    e.split('=').next()
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let mut eligible_unblocked: HashSet<&str> = HashSet::new();
         let mut blocked_tasks: Vec<(String, String)> = Vec::new();
         for g in &graph.tasks {
-            let active_res = reservations.iter().find(|r| r.task_id == g.id);
+            let active_res = res_by_task.get(g.id.as_str()).copied();
             let mut has_blocker = active_res.is_some();
             if let Some(res) = active_res {
                 blocked_tasks.push((
@@ -6926,19 +6996,16 @@ impl<'a> RunEvaluator<'a> {
                     ),
                 ));
             }
-            if active_res.is_none() && proofs.valid_completed_work.contains(&g.id) {
+            if active_res.is_none() && completed_set.contains(g.id.as_str()) {
                 continue;
             }
-            let output_ready_prefix = format!("{}=", g.id);
-            let is_proven_output_ready = proofs.proven_verified_outputs.iter().any(|e| {
-                e.starts_with(&output_ready_prefix)
-                    && (e.ends_with("=output_ready") || e.ends_with(":output_ready"))
-            });
-            if is_proven_output_ready || proofs.unintegrated_tasks.contains(&g.id) {
+            if output_ready_tasks.contains(g.id.as_str())
+                || unintegrated_set.contains(g.id.as_str())
+            {
                 blocked_tasks.push((g.id.clone(), "AWAITING_INTEGRATION".to_string()));
                 has_blocker = true;
             }
-            let row_opt = self.progress.rows.iter().find(|r| r.id == g.id);
+            let row_opt = row_by_id.get(g.id.as_str()).copied();
             if let Some(blocker) = row_opt.and_then(|r| {
                 TaskState::from_checkpoint(&r.checkpoint_status(), r.integration_state().as_ref())
                     .checkpoint_blocker()
@@ -6946,73 +7013,87 @@ impl<'a> RunEvaluator<'a> {
                 blocked_tasks.push((g.id.clone(), blocker.to_string()));
                 has_blocker = true;
             }
-            if let Some(task) = self.plan.tasks.iter().find(|t| t.id == g.id) {
-                let own_active_wr = reservations
-                    .iter()
-                    .find(|res| res.task_id == g.id && !res.worker_root.trim().is_empty())
-                    .map(|res| exact_worker_root_path(&res.worker_root));
-                let task_wr_norm = own_active_wr
-                    .or_else(|| {
-                        row_opt
-                            .filter(|r| r.checkpoint_status().is_in_progress())
-                            .map(|r| r.worker_root.as_str())
-                            .filter(|w| !w.trim().is_empty())
-                            .map(exact_worker_root_path)
-                    })
-                    .unwrap_or_else(|| wt_top_canon.clone());
-                let at_reads = self
-                    .progress
-                    .active_table_rows
-                    .iter()
-                    .find(|at| at.work_id == g.id)
-                    .map(|at| at.read_paths.as_slice())
-                    .unwrap_or(&[]);
-                let cand_writes = if row_opt.is_some_and(|r| {
-                    DispatchMode::parse_ci(&r.mode) == Some(DispatchMode::SharedReadOnly)
-                }) {
-                    Vec::new()
-                } else {
-                    filter_safe_rel_paths(&task.scope)
-                };
-                let task_read_inputs = collect_effective_task_read_inputs(
-                    Some(self.plan),
-                    &task.id,
-                    row_opt,
-                    &[],
-                    at_reads,
-                    &cand_writes,
-                    self.case_insensitive,
-                );
-                if let Some(res) = reservations.iter().find(|res| {
-                    res.task_id != g.id
-                        && paths_equal_fs(&res.worker_root, &task_wr_norm, self.case_insensitive)
-                        && [
-                            (&cand_writes, &res.write_paths),
-                            (&task_read_inputs, &res.write_paths),
-                            (&cand_writes, &res.read_paths),
-                        ]
-                        .iter()
-                        .any(|(a, b)| any_path_list_overlaps(a, b, self.case_insensitive).is_some())
-                }) {
-                    blocked_tasks.push((
-                        g.id.clone(),
-                        format!(
-                            "ACTIVE_WRITER_PATH_OVERLAP({}:{})",
-                            res.task_id, res.agent_id
-                        ),
-                    ));
-                    has_blocker = true;
+            if !reservations.is_empty() {
+                if let Some(&task) = task_by_id.get(g.id.as_str()) {
+                    let own_active_wr = active_res
+                        .filter(|res| !res.worker_root.trim().is_empty())
+                        .map(|res| exact_worker_root_path(&res.worker_root));
+                    let task_wr_norm = own_active_wr
+                        .or_else(|| {
+                            row_opt
+                                .filter(|r| r.checkpoint_status().is_in_progress())
+                                .map(|r| r.worker_root.as_str())
+                                .filter(|w| !w.trim().is_empty())
+                                .map(exact_worker_root_path)
+                        })
+                        .unwrap_or_else(|| wt_top_canon.clone());
+                    let has_peer_on_same_wr = reservations.iter().any(|res| {
+                        res.task_id != g.id
+                            && paths_equal_fs(
+                                &res.worker_root,
+                                &task_wr_norm,
+                                self.case_insensitive,
+                            )
+                    });
+                    if has_peer_on_same_wr {
+                        let at_reads = self
+                            .progress
+                            .active_table_rows
+                            .iter()
+                            .find(|at| at.work_id == g.id)
+                            .map(|at| at.read_paths.as_slice())
+                            .unwrap_or(&[]);
+                        let cand_writes = if row_opt.is_some_and(|r| {
+                            DispatchMode::parse_ci(&r.mode) == Some(DispatchMode::SharedReadOnly)
+                        }) {
+                            Vec::new()
+                        } else {
+                            filter_safe_rel_paths(&task.scope)
+                        };
+                        let task_read_inputs = collect_effective_task_read_inputs_with_ctx(
+                            Some(self.plan),
+                            Some(&plan_ctx),
+                            &task.id,
+                            row_opt,
+                            &[],
+                            at_reads,
+                            &cand_writes,
+                            self.case_insensitive,
+                        );
+                        if let Some(res) = reservations.iter().find(|res| {
+                            res.task_id != g.id
+                                && paths_equal_fs(
+                                    &res.worker_root,
+                                    &task_wr_norm,
+                                    self.case_insensitive,
+                                )
+                                && [
+                                    (&cand_writes, &res.write_paths),
+                                    (&task_read_inputs, &res.write_paths),
+                                    (&cand_writes, &res.read_paths),
+                                ]
+                                .iter()
+                                .any(|(a, b)| {
+                                    any_path_list_overlaps(a, b, self.case_insensitive).is_some()
+                                })
+                        }) {
+                            blocked_tasks.push((
+                                g.id.clone(),
+                                format!(
+                                    "ACTIVE_WRITER_PATH_OVERLAP({}:{})",
+                                    res.task_id, res.agent_id
+                                ),
+                            ));
+                            has_blocker = true;
+                        }
+                    }
                 }
             }
-            if self.plan.claims.iter().any(|c| {
-                (c.unit == g.id
-                    || self
-                        .plan
-                        .tasks
-                        .iter()
-                        .any(|t| t.id == g.id && t.claims.contains(&c.claim_id)))
-                    && is_claim_blocked(&c.dispute_status, &c.class)
-            }) {
+            if plan_ctx
+                .claims_for_unit(&g.id)
+                .iter()
+                .any(|c| is_claim_blocked(&c.dispute_status, &c.class))
+            {
                 blocked_tasks.push((g.id.clone(), "CLAIM_DISPUTED_OR_WITHHELD".to_string()));
                 has_blocker = true;
             }
@@ -7033,7 +7114,7 @@ impl<'a> RunEvaluator<'a> {
                     .strip_prefix("WAITING_PREREQ(")
                     .and_then(|s| s.strip_suffix(')'))
                 {
-                    if proofs.unintegrated_tasks.iter().any(|u| u == target_id) {
+                    if unintegrated_set.contains(target_id) {
                         g_reason = format!("PREREQ_OUTPUT_UNAVAILABLE({target_id})");
                     }
                 }
@@ -7878,13 +7959,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
 
     // Stage 3: Reconcile reservations, transitive invalidation, worktree health, snapshot stability, and `--accept-result`.
-    let (reservations, reserved_ids) = eval.reconcile_reservations(&mut proofs);
-    let dag = eval.reconcile_dag_and_blockers(
-        &reservations,
-        &reserved_ids,
-        changed_source_ids,
-        &mut proofs,
-    )?;
+    let reservations = eval.reconcile_reservations(&mut proofs);
+    let dag = eval.reconcile_dag_and_blockers(&reservations, changed_source_ids, &mut proofs)?;
 
     let wt_report = if is_packet_mode {
         WorktreeHealthReport::default()
