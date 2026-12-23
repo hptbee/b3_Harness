@@ -38,6 +38,7 @@ use crate::guard::verify::{
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, inspect_worktrees_health_scoped,
+    list_registered_linked_worktree_roots, normalize_worktree_root_for_match,
     resolve_safe_worktree_identity, run_health_standalone, KnownWorktreeHint, ScopedDirtyIgnore,
     WorktreeHealthReport, WorktreeIdentity,
 };
@@ -3396,6 +3397,7 @@ fn collect_repo_wide_active_worktree_hints(
     .map(|id| id.head)
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
+    let mut registered_linked_wts: Option<Vec<String>> = None;
     for ns in ["ship", "research-ship"] {
         let ns_dir = state_root.join(ns);
         match fs::symlink_metadata(&ns_dir) {
@@ -3655,13 +3657,22 @@ fn collect_repo_wide_active_worktree_hints(
                                     continue;
                                 }
                                 if !is_active_run {
-                                    let has_live_linked_git = fs::symlink_metadata(
-                                        Path::new(&row.worker_root).join(".git"),
-                                    )
-                                    .is_ok_and(|m| {
-                                        !is_reparse_or_symlink_meta(&m) && m.file_type().is_file()
-                                    });
-                                    if !has_live_linked_git {
+                                    let reg_roots = match registered_linked_wts.as_deref() {
+                                        Some(roots) => roots,
+                                        None => {
+                                            let loaded =
+                                                list_registered_linked_worktree_roots(repo_wt)?;
+                                            registered_linked_wts.insert(loaded).as_slice()
+                                        }
+                                    };
+                                    let row_wr_norm = normalize_worktree_root_for_match(
+                                        repo_wt,
+                                        &row.worker_root,
+                                    );
+                                    if !reg_roots
+                                        .iter()
+                                        .any(|reg| paths_equal_fs(&row_wr_norm, reg, case_ins))
+                                    {
                                         continue;
                                     }
                                 }
@@ -7307,20 +7318,22 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             ));
             eff_gate_state = Some(ReviewState::Incomplete);
         }
+        let has_valid_run_base = is_hex40(&progress.run_base_sha);
+        if !has_valid_run_base && (finalizing || ledger_inspection.is_some()) {
+            ledger_required = true;
+            eff_gate_state = Some(ReviewState::Incomplete);
+            eval.ev.unproven.push(
+                "review-scope:MISSING_RUN_BASE_SHA: valid 40-hex run_base_sha is required before PASS/readiness"
+                    .to_string(),
+            );
+        }
         if let Some(err) = cfg_res.key_validation_error("review.bugbot") {
             eval.ev
                 .failed
                 .push(format!("review-config:CONFIG_INVALID: {err}"));
             eff_gate_state = Some(ReviewState::Incomplete);
-        } else if finalizing {
-            if !is_hex40(&progress.run_base_sha) {
-                ledger_required = true;
-                eff_gate_state = Some(ReviewState::Incomplete);
-                eval.ev.unproven.push(
-                    "review-scope:MISSING_RUN_BASE_SHA: valid 40-hex run_base_sha is required before PASS/readiness"
-                        .to_string(),
-                );
-            } else {
+        } else if finalizing && has_valid_run_base {
+            {
                 let push_unique = |list: &mut Vec<String>, item: String| {
                     if !item.is_empty() && item != "none" && !list.iter().any(|x| x == &item) {
                         list.push(item);

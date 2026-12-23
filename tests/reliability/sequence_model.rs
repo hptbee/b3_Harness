@@ -7753,6 +7753,111 @@ fn v293_prc_effective_high_risk_review_state_never_emits_ledger_pass() {
             .any(|s| s.starts_with("review-ledger:PASS")),
         "{re_ok_raw}"
     );
+
+    // R3-02: Non-finalizing run (run_status=running + unfinished T002) with an otherwise valid
+    // independent ledger must suppress LEDGER_PASS and review-ledger:PASS when run_base_sha is
+    // missing or invalid across both run-check and resume-packet.
+    let plan_two = concat!(
+        "# High Risk Plan\n- plan_id: test-plan\n- version: 1\n\n## Size and split check\n- estimate: S (~2f,~10L,1a)\n- risk: HIGH\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: docs/note.md\n- acceptance_criteria:\n  - AC1: doc\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: []\n- scope: docs/todo.md\n- acceptance_criteria:\n  - AC1: complete second note\n- verification: echo ok\n",
+    );
+    hs.write_plan(plan_two);
+    let fp2 = hs.task_fp("T002");
+    let running_prog = format!(
+        "{}{}",
+        ok_prog.replace("- run_status: PASS", "- run_status: running"),
+        pending_row("T002", &wr, &base, "docs/todo.md", &fp2),
+    );
+    // Non-finalizing positive control with valid run_base_sha preserves valid ledger reporting.
+    hs.write_progress(&running_prog);
+    let (nf_ok_rc, nf_ok_j, nf_ok_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        nf_ok_rc, 0,
+        "non-finalizing valid base must pass: {nf_ok_raw}"
+    );
+    assert!(
+        json_str_array(&nf_ok_j, "eligible_candidates")
+            .iter()
+            .any(|t| t == "T002"),
+        "T002 must remain eligible (confirming non-finalizing): {nf_ok_raw}"
+    );
+    assert_eq!(
+        nf_ok_j
+            .get("governance")
+            .and_then(|g| g.get("editorial_authority"))
+            .and_then(|v| v.as_str()),
+        Some("LEDGER_PASS"),
+        "non-finalizing valid base with valid ledger must preserve LEDGER_PASS: {nf_ok_raw}"
+    );
+    assert!(
+        check_ev_list(&nf_ok_j, "valid")
+            .iter()
+            .any(|s| s.starts_with("review-ledger:PASS")),
+        "non-finalizing valid base must keep review-ledger:PASS: {nf_ok_raw}"
+    );
+
+    for bad_base in ["", "not-a-sha"] {
+        hs.write_progress(&running_prog.replace(
+            &format!("- run_base_sha: {base}"),
+            &format!("- run_base_sha: {bad_base}"),
+        ));
+        let (nb_rc, nb_j, nb_raw) = hs.run_check_json(&[]);
+        assert_eq!(
+            nb_rc, 2,
+            "non-finalizing bad run_base_sha={bad_base:?}: {nb_raw}"
+        );
+        let nb_gov = nb_j.get("governance").expect("governance object");
+        assert_eq!(
+            nb_gov.get("editorial_authority").and_then(|v| v.as_str()),
+            Some("INCOMPLETE"),
+            "non-finalizing bad run_base_sha={bad_base:?} must emit INCOMPLETE, not LEDGER_PASS: {nb_raw}"
+        );
+        assert_eq!(
+            nb_gov.get("release").and_then(|v| v.as_str()),
+            Some("NOT_READY"),
+            "non-finalizing bad run_base_sha={bad_base:?}: {nb_raw}"
+        );
+        assert!(
+            !check_ev_list(&nb_j, "valid")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "non-finalizing bad run_base_sha={bad_base:?} evidence.valid must omit review-ledger:PASS: {nb_raw}"
+        );
+        assert!(
+            check_ev_list(&nb_j, "unproven")
+                .iter()
+                .any(|s| s.contains("review-scope:MISSING_RUN_BASE_SHA")),
+            "non-finalizing bad run_base_sha={bad_base:?} must report MISSING_RUN_BASE_SHA: {nb_raw}"
+        );
+        let (nbr_rc, nbr_out, nbr_err) = hs.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            &hs.namespace,
+            "--run-id",
+            &hs.run_id,
+            "--resume-packet",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(nbr_rc, 2, "{nbr_out}\n{nbr_err}");
+        let nbr_j = b3::json::parse_json_strict(&nbr_out).expect("valid resume json");
+        assert!(
+            !json_str_array(&nbr_j, "verified_receipts")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "non-finalizing bad run_base_sha={bad_base:?} resume verified_receipts must omit review-ledger:PASS: {nbr_out}"
+        );
+        assert!(
+            json_str_array(&nbr_j, "evidence_attention")
+                .iter()
+                .any(|s| s.contains("review-scope:MISSING_RUN_BASE_SHA")),
+            "non-finalizing bad run_base_sha={bad_base:?} resume evidence_attention must report MISSING_RUN_BASE_SHA: {nbr_out}"
+        );
+    }
 }
 
 #[test]
@@ -8588,6 +8693,70 @@ fn v293_prc_r1_f02_legacy_completed_omitted_integration_worktree_cleanup() {
         "genuinely integrated linked worktree must be cleanup_candidate=true (repo-wide): {wh_ok_rw_out}"
     );
     let _ = git_in(&hs.repo, &["worktree", "remove", "--force", &iso_str]);
+
+    // R3-01: Historical idle PASS run with a detached isolated worker that committed unmerged
+    // work, reset HEAD to integrated base, and had its directory removed directly (preserving
+    // Git worktree registration) must retain unintegrated protection and cleanup_candidate=false.
+    let det_path = wt_tmp.path.join("wt-r3-01-detached");
+    let det_str = det_path.to_string_lossy().replace('\\', "/");
+    git_in(&hs.repo, &["worktree", "add", "--detach", &det_str, &base]);
+    fs::create_dir_all(det_path.join("src")).unwrap();
+    write_lf(&det_path.join("src/f2.txt"), "unmerged detached\n");
+    git_in(&det_path, &["add", "src/f2.txt"]);
+    git_in(&det_path, &["commit", "-qm", "T002 unmerged detached"]);
+    let det_unmerged_sha = git_in(&det_path, &["rev-parse", "HEAD"]);
+    git_in(&det_path, &["reset", "--hard", &base]);
+
+    let pass_det_hdr = legacy_hdr.replace("- run_status: running", "- run_status: PASS");
+    let det_row = format!(
+        "| T002 | completed | ISOLATED_WRITES | {det_str} | {base} | src/f2.txt | {det_unmerged_sha} | pending | pass | {} | w-det | 1 | {} |\n",
+        fps["T002"], fps["T002"]
+    );
+    hs.write_progress(&format!("{pass_det_hdr}{det_row}"));
+    // Remove directory directly without `git worktree remove`, keeping Git registration intact.
+    fs::remove_dir_all(&det_path).expect("remove detached worktree directory directly");
+
+    let (det_rc, det_out, det_err) = hs.b3(&[
+        "guard",
+        "check-worktree",
+        "--health",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        "research-ship",
+        "--format",
+        "json",
+    ]);
+    assert!(det_rc == 0 || det_rc == 2, "{det_out}\n{det_err}");
+    let det_j = b3::json::parse_json_strict(&det_out).expect("r3-01 worktree health json");
+    let det_entry = det_j
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find(|e| {
+                e.get("root")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.ends_with("wt-r3-01-detached"))
+            })
+        })
+        .unwrap_or_else(|| panic!("expected registered detached entry in report: {det_out}"));
+    assert_eq!(
+        det_entry.get("class").and_then(|v| v.as_str()),
+        Some("orphaned_or_missing"),
+        "{det_out}"
+    );
+    assert_eq!(
+        det_entry.get("cleanup_candidate").and_then(|v| v.as_bool()),
+        Some(false),
+        "missing registered worktree with unmerged commit must keep cleanup_candidate=false: {det_out}"
+    );
+    let det_reasons = json_str_array(det_entry, "reasons");
+    assert!(
+        det_reasons.iter().any(|r| r == "unintegrated_tasks")
+            && det_reasons.iter().any(|r| r == "unintegrated_task(T002)"),
+        "expected unintegrated_tasks + unintegrated_task(T002) reasons: {det_out}"
+    );
+    let _ = git_in(&hs.repo, &["worktree", "prune"]);
 }
 
 #[test]

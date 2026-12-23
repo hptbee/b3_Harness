@@ -452,6 +452,41 @@ fn parse_worktree_list_porcelain(stdout: &[u8]) -> Vec<PorcelainWorktreeRecord> 
     records
 }
 
+/// Normalizes a worktree root path with the same macOS `/private` and Windows slash rules as
+/// `git worktree list` matching so missing registered worktrees compare symmetrically.
+pub(crate) fn normalize_worktree_root_for_match(base: &Path, raw: &str) -> String {
+    crate::guard::paths::exact_worker_root_path(&exact_path_to_norm_str(&resolve_exact_git_path(
+        base, raw,
+    )))
+}
+
+/// Lists normalized roots of registered linked Git worktrees (excluding the primary worktree).
+pub(crate) fn list_registered_linked_worktree_roots(
+    repo_wt: &Path,
+) -> Result<Vec<String>, B3Error> {
+    let wt_list_res = run_git(
+        repo_wt,
+        &["worktree", "list", "--porcelain", "-z"],
+        &NO_ENV,
+        None,
+    )?;
+    if wt_list_res.exit_code != 0 {
+        return Err(fail(
+            format!(
+                "WORKTREE_UNSAFE: git worktree list failed: {}",
+                git_err_detail(&wt_list_res)
+            ),
+            2,
+        ));
+    }
+    Ok(parse_worktree_list_porcelain(&wt_list_res.stdout)
+        .into_iter()
+        .skip(1)
+        .map(|rec| normalize_worktree_root_for_match(repo_wt, &rec.raw_path))
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
 fn merge_hints(
     parent_path: &Path,
     hints: &[KnownWorktreeHint],
