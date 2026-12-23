@@ -1,34 +1,51 @@
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use crate::error::{fail, B3Error};
-use crate::fs::{normalize_path_value, sha256_bytes_hex, sort_ordinal, split_csv_list};
+use crate::fs::{normalize_path_value, sort_ordinal, split_csv_list, Sha256Hasher};
 
 /// Version tag for the canonical B3 fingerprint contract shared across PR B, PR D, and PR E (F05).
 pub const CANONICAL_FINGERPRINT_VERSION: &str = "b3-fp-v1";
 
+fn normalize_crlf(raw: &str) -> Cow<'_, str> {
+    if raw.contains("\r\n") {
+        Cow::Owned(raw.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 /// Computes the versioned 64-hex whole-plan fingerprint from normalized plan Markdown
 /// and optional evidence index Markdown.
 pub fn compute_whole_plan_fingerprint(plan_md: &str, evidence_md: Option<&str>) -> String {
-    let norm_plan = plan_md.replace("\r\n", "\n");
-    let norm_ev = evidence_md.map(|e| e.replace("\r\n", "\n"));
-    let mut buf =
-        Vec::with_capacity(norm_plan.len() + norm_ev.as_ref().map_or(0, String::len) + 64);
-    buf.extend_from_slice(CANONICAL_FINGERPRINT_VERSION.as_bytes());
-    buf.extend_from_slice(b"\nkind=whole-plan\n");
-    let _ = write!(buf, "plan:{}:", norm_plan.len());
-    buf.extend_from_slice(norm_plan.as_bytes());
-    buf.push(b'\n');
-    match norm_ev {
-        Some(ref ev) => {
-            let _ = write!(buf, "evidence:{}:", ev.len());
-            buf.extend_from_slice(ev.as_bytes());
-            buf.push(b'\n');
+    let norm_plan = normalize_crlf(plan_md);
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(CANONICAL_FINGERPRINT_VERSION.as_bytes());
+    hasher.update(b"\nkind=whole-plan\n");
+    let mut len_buf = [0u8; 40];
+    {
+        let mut cursor = &mut len_buf[..];
+        let _ = write!(cursor, "plan:{}:", norm_plan.len());
+        let written = 40 - cursor.len();
+        hasher.update(&len_buf[..written]);
+    }
+    hasher.update(norm_plan.as_bytes());
+    hasher.update(b"\n");
+    match evidence_md {
+        Some(ev_raw) => {
+            let norm_ev = normalize_crlf(ev_raw);
+            let mut cursor = &mut len_buf[..];
+            let _ = write!(cursor, "evidence:{}:", norm_ev.len());
+            let written = 40 - cursor.len();
+            hasher.update(&len_buf[..written]);
+            hasher.update(norm_ev.as_bytes());
+            hasher.update(b"\n");
         }
         None => {
-            buf.extend_from_slice(b"evidence:none\n");
+            hasher.update(b"evidence:none\n");
         }
     }
-    sha256_bytes_hex(&buf)
+    hasher.finalize_hex()
 }
 
 /// Structured inputs defining an effective task or research-unit contract.
@@ -81,12 +98,39 @@ fn push_ordered_items(items: &[String]) -> Vec<String> {
     out
 }
 
-fn write_framed_field(buf: &mut Vec<u8>, key: &str, values: &[String]) {
-    let _ = writeln!(buf, "{key}:{}", values.len());
+trait ByteSink {
+    fn put(&mut self, bytes: &[u8]);
+}
+
+impl ByteSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl ByteSink for Sha256Hasher {
+    fn put(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+fn write_framed_field<S: ByteSink>(sink: &mut S, key: &str, values: &[String]) {
+    let mut num_buf = [0u8; 32];
+    sink.put(key.as_bytes());
+    sink.put(b":");
+    {
+        let mut cursor = &mut num_buf[..];
+        let _ = writeln!(cursor, "{}", values.len());
+        let written = 32 - cursor.len();
+        sink.put(&num_buf[..written]);
+    }
     for v in values {
-        let _ = write!(buf, "{}:", v.len());
-        buf.extend_from_slice(v.as_bytes());
-        buf.push(b'\n');
+        let mut cursor = &mut num_buf[..];
+        let _ = write!(cursor, "{}:", v.len());
+        let written = 32 - cursor.len();
+        sink.put(&num_buf[..written]);
+        sink.put(v.as_bytes());
+        sink.put(b"\n");
     }
 }
 
@@ -134,29 +178,29 @@ fn normalize_contract_fields(input: &ContractFingerprintInput) -> NormalizedCont
     }
 }
 
-fn encode_normalized_contract(fields: &NormalizedContractFields) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(b"b3-contract-v1\n");
-    write_framed_field(&mut buf, "depends_on", &fields.depends_on);
-    write_framed_field(&mut buf, "scope", &fields.scope);
-    write_framed_field(&mut buf, "acceptance_criteria", &fields.acceptance_criteria);
-    write_framed_field(&mut buf, "reqs", &fields.reqs);
-    write_framed_field(&mut buf, "interfaces", &fields.interfaces);
-    write_framed_field(&mut buf, "consumed_outputs", &fields.consumed_outputs);
-    write_framed_field(&mut buf, "watched_paths", &fields.watched_paths);
-    write_framed_field(&mut buf, "claims", &fields.claims);
-    write_framed_field(&mut buf, "sources", &fields.sources);
-    write_framed_field(&mut buf, "evidence_conditions", &fields.evidence_conditions);
-    write_framed_field(&mut buf, "verification", &fields.verification);
+fn write_normalized_contract<S: ByteSink>(sink: &mut S, fields: &NormalizedContractFields) {
+    sink.put(b"b3-contract-v1\n");
+    write_framed_field(sink, "depends_on", &fields.depends_on);
+    write_framed_field(sink, "scope", &fields.scope);
+    write_framed_field(sink, "acceptance_criteria", &fields.acceptance_criteria);
+    write_framed_field(sink, "reqs", &fields.reqs);
+    write_framed_field(sink, "interfaces", &fields.interfaces);
+    write_framed_field(sink, "consumed_outputs", &fields.consumed_outputs);
+    write_framed_field(sink, "watched_paths", &fields.watched_paths);
+    write_framed_field(sink, "claims", &fields.claims);
+    write_framed_field(sink, "sources", &fields.sources);
+    write_framed_field(sink, "evidence_conditions", &fields.evidence_conditions);
+    write_framed_field(sink, "verification", &fields.verification);
     if !fields.required_cases.is_empty() {
-        write_framed_field(&mut buf, "required_cases", &fields.required_cases);
+        write_framed_field(sink, "required_cases", &fields.required_cases);
     }
-    buf
 }
 
 /// Produces canonical, length-prefixed bytes with unambiguous field and element boundaries.
 pub fn canonical_contract_bytes(input: &ContractFingerprintInput) -> Vec<u8> {
-    encode_normalized_contract(&normalize_contract_fields(input))
+    let mut buf = Vec::with_capacity(256);
+    write_normalized_contract(&mut buf, &normalize_contract_fields(input));
+    buf
 }
 
 /// Computes the lowercase 64-hex SHA-256 contract fingerprint after validating required contract fields.
@@ -169,7 +213,9 @@ pub fn hash_contract(input: &ContractFingerprintInput) -> Result<String, B3Error
     if fields.acceptance_criteria.is_empty() {
         return Err(fail("FINGERPRINT_FAIL: missing --criteria", 1));
     }
-    Ok(sha256_bytes_hex(&encode_normalized_contract(&fields)))
+    let mut hasher = Sha256Hasher::new();
+    write_normalized_contract(&mut hasher, &fields);
+    Ok(hasher.finalize_hex())
 }
 
 /// Generates a canonical 64-hex SHA-256 task fingerprint from CSV `depends_on`, CSV `scope`, and `criteria`.
@@ -191,7 +237,7 @@ pub fn run_extended(input: &ContractFingerprintInput) -> Result<String, B3Error>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::is_hex64_lower;
+    use crate::fs::{is_hex64_lower, sha256_bytes_hex};
 
     #[test]
     fn canonical_normalization_and_collision_resistance() {
@@ -299,5 +345,22 @@ mod tests {
         let p_with_ev =
             compute_whole_plan_fingerprint("# Plan\n- version: 1\n", Some("| S01 | a.md |\n"));
         assert_ne!(p_lf, p_with_ev);
+        let p_with_ev_crlf = compute_whole_plan_fingerprint(
+            "# Plan\r\n- version: 1\r\n",
+            Some("| S01 | a.md |\r\n"),
+        );
+        assert_eq!(p_with_ev, p_with_ev_crlf);
+
+        let sample = ContractFingerprintInput {
+            depends_on: vec!["T001".into()],
+            scope: vec!["src/a.rs".into()],
+            acceptance_criteria: vec!["AC1: ok".into()],
+            required_cases: vec!["a::b".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            hash_contract(&sample).unwrap(),
+            crate::fs::sha256_bytes_hex(&canonical_contract_bytes(&sample))
+        );
     }
 }

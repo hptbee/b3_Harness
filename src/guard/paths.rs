@@ -16,7 +16,9 @@ use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
-use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan, PlanKind};
+use crate::guard::plan::{
+    parse_plan_markdown, validate_plan, CanonicalPlan, PlanContractContext, PlanKind,
+};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -1674,24 +1676,32 @@ pub(crate) fn empty_plan_is_malformed_or_shadowing(
         || (has_research_colon && !saw_table_row)
 }
 
-/// Loads live per-task contract fingerprints from the canonical plan (`research-plan.md` or
-/// `master-plan.md`) and optional `evidence-index.md`, matching `run-check` parity while failing
-/// closed on symlinks, read errors, or duplicate task IDs. Returns `Ok(None)` when no canonical
-/// plan file exists or when the file contains no task/unit sections (preserving pre-plan init and
-/// table-only stub fixtures).
-pub(crate) fn load_live_plan_task_fps(
+/// Loads and validates the canonical plan file (`research-plan.md` or `master-plan.md`) and
+/// optional `evidence-index.md` for a run directory. Returns `Ok(None)` when no plan file exists
+/// or when the file contains no task/unit sections (preserving pre-plan init and table-only stub
+/// fixtures). When `mode_hint_override` is `Some`, uses that mode hint directly instead of reading
+/// `progress.md` for `ResearchShip` plans.
+pub(crate) fn load_validated_run_plan(
     run_dir: &Path,
     is_research: bool,
-) -> Result<Option<HashMap<String, String>>, B3Error> {
+    err_prefix: &str,
+    mode_hint_override: Option<&str>,
+) -> Result<Option<(crate::guard::plan::CanonicalPlan, &'static str)>, B3Error> {
+    let research_plan = run_dir.join("research-plan.md");
     let plan_name = if is_research {
         "research-plan.md"
     } else {
-        match fs::symlink_metadata(run_dir.join("research-plan.md")) {
-            Ok(_) => "research-plan.md",
+        match fs::symlink_metadata(&research_plan) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                    return Err(fail(format!("{err_prefix}: unsafe research-plan.md"), 1));
+                }
+                "research-plan.md"
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => "master-plan.md",
             Err(e) => {
                 return Err(fail(
-                    format!("STATE_OWNERSHIP: cannot inspect research-plan.md: {e}"),
+                    format!("{err_prefix}: cannot inspect research-plan.md: {e}"),
                     1,
                 ));
             }
@@ -1699,11 +1709,11 @@ pub(crate) fn load_live_plan_task_fps(
     };
     let plan_path = run_dir.join(plan_name);
     let plan_raw = match fs::symlink_metadata(&plan_path) {
-        Ok(_) => read_nonlink_file_checked(&plan_path, plan_name, "STATE_OWNERSHIP")?,
+        Ok(_) => read_nonlink_file_checked(&plan_path, plan_name, err_prefix)?,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(fail(
-                format!("STATE_OWNERSHIP: cannot inspect {plan_name}: {e}"),
+                format!("{err_prefix}: cannot inspect {plan_name}: {e}"),
                 1,
             ));
         }
@@ -1713,12 +1723,12 @@ pub(crate) fn load_live_plan_task_fps(
         Ok(_) => Some(read_nonlink_file_checked(
             &ev_path,
             "evidence-index.md",
-            "STATE_OWNERSHIP",
+            err_prefix,
         )?),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
             return Err(fail(
-                format!("STATE_OWNERSHIP: cannot inspect evidence-index.md: {e}"),
+                format!("{err_prefix}: cannot inspect evidence-index.md: {e}"),
                 1,
             ));
         }
@@ -1727,50 +1737,80 @@ pub(crate) fn load_live_plan_task_fps(
     if plan.tasks.is_empty() {
         if empty_plan_is_malformed_or_shadowing(run_dir, is_research, plan_name, &plan_raw) {
             return Err(fail(
-                format!("STATE_OWNERSHIP: {plan_name} has no parseable task/unit entries"),
+                format!("{err_prefix}: {plan_name} has no parseable task/unit entries"),
                 1,
             ));
         }
         return Ok(None);
     }
-    let mode_hint = if plan.kind == PlanKind::ResearchShip {
-        let prog_path = run_dir.join("progress.md");
-        match fs::symlink_metadata(&prog_path) {
-            Ok(_) => {
-                let raw = read_nonlink_file_checked(&prog_path, "progress.md", "STATE_OWNERSHIP")?;
-                let parsed = parse_progress_markdown(&raw, true);
-                if parsed
-                    .malformed_reasons
-                    .iter()
-                    .any(|r| r == "contradictory_header_mode")
-                {
-                    return Err(fail(
-                        "STATE_OWNERSHIP: contradictory_header_mode in progress.md",
-                        1,
-                    ));
-                }
-                parsed.mode
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(fail(
-                    format!("STATE_OWNERSHIP: cannot inspect progress.md: {e}"),
-                    1,
-                ));
+    let owned_mode;
+    let mode_hint: &str = if plan.kind == PlanKind::ResearchShip {
+        match mode_hint_override {
+            Some(h) => h,
+            None => {
+                let prog_path = run_dir.join("progress.md");
+                owned_mode = match fs::symlink_metadata(&prog_path) {
+                    Ok(_) => {
+                        let raw = read_nonlink_file_checked(&prog_path, "progress.md", err_prefix)?;
+                        let parsed = parse_progress_markdown(&raw, true);
+                        if parsed
+                            .malformed_reasons
+                            .iter()
+                            .any(|r| r == "contradictory_header_mode")
+                        {
+                            return Err(fail(
+                                format!("{err_prefix}: contradictory_header_mode in progress.md"),
+                                1,
+                            ));
+                        }
+                        parsed.mode
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+                    Err(e) => {
+                        return Err(fail(
+                            format!("{err_prefix}: cannot inspect progress.md: {e}"),
+                            1,
+                        ));
+                    }
+                };
+                owned_mode.as_str()
             }
         }
     } else {
-        String::new()
+        ""
     };
-    if let Err(e) = validate_plan(&plan, &mode_hint) {
+    if let Err(e) = validate_plan(&plan, mode_hint) {
         return Err(fail(
-            format!("STATE_OWNERSHIP: {plan_name} invalid: {}", e.message),
+            format!("{err_prefix}: {plan_name} invalid: {}", e.message),
             1,
         ));
     }
+    Ok(Some((plan, plan_name)))
+}
+
+/// Loads the validated canonical plan AND computes all task contract fingerprints once,
+/// returning `(plan, plan_name, task_fps)` so callers do not re-read/re-parse the plan.
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_live_plan_task_fps_with_plan(
+    run_dir: &Path,
+    is_research: bool,
+) -> Result<
+    Option<(
+        crate::guard::plan::CanonicalPlan,
+        &'static str,
+        HashMap<String, String>,
+    )>,
+    B3Error,
+> {
+    let Some((plan, plan_name)) =
+        load_validated_run_plan(run_dir, is_research, "STATE_OWNERSHIP", None)?
+    else {
+        return Ok(None);
+    };
+    let ctx = PlanContractContext::new(&plan);
     let mut fps = HashMap::with_capacity(plan.tasks.len());
     for task in &plan.tasks {
-        let fp = compute_task_contract_fp(&plan, task)?;
+        let fp = ctx.compute_task_contract_fp(task)?;
         if fps.insert(task.id.clone(), fp).is_some() {
             return Err(fail(
                 format!(
@@ -1781,49 +1821,81 @@ pub(crate) fn load_live_plan_task_fps(
             ));
         }
     }
-    Ok(Some(fps))
+    Ok(Some((plan, plan_name, fps)))
 }
 
-pub(crate) fn assigned_in_progress_identities_for_worktree(
+/// Loads live per-task contract fingerprints from the canonical plan (`research-plan.md` or
+/// `master-plan.md`) and optional `evidence-index.md`, matching `run-check` parity while failing
+/// closed on symlinks, read errors, or duplicate task IDs. Returns `Ok(None)` when no canonical
+/// plan file exists or when the file contains no task/unit sections (preserving pre-plan init and
+/// table-only stub fixtures).
+pub(crate) fn load_live_plan_task_fps(
+    run_dir: &Path,
+    is_research: bool,
+) -> Result<Option<HashMap<String, String>>, B3Error> {
+    Ok(load_live_plan_task_fps_with_plan(run_dir, is_research)?.map(|(_, _, fps)| fps))
+}
+
+struct WorkerAssignedState {
+    had_canonical_plan: bool,
+    assigned: Vec<(String, BoundDispatchIdentity)>,
+    dispatches: Vec<DispatchRecord>,
+    parsed_prog: Option<ParsedProgress>,
+    live_plan: Option<(
+        crate::guard::plan::CanonicalPlan,
+        &'static str,
+        HashMap<String, String>,
+    )>,
+}
+
+fn assigned_in_progress_identities_for_worktree_with_schema(
     run_dir: &Path,
     wt_root: &Path,
     peer_owns_target: bool,
     worker_ctx: bool,
-) -> (bool, Vec<(String, BoundDispatchIdentity)>) {
+    schema_mode: RunSchemaMode,
+    repo_case_ins: bool,
+) -> WorkerAssignedState {
+    let empty_state = |had_canonical_plan: bool| WorkerAssignedState {
+        had_canonical_plan,
+        assigned: Vec::new(),
+        dispatches: Vec::new(),
+        parsed_prog: None,
+        live_plan: None,
+    };
     let wt_norm = exact_worker_root_path(&wt_root.to_string_lossy());
-    let case_ins =
-        cfg!(windows) || cfg!(target_os = "macos") || test_repo_case_insensitive(wt_root);
+    let case_ins = cfg!(windows) || cfg!(target_os = "macos") || repo_case_ins;
     // Fail closed if dispatch records cannot be read; dispatch history is authoritative per task
     // so an exited/cancelled dispatch or stale progress.md row can never grant write access.
-    let Ok(dispatches) = load_dispatch_records(run_dir) else {
-        return (false, Vec::new());
+    let Ok(dispatches) = load_dispatch_records_with_schema(run_dir, schema_mode) else {
+        return empty_state(false);
     };
     let is_research = run_dir_is_research_namespace(run_dir);
-    let Ok(live_task_fps) = load_live_plan_task_fps(run_dir, is_research) else {
-        return (false, Vec::new());
+    let Ok(live_plan) = load_live_plan_task_fps_with_plan(run_dir, is_research) else {
+        return empty_state(false);
     };
-    let had_canonical_plan = live_task_fps.is_some();
-    let fp_matches_live = |task_id: &str, fp: &str| match &live_task_fps {
-        Some(fps) => !fp.is_empty() && fps.get(task_id).is_some_and(|live| live == fp),
+    let had_canonical_plan = live_plan.is_some();
+    let fp_matches_live = |task_id: &str, fp: &str| match &live_plan {
+        Some((_, _, fps)) => !fp.is_empty() && fps.get(task_id).is_some_and(|live| live == fp),
         None => true,
     };
     let prog = run_dir.join("progress.md");
     let parsed_prog = match fs::symlink_metadata(&prog) {
         Ok(_) => {
             let Ok(raw) = read_nonlink_file_checked(&prog, "progress.md", "RUN_CHECK_FAIL") else {
-                return (had_canonical_plan, Vec::new());
+                return empty_state(had_canonical_plan);
             };
             if read_header_run_status(&raw).is_err() {
-                return (had_canonical_plan, Vec::new());
+                return empty_state(had_canonical_plan);
             }
             Some(parse_progress_markdown(&raw, is_research))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => return (had_canonical_plan, Vec::new()),
+        Err(_) => return empty_state(had_canonical_plan),
     };
     if let Some(ref p) = parsed_prog {
         if !p.malformed_reasons.is_empty() {
-            return (had_canonical_plan, Vec::new());
+            return empty_state(had_canonical_plan);
         }
     }
     let mut active_task_counts: HashMap<&str, usize> = HashMap::new();
@@ -1866,14 +1938,16 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
     // checkout) with zero dispatch history and a single unambiguous `progress.md` row may derive
     // write ownership from `progress.md`. Once an `AttemptAwareV2` run has recorded any dispatch
     // or allocated an attempt sequence, `LegacyProgress` fallback is disabled run-wide (SEC-02).
-    let v2_has_dispatch_state = read_run_schema_mode(run_dir)
-        .map(|m| m == RunSchemaMode::AttemptAwareV2)
-        .unwrap_or(true)
-        && (!dispatches.is_empty() || run_dir.join(".attempt-seq").is_file());
+    let v2_has_dispatch_state = schema_mode == RunSchemaMode::AttemptAwareV2
+        && (!dispatches.is_empty()
+            || !matches!(
+                fs::symlink_metadata(run_dir.join(".attempt-seq")),
+                Err(e) if e.kind() == ErrorKind::NotFound
+            ));
     let mut legacy_progress_owners: HashMap<String, Option<(String, BoundDispatchIdentity)>> =
         HashMap::new();
     if peer_owns_target && !v2_has_dispatch_state {
-        if let Some(parsed) = parsed_prog {
+        if let Some(ref parsed) = parsed_prog {
             if parsed.malformed_reasons.is_empty() && !is_terminal_run_status(&parsed.run_status) {
                 for row in &parsed.rows {
                     if !row.checkpoint_status().is_in_progress()
@@ -2006,7 +2080,13 @@ pub(crate) fn assigned_in_progress_identities_for_worktree(
             }
         }
     }
-    (had_canonical_plan, out)
+    WorkerAssignedState {
+        had_canonical_plan,
+        assigned: out,
+        dispatches,
+        parsed_prog,
+        live_plan,
+    }
 }
 
 pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
@@ -2023,28 +2103,48 @@ pub(crate) fn artifact_leaf_matches_task_id(leaf: &str, task_id: &str) -> bool {
 /// prefixes before treating `-`, `_`, or `.` as task-local suffixes.
 /// Ignores `NotFound` and fails closed on non-`NotFound` read, symlink, or size errors.
 pub(crate) fn read_run_task_ids(run_dir: &Path) -> Result<Vec<String>, B3Error> {
+    read_run_task_ids_with_preloaded(run_dir, None, None, None, None)
+}
+
+pub(crate) fn read_run_task_ids_with_preloaded(
+    run_dir: &Path,
+    dispatches_opt: Option<&[DispatchRecord]>,
+    progress_opt: Option<&ParsedProgress>,
+    plan_opt: Option<(&str, &crate::guard::plan::CanonicalPlan)>,
+    schema_mode_opt: Option<RunSchemaMode>,
+) -> Result<Vec<String>, B3Error> {
     let mut ids: Vec<String> = Vec::new();
     let mut push_id = |id: &str| {
         if !id.is_empty() && !ids.iter().any(|x| x == id) {
             ids.push(id.to_string());
         }
     };
-    let disp_dir = run_dir.join("dispatches");
-    match fs::symlink_metadata(&disp_dir) {
-        Ok(meta) => {
-            if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
-                return Err(fail("STATE_OWNERSHIP: unsafe dispatches directory", 1));
-            }
-            for rec in load_dispatch_records(run_dir)? {
-                push_id(&rec.task_id);
-            }
+    if let Some(dispatches) = dispatches_opt {
+        for rec in dispatches {
+            push_id(&rec.task_id);
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(fail(
-                format!("STATE_OWNERSHIP: failed inspecting dispatches directory: {e}"),
-                1,
-            ));
+    } else {
+        let disp_dir = run_dir.join("dispatches");
+        match fs::symlink_metadata(&disp_dir) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+                    return Err(fail("STATE_OWNERSHIP: unsafe dispatches directory", 1));
+                }
+                let dispatches = match schema_mode_opt {
+                    Some(sm) => load_dispatch_records_with_schema(run_dir, sm)?,
+                    None => load_dispatch_records(run_dir)?,
+                };
+                for rec in dispatches {
+                    push_id(&rec.task_id);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: failed inspecting dispatches directory: {e}"),
+                    1,
+                ));
+            }
         }
     }
     let read_opt_file = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
@@ -2057,13 +2157,25 @@ pub(crate) fn read_run_task_ids(run_dir: &Path) -> Result<Vec<String>, B3Error> 
             )),
         }
     };
-    if let Some(raw) = read_opt_file(&run_dir.join("progress.md"), "progress.md")? {
+    if let Some(parsed) = progress_opt {
+        for row in &parsed.rows {
+            push_id(&row.id);
+        }
+    } else if let Some(raw) = read_opt_file(&run_dir.join("progress.md"), "progress.md")? {
         let parsed = parse_progress_markdown(&raw, run_dir_is_research_namespace(run_dir));
         for row in parsed.rows {
             push_id(&row.id);
         }
     }
     for plan_name in ["master-plan.md", "research-plan.md"] {
+        if let Some((loaded_name, loaded_plan)) = plan_opt {
+            if loaded_name == plan_name {
+                for t in &loaded_plan.tasks {
+                    push_id(&t.id);
+                }
+                continue;
+            }
+        }
         if let Some(raw) = read_opt_file(&run_dir.join(plan_name), plan_name)? {
             let parsed = crate::guard::plan::parse_plan_markdown(&raw, None);
             for t in parsed.tasks {
@@ -2243,8 +2355,20 @@ fn is_run_idle_matching<F: FnOnce(&str) -> bool>(run_dir: &Path, status_ok: F) -
     if !parsed.malformed_reasons.is_empty() {
         return false;
     }
-    collect_run_reservation_state(run_dir, is_research, None, "RUN_CHECK_FAIL")
-        .is_ok_and(|state| !state.has_active_or_unreconciled_work)
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return false;
+    };
+    collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        &dispatches,
+        Some(Some(&parsed)),
+        None,
+        None,
+        "RUN_CHECK_FAIL",
+        cfg!(any(windows, target_os = "macos")),
+    )
+    .is_ok_and(|state| !state.has_active_or_unreconciled_work)
 }
 
 /// Returns true when `run_dir` still has active dispatches, unreconciled progress/active-table
@@ -2261,25 +2385,39 @@ pub(crate) fn run_requires_owner_retention(
         Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => return true,
         Ok(_) => {}
     }
-    let state_ok =
-        collect_run_reservation_state(run_dir, is_research, owner_wt_hint, "RUN_CHECK_FAIL")
-            .is_ok_and(|st| !st.has_active_or_unreconciled_work);
-    if !state_ok {
-        return true;
-    }
     let prog_path = run_dir.join("progress.md");
-    match fs::symlink_metadata(&prog_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(_) => true,
-        Ok(_) => !read_nonlink_file_checked(&prog_path, "progress.md", "RUN_CHECK_FAIL").is_ok_and(
-            |raw| {
-                read_header_run_status(&raw).is_ok()
-                    && parse_progress_markdown(&raw, is_research)
-                        .malformed_reasons
-                        .is_empty()
-            },
-        ),
-    }
+    let parsed_opt = match fs::symlink_metadata(&prog_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return true,
+        Ok(_) => {
+            let Ok(raw) = read_nonlink_file_checked(&prog_path, "progress.md", "RUN_CHECK_FAIL")
+            else {
+                return true;
+            };
+            if read_header_run_status(&raw).is_err() {
+                return true;
+            }
+            let parsed = parse_progress_markdown(&raw, is_research);
+            if !parsed.malformed_reasons.is_empty() {
+                return true;
+            }
+            Some(parsed)
+        }
+    };
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return true;
+    };
+    !collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        &dispatches,
+        Some(parsed_opt.as_ref()),
+        None,
+        owner_wt_hint,
+        "RUN_CHECK_FAIL",
+        cfg!(any(windows, target_os = "macos")),
+    )
+    .is_ok_and(|st| !st.has_active_or_unreconciled_work)
 }
 
 pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
@@ -2854,6 +2992,29 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
     err_prefix: &str,
     case_ins: bool,
 ) -> Result<RunReservationState, B3Error> {
+    collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        dispatches,
+        None,
+        None,
+        owner_wt_hint,
+        err_prefix,
+        case_ins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_run_reservation_state_with_parsed(
+    run_dir: &Path,
+    is_research: bool,
+    dispatches: &[DispatchRecord],
+    preloaded_progress: Option<Option<&ParsedProgress>>,
+    preloaded_plan: Option<&CanonicalPlan>,
+    owner_wt_hint: Option<&str>,
+    err_prefix: &str,
+    case_ins: bool,
+) -> Result<RunReservationState, B3Error> {
     let mut effective_records = Vec::new();
     let mut by_task = HashMap::new();
     let mut recovery_err: Option<B3Error> = None;
@@ -2877,26 +3038,41 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
         }
     }
 
-    let path = run_dir.join("progress.md");
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+    let owned_progress;
+    let progress: &ParsedProgress = match preloaded_progress {
+        Some(Some(p)) => p,
+        Some(None) => {
             return Ok(RunReservationState {
                 has_active_or_unreconciled_work: has_active_dispatch || recovery_err.is_some(),
                 effective_records,
                 recovery_err,
             });
         }
-        Err(err) => {
-            return Err(fail(
-                format!("{err_prefix}: cannot inspect progress.md: {err}"),
-                1,
-            ));
+        None => {
+            let path = run_dir.join("progress.md");
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Ok(RunReservationState {
+                        has_active_or_unreconciled_work: has_active_dispatch
+                            || recovery_err.is_some(),
+                        effective_records,
+                        recovery_err,
+                    });
+                }
+                Err(err) => {
+                    return Err(fail(
+                        format!("{err_prefix}: cannot inspect progress.md: {err}"),
+                        1,
+                    ));
+                }
+            }
+            let raw = read_nonlink_file_checked(&path, "progress.md", err_prefix)?;
+            owned_progress = parse_progress_markdown(&raw, is_research);
+            &owned_progress
         }
-    }
-    let raw = read_nonlink_file_checked(&path, "progress.md", err_prefix)?;
-    let progress = parse_progress_markdown(&raw, is_research);
-    let owner_fallback = resolve_owner_root_hint(owner_wt_hint, &progress);
+    };
+    let owner_fallback = resolve_owner_root_hint(owner_wt_hint, progress);
     let mut plan_scopes: Option<HashMap<String, Vec<String>>> = None;
 
     let has_malformed_row_state = progress.rows.iter().any(|r| {
@@ -3021,7 +3197,7 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
                 row_unresolved = true;
             }
         } else if is_in_progress
-            && !row_has_confirmed_exit_ci(row, &progress, dispatches, is_research, case_ins)
+            && !row_has_confirmed_exit_ci(row, progress, dispatches, is_research, case_ins)
         {
             row_unresolved = true;
         }
@@ -3049,8 +3225,19 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
                         || !paths_equal_fs(&wr, &owner_fallback, case_ins));
                 if !wr.is_empty() && (delegated_worker || peer_worker_root) {
                     let mut write_paths = filter_safe_rel_paths(&row.scope);
-                    let scopes_map =
-                        plan_scopes.get_or_insert_with(|| read_run_plan_scopes(run_dir));
+                    let scopes_map = plan_scopes.get_or_insert_with(|| match preloaded_plan {
+                        Some(plan) => {
+                            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                            for t in &plan.tasks {
+                                let entry = map.entry(t.id.clone()).or_default();
+                                for s in &t.scope {
+                                    push_unique_str(entry, s.clone());
+                                }
+                            }
+                            map
+                        }
+                        None => read_run_plan_scopes(run_dir),
+                    });
                     if let Some(p_scopes) = scopes_map.get(&row.id) {
                         for s in filter_safe_rel_paths(p_scopes) {
                             push_unique_str(&mut write_paths, s);
@@ -3180,7 +3367,7 @@ pub(crate) fn verify_run_lock_dir(
         return Ok(None);
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if !test_repo_case_insensitive(&wt_root) && (ns != ns_lower || runs_seg != "runs") {
+    if (ns != ns_lower || runs_seg != "runs") && !cfg!(any(windows, target_os = "macos")) {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
@@ -3197,7 +3384,125 @@ pub(crate) fn verify_run_lock_dir(
     }
 }
 
+/// Structured result of authorizing verification receipt/log write targets in one run pass.
+pub(crate) struct VerifyWriteAuth {
+    pub lease: VerifyWriteLease,
+    pub run_dir: Option<PathBuf>,
+    pub schema_mode: RunSchemaMode,
+    pub has_registered_tasks: bool,
+    pub same_canonical_run: bool,
+    #[allow(clippy::type_complexity)]
+    pub live_plan: Option<(
+        crate::guard::plan::CanonicalPlan,
+        &'static str,
+        HashMap<String, String>,
+    )>,
+}
+
+fn resolve_artifact_run_tuple(
+    state_root: &Path,
+    full_path: &Path,
+) -> Option<(PathBuf, String, String, String)> {
+    let full_slash = display_clean(full_path);
+    let (_, sr_rel) = resolve_safe_repo_write_path(state_root, &full_slash)?;
+    let mut segs = sr_rel.split('/').filter(|s| !s.is_empty());
+    let (Some(ns), Some(runs_seg), Some(run_id)) = (segs.next(), segs.next(), segs.next()) else {
+        return None;
+    };
+    if !is_ship_namespace_icase(ns)
+        || !runs_seg.eq_ignore_ascii_case("runs")
+        || !valid_run_id(run_id)
+    {
+        return None;
+    }
+    Some((
+        state_root.join(ns).join(runs_seg).join(run_id),
+        ns.to_string(),
+        runs_seg.to_string(),
+        run_id.to_string(),
+    ))
+}
+
+/// Authorizes a verification receipt and sibling log write target in a single pass when both
+/// belong to the same canonical run, preserving identical validation and error precedence when
+/// they belong to different runs or are unscoped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_verify_write_targets_with_attempt(
+    repo_root: &Path,
+    full_receipt: &Path,
+    full_log: &Path,
+    task_id: Option<&str>,
+    expected_attempt: Option<&DispatchAttemptId>,
+    expected: Option<&VerifyWriteLease>,
+    repo_case_ins: bool,
+) -> Result<VerifyWriteAuth, B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let state_root = resolve_repo_state_root_for_wt(&wt_root)?;
+    let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+    let rec_tup = resolve_artifact_run_tuple(&state_root, full_receipt);
+    let log_tup = resolve_artifact_run_tuple(&state_root, full_log);
+    let state_case_ins = cfg!(any(windows, target_os = "macos"));
+    let (can_coalesce, paths_match) = match (&rec_tup, &log_tup) {
+        (Some((rr, r_ns, r_runs, r_rid)), Some((lr, l_ns, l_runs, l_rid))) => {
+            let exact = r_ns == l_ns && r_runs == l_runs && r_rid == l_rid;
+            let same = exact
+                || (state_case_ins
+                    && rr
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&lr.to_string_lossy()));
+            (exact, same)
+        }
+        (None, None) => (true, true),
+        _ => (false, false),
+    };
+    let auth = if can_coalesce {
+        check_run_write_target_inner(
+            &wt_root,
+            full_receipt,
+            Some(full_log),
+            RunWriteAccess::VerifyArtifact {
+                task_id,
+                expected_attempt,
+            },
+            Some(repo_case_ins),
+        )?
+    } else {
+        let mut r_auth = check_run_write_target_inner(
+            &wt_root,
+            full_receipt,
+            None,
+            RunWriteAccess::VerifyArtifact {
+                task_id,
+                expected_attempt,
+            },
+            Some(repo_case_ins),
+        )?;
+        let _l_auth = check_run_write_target_inner(
+            &wt_root,
+            full_log,
+            None,
+            RunWriteAccess::VerifyArtifact {
+                task_id,
+                expected_attempt,
+            },
+            Some(repo_case_ins),
+        )?;
+        r_auth.same_canonical_run = paths_match;
+        r_auth
+    };
+    if let Some(bound) = expected {
+        if !auth.lease.matches(bound, lease_case_ins) {
+            return Err(fail(
+                "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
+                1,
+            ));
+        }
+    }
+    Ok(auth)
+}
+
 /// Authorizes a verification receipt/log write target and binds/revalidates its dispatch identity.
+#[cfg(test)]
 pub(crate) fn authorize_verify_write_target_with_attempt(
     repo_root: &Path,
     full_path: &Path,
@@ -3206,24 +3511,27 @@ pub(crate) fn authorize_verify_write_target_with_attempt(
     expected: Option<&VerifyWriteLease>,
 ) -> Result<VerifyWriteLease, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
-    let case_ins = cfg!(any(windows, target_os = "macos")) || test_repo_case_insensitive(&wt_root);
-    let lease = check_run_write_target_inner(
+    let repo_case_ins = test_repo_case_insensitive(&wt_root);
+    let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+    let auth = check_run_write_target_inner(
         &wt_root,
         full_path,
+        None,
         RunWriteAccess::VerifyArtifact {
             task_id,
             expected_attempt,
         },
+        Some(repo_case_ins),
     )?;
     if let Some(bound) = expected {
-        if !lease.matches(bound, case_ins) {
+        if !auth.lease.matches(bound, lease_case_ins) {
             return Err(fail(
                 "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
                 1,
             ));
         }
     }
-    Ok(lease)
+    Ok(auth.lease)
 }
 
 /// Ensures native writes target an existing run directory and obey ownership policy.
@@ -3236,28 +3544,41 @@ pub(crate) fn check_run_write_target(
         ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     }
     let wt_root = checked_wt_root(repo_root)?;
-    check_run_write_target_inner(&wt_root, full_path, access).map(|_| ())
+    check_run_write_target_inner(&wt_root, full_path, None, access, None).map(|_| ())
 }
 
 fn check_run_write_target_inner(
     wt_root: &Path,
     full_path: &Path,
+    extra_full_path: Option<&Path>,
     access: RunWriteAccess<'_>,
-) -> Result<VerifyWriteLease, B3Error> {
+    case_ins_hint: Option<bool>,
+) -> Result<VerifyWriteAuth, B3Error> {
+    let mut cached_case_ins = case_ins_hint;
+    let mut get_case_ins =
+        || -> bool { *cached_case_ins.get_or_insert_with(|| test_repo_case_insensitive(wt_root)) };
+    let unscoped = || VerifyWriteAuth {
+        lease: VerifyWriteLease::Unscoped,
+        run_dir: None,
+        schema_mode: RunSchemaMode::LegacyV1,
+        has_registered_tasks: false,
+        same_canonical_run: true,
+        live_plan: None,
+    };
     let state_root = resolve_repo_state_root_for_wt(wt_root)?;
     let full_slash = display_clean(full_path);
     let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) else {
-        return Ok(VerifyWriteLease::Unscoped);
+        return Ok(unscoped());
     };
     let mut segs = sr_rel.split('/').filter(|s| !s.is_empty());
     let (Some(ns), Some(runs_seg), Some(run_id)) = (segs.next(), segs.next(), segs.next()) else {
-        return Ok(VerifyWriteLease::Unscoped);
+        return Ok(unscoped());
     };
     if !is_ship_namespace_icase(ns)
         || !runs_seg.eq_ignore_ascii_case("runs")
         || !valid_run_id(run_id)
     {
-        return Ok(VerifyWriteLease::Unscoped);
+        return Ok(unscoped());
     }
     let run_dir = state_root.join(ns).join(runs_seg).join(run_id);
     match fs::symlink_metadata(&run_dir) {
@@ -3270,7 +3591,7 @@ fn check_run_write_target_inner(
         }
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if !test_repo_case_insensitive(wt_root) && (ns != ns_lower || runs_seg != "runs") {
+    if (ns != ns_lower || runs_seg != "runs") && !cfg!(any(windows, target_os = "macos")) {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
@@ -3384,9 +3705,16 @@ fn check_run_write_target_inner(
                     1,
                 ));
             }
-            Ok(VerifyWriteLease::Parent {
-                run_dir,
-                bound_attempt: None,
+            Ok(VerifyWriteAuth {
+                lease: VerifyWriteLease::Parent {
+                    run_dir: run_dir.clone(),
+                    bound_attempt: None,
+                },
+                run_dir: Some(run_dir),
+                schema_mode: RunSchemaMode::LegacyV1,
+                has_registered_tasks: false,
+                same_canonical_run: true,
+                live_plan: None,
             })
         }
         RunWriteAccess::VerifyArtifact {
@@ -3394,13 +3722,30 @@ fn check_run_write_target_inner(
             expected_attempt,
         } => {
             let schema_mode = read_run_schema_mode(&run_dir)?;
+            let mut leaves: Vec<&str> = vec![full_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()];
+            if let Some(extra) = extra_full_path {
+                leaves.push(
+                    extra
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default(),
+                );
+            }
             if peer_owns_target || worker_ctx {
-                let (had_canonical_plan, assigned) = assigned_in_progress_identities_for_worktree(
+                let case_ins = get_case_ins();
+                let worker_state = assigned_in_progress_identities_for_worktree_with_schema(
                     &run_dir,
                     wt_root,
                     peer_owns_target,
                     worker_ctx,
+                    schema_mode,
+                    case_ins,
                 );
+                let had_canonical_plan = worker_state.had_canonical_plan;
+                let assigned = worker_state.assigned;
                 if assigned.is_empty() {
                     return Err(fail(
                         format!(
@@ -3409,58 +3754,88 @@ fn check_run_write_target_inner(
                         1,
                     ));
                 }
-                let leaf = full_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                let known_ids = read_run_task_ids(&run_dir)?;
-                let case_ins = test_repo_case_insensitive(wt_root);
-                let bound_identity = match task_id {
-                    Some(tid) => {
-                        let Some((_, identity)) = assigned.iter().find(|(a, _)| a == tid) else {
-                            return Err(fail(
-                                format!(
-                                    "STATE_OWNERSHIP: task '{tid}' is not assigned in_progress to this worktree in run '{run_id}'"
-                                ),
-                                1,
-                            ));
+                let known_ids = read_run_task_ids_with_preloaded(
+                    &run_dir,
+                    Some(&worker_state.dispatches),
+                    worker_state.parsed_prog.as_ref(),
+                    worker_state
+                        .live_plan
+                        .as_ref()
+                        .map(|(p, name, _)| (*name, p)),
+                    Some(schema_mode),
+                )?;
+                let mut bound_identity_opt: Option<BoundDispatchIdentity> = None;
+                for leaf in &leaves {
+                    let cur_identity = match task_id {
+                        Some(tid) => {
+                            let Some((_, identity)) = assigned.iter().find(|(a, _)| a == tid)
+                            else {
+                                return Err(fail(
+                                    format!(
+                                        "STATE_OWNERSHIP: task '{tid}' is not assigned in_progress to this worktree in run '{run_id}'"
+                                    ),
+                                    1,
+                                ));
+                            };
+                            if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                                return Err(fail(
+                                    format!(
+                                        "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
+                                    ),
+                                    1,
+                                ));
+                            }
+                            identity.clone()
+                        }
+                        None => {
+                            let matching: Vec<&(String, BoundDispatchIdentity)> = assigned
+                                .iter()
+                                .filter(|(tid, _)| {
+                                    artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins)
+                                })
+                                .collect();
+                            if matching.is_empty() {
+                                return Err(fail(
+                                    format!(
+                                        "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
+                                    ),
+                                    1,
+                                ));
+                            }
+                            if matching.len() > 1 {
+                                return Err(fail(
+                                    format!(
+                                        "STATE_OWNERSHIP: verification artifact '{leaf}' matches multiple assigned tasks in run '{run_id}'"
+                                    ),
+                                    1,
+                                ));
+                            }
+                            matching[0].1.clone()
+                        }
+                    };
+                    if let Some(ref prev) = bound_identity_opt {
+                        let lease_ci = cfg!(any(windows, target_os = "macos")) || case_ins;
+                        let prev_l = VerifyWriteLease::Worker {
+                            run_dir: run_dir.clone(),
+                            identity: Box::new(prev.clone()),
+                            had_canonical_plan,
                         };
-                        if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                        let cur_l = VerifyWriteLease::Worker {
+                            run_dir: run_dir.clone(),
+                            identity: Box::new(cur_identity.clone()),
+                            had_canonical_plan,
+                        };
+                        if !cur_l.matches(&prev_l, lease_ci) {
                             return Err(fail(
-                                format!(
-                                    "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
-                                ),
+                                "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
                                 1,
                             ));
                         }
-                        identity.clone()
+                    } else {
+                        bound_identity_opt = Some(cur_identity);
                     }
-                    None => {
-                        let matching: Vec<&(String, BoundDispatchIdentity)> = assigned
-                            .iter()
-                            .filter(|(tid, _)| {
-                                artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins)
-                            })
-                            .collect();
-                        if matching.is_empty() {
-                            return Err(fail(
-                                format!(
-                                    "STATE_OWNERSHIP: verification artifact '{leaf}' is outside assigned task(s) in run '{run_id}'"
-                                ),
-                                1,
-                            ));
-                        }
-                        if matching.len() > 1 {
-                            return Err(fail(
-                                format!(
-                                    "STATE_OWNERSHIP: verification artifact '{leaf}' matches multiple assigned tasks in run '{run_id}'"
-                                ),
-                                1,
-                            ));
-                        }
-                        matching[0].1.clone()
-                    }
-                };
+                }
+                let bound_identity = bound_identity_opt.unwrap();
                 if let Some(exp) = expected_attempt {
                     let matches_exp = match &bound_identity {
                         BoundDispatchIdentity::Dispatch(rec) => {
@@ -3483,9 +3858,9 @@ fn check_run_write_target_inner(
                     // `B3_DISPATCH_ATTEMPT_ID` is ambiguous because a stale worker process from an
                     // earlier attempt on that checkout could otherwise bind to the newer attempt.
                     if let BoundDispatchIdentity::Dispatch(ref rec) = bound_identity {
-                        let dispatches = load_dispatch_records(&run_dir)?;
                         let cur_wt = exact_worker_root_path(&wt_root.to_string_lossy());
-                        let same_wt_attempts = dispatches
+                        let same_wt_attempts = worker_state
+                            .dispatches
                             .iter()
                             .filter(|d| {
                                 if d.task_id != rec.task_id {
@@ -3510,10 +3885,17 @@ fn check_run_write_target_inner(
                         }
                     }
                 }
-                Ok(VerifyWriteLease::Worker {
-                    run_dir,
-                    identity: Box::new(bound_identity),
-                    had_canonical_plan,
+                Ok(VerifyWriteAuth {
+                    lease: VerifyWriteLease::Worker {
+                        run_dir: run_dir.clone(),
+                        identity: Box::new(bound_identity),
+                        had_canonical_plan,
+                    },
+                    run_dir: Some(run_dir),
+                    schema_mode,
+                    has_registered_tasks: !known_ids.is_empty(),
+                    same_canonical_run: true,
+                    live_plan: worker_state.live_plan,
                 })
             } else {
                 if own_cur_id.is_none() && scan.stale.iter().any(|s| run_id_eq(&s.run_id, run_id)) {
@@ -3522,35 +3904,46 @@ fn check_run_write_target_inner(
                         1,
                     ));
                 }
-                let leaf = full_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                let known_ids = read_run_task_ids(&run_dir)?;
+                let dispatches_loaded = if expected_attempt.is_some()
+                    || (schema_mode == RunSchemaMode::AttemptAwareV2 && task_id.is_some())
+                {
+                    Some(load_dispatch_records_with_schema(&run_dir, schema_mode)?)
+                } else {
+                    None
+                };
+                let known_ids = read_run_task_ids_with_preloaded(
+                    &run_dir,
+                    dispatches_loaded.as_deref(),
+                    None,
+                    None,
+                    Some(schema_mode),
+                )?;
                 if !known_ids.is_empty() {
-                    let case_ins = test_repo_case_insensitive(wt_root);
-                    let leaf_owned_by_registered = known_ids
-                        .iter()
-                        .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
-                    if leaf_owned_by_registered {
-                        match task_id {
-                            Some(tid) => {
-                                if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                    let case_ins = get_case_ins();
+                    for leaf in &leaves {
+                        let leaf_owned_by_registered = known_ids
+                            .iter()
+                            .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
+                        if leaf_owned_by_registered {
+                            match task_id {
+                                Some(tid) => {
+                                    if !artifact_leaf_owner_match(leaf, tid, &known_ids, case_ins) {
+                                        return Err(fail(
+                                            format!(
+                                                "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
+                                            ),
+                                            1,
+                                        ));
+                                    }
+                                }
+                                None => {
                                     return Err(fail(
                                         format!(
-                                            "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to another task (requested '{tid}') in run '{run_id}'"
+                                            "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
                                         ),
                                         1,
                                     ));
                                 }
-                            }
-                            None => {
-                                return Err(fail(
-                                    format!(
-                                        "STATE_OWNERSHIP: verification artifact '{leaf}' belongs to a registered task in run '{run_id}'; --task-id is required"
-                                    ),
-                                    1,
-                                ));
                             }
                         }
                     }
@@ -3568,7 +3961,7 @@ fn check_run_write_target_inner(
                             ));
                         }
                     }
-                    let dispatches = load_dispatch_records(&run_dir)?;
+                    let dispatches = dispatches_loaded.as_deref().unwrap_or(&[]);
                     let task_disps: Vec<&DispatchRecord> = dispatches
                         .iter()
                         .filter(|r| r.task_id == exp.task_id)
@@ -3628,7 +4021,7 @@ fn check_run_write_target_inner(
                     bound_attempt = Some(Box::new(BoundDispatchRecord::from_record(rec)));
                 } else if schema_mode == RunSchemaMode::AttemptAwareV2 {
                     if let Some(tid) = task_id {
-                        let dispatches = load_dispatch_records(&run_dir)?;
+                        let dispatches = dispatches_loaded.as_deref().unwrap_or(&[]);
                         let task_disps: Vec<&DispatchRecord> =
                             dispatches.iter().filter(|r| r.task_id == tid).collect();
                         let active_disps: Vec<&DispatchRecord> = task_disps
@@ -3666,9 +4059,16 @@ fn check_run_write_target_inner(
                         }
                     }
                 }
-                Ok(VerifyWriteLease::Parent {
-                    run_dir,
-                    bound_attempt,
+                Ok(VerifyWriteAuth {
+                    lease: VerifyWriteLease::Parent {
+                        run_dir: run_dir.clone(),
+                        bound_attempt,
+                    },
+                    run_dir: Some(run_dir),
+                    schema_mode,
+                    has_registered_tasks: !known_ids.is_empty(),
+                    same_canonical_run: true,
+                    live_plan: None,
                 })
             }
         }
@@ -3813,6 +4213,7 @@ pub(crate) struct CurrentPointersScan {
     pub(crate) protected_exact_ids: Vec<String>,
     pub(crate) stale: Vec<StalePointerCandidate>,
     pub(crate) live_peer_ids: HashSet<String>,
+    pub(crate) live_owners: HashMap<String, String>,
 }
 
 pub(crate) fn is_ignored_pointer_filename(fname: &str) -> bool {
@@ -3841,12 +4242,14 @@ pub(crate) fn scan_current_pointers(
     let mut protected_exact_ids = Vec::new();
     let mut stale = Vec::new();
     let mut live_peer_ids = HashSet::new();
+    let mut live_owners = HashMap::new();
     if !current_dir.exists() {
         return Ok(CurrentPointersScan {
             protected,
             protected_exact_ids,
             stale,
             live_peer_ids,
+            live_owners,
         });
     }
     let entries = fs::read_dir(current_dir).map_err(|e| {
@@ -3909,6 +4312,9 @@ pub(crate) fn scan_current_pointers(
                 .as_deref()
                 .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
         if is_own_pointer {
+            if let Some(wt) = ptr_wt_root {
+                live_owners.insert(id_key.clone(), wt);
+            }
             if protected.insert(id_key) {
                 protected_exact_ids.push(id);
             }
@@ -3923,6 +4329,7 @@ pub(crate) fn scan_current_pointers(
                 });
                 continue;
             }
+            live_owners.insert(id_key.clone(), wt_root);
         }
         live_peer_ids.insert(id_key.clone());
         if protected.insert(id_key) {
@@ -3934,6 +4341,7 @@ pub(crate) fn scan_current_pointers(
         protected_exact_ids,
         stale,
         live_peer_ids,
+        live_owners,
     })
 }
 
@@ -4137,6 +4545,68 @@ pub(crate) fn read_approach_header_checked(
         header.push_str(&line);
     }
     Ok(header)
+}
+
+/// Validates run `progress.md`, `approach/` directory, and any referenced `approach/<task>.md`
+/// headers without re-reading or re-parsing canonical plan files (PR E F01).
+pub(crate) fn validate_run_approach_artifacts(
+    run_dir: &Path,
+    is_research: bool,
+    err_prefix: &str,
+) -> Result<(), B3Error> {
+    let prog_file = run_dir.join("progress.md");
+    let prog_raw = match fs::symlink_metadata(&prog_file) {
+        Ok(_) => read_nonlink_file_checked(&prog_file, "progress.md", err_prefix)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: failed inspecting progress.md: {e}"),
+                1,
+            ));
+        }
+    };
+    let approach_dir = run_dir.join("approach");
+    match fs::symlink_metadata(&approach_dir) {
+        Ok(m) => {
+            if is_reparse_or_symlink_meta(&m) || !m.is_dir() {
+                return Err(fail(format!("{err_prefix}: unsafe approach directory"), 1));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("{err_prefix}: failed inspecting approach directory: {e}"),
+                1,
+            ));
+        }
+    }
+    let parsed = parse_progress_markdown(&prog_raw, is_research);
+    for row in &parsed.rows {
+        if !is_valid_task_id(&row.id) {
+            continue;
+        }
+        let app_path = approach_dir.join(format!("{}.md", row.id));
+        match fs::symlink_metadata(&app_path) {
+            Ok(_) => {
+                let _ = read_approach_header_checked(
+                    &app_path,
+                    &format!("approach/{}.md", row.id),
+                    err_prefix,
+                )?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!(
+                        "{err_prefix}: failed inspecting approach/{}.md: {e}",
+                        row.id
+                    ),
+                    1,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_dispatch_csv_paths(raw: &str) -> Vec<String> {
@@ -4345,6 +4815,13 @@ pub(crate) fn parse_dispatch_file(path: &Path) -> Result<DispatchRecord, B3Error
 
 pub(crate) fn load_dispatch_records(run_dir: &Path) -> Result<Vec<DispatchRecord>, B3Error> {
     let schema_mode = read_run_schema_mode(run_dir)?;
+    load_dispatch_records_with_schema(run_dir, schema_mode)
+}
+
+pub(crate) fn load_dispatch_records_with_schema(
+    run_dir: &Path,
+    schema_mode: RunSchemaMode,
+) -> Result<Vec<DispatchRecord>, B3Error> {
     let disp_dir = run_dir.join("dispatches");
     match fs::symlink_metadata(&disp_dir) {
         Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {}

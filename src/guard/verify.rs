@@ -2124,6 +2124,18 @@ pub fn test_verify_receipt(
     )
 }
 
+/// Borrowed snapshot of run-scoped metadata already loaded under `RunEvaluator`'s
+/// `stamp_before == stamp_after` stability window, avoiding repeated per-task disk reads and
+/// plan/fingerprint recomputations inside `validate_v2_receipt_attempt_and_provenance`.
+pub(crate) struct RunVerifyPreload<'a> {
+    pub run_dir: &'a Path,
+    pub schema_mode: super::paths::RunSchemaMode,
+    pub known_ids: Option<&'a [String]>,
+    pub dispatches: &'a [super::paths::DispatchRecord],
+    pub task_fps: Option<&'a BTreeMap<String, String>>,
+    pub case_insensitive: bool,
+}
+
 /// Validates a `b3-verify-v1` receipt with optional `--expected-scope` tier compatibility.
 pub(crate) fn test_verify_receipt_checked(
     root: &Path,
@@ -2148,6 +2160,7 @@ pub(crate) fn test_verify_receipt_checked(
         None,
         &[],
         "",
+        None,
         None,
     )
     .0
@@ -2179,6 +2192,7 @@ pub(crate) fn test_verify_receipt_checked_with_cases(
         None,
         required_cases,
         "",
+        None,
         None,
     )
     .0
@@ -2212,6 +2226,7 @@ pub(crate) fn test_verify_receipt_checked_with_cases_and_attempt(
         required_cases,
         expected_attempt_id,
         None,
+        None,
     )
     .0
 }
@@ -2244,11 +2259,13 @@ pub(crate) fn test_verify_receipt_with_maps(
         wt_maps,
         live_head_sha,
         &[],
+        None,
     )
 }
 
 /// Validates a `b3-verify-v1` receipt against working-tree `wt_maps` or `target_commit_sha`,
-/// also verifying optional required test case proofs when `required_cases` is non-empty.
+/// also verifying optional required test case proofs when `required_cases` is non-empty and
+/// reusing optional preloaded run metadata when provided.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn test_verify_receipt_with_maps_and_cases(
     root: &Path,
@@ -2262,6 +2279,7 @@ pub(crate) fn test_verify_receipt_with_maps_and_cases(
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
     required_cases: &[RequiredTestCase],
+    preload: Option<&RunVerifyPreload<'_>>,
 ) -> (VerifyReceiptResult, Option<ReceiptSummary>) {
     let (res, _, summary) = test_verify_receipt_inner(
         root,
@@ -2278,6 +2296,7 @@ pub(crate) fn test_verify_receipt_with_maps_and_cases(
         required_cases,
         "",
         None,
+        preload,
     );
     (res, summary)
 }
@@ -2305,6 +2324,7 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         None,
         &[],
         "",
+        None,
         None,
     );
     let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
@@ -2365,12 +2385,7 @@ fn is_same_run_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn run_dir_is_research(run_dir: &Path) -> bool {
-    run_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("research-ship"))
+    super::paths::run_dir_is_research_namespace(run_dir)
 }
 
 fn append_v2_receipt_identity_fields(
@@ -2490,14 +2505,14 @@ fn resolve_reuse_read_provenance(
         }
     }
     let cand_rdir = super::paths::run_dir_for_artifact(repo_root, cand_full);
+    let mut loaded_src_disps: Option<Vec<super::paths::DispatchRecord>> = None;
     if let (Some(src_rdir), Some(aid)) = (
         cand_rdir.as_deref(),
         kv.get("attempt_id").filter(|s| !s.is_empty()),
     ) {
-        if super::paths::read_run_schema_mode(src_rdir).ok()?
-            == super::paths::RunSchemaMode::AttemptAwareV2
-        {
-            let disps = super::paths::load_dispatch_records(src_rdir).ok()?;
+        let sm = super::paths::read_run_schema_mode(src_rdir).ok()?;
+        if sm == super::paths::RunSchemaMode::AttemptAwareV2 {
+            let disps = super::paths::load_dispatch_records_with_schema(src_rdir, sm).ok()?;
             let src_rec = disps.iter().find(|d| d.attempt_id == *aid)?;
             let src_reads = src_rec
                 .read_snapshot
@@ -2506,6 +2521,7 @@ fn resolve_reuse_read_provenance(
             if !merge(&src_rec.base_sha, src_reads) {
                 return None;
             }
+            loaded_src_disps = Some(disps);
         }
     }
     if let (Some(src_rdir), Some(orig_rid), Some(orig_aid)) = (
@@ -2513,23 +2529,53 @@ fn resolve_reuse_read_provenance(
         kv.get("origin_run_id").filter(|s| !s.is_empty()),
         kv.get("origin_attempt_id").filter(|s| !s.is_empty()),
     ) {
-        let orig_hint = kv
-            .get("origin_receipt")
-            .map(String::as_str)
-            .unwrap_or_default();
-        let hrdir = super::paths::resolve_sibling_run_dir(src_rdir, orig_rid, orig_hint).ok()?;
-        if let Some(hr) = hrdir {
-            if super::paths::read_run_schema_mode(&hr).ok()?
-                == super::paths::RunSchemaMode::AttemptAwareV2
-            {
-                let hdisps = super::paths::load_dispatch_records(&hr).ok()?;
-                if let Some(orig_rec) = hdisps.iter().find(|d| d.attempt_id == *orig_aid) {
-                    let orig_reads = orig_rec
-                        .read_snapshot
-                        .as_deref()
-                        .unwrap_or(&orig_rec.read_paths);
-                    if !merge(&orig_rec.base_sha, orig_reads) {
-                        return None;
+        let same_as_src = kv
+            .get("run_id")
+            .is_some_and(|r| super::paths::run_id_eq(r, orig_rid))
+            && kv.get("attempt_id").map(String::as_str) == Some(orig_aid.as_str());
+        if !same_as_src {
+            let orig_hint = kv
+                .get("origin_receipt")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let hrdir =
+                super::paths::resolve_sibling_run_dir(src_rdir, orig_rid, orig_hint).ok()?;
+            if let Some(hr) = hrdir {
+                let owned_hdisps;
+                let hdisps_opt: Option<&[super::paths::DispatchRecord]> =
+                    if is_same_run_dir(&hr, src_rdir) {
+                        if let Some(ref disps) = loaded_src_disps {
+                            Some(disps.as_slice())
+                        } else {
+                            let sm = super::paths::read_run_schema_mode(&hr).ok()?;
+                            if sm == super::paths::RunSchemaMode::AttemptAwareV2 {
+                                owned_hdisps =
+                                    super::paths::load_dispatch_records_with_schema(&hr, sm)
+                                        .ok()?;
+                                Some(owned_hdisps.as_slice())
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        let sm = super::paths::read_run_schema_mode(&hr).ok()?;
+                        if sm == super::paths::RunSchemaMode::AttemptAwareV2 {
+                            owned_hdisps =
+                                super::paths::load_dispatch_records_with_schema(&hr, sm).ok()?;
+                            Some(owned_hdisps.as_slice())
+                        } else {
+                            None
+                        }
+                    };
+                if let Some(hdisps) = hdisps_opt {
+                    if let Some(orig_rec) = hdisps.iter().find(|d| d.attempt_id == *orig_aid) {
+                        let orig_reads = orig_rec
+                            .read_snapshot
+                            .as_deref()
+                            .unwrap_or(&orig_rec.read_paths);
+                        if !merge(&orig_rec.base_sha, orig_reads) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -2559,25 +2605,63 @@ fn validate_v2_receipt_attempt_and_provenance(
     rec_origin_attempt_id: &str,
     expected_attempt_arg: &str,
     reuse_dest: Option<ReuseDestCtx<'_>>,
+    preload: Option<&RunVerifyPreload<'_>>,
 ) -> Result<(), String> {
+    let preload_hit = preload.filter(|p| is_same_run_dir(rdir, p.run_dir));
     let is_aggregate = (matches!(task_id, "FULL" | "full") && scope_satisfies(scope, "full"))
         || (matches!(task_id, "BATCH" | "batch") && scope_satisfies(scope, "batch"));
-    let case_ins =
-        cfg!(any(windows, target_os = "macos")) || crate::git::test_repo_case_insensitive(rdir);
+    let case_ins = match preload_hit {
+        Some(p) => cfg!(any(windows, target_os = "macos")) || p.case_insensitive,
+        None => {
+            cfg!(any(windows, target_os = "macos")) || crate::git::test_repo_case_insensitive(root)
+        }
+    };
+    let mut loaded_dispatches_for_hops: Option<Vec<super::paths::DispatchRecord>> = None;
+    let mut loaded_live_fps_for_hops: Option<Option<HashMap<String, String>>> = None;
     if !is_aggregate {
-        let known_ids = super::paths::read_run_task_ids(rdir)
-            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+        let owned_dispatches;
+        let dispatches: &[super::paths::DispatchRecord] = match preload_hit {
+            Some(p) => p.dispatches,
+            None => {
+                owned_dispatches = super::paths::load_dispatch_records_with_schema(
+                    rdir,
+                    super::paths::RunSchemaMode::AttemptAwareV2,
+                )
+                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                &owned_dispatches
+            }
+        };
+        let owned_live_plan = match preload_hit.and_then(|p| p.task_fps) {
+            Some(_) => None,
+            None => {
+                super::paths::load_live_plan_task_fps_with_plan(rdir, run_dir_is_research(rdir))
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?
+            }
+        };
+        let owned_known_ids;
+        let known_ids: &[String] = match preload_hit.and_then(|p| p.known_ids) {
+            Some(ids) => ids,
+            None => {
+                owned_known_ids = super::paths::read_run_task_ids_with_preloaded(
+                    rdir,
+                    Some(dispatches),
+                    None,
+                    owned_live_plan.as_ref().map(|(p, name, _)| (*name, p)),
+                    Some(super::paths::RunSchemaMode::AttemptAwareV2),
+                )
+                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                &owned_known_ids
+            }
+        };
         if !receipt_leaf.is_empty()
             && !known_ids.is_empty()
             && known_ids.iter().any(|kid| {
                 super::paths::artifact_leaf_matches_task_id_mode(receipt_leaf, kid, case_ins)
             })
-            && !super::paths::artifact_leaf_owner_match(receipt_leaf, task_id, &known_ids, case_ins)
+            && !super::paths::artifact_leaf_owner_match(receipt_leaf, task_id, known_ids, case_ins)
         {
             return Err(format!("VERIFY_TASK_MISMATCH(got={task_id})"));
         }
-        let dispatches = super::paths::load_dispatch_records(rdir)
-            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
         let task_disps: Vec<&super::paths::DispatchRecord> = dispatches
             .iter()
             .filter(|d| d.task_id.eq_ignore_ascii_case(task_id))
@@ -2588,20 +2672,32 @@ fn validate_v2_receipt_attempt_and_provenance(
         let has_usable = task_disps
             .iter()
             .any(|d| super::paths::is_usable_dispatch(d));
-        let live_fps = super::paths::load_live_plan_task_fps(rdir, run_dir_is_research(rdir))
-            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
-        let live_fp = live_fps
-            .as_ref()
-            .and_then(|m| m.get(task_id))
-            .map(String::as_str);
-
-        if let Some(ref map) = live_fps {
-            if !map.contains_key(task_id) && (!task_disps.is_empty() || !rec_contract_fp.is_empty())
-            {
-                return Err(format!(
-                    "VERIFY_CONTRACT_MISMATCH: source task '{task_id}' absent from live plan"
-                ));
-            }
+        if preload_hit.is_none() {
+            loaded_dispatches_for_hops = Some(dispatches.to_vec());
+        }
+        if preload_hit.and_then(|p| p.task_fps).is_none() {
+            loaded_live_fps_for_hops = Some(owned_live_plan.map(|(_, _, fps)| fps));
+        }
+        let preloaded_fps_opt = preload_hit.and_then(|p| p.task_fps);
+        let live_fp = match preloaded_fps_opt {
+            Some(map) => map.get(task_id).map(String::as_str),
+            None => loaded_live_fps_for_hops
+                .as_ref()
+                .and_then(|opt| opt.as_ref())
+                .and_then(|m| m.get(task_id))
+                .map(String::as_str),
+        };
+        let has_live_plan = preloaded_fps_opt.is_some()
+            || loaded_live_fps_for_hops
+                .as_ref()
+                .is_some_and(Option::is_some);
+        if has_live_plan
+            && live_fp.is_none()
+            && (!task_disps.is_empty() || !rec_contract_fp.is_empty())
+        {
+            return Err(format!(
+                "VERIFY_CONTRACT_MISMATCH: source task '{task_id}' absent from live plan"
+            ));
         }
 
         if task_disps.is_empty() {
@@ -2739,20 +2835,33 @@ fn validate_v2_receipt_attempt_and_provenance(
                     .to_string(),
             );
         }
-        for (hop_run_id, hop_attempt_id, hop_receipt, label) in [
-            (
+        let hops: Vec<(&str, &str, &str, &str)> = if rec_origin_run_id == rec_reused_from_run_id
+            && rec_origin_attempt_id == rec_reused_from_attempt_id
+            && rec_origin_receipt == rec_reused_from_receipt
+        {
+            vec![(
                 rec_reused_from_run_id,
                 rec_reused_from_attempt_id,
                 rec_reused_from_receipt,
                 "reused_from",
-            ),
-            (
-                rec_origin_run_id,
-                rec_origin_attempt_id,
-                rec_origin_receipt,
-                "origin",
-            ),
-        ] {
+            )]
+        } else {
+            vec![
+                (
+                    rec_reused_from_run_id,
+                    rec_reused_from_attempt_id,
+                    rec_reused_from_receipt,
+                    "reused_from",
+                ),
+                (
+                    rec_origin_run_id,
+                    rec_origin_attempt_id,
+                    rec_origin_receipt,
+                    "origin",
+                ),
+            ]
+        };
+        for (hop_run_id, hop_attempt_id, hop_receipt, label) in hops {
             if hop_attempt_id.is_empty() {
                 if hop_run_id.is_empty() {
                     if let Some(inferred_rid) =
@@ -2901,13 +3010,31 @@ fn validate_v2_receipt_attempt_and_provenance(
             let Some(hrdir) = hop_rdir else {
                 continue;
             };
-            let hop_schema = super::paths::read_run_schema_mode(&hrdir)
-                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
-            if hop_schema != super::paths::RunSchemaMode::AttemptAwareV2 {
-                continue;
-            }
-            let hdisps = super::paths::load_dispatch_records(&hrdir)
-                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+            let same_as_cur = is_same_run_dir(&hrdir, rdir);
+            let owned_hdisps;
+            let hdisps: &[super::paths::DispatchRecord] = if same_as_cur {
+                if let Some(p) = preload_hit {
+                    p.dispatches
+                } else if let Some(ref d) = loaded_dispatches_for_hops {
+                    d.as_slice()
+                } else {
+                    owned_hdisps = super::paths::load_dispatch_records_with_schema(
+                        &hrdir,
+                        super::paths::RunSchemaMode::AttemptAwareV2,
+                    )
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                    &owned_hdisps
+                }
+            } else {
+                let hop_schema = super::paths::read_run_schema_mode(&hrdir)
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                if hop_schema != super::paths::RunSchemaMode::AttemptAwareV2 {
+                    continue;
+                }
+                owned_hdisps = super::paths::load_dispatch_records_with_schema(&hrdir, hop_schema)
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                &owned_hdisps
+            };
             let Some(hrec) = hdisps
                 .iter()
                 .find(|d| d.task_id == parsed_hop.task_id && d.attempt_seq == Some(parsed_hop.seq))
@@ -2924,11 +3051,13 @@ fn validate_v2_receipt_attempt_and_provenance(
                 ));
             }
             if reuse_dest.is_some() {
-                let hop_fps =
-                    super::paths::load_live_plan_task_fps(&hrdir, run_dir_is_research(&hrdir))
-                        .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
-                if let Some(ref map) = hop_fps {
-                    let Some(lfp) = map.get(&parsed_hop.task_id).map(String::as_str) else {
+                let hop_live_fp_check = |has_plan: bool,
+                                         fp_opt: Option<&str>|
+                 -> Result<(), String> {
+                    if !has_plan {
+                        return Ok(());
+                    }
+                    let Some(lfp) = fp_opt else {
                         return Err(format!(
                             "VERIFY_CONTRACT_MISMATCH: provenance {label} task '{}' absent from live plan",
                             parsed_hop.task_id
@@ -2939,6 +3068,44 @@ fn validate_v2_receipt_attempt_and_provenance(
                             "VERIFY_CONTRACT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' contract invalidated"
                         ));
                     }
+                    Ok(())
+                };
+                if same_as_cur {
+                    if let Some(map) = preload_hit.and_then(|p| p.task_fps) {
+                        hop_live_fp_check(true, map.get(&parsed_hop.task_id).map(String::as_str))?;
+                    } else if let Some(ref map_opt) = loaded_live_fps_for_hops {
+                        hop_live_fp_check(
+                            map_opt.is_some(),
+                            map_opt
+                                .as_ref()
+                                .and_then(|m| m.get(&parsed_hop.task_id))
+                                .map(String::as_str),
+                        )?;
+                    } else {
+                        let hop_fps = super::paths::load_live_plan_task_fps(
+                            &hrdir,
+                            run_dir_is_research(&hrdir),
+                        )
+                        .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                        hop_live_fp_check(
+                            hop_fps.is_some(),
+                            hop_fps
+                                .as_ref()
+                                .and_then(|m| m.get(&parsed_hop.task_id))
+                                .map(String::as_str),
+                        )?;
+                    }
+                } else {
+                    let hop_fps =
+                        super::paths::load_live_plan_task_fps(&hrdir, run_dir_is_research(&hrdir))
+                            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                    hop_live_fp_check(
+                        hop_fps.is_some(),
+                        hop_fps
+                            .as_ref()
+                            .and_then(|m| m.get(&parsed_hop.task_id))
+                            .map(String::as_str),
+                    )?;
                 }
             }
         }
@@ -2962,6 +3129,7 @@ fn test_verify_receipt_inner(
     required_cases: &[RequiredTestCase],
     expected_attempt_arg: &str,
     reuse_dest: Option<ReuseDestCtx<'_>>,
+    preload: Option<&RunVerifyPreload<'_>>,
 ) -> (
     VerifyReceiptResult,
     Option<ParsedVerifyReceipt>,
@@ -3354,10 +3522,16 @@ fn test_verify_receipt_inner(
 
     // F04: Trusted run-level schema check prevents silent legacy downgrade on AttemptAwareV2 runs.
     let receipt_run_schema = match super::paths::run_dir_for_artifact(root, &full_receipt) {
-        Some(rdir) => match super::paths::read_run_schema_mode(&rdir) {
-            Ok(mode) => Some((rdir, mode)),
-            Err(e) => return fail_sum(1, e.message),
-        },
+        Some(rdir) => {
+            if let Some(p) = preload.filter(|p| is_same_run_dir(&rdir, p.run_dir)) {
+                Some((rdir, p.schema_mode))
+            } else {
+                match super::paths::read_run_schema_mode(&rdir) {
+                    Ok(mode) => Some((rdir, mode)),
+                    Err(e) => return fail_sum(1, e.message),
+                }
+            }
+        }
         None => None,
     };
     if kv["status"] == "UNPROVEN" {
@@ -3457,6 +3631,7 @@ fn test_verify_receipt_inner(
             &rec_origin_attempt_id,
             expected_attempt_arg,
             reuse_dest,
+            preload,
         ) {
             return fail_sum(1, msg);
         }
@@ -6047,18 +6222,6 @@ fn same_on_disk_entry(existing: &Path, target: &Path, kind: &str) -> Result<bool
 
 /// Returns true when `full_receipt` lives under a run directory (`<ns>/runs/<run_id>/...`,
 /// including run-root and nested `evidence/` directories) that has registered tasks
-/// (`dispatches/`, `progress.md`, or plan), requiring ownership preservation even on fresh
-/// non-reuse runs.
-fn receipt_run_has_registered_tasks(
-    repo_root: &Path,
-    full_receipt: &Path,
-) -> Result<bool, B3Error> {
-    let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_receipt) else {
-        return Ok(false);
-    };
-    Ok(!super::paths::read_run_task_ids(&run_dir)?.is_empty())
-}
-
 /// Resolves the single provable owner of `full_log` across every non-symlink directory under
 /// `<run_dir>` (including top-level and nested `review-loop/` and `dispatches/`).
 ///
@@ -6084,7 +6247,9 @@ fn resolve_dest_log_owner(
     let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
         return Ok(None);
     };
-    let case_ins = crate::git::test_repo_case_insensitive(repo_root);
+    // State-dir log/receipt ownership comparisons must follow OS/state-dir case sensitivity,
+    // never repository `core.ignorecase` (SEC-4).
+    let case_ins = cfg!(any(windows, target_os = "macos"));
     let norm_target_log = {
         let s = normalize_path_value(log_rel);
         if case_ins {
@@ -6415,6 +6580,7 @@ fn resolve_dest_log_owner(
     Ok(Some(orig_owner.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_dest_log_ownership(
     repo_root: &Path,
     full_log: &Path,
@@ -6452,10 +6618,10 @@ fn check_dest_receipt_task_id(
     full_receipt: &Path,
     eff_task_id: &str,
     receipt_rel: &str,
-) -> Result<(), B3Error> {
+) -> Result<Option<HashMap<String, String>>, B3Error> {
     let meta = match std::fs::symlink_metadata(full_receipt) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(fail(
                 format!("VERIFY_RUN_FAIL: failed to inspect destination receipt: {e}"),
@@ -6490,7 +6656,7 @@ fn check_dest_receipt_task_id(
             1,
         ));
     }
-    Ok(())
+    Ok(Some(kv))
 }
 
 /// Rejects writing `full_path` when its parent directory already holds an entry whose name
@@ -7030,6 +7196,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             s
         }
     };
+    let repo_case_ins = crate::git::test_repo_case_insensitive(&repo_root);
     let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
     if scoped_task.is_none() {
         // B3: Refuse omitted --task-id when targeting a task-owned receipt/log inside a registered
@@ -7039,7 +7206,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         {
             let known_ids = super::paths::read_run_task_ids(&run_dir).unwrap_or_default();
             if !known_ids.is_empty() {
-                let ci = crate::git::test_repo_case_insensitive(&run_dir);
+                let ci = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
                 let leaf_matches = |p: &Path| {
                     p.file_name().and_then(|n| n.to_str()).is_some_and(|leaf| {
                         known_ids.iter().any(|tid| {
@@ -7128,37 +7295,18 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             }
         }
     }
-    let receipt_lease = super::paths::authorize_verify_write_target_with_attempt(
+    let init_auth = super::paths::authorize_verify_write_targets_with_attempt(
         &repo_root,
         &full_receipt,
-        scoped_task,
-        explicit_attempt.as_ref(),
-        None,
-    )?;
-    let log_lease = super::paths::authorize_verify_write_target_with_attempt(
-        &repo_root,
         &full_log,
         scoped_task,
         explicit_attempt.as_ref(),
         None,
+        repo_case_ins,
     )?;
     // Receipt and log destinations must always belong to the same canonical run (both for fresh
     // execution and cross-run `--reuse-from`, which materializes destination-run logs).
-    let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
-    let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
-    let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
-        (Some(rr), Some(lr)) => {
-            if crate::git::test_repo_case_insensitive(&repo_root) {
-                rr.to_string_lossy()
-                    .eq_ignore_ascii_case(&lr.to_string_lossy())
-            } else {
-                rr == lr
-            }
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_canonical_run {
+    if !init_auth.same_canonical_run {
         return Err(fail(
             format!(
                 "VERIFY_RUN_FAIL: fresh receipt ({receipt_rel}) and log ({log_rel}) must belong to the same canonical run"
@@ -7166,19 +7314,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             1,
         ));
     }
-    let lease_case_ins = cfg!(any(windows, target_os = "macos"))
-        || crate::git::test_repo_case_insensitive(&repo_root);
-    if !log_lease.matches(&receipt_lease, lease_case_ins) {
-        return Err(fail(
-            "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
-            1,
-        ));
-    }
-    let write_lease = log_lease;
-    let dest_schema_mode = match receipt_run.as_deref() {
-        Some(rr) => super::paths::read_run_schema_mode(rr)?,
-        None => super::paths::RunSchemaMode::LegacyV1,
-    };
+    let write_lease = init_auth.lease;
+    let receipt_run = init_auth.run_dir;
+    let dest_schema_mode = init_auth.schema_mode;
+    let init_live_plan = init_auth.live_plan;
     let dest_run_id = receipt_run
         .as_deref()
         .and_then(|rr| rr.file_name())
@@ -7219,6 +7358,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let emit_v2_identity =
         receipt_run.is_none() || dest_schema_mode == super::paths::RunSchemaMode::AttemptAwareV2;
     let bound_dispatch_rec = write_lease.bound_dispatch_record().cloned();
+    let mut loaded_plan_for_comma: Option<super::plan::CanonicalPlan> = None;
+    let mut approach_validated = false;
     let (dest_plan_fp, dest_contract_fp) = if emit_v2_identity {
         let mut plan_fp = String::new();
         let mut contract_fp = bound_dispatch_rec
@@ -7227,20 +7368,27 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             .unwrap_or_default();
         if let Some(rr) = receipt_run.as_deref() {
             let is_rs = run_dir_is_research(rr);
-            let live_fps = super::paths::load_live_plan_task_fps(rr, is_rs)?;
+            let live_plan_tuple = match init_live_plan {
+                Some(t) => Some(t),
+                None => super::paths::load_live_plan_task_fps_with_plan(rr, is_rs)?,
+            };
+            let live_fps_ref = live_plan_tuple.as_ref().map(|(_, _, fps)| fps);
             if let Some(ref brec) = bound_dispatch_rec {
-                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                validate_bound_dispatch_live_fps(live_fps_ref, brec)?;
             }
-            if let (Some(plan), _) = super::runs::load_optional_dispatch_context(rr, is_rs, None)? {
+            super::paths::validate_run_approach_artifacts(rr, is_rs, "DISPATCH_FAIL")?;
+            approach_validated = true;
+            if let Some((plan, _, fps)) = live_plan_tuple {
                 plan_fp = plan.whole_plan_fingerprint.clone();
                 if contract_fp.is_empty() {
                     if let Some(tid) = scoped_task {
-                        if let Some(task) = plan.tasks.iter().find(|t| t.id == tid) {
-                            if let Ok(tfp) = super::plan::compute_task_contract_fp(&plan, task) {
-                                contract_fp = tfp;
-                            }
+                        if let Some(tfp) = fps.get(tid) {
+                            contract_fp = tfp.clone();
                         }
                     }
+                }
+                if relevant_paths.contains(',') {
+                    loaded_plan_for_comma = Some(plan);
                 }
             }
         }
@@ -7248,28 +7396,27 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     } else {
         (String::new(), String::new())
     };
-    let recheck_write_targets = || -> Result<(), B3Error> {
-        super::paths::authorize_verify_write_target_with_attempt(
+    let recheck_write_targets = || -> Result<bool, B3Error> {
+        let auth = super::paths::authorize_verify_write_targets_with_attempt(
             &repo_root,
             &full_receipt,
-            scoped_task,
-            explicit_attempt.as_ref(),
-            Some(&write_lease),
-        )?;
-        super::paths::authorize_verify_write_target_with_attempt(
-            &repo_root,
             &full_log,
             scoped_task,
             explicit_attempt.as_ref(),
             Some(&write_lease),
+            repo_case_ins,
         )?;
         if emit_v2_identity {
             if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
-                let live_fps = super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
-                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                // Worker authorization already validated live plan FPs against the bound dispatch.
+                if auth.live_plan.is_none() {
+                    let live_fps =
+                        super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
+                    validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+                }
             }
         }
-        Ok(())
+        Ok(auth.has_registered_tasks)
     };
     let acquire_verify_mutation_lock =
         || -> Result<Option<super::runs::StateLockGuard>, B3Error> {
@@ -7291,13 +7438,31 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     };
 
     let known_comma_paths = if relevant_paths.contains(',') {
-        match receipt_run.as_deref() {
-            Some(rr) => {
-                let (plan, _) =
-                    super::runs::load_optional_dispatch_context(rr, run_dir_is_research(rr), None)?;
-                super::runs::collect_plan_comma_paths(plan.as_ref())
+        if !approach_validated {
+            if let Some(rr) = receipt_run.as_deref() {
+                super::paths::validate_run_approach_artifacts(
+                    rr,
+                    run_dir_is_research(rr),
+                    "DISPATCH_FAIL",
+                )?;
             }
-            None => Vec::new(),
+        }
+        if let Some(ref plan) = loaded_plan_for_comma {
+            super::runs::collect_plan_comma_paths(Some(plan))
+        } else {
+            match receipt_run.as_deref() {
+                Some(rr) => {
+                    let plan_opt = super::paths::load_validated_run_plan(
+                        rr,
+                        run_dir_is_research(rr),
+                        "DISPATCH_FAIL",
+                        None,
+                    )?
+                    .map(|(p, _)| p);
+                    super::runs::collect_plan_comma_paths(plan_opt.as_ref())
+                }
+                None => Vec::new(),
+            }
         }
     } else {
         Vec::new()
@@ -7473,6 +7638,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     dest_attempt_seq: bound_dispatch_rec.as_ref().and_then(|b| b.attempt_seq),
                     dest_contract_fp: &dest_contract_fp,
                 }),
+                None,
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -7583,11 +7749,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 super::paths::run_dir_for_artifact(&repo_root, &cand_log_full),
                                 super::paths::run_dir_for_artifact(&repo_root, &full_receipt),
                             ) {
-                                (Some(a), Some(b)) => crate::fs::paths_equal_fs(
-                                    &super::paths::exact_worker_root_path(&a.to_string_lossy()),
-                                    &super::paths::exact_worker_root_path(&b.to_string_lossy()),
-                                    cfg!(any(windows, target_os = "macos")),
-                                ),
+                                (Some(a), Some(b)) => is_same_run_dir(&a, &b),
                                 (None, None) => true,
                                 _ => false,
                             };
@@ -7634,7 +7796,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
                                 recheck_write_targets()?;
                                 check_case_collision(&full_receipt, "receipt")?;
-                                check_dest_receipt_task_id(
+                                let pre_own = check_dest_receipt_task_id(
                                     &full_receipt,
                                     &eff_task_id,
                                     &receipt_rel,
@@ -7652,22 +7814,6 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                         ));
                                     }
                                 };
-                                let pre_own = std::fs::symlink_metadata(&full_receipt)
-                                    .ok()
-                                    .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
-                                    .and_then(|_| {
-                                        super::paths::read_nonlink_file_checked(
-                                            &full_receipt,
-                                            &receipt_rel,
-                                            "VERIFY_RUN_FAIL",
-                                        )
-                                        .ok()
-                                    })
-                                    .and_then(|raw| parse_receipt_kv(&raw).ok())
-                                    .filter(|rkv| {
-                                        rkv.get("task_id").map(|s| s.trim())
-                                            == Some(eff_task_id.as_str())
-                                    });
                                 check_dest_log_ownership(
                                     &repo_root,
                                     &full_log,
@@ -7817,11 +7963,14 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
+                        let already_locked_and_checked = reuse_ns_lock.is_some();
                         if reuse_ns_lock.is_none() {
                             reuse_ns_lock = acquire_verify_mutation_lock()?;
                         }
                         let publish_res = (|| -> Result<(), B3Error> {
-                            recheck_write_targets()?;
+                            if !already_locked_and_checked || wrote_cross_run_log {
+                                recheck_write_targets()?;
+                            }
                             check_case_collision(&full_receipt, "receipt")?;
                             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
                             write_atomic_lf(&full_receipt, &receipt_body)?;
@@ -7873,7 +8022,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        recheck_write_targets()?;
+        let has_registered_tasks_pre = recheck_write_targets()?;
         // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
         // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
         check_case_collision(&full_receipt, "receipt")?;
@@ -7893,23 +8042,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 ));
             }
         };
-        let enforce_dest_owner =
-            has_reuse || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        let enforce_dest_owner = has_reuse || has_registered_tasks_pre;
         let pre_existing_own_receipt = if enforce_dest_owner {
-            check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-            let own_kv = std::fs::symlink_metadata(&full_receipt)
-                .ok()
-                .filter(|m| m.is_file() && !is_reparse_or_symlink_meta(m))
-                .and_then(|_| {
-                    super::paths::read_nonlink_file_checked(
-                        &full_receipt,
-                        &receipt_rel,
-                        "VERIFY_RUN_FAIL",
-                    )
-                    .ok()
-                })
-                .and_then(|raw| parse_receipt_kv(&raw).ok())
-                .filter(|kv| kv.get("task_id").map(|s| s.trim()) == Some(eff_task_id.as_str()));
+            let own_kv = check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
             check_dest_log_ownership(
                 &repo_root,
                 &full_log,
@@ -8291,7 +8426,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     }
     let log_disp = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        recheck_write_targets()?;
+        let has_registered_tasks_now = recheck_write_targets()?;
 
         // Recheck receipt case collision and ownership before writing the sibling log so a rejected
         // destination receipt never clobbers its log file.
@@ -8306,8 +8441,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 ));
             }
         };
-        let enforce_dest_owner_now =
-            enforce_dest_owner || receipt_run_has_registered_tasks(&repo_root, &full_receipt)?;
+        let enforce_dest_owner_now = enforce_dest_owner || has_registered_tasks_now;
         if enforce_dest_owner_now {
             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
             check_dest_log_ownership(
@@ -8409,19 +8543,23 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         let receipt_body = receipt_fields.join("\n") + "\n";
         let wrote_fresh_log = !log_disp_now.eq_ignore_ascii_case("none");
         let publish_res = (|| -> Result<(), B3Error> {
-            recheck_write_targets()?;
-            check_case_collision(&full_receipt, "receipt")?;
-            if enforce_dest_owner_now {
-                check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-                check_dest_log_ownership(
-                    &repo_root,
-                    &full_log,
-                    &full_receipt,
-                    &eff_task_id,
-                    &log_rel,
-                    pre_existing_own_receipt.as_ref(),
-                    log_existed_now,
-                )?;
+            // When no log was written, `_ns_lock` has remained held with zero intervening I/O
+            // since the post-exec recheck above; only re-run ownership checks after log streaming.
+            if wrote_fresh_log {
+                recheck_write_targets()?;
+                check_case_collision(&full_receipt, "receipt")?;
+                if enforce_dest_owner_now {
+                    check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                    check_dest_log_ownership(
+                        &repo_root,
+                        &full_log,
+                        &full_receipt,
+                        &eff_task_id,
+                        &log_rel,
+                        pre_existing_own_receipt.as_ref(),
+                        log_existed_now,
+                    )?;
+                }
             }
             write_atomic_lf(&full_receipt, &receipt_body)?;
             Ok(())
@@ -12744,5 +12882,190 @@ mod tests {
             assert_eq!(st, expected, "code={code} msg={msg} status={status:?}");
             assert!(!st.is_valid());
         }
+    }
+
+    #[test]
+    fn v293_pre_f01_verify_run_rejects_unsafe_approach_dir_and_files() {
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("v293-pre-f01-approach");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        write_atomic_lf(&tmp.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git_ok(&tmp, &["add", "src/a.rs"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let base_sha = git_ok(&tmp, &["rev-parse", "HEAD"]);
+        let tmp_str = tmp.as_str();
+
+        let run_id =
+            crate::guard::runs::new_run(&tmp_str, "f01-approach", "20261224-0001", "ship").unwrap();
+        let run_dir = crate::guard::runs::resolve_run(&tmp_str, &run_id, "ship", false).unwrap();
+        let run_path = Path::new(&run_dir);
+        let plan_md = concat!(
+            "# Master Plan\n- plan_id: f01\n- version: 1\n\n## Tasks\n",
+            "### T001\n- depends_on: []\n- scope: src/a.rs\n",
+            "- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n",
+        );
+        write_atomic_lf(&run_path.join("master-plan.md"), plan_md).unwrap();
+        let prog_md = format!(
+            "# Progress\n- run_id: {run_id}\n- plan_version: 1\n- run_base_sha: {base_sha}\n- run_status: running\n\
+             ## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+             |T001|in_progress|SHARED_DISJOINT_WRITES|{tmp_str}|{base_sha}|src/a.rs|||pending|pending|inline|1||\n"
+        );
+        write_atomic_lf(&run_path.join("progress.md"), &prog_md).unwrap();
+        let approach_dir = run_path.join("approach");
+        fs::create_dir_all(&approach_dir).unwrap();
+        write_atomic_lf(
+            &approach_dir.join("T001.md"),
+            "# Approach T001\n- readiness: ready\n- plan_version: 1\n",
+        )
+        .unwrap();
+
+        let ok_rcpt = format!("{run_dir}/evidence/T001-ok.verify");
+        let ok_log = format!("{run_dir}/evidence/T001-ok.verify.log");
+        let ok_res = super::verify_run(
+            &tmp_str, "echo ok", &ok_rcpt, "T001", "scoped", "src/a.rs", "", &ok_log,
+        );
+        assert!(
+            ok_res.is_ok(),
+            "positive baseline with valid approach/T001.md must pass: {ok_res:?}"
+        );
+        assert!(Path::new(&ok_rcpt).is_file());
+
+        // Case 1: invalid UTF-8 / unreadable approach/<task>.md must fail closed without writing receipt.
+        fs::write(approach_dir.join("T001.md"), [0xFFu8, 0xFE, 0x00]).unwrap();
+        let bad_file_rcpt = format!("{run_dir}/evidence/T001-badfile.verify");
+        let bad_file_log = format!("{run_dir}/evidence/T001-badfile.verify.log");
+        let bad_file_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_file_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_file_log,
+        );
+        assert!(
+            bad_file_res.is_err(),
+            "corrupt/unreadable approach/T001.md must fail closed in verify-run: {bad_file_res:?}"
+        );
+        assert!(
+            !Path::new(&bad_file_rcpt).exists(),
+            "failed approach check must not publish receipt"
+        );
+
+        // Case 2: approach/<task>.md replaced with a directory must fail closed.
+        fs::remove_file(approach_dir.join("T001.md")).unwrap();
+        fs::create_dir_all(approach_dir.join("T001.md")).unwrap();
+        let bad_entry_rcpt = format!("{run_dir}/evidence/T001-badentry.verify");
+        let bad_entry_log = format!("{run_dir}/evidence/T001-badentry.verify.log");
+        let bad_entry_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_entry_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_entry_log,
+        );
+        assert!(
+            bad_entry_res.is_err(),
+            "non-file approach/T001.md directory must fail closed in verify-run: {bad_entry_res:?}"
+        );
+        assert!(!Path::new(&bad_entry_rcpt).exists());
+
+        // Case 3: approach/ replaced with a regular file (unsafe approach directory) must fail closed.
+        fs::remove_dir_all(&approach_dir).unwrap();
+        write_atomic_lf(&approach_dir, "not a directory\n").unwrap();
+        let bad_dir_rcpt = format!("{run_dir}/evidence/T001-baddir.verify");
+        let bad_dir_log = format!("{run_dir}/evidence/T001-baddir.verify.log");
+        let bad_dir_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &bad_dir_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs",
+            "",
+            &bad_dir_log,
+        );
+        assert!(
+            bad_dir_res.is_err(),
+            "non-directory approach path must fail closed in verify-run: {bad_dir_res:?}"
+        );
+        assert!(
+            bad_dir_res
+                .unwrap_err()
+                .message
+                .contains("unsafe approach directory"),
+            "expected unsafe approach directory error"
+        );
+        assert!(!Path::new(&bad_dir_rcpt).exists());
+
+        // Case 4: symlinked/junction approach directory must fail closed.
+        fs::remove_file(&approach_dir).unwrap();
+        let link_target = tmp.join("outside_approach_target");
+        fs::create_dir_all(&link_target).unwrap();
+        let linked_ok = {
+            #[cfg(windows)]
+            {
+                let link_win = approach_dir.to_string_lossy().replace('/', "\\");
+                let target_win = link_target.to_string_lossy().replace('/', "\\");
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link_win, &target_win])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &approach_dir).is_ok()
+            }
+        };
+        assert!(
+            linked_ok,
+            "must create junction/symlink for approach/ link test"
+        );
+        let link_rcpt = format!("{run_dir}/evidence/T001-link.verify");
+        let link_log = format!("{run_dir}/evidence/T001-link.verify.log");
+        let link_res = super::verify_run(
+            &tmp_str, "echo ok", &link_rcpt, "T001", "scoped", "src/a.rs", "", &link_log,
+        );
+        assert!(
+            link_res.is_err(),
+            "symlink/junction approach/ directory must fail closed in verify-run: {link_res:?}"
+        );
+        assert!(
+            link_res
+                .unwrap_err()
+                .message
+                .contains("unsafe approach directory"),
+            "expected unsafe approach directory error for junction/symlink"
+        );
+        assert!(!Path::new(&link_rcpt).exists());
+
+        // Case 5: LegacyV1 run with comma-containing relevant_paths must also fail closed on unsafe approach/.
+        fs::remove_file(run_path.join(crate::guard::paths::RUN_SCHEMA_FILENAME)).unwrap();
+        let leg_rcpt = format!("{run_dir}/evidence/T001-leg.verify");
+        let leg_log = format!("{run_dir}/evidence/T001-leg.verify.log");
+        let leg_res = super::verify_run(
+            &tmp_str,
+            "echo ok",
+            &leg_rcpt,
+            "T001",
+            "scoped",
+            "src/a.rs,src/b.rs",
+            "",
+            &leg_log,
+        );
+        assert!(
+            leg_res.is_err(),
+            "LegacyV1 verify-run with comma relevant_paths must also reject unsafe approach/: {leg_res:?}"
+        );
+        assert!(!Path::new(&leg_rcpt).exists());
     }
 }

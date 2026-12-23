@@ -26,15 +26,16 @@ use crate::guard::ledger::{
     SizeClass,
 };
 use crate::guard::plan::{
-    canonical_research_output_stage, compute_graph, compute_invalidation, compute_task_contract_fp,
-    is_safe_plan_rel_path, is_unresolved_marker, parse_plan_markdown, producer_supports_stage,
-    validate_plan, CanonicalPlan, PlanCheckOptions, PlanKind,
+    canonical_research_output_stage, compute_invalidation_with_fps, is_safe_plan_rel_path,
+    is_unresolved_marker, parse_plan_markdown, parse_verified_outputs_csv, producer_supports_stage,
+    validate_plan, CanonicalPlan, PlanCheckOptions, PlanContractContext, PlanKind,
+    PreparedPlanGraph,
 };
 use crate::guard::push_unique_str;
 use crate::guard::test_proof::parse_required_cases;
 use crate::guard::verify::{
     collect_tree_fingerprint_maps, read_compact_log_excerpt, scope_satisfies,
-    test_verify_receipt_with_maps_and_cases, TreeFingerprintMaps,
+    test_verify_receipt_with_maps_and_cases, RunVerifyPreload, TreeFingerprintMaps,
 };
 use crate::guard::worktree::{
     format_worktree_health_report, inspect_worktrees_health, inspect_worktrees_health_scoped,
@@ -440,8 +441,9 @@ fn ensure_previous_current_replaceable(
             ));
         }
     }
-    let active: Vec<String> = load_dispatch_records(&prev_dir)?
-        .into_iter()
+    let prev_dispatches = load_dispatch_records(&prev_dir)?;
+    let active: Vec<String> = prev_dispatches
+        .iter()
         .filter(|d| d.state.is_active())
         .map(|d| format!("{}:{}", d.task_id, d.agent_id))
         .collect();
@@ -462,7 +464,13 @@ fn ensure_previous_current_replaceable(
     } else {
         Some(wt_norm.as_str())
     };
-    let state = collect_run_reservation_state(&prev_dir, is_research, owner_hint, err_prefix)?;
+    let state = collect_run_reservation_state_with_dispatches(
+        &prev_dir,
+        is_research,
+        &prev_dispatches,
+        owner_hint,
+        err_prefix,
+    )?;
     if state.has_active_or_unreconciled_work {
         let detail = if !state.effective_records.is_empty() {
             state
@@ -1235,12 +1243,19 @@ pub(crate) fn active_shared_dispatches_for_repo(
             .unwrap_or("");
         let scan = scan_current_pointers(&layout.current_dir, own_key, &wt_root, "PRECOMMIT_FAIL")?;
         let is_research = ns == "research-ship";
-        let live_owner_by_run = collect_live_owner_map_for_ns(
-            &layout.current_dir,
-            &layout.runs_dir,
-            is_research,
-            "PRECOMMIT_FAIL",
-        )?;
+        let mut live_owner_by_run = scan.live_owners;
+        for stale in &scan.stale {
+            if run_requires_owner_retention(
+                &layout.runs_dir.join(&stale.run_id),
+                is_research,
+                Some(&stale.wt_root),
+            ) {
+                live_owner_by_run.insert(
+                    crate::guard::paths::run_id_key(&stale.run_id),
+                    stale.wt_root.clone(),
+                );
+            }
+        }
         let mut checked_keys = HashSet::new();
         for run_id in &scan.protected_exact_ids {
             let run_dir = layout.runs_dir.join(run_id);
@@ -1600,6 +1615,29 @@ fn collect_effective_task_read_inputs(
     effective_writes: &[String],
     case_insensitive: bool,
 ) -> Vec<String> {
+    collect_effective_task_read_inputs_with_ctx(
+        plan,
+        None,
+        task_id,
+        row_opt,
+        explicit_reads,
+        active_table_reads,
+        effective_writes,
+        case_insensitive,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_effective_task_read_inputs_with_ctx(
+    plan: Option<&CanonicalPlan>,
+    plan_ctx: Option<&PlanContractContext<'_>>,
+    task_id: &str,
+    row_opt: Option<&ParsedProgressRow>,
+    explicit_reads: &[String],
+    active_table_reads: &[String],
+    effective_writes: &[String],
+    case_insensitive: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_safe = |paths: &[String]| {
         for p in filter_safe_rel_paths(paths) {
@@ -1617,7 +1655,10 @@ fn collect_effective_task_read_inputs(
     if let Some(p) = plan {
         if let Some(task) = p.tasks.iter().find(|t| t.id == task_id) {
             push_safe(&task.watched_paths);
-            let consumed = collect_task_consumed_fs_paths(p, task);
+            let consumed = match plan_ctx {
+                Some(ctx) => collect_task_consumed_fs_paths_with_context(ctx, task),
+                None => collect_task_consumed_fs_paths(p, task),
+            };
             push_safe(&consumed);
         }
     }
@@ -1664,6 +1705,7 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
     let Some(p) = plan else {
         return Vec::new();
     };
+    let ctx = PlanContractContext::new(p);
     let mut out = Vec::new();
     for t in &p.tasks {
         for s in t
@@ -1672,7 +1714,7 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
             .chain(t.watched_paths.iter())
             .chain(t.consumed_outputs.iter())
             .cloned()
-            .chain(collect_task_consumed_fs_paths(p, t))
+            .chain(collect_task_consumed_fs_paths_with_context(&ctx, t))
         {
             if s.contains(',') {
                 push_unique_str(&mut out, s);
@@ -1682,11 +1724,17 @@ pub(crate) fn collect_plan_comma_paths(plan: Option<&CanonicalPlan>) -> Vec<Stri
     out
 }
 
-pub(crate) fn load_optional_dispatch_context(
+struct OptionalDispatchContext {
+    plan: Option<CanonicalPlan>,
+    progress: Option<ParsedProgress>,
+    raw_progress: Option<ParsedProgress>,
+}
+
+fn load_optional_dispatch_context(
     run_dir: &Path,
     is_research: bool,
     only_task: Option<&str>,
-) -> Result<(Option<CanonicalPlan>, Option<ParsedProgress>), B3Error> {
+) -> Result<OptionalDispatchContext, B3Error> {
     let read_optional_nonlink = |path: &Path, label: &str| -> Result<Option<String>, B3Error> {
         match fs::symlink_metadata(path) {
             Ok(_) => read_nonlink_file_checked(path, label, "DISPATCH_FAIL").map(Some),
@@ -1697,30 +1745,10 @@ pub(crate) fn load_optional_dispatch_context(
             )),
         }
     };
-    let research_plan = run_dir.join("research-plan.md");
-    let has_research_plan = match fs::symlink_metadata(&research_plan) {
-        Ok(m) => {
-            if is_reparse_or_symlink_meta(&m) || !m.is_file() {
-                return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(fail(
-                format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
-                1,
-            ));
-        }
-    };
-    let (plan_file, plan_label) = if is_research || has_research_plan {
-        (research_plan, "research-plan.md")
-    } else {
-        (run_dir.join("master-plan.md"), "master-plan.md")
-    };
     let prog_file = run_dir.join("progress.md");
     let mut prog_opt = read_optional_nonlink(&prog_file, "progress.md")?
         .map(|prog_raw| parse_progress_markdown(&prog_raw, is_research));
+    let mut raw_prog_opt: Option<ParsedProgress> = None;
     if prog_opt.is_some() || only_task.is_some() {
         let approach_dir = run_dir.join("approach");
         let has_approach_dir = match fs::symlink_metadata(&approach_dir) {
@@ -1739,6 +1767,9 @@ pub(crate) fn load_optional_dispatch_context(
             }
         };
         if has_approach_dir {
+            if let Some(ref p) = prog_opt {
+                raw_prog_opt = Some(p.clone());
+            }
             if let Some(tid) = only_task {
                 if is_valid_task_id(tid)
                     && !prog_opt
@@ -1801,62 +1832,78 @@ pub(crate) fn load_optional_dispatch_context(
             }
         }
     }
-    let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
-        Some(plan_raw) => {
-            // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
-            // registry or sibling validation, so a worker can always exit cleanly and release its lock.
-            let ev_raw = if only_task.is_none() {
-                read_optional_nonlink(&run_dir.join("evidence-index.md"), "evidence-index.md")?
-            } else {
-                None
-            };
-            let plan = parse_plan_markdown(&plan_raw, ev_raw.as_deref());
-            if only_task.is_some() {
-                (!plan.tasks.is_empty()).then_some(plan)
-            } else if plan.tasks.is_empty() {
-                if crate::guard::paths::empty_plan_is_malformed_or_shadowing(
-                    run_dir,
-                    is_research,
-                    plan_label,
-                    &plan_raw,
-                ) {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: {plan_label} has no parseable task/unit entries"),
-                        1,
-                    ));
+    let plan_opt = if only_task.is_some() {
+        // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
+        // registry or sibling validation, so a worker can always exit cleanly and release its lock.
+        let research_plan = run_dir.join("research-plan.md");
+        let has_research_plan = match fs::symlink_metadata(&research_plan) {
+            Ok(m) => {
+                if is_reparse_or_symlink_meta(&m) || !m.is_file() {
+                    return Err(fail("DISPATCH_FAIL: unsafe research-plan.md", 1));
                 }
-                None
-            } else {
-                let mode_hint = if plan.kind == PlanKind::ResearchShip {
-                    if let Some(ref p) = prog_opt {
-                        if p.malformed_reasons
-                            .iter()
-                            .any(|r| r == "contradictory_header_mode")
-                        {
-                            return Err(fail(
-                                "DISPATCH_FAIL: contradictory_header_mode in progress.md",
-                                1,
-                            ));
-                        }
-                        p.mode.as_str()
-                    } else {
-                        ""
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(fail(
+                    format!("DISPATCH_FAIL: failed inspecting research-plan.md: {e}"),
+                    1,
+                ));
+            }
+        };
+        let (plan_file, plan_label) = if is_research || has_research_plan {
+            (research_plan, "research-plan.md")
+        } else {
+            (run_dir.join("master-plan.md"), "master-plan.md")
+        };
+        read_optional_nonlink(&plan_file, plan_label)?.and_then(|plan_raw| {
+            let plan = parse_plan_markdown(&plan_raw, None);
+            (!plan.tasks.is_empty()).then_some(plan)
+        })
+    } else {
+        let mode_hint = if let Some(ref p) = prog_opt {
+            if is_research
+                && p.malformed_reasons
+                    .iter()
+                    .any(|r| r == "contradictory_header_mode")
+            {
+                return Err(fail(
+                    "DISPATCH_FAIL: contradictory_header_mode in progress.md",
+                    1,
+                ));
+            }
+            p.mode.as_str()
+        } else {
+            ""
+        };
+        let loaded = crate::guard::paths::load_validated_run_plan(
+            run_dir,
+            is_research,
+            "DISPATCH_FAIL",
+            Some(mode_hint),
+        )?;
+        if let Some((ref plan, _)) = loaded {
+            if plan.kind == PlanKind::ResearchShip {
+                if let Some(ref p) = prog_opt {
+                    if p.malformed_reasons
+                        .iter()
+                        .any(|r| r == "contradictory_header_mode")
+                    {
+                        return Err(fail(
+                            "DISPATCH_FAIL: contradictory_header_mode in progress.md",
+                            1,
+                        ));
                     }
-                } else {
-                    ""
-                };
-                if let Err(e) = validate_plan(&plan, mode_hint) {
-                    return Err(fail(
-                        format!("DISPATCH_FAIL: {plan_label} invalid: {}", e.message),
-                        1,
-                    ));
                 }
-                Some(plan)
             }
         }
-        None => None,
+        loaded.map(|(plan, _)| plan)
     };
-    Ok((plan_opt, prog_opt))
+    Ok(OptionalDispatchContext {
+        plan: plan_opt,
+        progress: prog_opt,
+        raw_progress: raw_prog_opt,
+    })
 }
 
 fn any_path_list_overlaps(a: &[String], b: &[String], case_insensitive: bool) -> Option<String> {
@@ -1878,12 +1925,16 @@ fn check_dispatch_recovery(
     run_dir: &Path,
     is_research: bool,
     dispatches: &[DispatchRecord],
+    preloaded_progress: Option<Option<&ParsedProgress>>,
+    preloaded_plan: Option<&CanonicalPlan>,
     case_ins: bool,
 ) -> Result<(), B3Error> {
-    let state = collect_run_reservation_state_with_dispatches_ci(
+    let state = collect_run_reservation_state_with_parsed(
         run_dir,
         is_research,
         dispatches,
+        preloaded_progress,
+        preloaded_plan,
         None,
         "DISPATCH_FAIL",
         case_ins,
@@ -1988,7 +2039,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         let (target_path, mut rec) = if schema_mode == RunSchemaMode::AttemptAwareV2
             || explicit_attempt.is_some()
         {
-            let dispatches = load_dispatch_records(&run_dir)?;
+            let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
             if let Some(ref exp) = explicit_attempt {
                 let Some(found) = dispatches
                     .into_iter()
@@ -2047,7 +2098,14 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             let r = parse_dispatch_file(&legacy_disp_path)?;
             (legacy_disp_path.clone(), r)
         };
-        check_run_write_target(&wt_root, &target_path, RunWriteAccess::OwnerOnly)?;
+        if target_path.parent() != Some(disp_dir.as_path())
+            || resolve_safe_repo_write_path(&disp_dir, &display_clean(&target_path)).is_none()
+        {
+            return Err(fail(
+                "DISPATCH_FAIL: unsafe dispatch target path outside authorized run dispatches directory",
+                1,
+            ));
+        }
         let next_state = match rec.state.transition_exit(outcome) {
             Ok(s) => s,
             Err(_) => {
@@ -2069,7 +2127,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             let is_research =
                 layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
             let case_insensitive = test_repo_case_insensitive(&wt_root);
-            let (plan, progress) =
+            let OptionalDispatchContext { plan, progress, .. } =
                 load_optional_dispatch_context(&run_dir, is_research, Some(tid))?;
             if let Some(ref p) = progress {
                 let wp_tag = format!("contradictory_approach_{tid}_watched_paths");
@@ -2220,7 +2278,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             1,
         ));
     }
-    let dispatches = load_dispatch_records(&run_dir)?;
+    let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
     if schema_mode == RunSchemaMode::LegacyV1 {
         if legacy_disp_path.exists() {
             let prev = parse_dispatch_file(&legacy_disp_path)?;
@@ -2242,8 +2300,11 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             2,
         ));
     }
-    let (disp_plan_opt, disp_prog_opt) =
-        load_optional_dispatch_context(&run_dir, is_research, None)?;
+    let OptionalDispatchContext {
+        plan: disp_plan_opt,
+        progress: disp_prog_opt,
+        raw_progress: disp_raw_prog_opt,
+    } = load_optional_dispatch_context(&run_dir, is_research, None)?;
     let plan_comma_paths = collect_plan_comma_paths(disp_plan_opt.as_ref());
     let comma_bases = [Path::new(&wr_canon), wt_root.as_path()];
     if !mode.is_read_only() {
@@ -2622,10 +2683,23 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         }
     }
 
+    let other_plan_name = if is_research {
+        "master-plan.md"
+    } else {
+        "research-plan.md"
+    };
+    let has_other_plan = !matches!(
+        fs::symlink_metadata(run_dir.join(other_plan_name)),
+        Err(e) if e.kind() == ErrorKind::NotFound
+    );
     check_dispatch_recovery(
         &run_dir,
-        layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
+        is_research,
         &dispatches,
+        Some(disp_raw_prog_opt.as_ref().or(disp_prog_opt.as_ref())),
+        (!has_other_plan)
+            .then_some(disp_plan_opt.as_ref())
+            .flatten(),
         case_insensitive,
     )?;
     if let Some(ref prog) = disp_prog_opt {
@@ -2870,9 +2944,19 @@ fn capture_run_snapshot_stamp_with_head(
                 .ok_or_else(|| fail("RUN_CHECK_FAIL: unborn or invalid HEAD", 1))?,
         },
     };
+    let sibling_plan_name =
+        if plan_file.file_name().and_then(|n| n.to_str()) == Some("research-plan.md") {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
     let mut stamps = vec![
         stat_file_stamp("progress.md".into(), &run_dir.join("progress.md"))?,
         stat_file_stamp("plan".into(), plan_file)?,
+        stat_file_stamp(
+            format!("sibling-plan:{sibling_plan_name}"),
+            &run_dir.join(sibling_plan_name),
+        )?,
         stat_file_stamp("evidence-index.md".into(), ev_index_file)?,
         stat_file_stamp("findings.md".into(), &run_dir.join("findings.md"))?,
         stat_file_stamp(
@@ -3414,6 +3498,7 @@ pub fn check_worktree_health(
                     &state_root,
                     &wt_root,
                     None,
+                    None,
                     &mut hints_map,
                 )?;
                 if !hints_map.is_empty() {
@@ -3432,7 +3517,9 @@ pub fn check_worktree_health(
         &tgt.run_id,
         None,
         None,
+        None,
         &[],
+        None,
     )?;
     let scoped = if hints.2.is_empty() {
         Vec::new()
@@ -3515,6 +3602,7 @@ fn collect_repo_wide_active_worktree_hints(
     state_root: &Path,
     repo_wt: &Path,
     target_ns_and_run: Option<(&str, &str)>,
+    case_ins_opt: Option<bool>,
     hints_map: &mut BTreeMap<String, KnownWorktreeHint>,
 ) -> Result<(), B3Error> {
     let fallback_head = resolve_safe_worktree_identity(
@@ -3527,6 +3615,7 @@ fn collect_repo_wide_active_worktree_hints(
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
     let mut registered_linked_wts: Option<Vec<String>> = None;
+    let mut repo_case_ins_cache: Option<bool> = case_ins_opt;
     for ns in ["ship", "research-ship"] {
         let ns_dir = state_root.join(ns);
         match fs::symlink_metadata(&ns_dir) {
@@ -3701,12 +3790,36 @@ fn collect_repo_wide_active_worktree_hints(
                     let owner_hint = live_owner_by_run
                         .get(&crate::guard::paths::run_id_key(rid))
                         .map(String::as_str);
-                    let res_state = collect_run_reservation_state_with_dispatches(
+                    let prog_file = rdir.join("progress.md");
+                    let prog_raw_and_parsed = match fs::symlink_metadata(&prog_file) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => None,
+                        Err(e) => {
+                            return Err(fail(
+                                format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                                1,
+                            ));
+                        }
+                        Ok(_) => {
+                            let raw = read_nonlink_file_checked(
+                                &prog_file,
+                                "progress.md",
+                                "WORKTREE_FAIL",
+                            )?;
+                            let parsed = parse_progress_markdown(&raw, is_research_ns);
+                            Some((raw, parsed))
+                        }
+                    };
+                    let ci = *repo_case_ins_cache
+                        .get_or_insert_with(|| test_repo_case_insensitive(repo_wt));
+                    let res_state = collect_run_reservation_state_with_parsed(
                         &rdir,
                         is_research_ns,
                         &disps,
+                        Some(prog_raw_and_parsed.as_ref().map(|(_, p)| p)),
+                        None,
                         owner_hint,
                         "WORKTREE_FAIL",
+                        ci,
                     )?;
                     for claim in &res_state.effective_records {
                         if is_safe_abs_worker_root(&claim.worker_root) {
@@ -3726,27 +3839,18 @@ fn collect_repo_wide_active_worktree_hints(
                     let is_target = target_ns_and_run.is_some_and(|(tns, trid)| {
                         ns.eq_ignore_ascii_case(tns) && crate::guard::paths::run_id_eq(rid, trid)
                     });
-                    let is_active_run =
-                        !is_run_completed_idle(&rdir) || res_state.has_active_or_unreconciled_work;
+                    let is_completed_idle =
+                        prog_raw_and_parsed.as_ref().is_some_and(|(raw, parsed)| {
+                            read_header_run_status(raw)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|st| is_terminal_run_status(&st))
+                                && parsed.malformed_reasons.is_empty()
+                                && !res_state.has_active_or_unreconciled_work
+                        });
+                    let is_active_run = !is_completed_idle;
                     if !is_target {
-                        let prog_file = rdir.join("progress.md");
-                        let has_prog = match fs::symlink_metadata(&prog_file) {
-                            Err(e) if e.kind() == ErrorKind::NotFound => false,
-                            Err(e) => {
-                                return Err(fail(
-                                    format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
-                                    1,
-                                ));
-                            }
-                            Ok(_) => true,
-                        };
-                        if has_prog {
-                            let raw = read_nonlink_file_checked(
-                                &prog_file,
-                                "progress.md",
-                                "WORKTREE_FAIL",
-                            )?;
-                            let parsed = parse_progress_markdown(&raw, is_research_ns);
+                        if let Some((_, ref parsed)) = prog_raw_and_parsed {
                             let product_root_ok = !parsed
                                 .malformed_reasons
                                 .iter()
@@ -3785,7 +3889,8 @@ fn collect_repo_wide_active_worktree_hints(
                                     .map(|id| id.head)
                                 })
                                 .unwrap_or_else(|| fallback_head.clone());
-                            let case_ins = test_repo_case_insensitive(repo_wt);
+                            let case_ins = *repo_case_ins_cache
+                                .get_or_insert_with(|| test_repo_case_insensitive(repo_wt));
                             for row in &parsed.rows {
                                 if !is_safe_abs_worker_root(&row.worker_root) {
                                     continue;
@@ -3830,7 +3935,7 @@ fn collect_repo_wide_active_worktree_hints(
                                 push_unique_str(&mut entry.owner_tasks, row.id.clone());
                                 if is_active_run
                                     && cp_status.is_in_progress()
-                                    && !row_has_confirmed_exit(row, &parsed, &disps, is_research_ns)
+                                    && !row_has_confirmed_exit(row, parsed, &disps, is_research_ns)
                                 {
                                     entry.has_active_dispatch = true;
                                 }
@@ -3858,41 +3963,51 @@ fn collect_repo_wide_active_worktree_hints(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_worktree_hints_for_run(
     layout: &RunLayout,
     wt_root: &Path,
     run_dir: &Path,
     target_run_id: &str,
-    progress_opt: Option<&ParsedProgress>,
+    progress_opt: Option<Option<&ParsedProgress>>,
+    plan_opt: Option<&CanonicalPlan>,
     dispatches_opt: Option<&[DispatchRecord]>,
     unintegrated_tasks: &[String],
+    case_ins_opt: Option<bool>,
 ) -> Result<(Vec<KnownWorktreeHint>, String, Vec<String>), B3Error> {
+    let case_ins = case_ins_opt.unwrap_or_else(|| test_repo_case_insensitive(wt_root));
     let mut hints_map: BTreeMap<String, KnownWorktreeHint> = BTreeMap::new();
     let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
     let owned_progress;
-    let progress = match progress_opt {
-        Some(p) => p,
-        None => {
-            let p_path = run_dir.join("progress.md");
-            let has_prog = match fs::symlink_metadata(&p_path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(fail(
-                        format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
-                        1,
-                    ));
+    let (progress, preloaded_progress_for_res): (&ParsedProgress, Option<Option<&ParsedProgress>>) =
+        match progress_opt {
+            Some(Some(p)) => (p, Some(Some(p))),
+            Some(None) => {
+                owned_progress = ParsedProgress::default();
+                (&owned_progress, Some(None))
+            }
+            None => {
+                let p_path = run_dir.join("progress.md");
+                let has_prog = match fs::symlink_metadata(&p_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(fail(
+                            format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                            1,
+                        ));
+                    }
+                    Ok(_) => true,
+                };
+                if has_prog {
+                    let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
+                    owned_progress = parse_progress_markdown(&raw, is_research);
+                    (&owned_progress, Some(Some(&owned_progress)))
+                } else {
+                    owned_progress = ParsedProgress::default();
+                    (&owned_progress, Some(None))
                 }
-                Ok(_) => true,
-            };
-            owned_progress = if has_prog {
-                let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
-                parse_progress_markdown(&raw, is_research)
-            } else {
-                ParsedProgress::default()
-            };
-            &owned_progress
-        }
-    };
+            }
+        };
     let owned_dispatches;
     let dispatches = match dispatches_opt {
         Some(d) => d,
@@ -3947,16 +4062,20 @@ fn build_worktree_hints_for_run(
             state_root,
             wt_root,
             Some((cur_ns, target_run_id)),
+            Some(case_ins),
             &mut hints_map,
         )?;
     }
 
-    let res_state = collect_run_reservation_state_with_dispatches(
+    let res_state = collect_run_reservation_state_with_parsed(
         run_dir,
         is_research,
         dispatches,
+        preloaded_progress_for_res,
+        plan_opt,
         Some(&run_owner_root_norm),
         "WORKTREE_FAIL",
+        case_ins,
     )?;
     for claim in &res_state.effective_records {
         if is_safe_abs_worker_root(&claim.worker_root) {
@@ -3998,7 +4117,6 @@ fn build_worktree_hints_for_run(
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
 
-    let case_ins = test_repo_case_insensitive(wt_root);
     for row in &progress.rows {
         let wr_raw = row.worker_root.as_str();
         if !is_safe_abs_worker_root(wr_raw) {
@@ -4189,6 +4307,7 @@ struct RunEvaluator<'a> {
     combined_ignore: &'a [String],
     wt_maps: &'a TreeFingerprintMaps,
     opts: &'a RunCheckOptions<'a>,
+    rev_cache: HashMap<String, String>,
     ancestry_cache: HashMap<(String, String), bool>,
     diff_cache: HashMap<String, Vec<String>>,
     file_hash_cache: HashMap<PathBuf, String>,
@@ -4671,7 +4790,9 @@ impl<'a> RunEvaluator<'a> {
         changed_source_ids
     }
 
-    fn collect_context_and_ledger_evidence(&mut self) -> (Option<LedgerInspection>, Vec<String>) {
+    fn collect_context_and_ledger_evidence(
+        &mut self,
+    ) -> (Option<LedgerInspection>, Option<PathBuf>, Vec<String>) {
         let mut open_findings = Vec::new();
         if !self.is_packet_mode {
             if let Ok(rd) = fs::read_dir(self.run_dir) {
@@ -4774,7 +4895,7 @@ impl<'a> RunEvaluator<'a> {
 
         let review_dir = self.run_dir.join("review-loop");
         if self.is_packet_mode {
-            return (None, open_findings);
+            return (None, None, open_findings);
         }
         let ledger_path = match resolve_active_review_ledger(&review_dir) {
             Ok(Some(p)) => p,
@@ -4785,11 +4906,11 @@ impl<'a> RunEvaluator<'a> {
                             .to_string(),
                     );
                 }
-                return (None, open_findings);
+                return (None, None, open_findings);
             }
             Err(msg) => {
                 self.malformed_reasons.push(msg);
-                return (None, open_findings);
+                return (None, None, open_findings);
             }
         };
         let lp_str = display_clean(&ledger_path);
@@ -4842,7 +4963,7 @@ impl<'a> RunEvaluator<'a> {
                 }
             )),
         }
-        (Some(li), open_findings)
+        (Some(li), Some(ledger_path), open_findings)
     }
 
     fn research_proof_dispatch(
@@ -5207,10 +5328,47 @@ impl<'a> RunEvaluator<'a> {
         let mut seen_completed_commits: HashMap<String, String> = HashMap::new();
         let mut unverifiable_commit_diffs = HashSet::new();
 
+        let plan_ctx = PlanContractContext::new(self.plan);
+        out.task_fps = plan_ctx.compute_all_task_contract_fps()?;
+        let other_plan_name = if self.is_research_ns {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
+        let other_plan_exists = !matches!(
+            fs::symlink_metadata(self.run_dir.join(other_plan_name)),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        );
+        let preloaded_known_ids: Option<Vec<String>> = if other_plan_exists {
+            None
+        } else {
+            let mut ids = Vec::with_capacity(self.plan.tasks.len());
+            for rec in self.dispatches {
+                push_unique_str(&mut ids, rec.task_id.clone());
+            }
+            for row in &self.progress.rows {
+                push_unique_str(&mut ids, row.id.clone());
+            }
+            for task in &self.plan.tasks {
+                push_unique_str(&mut ids, task.id.clone());
+            }
+            Some(ids)
+        };
+        let verify_preload = RunVerifyPreload {
+            run_dir: self.run_dir,
+            schema_mode: self.schema_mode,
+            known_ids: preloaded_known_ids.as_deref(),
+            dispatches: self.dispatches,
+            task_fps: (!other_plan_exists
+                && self.malformed_reasons.is_empty()
+                && !out.task_fps.is_empty())
+            .then_some(&out.task_fps),
+            case_insensitive: self.case_insensitive,
+        };
+
         let empty_row = ParsedProgressRow::default();
         for task in &self.plan.tasks {
-            let fp = compute_task_contract_fp(self.plan, task)?;
-            out.task_fps.insert(task.id.clone(), fp.clone());
+            let fp = out.task_fps.get(&task.id).cloned().unwrap_or_default();
 
             let active_rec = self
                 .dispatches
@@ -5233,10 +5391,11 @@ impl<'a> RunEvaluator<'a> {
                 continue;
             }
 
-            let blocked_claim = self.plan.claims.iter().find(|c| {
-                (c.unit == task.id || task.claims.contains(&c.claim_id))
-                    && is_claim_blocked(&c.dispute_status, &c.class)
-            });
+            let blocked_claim = plan_ctx
+                .claims_for_unit(&task.id)
+                .iter()
+                .copied()
+                .find(|c| is_claim_blocked(&c.dispute_status, &c.class));
             if let Some(bc) = blocked_claim {
                 self.ev.unproven.push(format!(
                     "{}:claim:{}:{}:{}",
@@ -5266,7 +5425,7 @@ impl<'a> RunEvaluator<'a> {
                     Some(IntegrationState::OutputReady | IntegrationState::Integrated)
                 );
             let mut effective_watched = row.watched_paths.clone();
-            let consumed_fs = collect_task_consumed_fs_paths(self.plan, task);
+            let consumed_fs = collect_task_consumed_fs_paths_with_context(&plan_ctx, task);
             for p in filter_safe_rel_paths(&row.read_only_deps)
                 .into_iter()
                 .chain(filter_safe_rel_paths(&task.watched_paths))
@@ -5439,8 +5598,10 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 task_base
             };
+            let case_ins = self.case_insensitive;
             let check_fresh =
-                |anc_c: &mut HashMap<(String, String), bool>,
+                |rev_c: &mut HashMap<String, String>,
+                 anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {
                     check_freshness_with_snapshot(
                         self.wt_root,
@@ -5455,11 +5616,14 @@ impl<'a> RunEvaluator<'a> {
                         &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
+                        case_ins,
+                        rev_c,
                         anc_c,
                         diff_c,
                     )
                 };
-            let check_provenance_fresh = |anc_c: &mut HashMap<(String, String), bool>,
+            let check_provenance_fresh = |rev_c: &mut HashMap<String, String>,
+                                          anc_c: &mut HashMap<(String, String), bool>,
                                           diff_c: &mut HashMap<String, Vec<String>>|
              -> Vec<B3Error> {
                 let mut errs = Vec::new();
@@ -5473,6 +5637,8 @@ impl<'a> RunEvaluator<'a> {
                         &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
+                        case_ins,
+                        rev_c,
                         anc_c,
                         diff_c,
                     ) {
@@ -5667,13 +5833,21 @@ impl<'a> RunEvaluator<'a> {
                         || cp_status.is_in_progress()
                         || cp_status.is_verified())
                 {
-                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    if let Err(e) = check_fresh(
+                        &mut self.rev_cache,
+                        &mut self.ancestry_cache,
+                        &mut self.diff_cache,
+                    ) {
                         out.stale_or_unproven_work
                             .push(format!("{}:{}", task.id, e.message));
                         out.changed_task_ids.insert(task.id.clone());
                     }
                 }
-                for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                for e in check_provenance_fresh(
+                    &mut self.rev_cache,
+                    &mut self.ancestry_cache,
+                    &mut self.diff_cache,
+                ) {
                     out.stale_or_unproven_work
                         .push(format!("{}:{}", task.id, e.message));
                     out.changed_task_ids.insert(task.id.clone());
@@ -5829,7 +6003,11 @@ impl<'a> RunEvaluator<'a> {
                     || isolated_unintegrated
                     || worker_rec.is_some_and(|rec| rec.state.is_active())
                 {
-                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    if let Err(e) = check_fresh(
+                        &mut self.rev_cache,
+                        &mut self.ancestry_cache,
+                        &mut self.diff_cache,
+                    ) {
                         if e.code == 2 {
                             out.changed_task_ids.insert(task.id.clone());
                         }
@@ -5863,6 +6041,8 @@ impl<'a> RunEvaluator<'a> {
                             &effective_owned,
                             self.combined_ignore,
                             &self.wt_maps.dirty_all,
+                            case_ins,
+                            &mut self.rev_cache,
                             &mut self.ancestry_cache,
                             &mut self.diff_cache,
                         ) {
@@ -5882,6 +6062,8 @@ impl<'a> RunEvaluator<'a> {
                             &effective_owned,
                             self.combined_ignore,
                             &self.wt_maps.dirty_all,
+                            case_ins,
+                            &mut self.rev_cache,
                             &mut self.ancestry_cache,
                             &mut self.diff_cache,
                         ) {
@@ -5893,7 +6075,11 @@ impl<'a> RunEvaluator<'a> {
                     }
                 }
             }
-            for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+            for e in check_provenance_fresh(
+                &mut self.rev_cache,
+                &mut self.ancestry_cache,
+                &mut self.diff_cache,
+            ) {
                 if e.code == 2 {
                     out.changed_task_ids.insert(task.id.clone());
                 }
@@ -6038,6 +6224,7 @@ impl<'a> RunEvaluator<'a> {
                     target_sha.is_empty().then_some(self.wt_maps),
                     Some(self.live_head),
                     &parsed_task_req_cases,
+                    Some(&verify_preload),
                 );
                 match vr.state {
                     crate::guard::verify::VerificationState::FreshPass
@@ -6294,10 +6481,7 @@ impl<'a> RunEvaluator<'a> {
         Ok(out)
     }
 
-    fn reconcile_reservations(
-        &mut self,
-        proofs: &mut TaskProofOutcome,
-    ) -> (Vec<ReservationSummary>, BTreeSet<String>) {
+    fn reconcile_reservations(&mut self, proofs: &mut TaskProofOutcome) -> Vec<ReservationSummary> {
         let mut reservations: Vec<ReservationSummary> = Vec::new();
         let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -6662,13 +6846,12 @@ impl<'a> RunEvaluator<'a> {
                 !reserved_claims.contains(tid)
             });
         }
-        (reservations, reserved_ids)
+        reservations
     }
 
     fn reconcile_dag_and_blockers(
         &self,
         reservations: &[ReservationSummary],
-        reserved_ids: &BTreeSet<String>,
         changed_source_ids: BTreeSet<String>,
         proofs: &mut TaskProofOutcome,
     ) -> Result<DagReconcileOutcome, B3Error> {
@@ -6697,10 +6880,6 @@ impl<'a> RunEvaluator<'a> {
             None
         };
 
-        let active_tasks_csv = format!(
-            "[{}]",
-            reserved_ids.iter().cloned().collect::<Vec<_>>().join(",")
-        );
         let changed_tasks_joined = format!(
             "[{}]",
             proofs
@@ -6712,12 +6891,8 @@ impl<'a> RunEvaluator<'a> {
         );
         let changed_sources_joined: String =
             changed_source_ids.into_iter().collect::<Vec<_>>().join(",");
-        let graph_init = match compute_graph(
-            self.plan,
-            &proofs.proven_verified_outputs.join(","),
-            &active_tasks_csv,
-            &format!("[{}]", proofs.valid_completed_work.join(",")),
-        ) {
+        let plan_ctx = PlanContractContext::new(self.plan);
+        let prepared = match PreparedPlanGraph::build(self.plan, &plan_ctx) {
             Ok(g) => g,
             Err(_) if !self.malformed_reasons.is_empty() => {
                 return Ok(DagReconcileOutcome {
@@ -6734,6 +6909,11 @@ impl<'a> RunEvaluator<'a> {
             }
             Err(e) => return Err(e),
         };
+        let fp_by_id: BTreeMap<&str, &str> = proofs
+            .task_fps
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let plan_opts = PlanCheckOptions {
             changed_tasks_csv: &changed_tasks_joined,
             changed_reqs_csv: self.opts.changed_reqs_csv,
@@ -6744,7 +6924,13 @@ impl<'a> RunEvaluator<'a> {
             mode: &self.progress.mode,
             ..Default::default()
         };
-        let inv = compute_invalidation(self.plan, &graph_init, baseline.as_ref(), &plan_opts)?;
+        let inv = compute_invalidation_with_fps(
+            self.plan,
+            prepared.ids(),
+            &fp_by_id,
+            baseline.as_ref(),
+            &plan_opts,
+        )?;
 
         // F02: Revoke all directly/transitively invalidated completions & outputs BEFORE final DAG eligibility.
         let inv_by_id: BTreeMap<&str, (&str, &str)> = inv
@@ -6788,71 +6974,115 @@ impl<'a> RunEvaluator<'a> {
             });
         }
 
-        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`compute_graph`)
-        // so research stages (C/E), cross-unit claim dependencies, claim-level proofs, and shared
-        // `output_ready` edges follow the exact same rules as DAG eligibility. `WAITING_ORDER`
-        // (order_after) never triggers revocation; independent tasks remain unaffected.
-        loop {
-            let valid_comp_set: HashSet<&str> = proofs
-                .valid_completed_work
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let valid_out_set: HashSet<&str> = proofs
-                .proven_verified_outputs
-                .iter()
-                .filter_map(|e| e.split('=').next())
-                .collect();
-            let probe =
-                compute_graph(self.plan, &proofs.proven_verified_outputs.join(","), "", "")?;
-            let mut to_revoke: Vec<(String, String)> = Vec::new();
-            for g in &probe.tasks {
-                let tid = g.id.as_str();
-                if !valid_comp_set.contains(tid) && !valid_out_set.contains(tid) {
-                    continue;
-                }
-                if g.status == "blocked" && !g.reason.starts_with("WAITING_ORDER(") {
-                    to_revoke.push((g.id.clone(), g.reason.clone()));
-                }
-            }
-            if to_revoke.is_empty() {
-                break;
-            }
-            let revoke_set: HashSet<&str> = to_revoke.iter().map(|(id, _)| id.as_str()).collect();
-            let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
-            proofs.prune_tasks(&revoke_set);
-            if !revoke_claims.is_empty() {
-                proofs.proven_verified_outputs.retain(|entry| {
-                    let key = entry.split('=').next().unwrap_or("");
-                    !revoke_claims.contains(key)
-                });
-            }
-            for (tid, reason) in to_revoke {
-                let colon_prefix = format!("{tid}:");
-                if !proofs
-                    .stale_or_unproven_work
+        // Parse verified outputs once and update the map in place during wave-by-wave revocation.
+        let mut verified_map =
+            parse_verified_outputs_csv(&proofs.proven_verified_outputs.join(","), self.plan.kind)?;
+        let empty_set: BTreeSet<&str> = BTreeSet::new();
+
+        // A1/B1: Fixed-point transitive revocation reusing the canonical scheduler (`PreparedPlanGraph`)
+        // wave-by-wave so research stages (C/E), cross-unit claim dependencies, claim-level proofs,
+        // diamond reasons/ordering, and shared `output_ready` edges follow the exact same rules as
+        // DAG eligibility. `WAITING_ORDER` (order_after) never triggers revocation.
+        if !proofs.valid_completed_work.is_empty() || !verified_map.is_empty() {
+            loop {
+                let valid_comp_set: HashSet<&str> = proofs
+                    .valid_completed_work
                     .iter()
-                    .any(|s| s.starts_with(&colon_prefix))
-                {
-                    proofs
+                    .map(String::as_str)
+                    .collect();
+                let mut to_revoke: Vec<(String, String)> = Vec::new();
+                for tid in prepared.ids() {
+                    if !valid_comp_set.contains(tid.as_str())
+                        && !verified_map.contains_key(tid.as_str())
+                    {
+                        continue;
+                    }
+                    let (status, reason) =
+                        prepared.evaluate_task_status(tid, &verified_map, &empty_set, &empty_set);
+                    if status == "blocked" && !reason.starts_with("WAITING_ORDER(") {
+                        to_revoke.push((tid.clone(), reason));
+                    }
+                }
+                if to_revoke.is_empty() {
+                    break;
+                }
+                let revoke_set: HashSet<&str> =
+                    to_revoke.iter().map(|(id, _)| id.as_str()).collect();
+                let revoke_claims = claim_ids_for_units(self.plan, &revoke_set);
+                for &rt in &revoke_set {
+                    verified_map.remove(rt);
+                }
+                for rc in &revoke_claims {
+                    verified_map.remove(rc.as_str());
+                }
+                proofs.prune_tasks(&revoke_set);
+                if !revoke_claims.is_empty() {
+                    proofs.proven_verified_outputs.retain(|entry| {
+                        let key = entry.split('=').next().unwrap_or("");
+                        !revoke_claims.contains(key)
+                    });
+                }
+                for (tid, reason) in to_revoke {
+                    let colon_prefix = format!("{tid}:");
+                    if !proofs
                         .stale_or_unproven_work
-                        .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
+                        .iter()
+                        .any(|s| s.starts_with(&colon_prefix))
+                    {
+                        proofs
+                            .stale_or_unproven_work
+                            .push(format!("{tid}:DEPENDENCY_UNPROVEN({reason})"));
+                    }
                 }
             }
         }
 
-        let graph = compute_graph(
-            self.plan,
-            &proofs.proven_verified_outputs.join(","),
-            "",
-            &format!("[{}]", proofs.valid_completed_work.join(",")),
-        )?;
+        let completed_set: BTreeSet<&str> = proofs
+            .valid_completed_work
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let graph = prepared.evaluate_into_graph(
+            &proofs.task_fps,
+            &verified_map,
+            &empty_set,
+            &completed_set,
+        );
+
+        let res_by_task: HashMap<&str, _> = reservations
+            .iter()
+            .map(|r| (r.task_id.as_str(), r))
+            .collect();
+        let row_by_id: HashMap<&str, &ParsedProgressRow> = self
+            .progress
+            .rows
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        let task_by_id: HashMap<&str, &crate::guard::plan::PlanTask> =
+            self.plan.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let unintegrated_set: HashSet<&str> = proofs
+            .unintegrated_tasks
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let output_ready_tasks: HashSet<&str> = proofs
+            .proven_verified_outputs
+            .iter()
+            .filter_map(|e| {
+                if e.ends_with("=output_ready") || e.ends_with(":output_ready") {
+                    e.split('=').next()
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         let wt_top_canon = exact_worker_root_path(&self.wt_id.top_norm);
         let mut eligible_unblocked: HashSet<&str> = HashSet::new();
         let mut blocked_tasks: Vec<(String, String)> = Vec::new();
         for g in &graph.tasks {
-            let active_res = reservations.iter().find(|r| r.task_id == g.id);
+            let active_res = res_by_task.get(g.id.as_str()).copied();
             let mut has_blocker = active_res.is_some();
             if let Some(res) = active_res {
                 blocked_tasks.push((
@@ -6864,19 +7094,16 @@ impl<'a> RunEvaluator<'a> {
                     ),
                 ));
             }
-            if active_res.is_none() && proofs.valid_completed_work.contains(&g.id) {
+            if active_res.is_none() && completed_set.contains(g.id.as_str()) {
                 continue;
             }
-            let output_ready_prefix = format!("{}=", g.id);
-            let is_proven_output_ready = proofs.proven_verified_outputs.iter().any(|e| {
-                e.starts_with(&output_ready_prefix)
-                    && (e.ends_with("=output_ready") || e.ends_with(":output_ready"))
-            });
-            if is_proven_output_ready || proofs.unintegrated_tasks.contains(&g.id) {
+            if output_ready_tasks.contains(g.id.as_str())
+                || unintegrated_set.contains(g.id.as_str())
+            {
                 blocked_tasks.push((g.id.clone(), "AWAITING_INTEGRATION".to_string()));
                 has_blocker = true;
             }
-            let row_opt = self.progress.rows.iter().find(|r| r.id == g.id);
+            let row_opt = row_by_id.get(g.id.as_str()).copied();
             if let Some(blocker) = row_opt.and_then(|r| {
                 TaskState::from_checkpoint(&r.checkpoint_status(), r.integration_state().as_ref())
                     .checkpoint_blocker()
@@ -6884,73 +7111,87 @@ impl<'a> RunEvaluator<'a> {
                 blocked_tasks.push((g.id.clone(), blocker.to_string()));
                 has_blocker = true;
             }
-            if let Some(task) = self.plan.tasks.iter().find(|t| t.id == g.id) {
-                let own_active_wr = reservations
-                    .iter()
-                    .find(|res| res.task_id == g.id && !res.worker_root.trim().is_empty())
-                    .map(|res| exact_worker_root_path(&res.worker_root));
-                let task_wr_norm = own_active_wr
-                    .or_else(|| {
-                        row_opt
-                            .filter(|r| r.checkpoint_status().is_in_progress())
-                            .map(|r| r.worker_root.as_str())
-                            .filter(|w| !w.trim().is_empty())
-                            .map(exact_worker_root_path)
-                    })
-                    .unwrap_or_else(|| wt_top_canon.clone());
-                let at_reads = self
-                    .progress
-                    .active_table_rows
-                    .iter()
-                    .find(|at| at.work_id == g.id)
-                    .map(|at| at.read_paths.as_slice())
-                    .unwrap_or(&[]);
-                let cand_writes = if row_opt.is_some_and(|r| {
-                    DispatchMode::parse_ci(&r.mode) == Some(DispatchMode::SharedReadOnly)
-                }) {
-                    Vec::new()
-                } else {
-                    filter_safe_rel_paths(&task.scope)
-                };
-                let task_read_inputs = collect_effective_task_read_inputs(
-                    Some(self.plan),
-                    &task.id,
-                    row_opt,
-                    &[],
-                    at_reads,
-                    &cand_writes,
-                    self.case_insensitive,
-                );
-                if let Some(res) = reservations.iter().find(|res| {
-                    res.task_id != g.id
-                        && paths_equal_fs(&res.worker_root, &task_wr_norm, self.case_insensitive)
-                        && [
-                            (&cand_writes, &res.write_paths),
-                            (&task_read_inputs, &res.write_paths),
-                            (&cand_writes, &res.read_paths),
-                        ]
-                        .iter()
-                        .any(|(a, b)| any_path_list_overlaps(a, b, self.case_insensitive).is_some())
-                }) {
-                    blocked_tasks.push((
-                        g.id.clone(),
-                        format!(
-                            "ACTIVE_WRITER_PATH_OVERLAP({}:{})",
-                            res.task_id, res.agent_id
-                        ),
-                    ));
-                    has_blocker = true;
+            if !reservations.is_empty() {
+                if let Some(&task) = task_by_id.get(g.id.as_str()) {
+                    let own_active_wr = active_res
+                        .filter(|res| !res.worker_root.trim().is_empty())
+                        .map(|res| exact_worker_root_path(&res.worker_root));
+                    let task_wr_norm = own_active_wr
+                        .or_else(|| {
+                            row_opt
+                                .filter(|r| r.checkpoint_status().is_in_progress())
+                                .map(|r| r.worker_root.as_str())
+                                .filter(|w| !w.trim().is_empty())
+                                .map(exact_worker_root_path)
+                        })
+                        .unwrap_or_else(|| wt_top_canon.clone());
+                    let has_peer_on_same_wr = reservations.iter().any(|res| {
+                        res.task_id != g.id
+                            && paths_equal_fs(
+                                &res.worker_root,
+                                &task_wr_norm,
+                                self.case_insensitive,
+                            )
+                    });
+                    if has_peer_on_same_wr {
+                        let at_reads = self
+                            .progress
+                            .active_table_rows
+                            .iter()
+                            .find(|at| at.work_id == g.id)
+                            .map(|at| at.read_paths.as_slice())
+                            .unwrap_or(&[]);
+                        let cand_writes = if row_opt.is_some_and(|r| {
+                            DispatchMode::parse_ci(&r.mode) == Some(DispatchMode::SharedReadOnly)
+                        }) {
+                            Vec::new()
+                        } else {
+                            filter_safe_rel_paths(&task.scope)
+                        };
+                        let task_read_inputs = collect_effective_task_read_inputs_with_ctx(
+                            Some(self.plan),
+                            Some(&plan_ctx),
+                            &task.id,
+                            row_opt,
+                            &[],
+                            at_reads,
+                            &cand_writes,
+                            self.case_insensitive,
+                        );
+                        if let Some(res) = reservations.iter().find(|res| {
+                            res.task_id != g.id
+                                && paths_equal_fs(
+                                    &res.worker_root,
+                                    &task_wr_norm,
+                                    self.case_insensitive,
+                                )
+                                && [
+                                    (&cand_writes, &res.write_paths),
+                                    (&task_read_inputs, &res.write_paths),
+                                    (&cand_writes, &res.read_paths),
+                                ]
+                                .iter()
+                                .any(|(a, b)| {
+                                    any_path_list_overlaps(a, b, self.case_insensitive).is_some()
+                                })
+                        }) {
+                            blocked_tasks.push((
+                                g.id.clone(),
+                                format!(
+                                    "ACTIVE_WRITER_PATH_OVERLAP({}:{})",
+                                    res.task_id, res.agent_id
+                                ),
+                            ));
+                            has_blocker = true;
+                        }
+                    }
                 }
             }
-            if self.plan.claims.iter().any(|c| {
-                (c.unit == g.id
-                    || self
-                        .plan
-                        .tasks
-                        .iter()
-                        .any(|t| t.id == g.id && t.claims.contains(&c.claim_id)))
-                    && is_claim_blocked(&c.dispute_status, &c.class)
-            }) {
+            if plan_ctx
+                .claims_for_unit(&g.id)
+                .iter()
+                .any(|c| is_claim_blocked(&c.dispute_status, &c.class))
+            {
                 blocked_tasks.push((g.id.clone(), "CLAIM_DISPUTED_OR_WITHHELD".to_string()));
                 has_blocker = true;
             }
@@ -6971,7 +7212,7 @@ impl<'a> RunEvaluator<'a> {
                     .strip_prefix("WAITING_PREREQ(")
                     .and_then(|s| s.strip_suffix(')'))
                 {
-                    if proofs.unintegrated_tasks.iter().any(|u| u == target_id) {
+                    if unintegrated_set.contains(target_id) {
                         g_reason = format!("PREREQ_OUTPUT_UNAVAILABLE({target_id})");
                     }
                 }
@@ -7311,10 +7552,15 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let live_head = stamp_before.live_head.clone();
 
     let mut malformed_reasons: Vec<String> = Vec::new();
-    let progress = if prog_file.is_file() {
+    let prog_exists = prog_file.is_file();
+    let mut raw_progress_opt: Option<ParsedProgress> = None;
+    let progress = if prog_exists {
         let prog_raw = read_nonlink_file_checked(&prog_file, "progress.md", "RUN_CHECK_FAIL")?;
         let mut p = parse_progress_markdown(&prog_raw, is_research_ns);
-        malformed_reasons.append(&mut p.malformed_reasons);
+        malformed_reasons.extend(p.malformed_reasons.iter().cloned());
+        if run_dir.join("approach").is_dir() {
+            raw_progress_opt = Some(p.clone());
+        }
         for row in &mut p.rows {
             if !is_valid_task_id(&row.id) {
                 malformed_reasons.push(format!("invalid_approach_task_id:{}", row.id));
@@ -7383,7 +7629,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
 
     let schema_mode = read_run_schema_mode(&run_dir)?;
-    let dispatches = load_dispatch_records(&run_dir)?;
+    let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
     let historical_artifacts = collect_historical_artifacts(&run_dir, &dispatches);
 
     let mut combined_ignore: Vec<String> = Vec::new();
@@ -7434,10 +7680,29 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         combined_ignore: &combined_ignore,
         wt_maps: &wt_maps,
         opts,
+        rev_cache: {
+            let mut m = HashMap::new();
+            if is_hex40(&live_head) {
+                m.insert(live_head.clone(), live_head.clone());
+            }
+            m
+        },
         ancestry_cache: HashMap::new(),
         diff_cache: HashMap::new(),
         file_hash_cache: HashMap::new(),
-        evidence_index: EvidenceDirIndex::for_run_dir(&run_dir),
+        evidence_index: match read_run_task_ids_with_preloaded(
+            &run_dir,
+            Some(&dispatches),
+            prog_exists.then_some(&progress),
+            plan_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|name| (name, &plan)),
+            Some(schema_mode),
+        ) {
+            Ok(ids) => EvidenceDirIndex::from_known_ids(&run_dir, ids, case_insensitive),
+            Err(_) => EvidenceDirIndex::for_run_dir(&run_dir),
+        },
         identity_blockers,
         malformed_reasons,
         ev: EvidenceSets::default(),
@@ -7446,16 +7711,21 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     // Stage 2: Validate resume identity, research manifests, context/ledger evidence, and task proofs.
     eval.validate_identity();
     let changed_source_ids = eval.validate_research_sources();
-    let (ledger_inspection, open_findings) = eval.collect_context_and_ledger_evidence();
+    let (ledger_inspection, active_ledger_path, open_findings) =
+        eval.collect_context_and_ledger_evidence();
     let mut proofs = eval.evaluate_task_proofs()?;
     let mut ledger_required = ledger_inspection.is_some();
     let mut needs_independent_review = false;
     let mut has_task_single_agent_limit = false;
     let mut eff_gate_state: Option<ReviewState> = None;
-    if !is_packet_mode {
+    let resolved_cfg_res = if !is_packet_mode {
+        Some(crate::config::resolve_config(Some(&wt_root), None, &[]))
+    } else {
+        None
+    };
+    if let Some(ref cfg_res) = resolved_cfg_res {
         let risk_rank = |r: &str| -> u8 { RiskTier::parse(r).map_or(0, |t| t as u8) };
         let size_rank = |s: &str| -> u8 { SizeClass::parse(s).map_or(0, |sc| (sc as u8) + 1) };
-        let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
         let all_tasks_proven =
             !plan.tasks.is_empty() && proofs.valid_completed_work.len() == plan.tasks.len();
         let finalizing = progress.run_status == "PASS" || all_tasks_proven;
@@ -7711,7 +7981,11 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                 *sp == "." || path_matches_prefix(cp, sp, case_insensitive)
                             })
                         });
-                    match resolve_active_review_ledger(&run_dir.join("review-loop")) {
+                    let ledger_res = match active_ledger_path.as_ref() {
+                        Some(lp) => Ok(Some(lp.clone())),
+                        None => resolve_active_review_ledger(&run_dir.join("review-loop")),
+                    };
+                    match ledger_res {
                         Ok(Some(lp)) => {
                             if let Err(e) = crate::guard::ledger::check_ledger_effective_run_gates(
                                 &wt_root,
@@ -7809,25 +8083,31 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
 
     // Stage 3: Reconcile reservations, transitive invalidation, worktree health, snapshot stability, and `--accept-result`.
-    let (reservations, reserved_ids) = eval.reconcile_reservations(&mut proofs);
-    let dag = eval.reconcile_dag_and_blockers(
-        &reservations,
-        &reserved_ids,
-        changed_source_ids,
-        &mut proofs,
-    )?;
+    let reservations = eval.reconcile_reservations(&mut proofs);
+    let dag = eval.reconcile_dag_and_blockers(&reservations, changed_source_ids, &mut proofs)?;
 
     let wt_report = if is_packet_mode {
         WorktreeHealthReport::default()
     } else {
+        let sibling_plan_name = if is_research_ns {
+            "master-plan.md"
+        } else {
+            "research-plan.md"
+        };
+        let has_sibling_plan = !matches!(
+            fs::symlink_metadata(run_dir.join(sibling_plan_name)),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        );
         let wt_hints = build_worktree_hints_for_run(
             &layout,
             &wt_root,
             &run_dir,
             &target_run_id,
-            Some(&progress),
+            Some(prog_exists.then_some(raw_progress_opt.as_ref().unwrap_or(&progress))),
+            (!has_sibling_plan).then_some(&plan),
             Some(&dispatches),
             &proofs.unintegrated_tasks,
+            Some(case_insensitive),
         )?;
         let mut scoped_ignores = Vec::new();
         if !wt_hints.2.is_empty() {
@@ -7870,6 +8150,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         .map(|spec| eval.evaluate_accept_result(spec, snapshot_stable, &dag, &proofs.task_fps));
 
     let mut ev = eval.ev;
+    let mut evidence_index = eval.evidence_index;
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
@@ -8025,9 +8306,17 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
 
     // Stage 4: Report (task-scoped Context Packet, bounded Resume Packet, or full reconciliation summary).
     if is_packet_mode {
-        Ok(render_context_packet(&state, pkt_id, opts, fmt))
+        Ok(render_context_packet(
+            &state,
+            &mut evidence_index,
+            pkt_id,
+            opts,
+            fmt,
+        ))
     } else if opts.resume_packet {
-        let resolved_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[]).config;
+        let resolved_cfg = resolved_cfg_res.map(|r| r.config).unwrap_or_else(|| {
+            crate::config::resolve_config(Some(&state.wt_root), None, &[]).config
+        });
         let max_concurrency =
             super::wave::resolve_wave_concurrency(0, &resolved_cfg, "RUN_FAIL")? as usize;
         Ok(render_resume_packet(
@@ -8182,6 +8471,61 @@ mod tests {
         fs::write(&prog, "# Progress\n- run_id: r1\n- run_status: changed\n").unwrap();
         let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
         assert_ne!(s1, s2, "stamp must detect checkpoint mutation");
+    }
+
+    #[test]
+    fn v293_pre_f03_snapshot_stamp_detects_sibling_plan_interleaving() {
+        let (tmp, _state) = init_test_repo("runs-stamp-sibling");
+        let run_dir = tmp.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let prog = run_dir.join("progress.md");
+        let master = run_dir.join("master-plan.md");
+        let research = run_dir.join("research-plan.md");
+        let ev = run_dir.join("evidence-index.md");
+        fs::write(&prog, "# Progress\n- run_id: r1\n").unwrap();
+        fs::write(&master, "# Plan\n- version: 1\n").unwrap();
+
+        // Ship selected plan = master-plan.md; sibling = research-plan.md.
+        let s1 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        fs::write(&research, "# Research Plan: shadow\n- version: 1\n").unwrap();
+        let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s1, s2,
+            "snapshot stamp must detect sibling research-plan.md creation"
+        );
+
+        fs::write(
+            &research,
+            "# Research Plan: shadow\n- version: 2\n- extra: changed\n",
+        )
+        .unwrap();
+        let s3 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s2, s3,
+            "snapshot stamp must detect sibling research-plan.md modification"
+        );
+
+        fs::remove_file(&research).unwrap();
+        let s4 = capture_run_snapshot_stamp(&tmp, &run_dir, &master, &ev).unwrap();
+        assert_ne!(
+            s3, s4,
+            "snapshot stamp must detect sibling research-plan.md deletion"
+        );
+
+        // Symmetric check for ResearchShip selected plan = research-plan.md; sibling = master-plan.md.
+        fs::write(&research, "# Research Plan: real\n- version: 1\n").unwrap();
+        fs::remove_file(&master).unwrap();
+        let r1 = capture_run_snapshot_stamp(&tmp, &run_dir, &research, &ev).unwrap();
+        fs::write(&master, "# Plan\n- version: 9\n").unwrap();
+        let r2 = capture_run_snapshot_stamp(&tmp, &run_dir, &research, &ev).unwrap();
+        assert_ne!(
+            r1, r2,
+            "snapshot stamp must detect sibling master-plan.md creation in research runs"
+        );
     }
 
     #[test]

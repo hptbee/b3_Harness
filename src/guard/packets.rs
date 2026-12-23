@@ -32,19 +32,28 @@ pub(crate) struct EvidenceDirIndex {
 
 impl EvidenceDirIndex {
     pub(crate) fn for_run_dir(run_dir: &Path) -> Self {
-        let (known_ids, ids_err) = match read_run_task_ids(run_dir) {
-            Ok(ids) => (ids, false),
-            Err(_) => (Vec::new(), true),
-        };
+        let case_insensitive = cfg!(any(windows, target_os = "macos"))
+            || crate::git::test_repo_case_insensitive(run_dir);
+        match read_run_task_ids(run_dir) {
+            Ok(ids) => Self::from_known_ids(run_dir, ids, case_insensitive),
+            Err(_) => Self {
+                case_insensitive,
+                ev_incomplete: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(crate) fn from_known_ids(
+        run_dir: &Path,
+        known_ids: Vec<String>,
+        case_insensitive: bool,
+    ) -> Self {
         let mut idx = Self {
             known_ids,
-            case_insensitive: crate::git::test_repo_case_insensitive(run_dir),
-            ev_incomplete: ids_err,
+            case_insensitive: cfg!(any(windows, target_os = "macos")) || case_insensitive,
             ..Self::default()
         };
-        if ids_err {
-            return idx;
-        }
         let ev_dir = run_dir.join("evidence");
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
@@ -939,40 +948,23 @@ fn is_canonical_unit_id(s: &str) -> bool {
 ///   text inside parentheses like `(v2, replaces src/other.rs)`).
 /// - Forwards plain paths (`src/order_schema.rs`) and unsafe/ADS/drive strings (`README:ads`)
 ///   intact so callers validate or fail closed on them.
-pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
-    let declared_ids: HashSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
-    let owned_all: Vec<String> = plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.scope.iter().map(|s| normalize_path_value(s)))
-        .collect();
-    let mut logical_contracts: HashSet<String> = plan
-        .shared_contracts
-        .keys()
-        .map(|k| k.to_ascii_lowercase())
-        .collect();
-    for t in &plan.tasks {
-        for tok in crate::guard::plan::task_declared_produced_tokens(plan, t) {
-            let bare = tok
-                .split_once(':')
-                .filter(|(lhs, _)| declared_ids.contains(*lhs) || is_canonical_unit_id(lhs))
-                .map(|(_, rhs)| rhs)
-                .unwrap_or(&tok);
-            if !bare.contains('/') && !bare.contains('\\') && !bare.contains('.') {
-                logical_contracts.insert(bare.to_ascii_lowercase());
-            }
-        }
-    }
+pub(crate) fn collect_task_consumed_fs_paths_with_context(
+    ctx: &crate::guard::plan::PlanContractContext<'_>,
+    task: &PlanTask,
+) -> Vec<String> {
     let is_owned_bare = |name: &str| {
-        owned_all
+        ctx.owned_all
             .iter()
             .any(|o| !o.contains('/') && o.eq_ignore_ascii_case(name))
     };
     let mut out = Vec::new();
     let push_tok = |out: &mut Vec<String>, tok: &str| {
-        if let Some(p) =
-            extract_consumed_output_fs_path(tok, &declared_ids, &logical_contracts, &is_owned_bare)
-        {
+        if let Some(p) = extract_consumed_output_fs_path(
+            tok,
+            &ctx.declared_ids,
+            &ctx.logical_contracts,
+            &is_owned_bare,
+        ) {
             push_unique_str(out, p);
         }
     };
@@ -983,8 +975,8 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
         }
         if let Ok((toks, _)) = crate::guard::plan::parse_structured_contract_items_with_context(
             raw_co,
-            Some(&declared_ids),
-            Some(&owned_all),
+            Some(&ctx.declared_ids),
+            Some(&ctx.owned_all),
             false,
         ) {
             for tok in toks {
@@ -1001,6 +993,11 @@ pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTa
         push_entry(raw_co, task.consumed_outputs_normalized);
     }
     out
+}
+
+pub(crate) fn collect_task_consumed_fs_paths(plan: &CanonicalPlan, task: &PlanTask) -> Vec<String> {
+    let ctx = crate::guard::plan::PlanContractContext::new(plan);
+    collect_task_consumed_fs_paths_with_context(&ctx, task)
 }
 
 fn extract_consumed_output_fs_path(
@@ -1487,22 +1484,43 @@ pub(crate) fn build_trimmed_list(items: &[String], omitted: usize) -> Vec<String
     out
 }
 
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 pub(crate) fn render_packet_with_measured_bytes<F>(render: F) -> (String, usize)
 where
     F: Fn(usize) -> String,
 {
-    let mut bytes = 1000usize;
-    for _ in 0..3 {
+    let probe = 1000usize;
+    let first = render(probe);
+    let actual = first.len();
+    if actual == probe {
+        return (first, actual);
+    }
+    // Single-occurrence algebraic fixed-point jump (`base + digits(cand) == cand`):
+    // converges in 2 renders even across power-of-10 boundaries (999/1000, 9999/10000).
+    let base = actual.saturating_sub(decimal_digits(probe));
+    let mut bytes = (1usize..=20)
+        .map(|d| (d, base + d))
+        .find(|&(d, cand)| decimal_digits(cand) == d)
+        .map_or(actual, |(_, cand)| cand);
+    for _ in 0..2 {
         let out = render(bytes);
-        let actual = out.len();
-        if actual == bytes {
-            return (out, actual);
+        let len = out.len();
+        if len == bytes {
+            return (out, len);
         }
-        bytes = actual;
+        bytes = len;
     }
     let out = render(bytes);
-    let actual = out.len();
-    (out, actual)
+    let len = out.len();
+    (out, len)
 }
 
 pub(crate) fn render_adaptive_packet<const N: usize, F>(
@@ -1588,6 +1606,7 @@ pub(crate) fn plan_file_display(st: &RunState) -> String {
 
 pub(crate) fn render_context_packet(
     st: &RunState,
+    ev_index: &mut EvidenceDirIndex,
     pkt_id: &str,
     opts: &RunCheckOptions<'_>,
     fmt: &str,
@@ -1671,7 +1690,6 @@ pub(crate) fn render_context_packet(
     }
 
     let claim_to_unit = build_claim_to_unit_map(&st.plan);
-    let mut ev_index = EvidenceDirIndex::for_run_dir(&st.run_dir);
     let mut prereq_outputs: Vec<String> = Vec::new();
     for pid in collect_direct_prereq_units(&st.plan, task, &claim_to_unit) {
         let eff_int =
@@ -2022,7 +2040,10 @@ pub(crate) fn has_attention_dag_task(st: &RunState) -> bool {
     })
 }
 
-fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+fn is_run_level_worktree_blocker_entry(
+    st: &RunState,
+    w: &super::worktree::WorktreeHealthEntry,
+) -> bool {
     w.mid_operation.is_some()
         || w.reasons.iter().any(|r| {
             matches!(
@@ -2046,36 +2067,19 @@ fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealt
                     .owner_tasks
                     .iter()
                     .all(|tid| st.proofs.valid_completed_work.contains(tid))))
+}
+
+fn is_worktree_attention_entry(st: &RunState, w: &super::worktree::WorktreeHealthEntry) -> bool {
+    is_run_level_worktree_blocker_entry(st, w)
         || w.class == super::worktree::WorktreeHealthClass::DirtyOrUnintegrated
         || (w.is_primary && st.has_unexpected_primary_dirty)
 }
 
 pub(crate) fn has_run_level_worktree_blocker(st: &RunState) -> bool {
-    st.wt_report.entries.iter().any(|w| {
-        w.mid_operation.is_some()
-            || w.reasons.iter().any(|r| {
-                matches!(
-                    r.as_str(),
-                    "unsafe_reparse_root"
-                        | "repo_mismatch"
-                        | "invalid_git_worktree"
-                        | "status_check_failed"
-                )
-            })
-            || (w.class == super::worktree::WorktreeHealthClass::OrphanedOrMissing
-                && (w.owner_tasks.is_empty()
-                    || w.reasons.iter().any(|r| {
-                        r == "active_dispatch"
-                            || r == "active_pointer"
-                            || r == "prunable"
-                            || r.starts_with("prunable(")
-                            || r.starts_with("unintegrated")
-                    })
-                    || !w
-                        .owner_tasks
-                        .iter()
-                        .all(|tid| st.proofs.valid_completed_work.contains(tid))))
-    })
+    st.wt_report
+        .entries
+        .iter()
+        .any(|w| is_run_level_worktree_blocker_entry(st, w))
 }
 
 pub(crate) fn has_non_integration_dirty_wt_attention(st: &RunState) -> bool {
@@ -2763,5 +2767,25 @@ mod tests {
             !idx.path_matches_exact_case(&run_dir, &ev_dir.join("t2.verify")),
             "SR-04: filename case mismatch must still fail exact-case match"
         );
+    }
+
+    #[test]
+    fn v293_pre_measured_bytes_converges_across_power_of_10_boundaries() {
+        use std::cell::Cell;
+        for pad in [0usize, 85, 90, 91, 988, 989, 990, 9987, 9988, 9990] {
+            let calls = Cell::new(0usize);
+            let filler = "x".repeat(pad);
+            let (out, len) = render_packet_with_measured_bytes(|b| {
+                calls.set(calls.get() + 1);
+                format!("bytes={b};{filler}\n")
+            });
+            assert_eq!(out.len(), len);
+            assert!(out.starts_with(&format!("bytes={len};")));
+            assert!(
+                calls.get() <= 2,
+                "pad={pad} took {} renders instead of <= 2",
+                calls.get()
+            );
+        }
     }
 }
