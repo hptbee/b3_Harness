@@ -2563,7 +2563,7 @@ fn validate_v2_receipt_attempt_and_provenance(
     let is_aggregate = (matches!(task_id, "FULL" | "full") && scope_satisfies(scope, "full"))
         || (matches!(task_id, "BATCH" | "batch") && scope_satisfies(scope, "batch"));
     let case_ins =
-        cfg!(any(windows, target_os = "macos")) || crate::git::test_repo_case_insensitive(rdir);
+        cfg!(any(windows, target_os = "macos")) || crate::git::test_repo_case_insensitive(root);
     if !is_aggregate {
         let known_ids = super::paths::read_run_task_ids(rdir)
             .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
@@ -6079,12 +6079,12 @@ fn resolve_dest_log_owner(
     log_rel: &str,
     pre_existing_own_receipt: Option<&HashMap<String, String>>,
     strict_malformed: bool,
+    case_ins: bool,
 ) -> Result<Option<String>, B3Error> {
     const MAX_LOG_OWNER_SCAN_DIRS: usize = 4096;
     let Some(run_dir) = super::paths::run_dir_for_artifact(repo_root, full_log) else {
         return Ok(None);
     };
-    let case_ins = crate::git::test_repo_case_insensitive(repo_root);
     let norm_target_log = {
         let s = normalize_path_value(log_rel);
         if case_ins {
@@ -6415,6 +6415,7 @@ fn resolve_dest_log_owner(
     Ok(Some(orig_owner.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_dest_log_ownership(
     repo_root: &Path,
     full_log: &Path,
@@ -6423,6 +6424,7 @@ fn check_dest_log_ownership(
     log_rel: &str,
     pre_existing_own_receipt: Option<&HashMap<String, String>>,
     strict_malformed: bool,
+    case_ins: bool,
 ) -> Result<Option<String>, B3Error> {
     let owner_opt = resolve_dest_log_owner(
         repo_root,
@@ -6431,6 +6433,7 @@ fn check_dest_log_ownership(
         log_rel,
         pre_existing_own_receipt,
         strict_malformed,
+        case_ins,
     )?;
     if let Some(ref owner) = owner_opt {
         if owner != eff_task_id {
@@ -7030,6 +7033,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             s
         }
     };
+    let repo_case_ins = crate::git::test_repo_case_insensitive(&repo_root);
     let scoped_task = (!task_id.trim().is_empty()).then_some(eff_task_id.as_str());
     if scoped_task.is_none() {
         // B3: Refuse omitted --task-id when targeting a task-owned receipt/log inside a registered
@@ -7039,7 +7043,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         {
             let known_ids = super::paths::read_run_task_ids(&run_dir).unwrap_or_default();
             if !known_ids.is_empty() {
-                let ci = crate::git::test_repo_case_insensitive(&run_dir);
+                let ci = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
                 let leaf_matches = |p: &Path| {
                     p.file_name().and_then(|n| n.to_str()).is_some_and(|leaf| {
                         known_ids.iter().any(|tid| {
@@ -7128,19 +7132,21 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             }
         }
     }
-    let receipt_lease = super::paths::authorize_verify_write_target_with_attempt(
+    let receipt_lease = super::paths::authorize_verify_write_target_with_attempt_ci(
         &repo_root,
         &full_receipt,
         scoped_task,
         explicit_attempt.as_ref(),
         None,
+        repo_case_ins,
     )?;
-    let log_lease = super::paths::authorize_verify_write_target_with_attempt(
+    let log_lease = super::paths::authorize_verify_write_target_with_attempt_ci(
         &repo_root,
         &full_log,
         scoped_task,
         explicit_attempt.as_ref(),
         None,
+        repo_case_ins,
     )?;
     // Receipt and log destinations must always belong to the same canonical run (both for fresh
     // execution and cross-run `--reuse-from`, which materializes destination-run logs).
@@ -7148,7 +7154,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let log_run = super::paths::run_dir_for_artifact(&repo_root, &full_log);
     let same_canonical_run = match (receipt_run.as_deref(), log_run.as_deref()) {
         (Some(rr), Some(lr)) => {
-            if crate::git::test_repo_case_insensitive(&repo_root) {
+            if repo_case_ins {
                 rr.to_string_lossy()
                     .eq_ignore_ascii_case(&lr.to_string_lossy())
             } else {
@@ -7166,8 +7172,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             1,
         ));
     }
-    let lease_case_ins = cfg!(any(windows, target_os = "macos"))
-        || crate::git::test_repo_case_insensitive(&repo_root);
+    let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
     if !log_lease.matches(&receipt_lease, lease_case_ins) {
         return Err(fail(
             "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
@@ -7249,19 +7254,21 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         (String::new(), String::new())
     };
     let recheck_write_targets = || -> Result<(), B3Error> {
-        super::paths::authorize_verify_write_target_with_attempt(
+        super::paths::authorize_verify_write_target_with_attempt_ci(
             &repo_root,
             &full_receipt,
             scoped_task,
             explicit_attempt.as_ref(),
             Some(&write_lease),
+            repo_case_ins,
         )?;
-        super::paths::authorize_verify_write_target_with_attempt(
+        super::paths::authorize_verify_write_target_with_attempt_ci(
             &repo_root,
             &full_log,
             scoped_task,
             explicit_attempt.as_ref(),
             Some(&write_lease),
+            repo_case_ins,
         )?;
         if emit_v2_identity {
             if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
@@ -7625,6 +7632,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                     &cand_log_rel,
                                     Some(&kv),
                                     false,
+                                    repo_case_ins,
                                 )?;
                                 (kv["log_path"].clone(), resolved_owner)
                             } else {
@@ -7676,6 +7684,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                     &log_rel,
                                     pre_own.as_ref(),
                                     dest_log_existed,
+                                    repo_case_ins,
                                 )?;
                                 cross_run_log_existed = dest_log_existed;
                                 let mut src_file = match super::paths::open_nonlink_file_unbounded(
@@ -7918,6 +7927,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 &log_rel,
                 None,
                 log_existed_pre,
+                repo_case_ins,
             )?;
             own_kv
         } else {
@@ -8318,6 +8328,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 &log_rel,
                 pre_existing_own_receipt.as_ref(),
                 log_existed_now,
+                repo_case_ins,
             )?;
         }
 
@@ -8421,6 +8432,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     &log_rel,
                     pre_existing_own_receipt.as_ref(),
                     log_existed_now,
+                    repo_case_ins,
                 )?;
             }
             write_atomic_lf(&full_receipt, &receipt_body)?;

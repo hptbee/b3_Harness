@@ -38,7 +38,8 @@ impl EvidenceDirIndex {
         };
         let mut idx = Self {
             known_ids,
-            case_insensitive: crate::git::test_repo_case_insensitive(run_dir),
+            case_insensitive: cfg!(any(windows, target_os = "macos"))
+                || crate::git::test_repo_case_insensitive(run_dir),
             ev_incomplete: ids_err,
             ..Self::default()
         };

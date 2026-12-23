@@ -3414,6 +3414,7 @@ pub fn check_worktree_health(
                     &state_root,
                     &wt_root,
                     None,
+                    None,
                     &mut hints_map,
                 )?;
                 if !hints_map.is_empty() {
@@ -3433,6 +3434,7 @@ pub fn check_worktree_health(
         None,
         None,
         &[],
+        None,
     )?;
     let scoped = if hints.2.is_empty() {
         Vec::new()
@@ -3515,6 +3517,7 @@ fn collect_repo_wide_active_worktree_hints(
     state_root: &Path,
     repo_wt: &Path,
     target_ns_and_run: Option<(&str, &str)>,
+    case_ins_opt: Option<bool>,
     hints_map: &mut BTreeMap<String, KnownWorktreeHint>,
 ) -> Result<(), B3Error> {
     let fallback_head = resolve_safe_worktree_identity(
@@ -3527,6 +3530,7 @@ fn collect_repo_wide_active_worktree_hints(
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
     let mut registered_linked_wts: Option<Vec<String>> = None;
+    let mut repo_case_ins_cache: Option<bool> = case_ins_opt;
     for ns in ["ship", "research-ship"] {
         let ns_dir = state_root.join(ns);
         match fs::symlink_metadata(&ns_dir) {
@@ -3785,7 +3789,8 @@ fn collect_repo_wide_active_worktree_hints(
                                     .map(|id| id.head)
                                 })
                                 .unwrap_or_else(|| fallback_head.clone());
-                            let case_ins = test_repo_case_insensitive(repo_wt);
+                            let case_ins = *repo_case_ins_cache
+                                .get_or_insert_with(|| test_repo_case_insensitive(repo_wt));
                             for row in &parsed.rows {
                                 if !is_safe_abs_worker_root(&row.worker_root) {
                                     continue;
@@ -3858,6 +3863,7 @@ fn collect_repo_wide_active_worktree_hints(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_worktree_hints_for_run(
     layout: &RunLayout,
     wt_root: &Path,
@@ -3866,7 +3872,9 @@ fn build_worktree_hints_for_run(
     progress_opt: Option<&ParsedProgress>,
     dispatches_opt: Option<&[DispatchRecord]>,
     unintegrated_tasks: &[String],
+    case_ins_opt: Option<bool>,
 ) -> Result<(Vec<KnownWorktreeHint>, String, Vec<String>), B3Error> {
+    let case_ins = case_ins_opt.unwrap_or_else(|| test_repo_case_insensitive(wt_root));
     let mut hints_map: BTreeMap<String, KnownWorktreeHint> = BTreeMap::new();
     let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
     let owned_progress;
@@ -3947,6 +3955,7 @@ fn build_worktree_hints_for_run(
             state_root,
             wt_root,
             Some((cur_ns, target_run_id)),
+            Some(case_ins),
             &mut hints_map,
         )?;
     }
@@ -3998,7 +4007,6 @@ fn build_worktree_hints_for_run(
     .unwrap_or_default();
     let mut anc_cache: HashMap<(String, String), bool> = HashMap::new();
 
-    let case_ins = test_repo_case_insensitive(wt_root);
     for row in &progress.rows {
         let wr_raw = row.worker_root.as_str();
         if !is_safe_abs_worker_root(wr_raw) {
@@ -4189,6 +4197,7 @@ struct RunEvaluator<'a> {
     combined_ignore: &'a [String],
     wt_maps: &'a TreeFingerprintMaps,
     opts: &'a RunCheckOptions<'a>,
+    rev_cache: HashMap<String, String>,
     ancestry_cache: HashMap<(String, String), bool>,
     diff_cache: HashMap<String, Vec<String>>,
     file_hash_cache: HashMap<PathBuf, String>,
@@ -5439,8 +5448,10 @@ impl<'a> RunEvaluator<'a> {
             } else {
                 task_base
             };
+            let case_ins = self.case_insensitive;
             let check_fresh =
-                |anc_c: &mut HashMap<(String, String), bool>,
+                |rev_c: &mut HashMap<String, String>,
+                 anc_c: &mut HashMap<(String, String), bool>,
                  diff_c: &mut HashMap<String, Vec<String>>| {
                     check_freshness_with_snapshot(
                         self.wt_root,
@@ -5455,11 +5466,14 @@ impl<'a> RunEvaluator<'a> {
                         &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
+                        case_ins,
+                        rev_c,
                         anc_c,
                         diff_c,
                     )
                 };
-            let check_provenance_fresh = |anc_c: &mut HashMap<(String, String), bool>,
+            let check_provenance_fresh = |rev_c: &mut HashMap<String, String>,
+                                          anc_c: &mut HashMap<(String, String), bool>,
                                           diff_c: &mut HashMap<String, Vec<String>>|
              -> Vec<B3Error> {
                 let mut errs = Vec::new();
@@ -5473,6 +5487,8 @@ impl<'a> RunEvaluator<'a> {
                         &effective_owned,
                         self.combined_ignore,
                         &self.wt_maps.dirty_all,
+                        case_ins,
+                        rev_c,
                         anc_c,
                         diff_c,
                     ) {
@@ -5667,13 +5683,21 @@ impl<'a> RunEvaluator<'a> {
                         || cp_status.is_in_progress()
                         || cp_status.is_verified())
                 {
-                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    if let Err(e) = check_fresh(
+                        &mut self.rev_cache,
+                        &mut self.ancestry_cache,
+                        &mut self.diff_cache,
+                    ) {
                         out.stale_or_unproven_work
                             .push(format!("{}:{}", task.id, e.message));
                         out.changed_task_ids.insert(task.id.clone());
                     }
                 }
-                for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                for e in check_provenance_fresh(
+                    &mut self.rev_cache,
+                    &mut self.ancestry_cache,
+                    &mut self.diff_cache,
+                ) {
                     out.stale_or_unproven_work
                         .push(format!("{}:{}", task.id, e.message));
                     out.changed_task_ids.insert(task.id.clone());
@@ -5829,7 +5853,11 @@ impl<'a> RunEvaluator<'a> {
                     || isolated_unintegrated
                     || worker_rec.is_some_and(|rec| rec.state.is_active())
                 {
-                    if let Err(e) = check_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+                    if let Err(e) = check_fresh(
+                        &mut self.rev_cache,
+                        &mut self.ancestry_cache,
+                        &mut self.diff_cache,
+                    ) {
                         if e.code == 2 {
                             out.changed_task_ids.insert(task.id.clone());
                         }
@@ -5863,6 +5891,8 @@ impl<'a> RunEvaluator<'a> {
                             &effective_owned,
                             self.combined_ignore,
                             &self.wt_maps.dirty_all,
+                            case_ins,
+                            &mut self.rev_cache,
                             &mut self.ancestry_cache,
                             &mut self.diff_cache,
                         ) {
@@ -5882,6 +5912,8 @@ impl<'a> RunEvaluator<'a> {
                             &effective_owned,
                             self.combined_ignore,
                             &self.wt_maps.dirty_all,
+                            case_ins,
+                            &mut self.rev_cache,
                             &mut self.ancestry_cache,
                             &mut self.diff_cache,
                         ) {
@@ -5893,7 +5925,11 @@ impl<'a> RunEvaluator<'a> {
                     }
                 }
             }
-            for e in check_provenance_fresh(&mut self.ancestry_cache, &mut self.diff_cache) {
+            for e in check_provenance_fresh(
+                &mut self.rev_cache,
+                &mut self.ancestry_cache,
+                &mut self.diff_cache,
+            ) {
                 if e.code == 2 {
                     out.changed_task_ids.insert(task.id.clone());
                 }
@@ -7434,6 +7470,13 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         combined_ignore: &combined_ignore,
         wt_maps: &wt_maps,
         opts,
+        rev_cache: {
+            let mut m = HashMap::new();
+            if is_hex40(&live_head) {
+                m.insert(live_head.clone(), live_head.clone());
+            }
+            m
+        },
         ancestry_cache: HashMap::new(),
         diff_cache: HashMap::new(),
         file_hash_cache: HashMap::new(),
@@ -7828,6 +7871,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             Some(&progress),
             Some(&dispatches),
             &proofs.unintegrated_tasks,
+            Some(case_insensitive),
         )?;
         let mut scoped_ignores = Vec::new();
         if !wt_hints.2.is_empty() {

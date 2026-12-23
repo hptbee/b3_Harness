@@ -3180,7 +3180,7 @@ pub(crate) fn verify_run_lock_dir(
         return Ok(None);
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if !test_repo_case_insensitive(&wt_root) && (ns != ns_lower || runs_seg != "runs") {
+    if (ns != ns_lower || runs_seg != "runs") && !test_repo_case_insensitive(&wt_root) {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
@@ -3198,6 +3198,7 @@ pub(crate) fn verify_run_lock_dir(
 }
 
 /// Authorizes a verification receipt/log write target and binds/revalidates its dispatch identity.
+#[cfg(test)]
 pub(crate) fn authorize_verify_write_target_with_attempt(
     repo_root: &Path,
     full_path: &Path,
@@ -3206,7 +3207,29 @@ pub(crate) fn authorize_verify_write_target_with_attempt(
     expected: Option<&VerifyWriteLease>,
 ) -> Result<VerifyWriteLease, B3Error> {
     let wt_root = checked_wt_root(repo_root)?;
-    let case_ins = cfg!(any(windows, target_os = "macos")) || test_repo_case_insensitive(&wt_root);
+    let repo_case_ins = test_repo_case_insensitive(&wt_root);
+    authorize_verify_write_target_with_attempt_ci(
+        &wt_root,
+        full_path,
+        task_id,
+        expected_attempt,
+        expected,
+        repo_case_ins,
+    )
+}
+
+/// Same as [`authorize_verify_write_target_with_attempt`] reusing caller-resolved `repo_case_ins`
+/// to avoid redundant `git config --bool core.ignorecase` spawns.
+pub(crate) fn authorize_verify_write_target_with_attempt_ci(
+    repo_root: &Path,
+    full_path: &Path,
+    task_id: Option<&str>,
+    expected_attempt: Option<&DispatchAttemptId>,
+    expected: Option<&VerifyWriteLease>,
+    repo_case_ins: bool,
+) -> Result<VerifyWriteLease, B3Error> {
+    let wt_root = checked_wt_root(repo_root)?;
+    let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
     let lease = check_run_write_target_inner(
         &wt_root,
         full_path,
@@ -3214,9 +3237,10 @@ pub(crate) fn authorize_verify_write_target_with_attempt(
             task_id,
             expected_attempt,
         },
+        Some(repo_case_ins),
     )?;
     if let Some(bound) = expected {
-        if !lease.matches(bound, case_ins) {
+        if !lease.matches(bound, lease_case_ins) {
             return Err(fail(
                 "STATE_OWNERSHIP: verification dispatch identity changed or was revoked",
                 1,
@@ -3236,14 +3260,18 @@ pub(crate) fn check_run_write_target(
         ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     }
     let wt_root = checked_wt_root(repo_root)?;
-    check_run_write_target_inner(&wt_root, full_path, access).map(|_| ())
+    check_run_write_target_inner(&wt_root, full_path, access, None).map(|_| ())
 }
 
 fn check_run_write_target_inner(
     wt_root: &Path,
     full_path: &Path,
     access: RunWriteAccess<'_>,
+    case_ins_hint: Option<bool>,
 ) -> Result<VerifyWriteLease, B3Error> {
+    let mut cached_case_ins = case_ins_hint;
+    let mut get_case_ins =
+        || -> bool { *cached_case_ins.get_or_insert_with(|| test_repo_case_insensitive(wt_root)) };
     let state_root = resolve_repo_state_root_for_wt(wt_root)?;
     let full_slash = display_clean(full_path);
     let Some((_, sr_rel)) = resolve_safe_repo_write_path(&state_root, &full_slash) else {
@@ -3270,7 +3298,7 @@ fn check_run_write_target_inner(
         }
     }
     let ns_lower = ns.to_ascii_lowercase();
-    if !test_repo_case_insensitive(wt_root) && (ns != ns_lower || runs_seg != "runs") {
+    if (ns != ns_lower || runs_seg != "runs") && !get_case_ins() {
         return Err(fail(
             "STATE_OWNERSHIP: non-canonical state namespace casing",
             1,
@@ -3414,7 +3442,7 @@ fn check_run_write_target_inner(
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
                 let known_ids = read_run_task_ids(&run_dir)?;
-                let case_ins = test_repo_case_insensitive(wt_root);
+                let case_ins = get_case_ins();
                 let bound_identity = match task_id {
                     Some(tid) => {
                         let Some((_, identity)) = assigned.iter().find(|(a, _)| a == tid) else {
@@ -3528,7 +3556,7 @@ fn check_run_write_target_inner(
                     .unwrap_or_default();
                 let known_ids = read_run_task_ids(&run_dir)?;
                 if !known_ids.is_empty() {
-                    let case_ins = test_repo_case_insensitive(wt_root);
+                    let case_ins = get_case_ins();
                     let leaf_owned_by_registered = known_ids
                         .iter()
                         .any(|kid| artifact_leaf_matches_task_id_mode(leaf, kid, case_ins));
