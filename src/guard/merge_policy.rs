@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::config::RiskTier;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     has_control_chars, is_reparse_or_symlink, normalize_repo_root, resolve_unresolved_path,
@@ -11,10 +12,12 @@ use crate::git::{
     git_program, is_hex40, run_git, run_git_paths_z, test_repo_case_insensitive,
     test_valid_literal_git_path, try_rev_parse_commit as rev_parse_commit, GitZMode,
 };
-use crate::guard::ledger::{invoke_review_ledger_check_for_commit, ReviewLedger};
+use crate::guard::ledger::{
+    invoke_review_ledger_check_for_commit, ReviewIndependence, ReviewLedger, ReviewState,
+};
 use crate::guard::paths::{resolve_artifact_path, ArtifactPurpose};
 use crate::guard::push_unique_str;
-use crate::guard::scope::{collect_scope_data, eval_risk_for_subset, risk_tier_rank};
+use crate::guard::scope::{collect_scope_data, eval_risk_for_subset};
 use crate::guard::verify::{test_verify_receipt, validate_receipt_covers_paths};
 use crate::process::run_command_timeout;
 use crate::toml_lite::{parse_toml_strict, TomlValue};
@@ -376,13 +379,12 @@ fn validate_merge_ledger_core(
     {
         return Err(fail("MERGE_BLOCKED: ledger_head_mismatch", 1));
     }
-    if require_independent {
-        if led.meta["review_independence"] == "SINGLE_AGENT_LIMIT" {
+    let independence = ReviewIndependence::parse(&led.meta["review_independence"]);
+    if !(ReviewState::Ready { independence }).allows_merge(require_independent) {
+        if independence == ReviewIndependence::SingleAgentLimit {
             return Err(fail("MERGE_BLOCKED: single_agent_limit", 1));
         }
-        if led.meta["review_independence"] != "INDEPENDENT" {
-            return Err(fail("MERGE_BLOCKED: review_independence_unknown", 1));
-        }
+        return Err(fail("MERGE_BLOCKED: review_independence_unknown", 1));
     }
     Ok(led)
 }
@@ -536,7 +538,7 @@ fn assert_single_verify_receipt_matches_target(
         ));
     }
     let vr = test_verify_receipt(root, rec_path, ign_paths, "", "", head_sha);
-    if vr.code != 0 {
+    if !vr.state.is_valid() {
         return Err(fail(
             format!("MERGE_BLOCKED: ci_evidence_invalid({})", vr.message),
             1,
@@ -610,7 +612,7 @@ fn assert_local_ci_evidence(
                     Some(csv) => csv,
                     None => {
                         let vr_u = test_verify_receipt(root, ur, ign_paths, "", "", head_sha);
-                        if vr_u.code != 0 {
+                        if !vr_u.state.is_valid() {
                             return Err(fail(
                                 format!("MERGE_BLOCKED: ci_evidence_invalid({})", vr_u.message),
                                 1,
@@ -671,11 +673,11 @@ fn risk_tier_rank_strict(raw: &str) -> Option<u8> {
     if raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_lowercase()) {
         return None;
     }
-    risk_tier_rank(raw)
+    RiskTier::parse(raw).ok().map(|r| r as u8)
 }
 
 fn ledger_or_live_risk_rank(raw: &str) -> u8 {
-    risk_tier_rank(raw).unwrap_or(4)
+    RiskTier::parse(raw).map_or(RiskTier::Critical as u8, |r| r as u8)
 }
 
 fn enforce_auto_merge_max_risk(

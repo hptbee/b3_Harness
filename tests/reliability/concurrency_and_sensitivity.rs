@@ -621,3 +621,297 @@ fn v293_pra_sens_production_behavior_adversarial_sensitivity() {
         "mismatched --expected-cmd must fail closed on verify-check"
     );
 }
+
+#[test]
+fn v293_prc_barrier_concurrent_exit_and_claim_preserves_state() {
+    let tmp = TempDirGuard::new("v293-prc-barrier-exit");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    write_lf(&repo.join("src/t1.txt"), "v1\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed t1"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let run_id = run_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let plan_md = concat!(
+        "# Concurrent Exit Plan\n- plan_id: conc-exit\n- version: 1\n- risk: LOW\n- size: S\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/t1.txt\n- acceptance_criteria:\n  - AC1: c1\n- verification: echo ok\n",
+    );
+    let plan_path = run_dir.join("master-plan.md");
+    write_lf(&plan_path, plan_md);
+    let r = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+    let (pc, po, pe) = run_b3_env(
+        &[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &r,
+            "--plan-path",
+            plan_path.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(pc, 0, "plan-check failed: {po}\n{pe}");
+    let fp1 = po
+        .lines()
+        .find_map(|l| l.strip_prefix("task|T001|fp=")?.split('|').next())
+        .expect("task fp")
+        .to_string();
+    write_lf(
+        &run_dir.join("progress.md"),
+        &build_progress_for_tasks(&run_id, &repo, &base_sha, &[("T001", "src/t1.txt", &fp1)]),
+    );
+
+    // Record initial active attempt T001#1.
+    let (rc0, o0, e0) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-dispatch",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--action",
+            "record",
+            "--task-id",
+            "T001",
+            "--agent-id",
+            "w1",
+            "--plan-version",
+            "1",
+            "--fingerprint",
+            &fp1,
+            "--mode",
+            "SHARED_DISJOINT_WRITES",
+            "--worker-root",
+            &r,
+            "--write-paths",
+            "src/t1.txt",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(rc0, 0, "{o0}\n{e0}");
+
+    // Race 2 confirmed exits with conflicting outcomes + 1 duplicate active claim on T001.
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for kind in ["exit-completed", "exit-cancelled", "claim-dup"] {
+        let b = Arc::clone(&barrier);
+        let r_c = r.clone();
+        let sd_c = sd.clone();
+        let rid_c = run_id.clone();
+        let fp_c = fp1.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let env_c = [("B3_STATE_DIR", sd_c.as_str())];
+            match kind {
+                "exit-completed" | "exit-cancelled" => {
+                    let outcome = if kind == "exit-completed" {
+                        "completed"
+                    } else {
+                        "cancelled"
+                    };
+                    (
+                        kind,
+                        run_b3_env_combined(
+                            &[
+                                "guard",
+                                "run-dispatch",
+                                "--repo-root",
+                                &r_c,
+                                "--namespace",
+                                "ship",
+                                "--run-id",
+                                &rid_c,
+                                "--action",
+                                "exit",
+                                "--task-id",
+                                "T001",
+                                "--agent-id",
+                                "w1",
+                                "--attempt-id",
+                                "T001#1",
+                                "--outcome",
+                                outcome,
+                                "--host-confirmed",
+                            ],
+                            None,
+                            &env_c,
+                            &[],
+                        ),
+                    )
+                }
+                _ => (
+                    kind,
+                    run_b3_env_combined(
+                        &[
+                            "guard",
+                            "run-dispatch",
+                            "--repo-root",
+                            &r_c,
+                            "--namespace",
+                            "ship",
+                            "--run-id",
+                            &rid_c,
+                            "--action",
+                            "record",
+                            "--task-id",
+                            "T001",
+                            "--agent-id",
+                            "w2",
+                            "--plan-version",
+                            "1",
+                            "--fingerprint",
+                            &fp_c,
+                            "--mode",
+                            "SHARED_DISJOINT_WRITES",
+                            "--worker-root",
+                            &r_c,
+                            "--write-paths",
+                            "src/t1.txt",
+                        ],
+                        None,
+                        &env_c,
+                        &[],
+                    ),
+                ),
+            }
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winning_exits: Vec<&str> = results
+        .iter()
+        .filter(|(k, (c, _, _))| k.starts_with("exit-") && *c == 0)
+        .map(|(k, _)| k.strip_prefix("exit-").unwrap())
+        .collect();
+    assert_eq!(
+        winning_exits.len(),
+        1,
+        "exactly one concurrent exit may win: {results:?}"
+    );
+    let winning_outcome = winning_exits[0];
+    let (_, (claim_rc, claim_out, claim_err)) = results
+        .iter()
+        .find(|(k, _)| *k == "claim-dup")
+        .expect("claim-dup result");
+
+    // Inspect persisted dispatch files directly.
+    let disp_dir = run_dir.join("dispatches");
+    let mut disp_files: Vec<(String, String)> = fs::read_dir(&disp_dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    disp_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let att1 = disp_files
+        .iter()
+        .find(|(_, body)| body.contains("attempt_id=T001#1\n"))
+        .map(|(_, body)| body.as_str())
+        .expect("persisted T001#1 dispatch record");
+    assert!(
+        att1.contains("state=exited\n")
+            && att1.contains(&format!("exit_outcome={winning_outcome}\n"))
+            && att1
+                .lines()
+                .any(|l| l.starts_with("exited_at_utc=") && l != "exited_at_utc=none"),
+        "T001#1 must persist winning exit outcome '{winning_outcome}':\n{att1}"
+    );
+
+    // Authoritative dispatch state must remain parseable and consistent across run-check.
+    let (chk_rc, chk_out, chk_err) = run_b3_env_combined(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &r,
+            "--namespace",
+            "ship",
+            "--run-id",
+            &run_id,
+            "--format",
+            "json",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert!(
+        chk_rc == 0 || chk_rc == 2,
+        "run-check must remain healthy after concurrent race (rc={chk_rc}): {chk_out}\n{chk_err}"
+    );
+    assert!(
+        !chk_out.contains("DISPATCH_CORRUPT"),
+        "concurrent race must never corrupt dispatch records: {chk_out}"
+    );
+    let chk_j = b3::json::parse_json_strict(&chk_out).expect("valid run-check json");
+    let active_res = chk_j
+        .get("active_reservations")
+        .and_then(|v| v.as_array())
+        .expect("active_reservations array");
+
+    if *claim_rc == 2 {
+        assert!(
+            format!("{claim_out}\n{claim_err}").contains("DISPATCH_TASK_ALREADY_ACTIVE"),
+            "rejected duplicate claim must fail with DISPATCH_TASK_ALREADY_ACTIVE: {claim_out}\n{claim_err}"
+        );
+        assert_eq!(
+            disp_files.len(),
+            1,
+            "rejected duplicate claim must not persist a second dispatch: {disp_files:?}"
+        );
+        assert!(
+            active_res.is_empty(),
+            "active_reservations must be empty when w1 exited and w2 lost: {chk_out}"
+        );
+    } else if *claim_rc == 0 {
+        assert!(
+            claim_out.contains("attempt_id=T001#2"),
+            "serialized post-exit claim must allocate T001#2: {claim_out}\n{claim_err}"
+        );
+        assert_eq!(
+            disp_files.len(),
+            2,
+            "serialized post-exit claim must persist exactly 2 dispatches: {disp_files:?}"
+        );
+        let att2 = disp_files
+            .iter()
+            .find(|(_, body)| body.contains("attempt_id=T001#2\n"))
+            .map(|(_, body)| body.as_str())
+            .expect("persisted T001#2 dispatch record");
+        assert!(
+            att2.contains("state=active\n") && att2.contains("agent_id=w2\n"),
+            "T001#2 must be active for w2:\n{att2}"
+        );
+        assert_eq!(
+            active_res.len(),
+            1,
+            "exactly one active reservation must exist: {chk_out}"
+        );
+        let r0 = &active_res[0];
+        assert_eq!(r0.get("task_id").and_then(|v| v.as_str()), Some("T001"));
+        assert_eq!(r0.get("agent_id").and_then(|v| v.as_str()), Some("w2"));
+        assert_eq!(
+            r0.get("attempt_id").and_then(|v| v.as_str()),
+            Some("T001#2")
+        );
+    } else {
+        panic!("unexpected claim-dup result rc={claim_rc}: {claim_out}\n{claim_err}");
+    }
+}

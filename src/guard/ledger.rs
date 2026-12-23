@@ -79,9 +79,173 @@ pub(crate) struct LedgerCheckResult {
     pub ledger: ReviewLedger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SizeClass {
+    Xs = 0,
+    S = 1,
+    M = 2,
+    L = 3,
+    Xl = 4,
+    Xxl = 5,
+}
+
+impl SizeClass {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "XS" => Some(Self::Xs),
+            "S" => Some(Self::S),
+            "M" => Some(Self::M),
+            "L" => Some(Self::L),
+            "XL" => Some(Self::Xl),
+            "XXL" => Some(Self::Xxl),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_large(self) -> bool {
+        matches!(self, Self::L | Self::Xl | Self::Xxl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewIndependence {
+    Unknown,
+    Independent,
+    SingleAgentLimit,
+}
+
+impl ReviewIndependence {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "INDEPENDENT" => Self::Independent,
+            "SINGLE_AGENT_LIMIT" => Self::SingleAgentLimit,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn satisfies_mandatory_independent(self) -> bool {
+        matches!(self, Self::Independent)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewState {
+    Exempt,
+    Missing { has_ledger_file: bool },
+    Ready { independence: ReviewIndependence },
+    IndependenceRequired { actual: ReviewIndependence },
+    Blocked,
+    Stale,
+    Incomplete,
+    Corrupt,
+}
+
+impl ReviewState {
+    pub(crate) fn from_ledger_error_msg(msg: &str) -> Self {
+        if msg.starts_with("LEDGER_MISSING:") {
+            Self::Missing {
+                has_ledger_file: true,
+            }
+        } else if msg.starts_with("LEDGER_CORRUPT:") {
+            Self::Corrupt
+        } else if msg.starts_with("LEDGER_STALE:") {
+            Self::Stale
+        } else if msg.starts_with("LEDGER_BLOCKED:") {
+            Self::Blocked
+        } else {
+            Self::Incomplete
+        }
+    }
+
+    pub(crate) fn allows_completion(self) -> bool {
+        matches!(self, Self::Exempt | Self::Ready { .. })
+    }
+
+    pub(crate) fn allows_merge(self, require_independent: bool) -> bool {
+        match self {
+            Self::Ready { independence } => {
+                !require_independent || independence.satisfies_mandatory_independent()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn editorial_authority_label(self) -> &'static str {
+        match self {
+            Self::Exempt
+            | Self::Missing {
+                has_ledger_file: false,
+            } => "UNREVIEWED",
+            Self::Missing {
+                has_ledger_file: true,
+            } => "MISSING",
+            Self::Ready {
+                independence: ReviewIndependence::SingleAgentLimit,
+            }
+            | Self::IndependenceRequired {
+                actual: ReviewIndependence::SingleAgentLimit,
+            } => "LEDGER_SINGLE_AGENT_LIMIT",
+            Self::Ready { .. } => "LEDGER_PASS",
+            Self::IndependenceRequired { .. } | Self::Incomplete => "INCOMPLETE",
+            Self::Stale => "STALE",
+            Self::Blocked => "BLOCKED",
+            Self::Corrupt => "CORRUPT",
+        }
+    }
+}
+
+pub(crate) fn evaluate_run_review_state(
+    ledger_required: bool,
+    needs_independent_review: bool,
+    has_task_single_agent_limit: bool,
+    ledger_inspection: Option<&LedgerInspection>,
+    eff_gate_state: Option<ReviewState>,
+) -> ReviewState {
+    let Some(l) = ledger_inspection else {
+        return if ledger_required {
+            ReviewState::Missing {
+                has_ledger_file: false,
+            }
+        } else {
+            ReviewState::Exempt
+        };
+    };
+    if !matches!(l.state, ReviewState::Ready { .. }) {
+        return l.state;
+    }
+    if let Some(failed) = eff_gate_state {
+        if matches!(
+            failed,
+            ReviewState::Stale
+                | ReviewState::Blocked
+                | ReviewState::Corrupt
+                | ReviewState::Missing { .. }
+        ) {
+            return failed;
+        }
+    }
+    if needs_independent_review {
+        if has_task_single_agent_limit {
+            return ReviewState::IndependenceRequired {
+                actual: ReviewIndependence::SingleAgentLimit,
+            };
+        }
+        if !l.independence.satisfies_mandatory_independent() {
+            return ReviewState::IndependenceRequired {
+                actual: l.independence,
+            };
+        }
+    }
+    match eff_gate_state {
+        Some(ReviewState::Incomplete) => ReviewState::Incomplete,
+        _ => l.state,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerInspection {
-    pub status: &'static str, // "PASS" | "MISSING" | "STALE" | "INCOMPLETE" | "BLOCKED" | "CORRUPT"
+    pub state: ReviewState,
+    pub independence: ReviewIndependence,
     pub base_sha: String,
     pub head_sha: String,
     pub review_independence: String,
@@ -279,15 +443,7 @@ pub(crate) fn get_default_max_passes_with(
 }
 
 pub(crate) fn get_size_rank(size_class: &str) -> i32 {
-    match normalize_size_class(size_class).unwrap_or("") {
-        "XS" => 0,
-        "S" => 1,
-        "M" => 2,
-        "L" => 3,
-        "XL" => 4,
-        "XXL" => 5,
-        _ => -1,
-    }
+    SizeClass::parse(size_class).map_or(-1, |s| s as i32)
 }
 
 fn test_waiver_attempt(rationale: &str) -> bool {
@@ -2484,27 +2640,36 @@ fn validate_bound_verify_receipt(
             } else {
                 let res =
                     test_verify_receipt(root, receipt_path, ign_paths, "", "", receipt_target_sha);
-                let exact = res.code == 0 && !receipt_target_sha.is_empty();
+                let exact = res.state.is_valid() && !receipt_target_sha.is_empty();
                 (res, exact)
             }
         });
-    if vr.code == 2 {
-        return Err(fail(
-            format!(
-                "LEDGER_STALE: {owner_label} receipt invalid ({})",
-                vr.message
-            ),
-            2,
-        ));
-    }
-    if vr.code != 0 {
-        return Err(fail(
-            format!(
-                "LEDGER_INCOMPLETE: {owner_label} receipt invalid ({})",
-                vr.message
-            ),
-            2,
-        ));
+    match vr.state {
+        crate::guard::verify::VerificationState::FreshPass
+        | crate::guard::verify::VerificationState::ValidatedReuse => {}
+        crate::guard::verify::VerificationState::Stale => {
+            return Err(fail(
+                format!(
+                    "LEDGER_STALE: {owner_label} receipt invalid ({})",
+                    vr.message
+                ),
+                2,
+            ));
+        }
+        crate::guard::verify::VerificationState::Missing
+        | crate::guard::verify::VerificationState::Unproven
+        | crate::guard::verify::VerificationState::Failed
+        | crate::guard::verify::VerificationState::Timeout
+        | crate::guard::verify::VerificationState::InputMutated
+        | crate::guard::verify::VerificationState::Corrupt => {
+            return Err(fail(
+                format!(
+                    "LEDGER_INCOMPLETE: {owner_label} receipt invalid ({})",
+                    vr.message
+                ),
+                2,
+            ));
+        }
     }
     if !required_paths_csv.trim().is_empty() {
         let Some(valid_paths) = valid_receipt_rel_list(required_paths_csv) else {
@@ -3389,8 +3554,9 @@ pub(crate) fn inspect_review_ledger_readonly(
     ign_paths: &[String],
     pre_wt: Option<(&TreeFingerprintMaps, &str)>,
 ) -> LedgerInspection {
-    let empty_with = |status: &'static str, detail: String| LedgerInspection {
-        status,
+    let empty_with = |state: ReviewState, detail: String| LedgerInspection {
+        state,
+        independence: ReviewIndependence::Unknown,
         base_sha: String::new(),
         head_sha: String::new(),
         review_independence: String::new(),
@@ -3403,22 +3569,32 @@ pub(crate) fn inspect_review_ledger_readonly(
     let Some((ledger_full, ledger_rel)) =
         resolve_artifact_path(repo_root, ledger_path, ArtifactPurpose::ReviewLedger)
     else {
-        return empty_with("CORRUPT", "LEDGER_FAIL: invalid --ledger-path".to_string());
+        return empty_with(
+            ReviewState::Corrupt,
+            "LEDGER_FAIL: invalid --ledger-path".to_string(),
+        );
     };
 
     if !ledger_full.is_file() {
-        return empty_with("MISSING", format!("LEDGER_MISSING: {ledger_rel}"));
+        return empty_with(
+            ReviewState::Missing {
+                has_ledger_file: true,
+            },
+            format!("LEDGER_MISSING: {ledger_rel}"),
+        );
     }
 
     let parsed = match parse_review_ledger(&ledger_full) {
         Ok(l) => l,
         Err(e) => {
-            let status = if e.message.starts_with("LEDGER_MISSING:") {
-                "MISSING"
+            let state = if e.message.starts_with("LEDGER_MISSING:") {
+                ReviewState::Missing {
+                    has_ledger_file: true,
+                }
             } else {
-                "CORRUPT"
+                ReviewState::Corrupt
             };
-            return empty_with(status, e.message);
+            return empty_with(state, e.message);
         }
     };
 
@@ -3429,6 +3605,7 @@ pub(crate) fn inspect_review_ledger_readonly(
         .get("review_independence")
         .cloned()
         .unwrap_or_default();
+    let independence = ReviewIndependence::parse(&review_independence);
     let cross_unit_status = parsed
         .meta
         .get("cross_unit_status")
@@ -3451,7 +3628,10 @@ pub(crate) fn inspect_review_ledger_readonly(
         return LedgerInspection {
             base_sha,
             head_sha,
-            ..empty_with("BLOCKED", format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"))
+            ..empty_with(
+                ReviewState::Blocked,
+                format!("LEDGER_BLOCKED: CONFIG_INVALID: {err}"),
+            )
         };
     }
     let cfg = resolved.config;
@@ -3465,28 +3645,22 @@ pub(crate) fn inspect_review_ledger_readonly(
         pre_wt,
         Some(parsed),
     ) {
-        Ok(chk) => LedgerInspection {
-            status: "PASS",
-            base_sha,
-            head_sha,
-            review_independence,
-            cross_unit_status,
-            unit_count,
-            blocking_units: Vec::new(),
-            detail: chk.message,
-        },
+        Ok(chk) => {
+            let state = ReviewState::Ready { independence };
+            LedgerInspection {
+                state,
+                independence,
+                base_sha,
+                head_sha,
+                review_independence,
+                cross_unit_status,
+                unit_count,
+                blocking_units: Vec::new(),
+                detail: chk.message,
+            }
+        }
         Err(e) => {
-            let status = if e.message.starts_with("LEDGER_MISSING:") {
-                "MISSING"
-            } else if e.message.starts_with("LEDGER_CORRUPT:") {
-                "CORRUPT"
-            } else if e.message.starts_with("LEDGER_STALE:") {
-                "STALE"
-            } else if e.message.starts_with("LEDGER_BLOCKED:") {
-                "BLOCKED"
-            } else {
-                "INCOMPLETE"
-            };
+            let state = ReviewState::from_ledger_error_msg(&e.message);
             let mut blocking_units: Vec<String> = unit_flags
                 .into_iter()
                 .filter(|(uid, has_issue)| *has_issue || message_mentions_unit_id(&e.message, uid))
@@ -3494,7 +3668,8 @@ pub(crate) fn inspect_review_ledger_readonly(
                 .collect();
             blocking_units.dedup();
             LedgerInspection {
-                status,
+                state,
+                independence,
                 base_sha,
                 head_sha,
                 review_independence,
@@ -6363,7 +6538,7 @@ mod tests {
         );
 
         let ro_pass = super::inspect_review_ledger_readonly(&repo, &led_arg, &[], None);
-        assert_eq!(ro_pass.status, "PASS");
+        assert!(matches!(ro_pass.state, super::ReviewState::Ready { .. }));
         assert_eq!(ro_pass.unit_count, 1);
         assert!(ro_pass.blocking_units.is_empty());
 
@@ -6378,7 +6553,7 @@ mod tests {
             0
         );
         let ro_inc = super::inspect_review_ledger_readonly(&repo, &led_arg, &[], None);
-        assert_eq!(ro_inc.status, "INCOMPLETE");
+        assert_eq!(ro_inc.state, super::ReviewState::Incomplete);
         assert_eq!(ro_inc.blocking_units, vec!["U01".to_string()]);
     }
 
@@ -6846,5 +7021,136 @@ mod tests {
                 "quoted full path followed by `{punct}` must still match"
             );
         }
+    }
+
+    #[test]
+    fn v293_prc_review_state_matrix() {
+        use super::{
+            evaluate_run_review_state, LedgerInspection, ReviewIndependence, ReviewState, SizeClass,
+        };
+
+        assert!(SizeClass::parse("l").is_some_and(SizeClass::is_large));
+        assert!(SizeClass::parse("XXL").is_some_and(SizeClass::is_large));
+        assert!(!SizeClass::parse("M").is_some_and(SizeClass::is_large));
+        assert_eq!(SizeClass::parse("INVALID"), None);
+        assert!(SizeClass::Xs < SizeClass::Xxl);
+
+        assert!(ReviewIndependence::parse("INDEPENDENT").satisfies_mandatory_independent());
+        assert!(!ReviewIndependence::parse("SINGLE_AGENT_LIMIT").satisfies_mandatory_independent());
+        assert!(!ReviewIndependence::parse("").satisfies_mandatory_independent());
+
+        let mk_insp = |state: ReviewState, indep: ReviewIndependence| LedgerInspection {
+            state,
+            independence: indep,
+            base_sha: String::new(),
+            head_sha: String::new(),
+            review_independence: String::new(),
+            cross_unit_status: String::new(),
+            unit_count: 1,
+            blocking_units: Vec::new(),
+            detail: String::new(),
+        };
+
+        // Low-risk exempt when no ledger required or present
+        let exempt = evaluate_run_review_state(false, false, false, None, None);
+        assert_eq!(exempt, ReviewState::Exempt);
+        assert!(exempt.allows_completion());
+        assert_eq!(exempt.editorial_authority_label(), "UNREVIEWED");
+
+        // Missing required ledger fails completion
+        let missing = evaluate_run_review_state(true, true, false, None, None);
+        assert_eq!(
+            missing,
+            ReviewState::Missing {
+                has_ledger_file: false
+            }
+        );
+        assert!(!missing.allows_completion());
+
+        // Ready independent ledger passes both completion and merge
+        let ready_ind = mk_insp(
+            ReviewState::Ready {
+                independence: ReviewIndependence::Independent,
+            },
+            ReviewIndependence::Independent,
+        );
+        let ok_st = evaluate_run_review_state(true, true, false, Some(&ready_ind), None);
+        assert!(ok_st.allows_completion());
+        assert!(ok_st.allows_merge(true));
+        assert_eq!(ok_st.editorial_authority_label(), "LEDGER_PASS");
+
+        // Failed effective gate overrides base Ready state (never emits LEDGER_PASS)
+        let eff_fail = evaluate_run_review_state(
+            true,
+            true,
+            false,
+            Some(&ready_ind),
+            Some(ReviewState::Incomplete),
+        );
+        assert_eq!(eff_fail, ReviewState::Incomplete);
+        assert!(!eff_fail.allows_completion());
+        assert_eq!(eff_fail.editorial_authority_label(), "INCOMPLETE");
+
+        // Non-failing eff_gate_state (Ready / Exempt) cannot bypass independence checks (Finding 2)
+        for non_fail in [
+            ReviewState::Exempt,
+            ReviewState::Ready {
+                independence: ReviewIndependence::Independent,
+            },
+        ] {
+            let blocked =
+                evaluate_run_review_state(true, true, true, Some(&ready_ind), Some(non_fail));
+            assert_eq!(
+                blocked,
+                ReviewState::IndependenceRequired {
+                    actual: ReviewIndependence::SingleAgentLimit
+                }
+            );
+        }
+
+        // SINGLE_AGENT_LIMIT blocked when independent review is mandatory
+        let ready_sal = mk_insp(
+            ReviewState::Ready {
+                independence: ReviewIndependence::SingleAgentLimit,
+            },
+            ReviewIndependence::SingleAgentLimit,
+        );
+        let sal_blocked = evaluate_run_review_state(true, true, false, Some(&ready_sal), None);
+        assert_eq!(
+            sal_blocked,
+            ReviewState::IndependenceRequired {
+                actual: ReviewIndependence::SingleAgentLimit
+            }
+        );
+        assert!(!sal_blocked.allows_completion());
+        assert_eq!(
+            sal_blocked.editorial_authority_label(),
+            "LEDGER_SINGLE_AGENT_LIMIT"
+        );
+        assert!(!ready_sal.state.allows_merge(true));
+        assert!(ready_sal.state.allows_merge(false));
+
+        // Task-level single_agent_limit blocks HIGH declared risk even with independent ledger
+        let task_sal = evaluate_run_review_state(true, true, true, Some(&ready_ind), None);
+        assert_eq!(
+            task_sal,
+            ReviewState::IndependenceRequired {
+                actual: ReviewIndependence::SingleAgentLimit
+            }
+        );
+
+        // Error prefix mapping
+        assert_eq!(
+            ReviewState::from_ledger_error_msg("LEDGER_STALE: drift"),
+            ReviewState::Stale
+        );
+        assert_eq!(
+            ReviewState::from_ledger_error_msg("LEDGER_BLOCKED: finding"),
+            ReviewState::Blocked
+        );
+        assert_eq!(
+            ReviewState::from_ledger_error_msg("LEDGER_CORRUPT: parse"),
+            ReviewState::Corrupt
+        );
     }
 }

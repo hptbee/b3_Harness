@@ -420,7 +420,7 @@ fn run_inner(
             "",
             &parsed_required_cases,
         );
-        if vr.code != 0 {
+        if !vr.state.is_valid() {
             return Err(fail(
                 format!(
                     "PRECOMMIT_FAIL: verification receipt check failed ({})",
