@@ -4704,7 +4704,7 @@ pub(crate) fn clean_opt_cell(raw: &str) -> String {
     }
 }
 
-pub(crate) fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_val: &str) {
+fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_val: &str) {
     let val = clean_opt_cell(raw_val);
     match key.trim() {
         "readiness" if !val.is_empty() => row.readiness = val.to_ascii_lowercase(),
@@ -4758,18 +4758,21 @@ pub(crate) fn apply_approach_bullet_checked(
     };
     let map_key = (row.id.clone(), canon_key.to_string());
     let tag = format!("contradictory_approach_{}_{canon_key}", row.id);
+    let union_paths = |row: &mut ParsedProgressRow, paths: Vec<String>| {
+        let target = if canon_key == "watched_paths" {
+            &mut row.watched_paths
+        } else {
+            &mut row.read_only_deps
+        };
+        for p in paths {
+            push_unique_str(target, p);
+        }
+    };
     if let Some(prev) = seen_keys.get(&map_key) {
         if prev != &canon_val {
-            record_contradictory(malformed_reasons, &tag);
+            push_unique_str(malformed_reasons, tag);
             if is_path_list {
-                let target = if canon_key == "watched_paths" {
-                    &mut row.watched_paths
-                } else {
-                    &mut row.read_only_deps
-                };
-                for p in parsed_paths.unwrap_or_default() {
-                    push_unique_str(target, p);
-                }
+                union_paths(row, parsed_paths.unwrap_or_default());
             } else {
                 match canon_key {
                     "readiness" => row.readiness.clear(),
@@ -4787,25 +4790,11 @@ pub(crate) fn apply_approach_bullet_checked(
     }
     if malformed_reasons.iter().any(|r| r == &tag) {
         if is_path_list {
-            let target = if canon_key == "watched_paths" {
-                &mut row.watched_paths
-            } else {
-                &mut row.read_only_deps
-            };
-            for p in parsed_paths.unwrap_or_default() {
-                push_unique_str(target, p);
-            }
+            union_paths(row, parsed_paths.unwrap_or_default());
         }
         return;
     }
     apply_approach_bullet(row, key, raw_val);
-}
-
-fn record_contradictory(malformed: &mut Vec<String>, tag: &str) -> bool {
-    if !malformed.iter().any(|r| r == tag) {
-        malformed.push(tag.to_string());
-    }
-    true
 }
 
 pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> ParsedProgress {
@@ -4863,7 +4852,7 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                             prev == canon_val
                         };
                         if !same {
-                            record_contradictory(&mut out.malformed_reasons, &tag);
+                            push_unique_str(&mut out.malformed_reasons, tag.clone());
                             return false;
                         }
                         return !out.malformed_reasons.iter().any(|r| r == &tag);
@@ -4871,77 +4860,24 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                     seen_headers.insert(key.to_string(), canon_val.to_string());
                     true
                 };
+                let mut set_header = |slot: &mut String, canon: String| {
+                    if check_header(&canon, false) {
+                        *slot = canon;
+                    } else {
+                        slot.clear();
+                    }
+                };
                 match key {
-                    "run_id" => {
-                        if check_header(val, false) {
-                            out.run_id = val.to_string();
-                        } else {
-                            out.run_id.clear();
-                        }
-                    }
-                    "mode" => {
-                        if check_header(val, false) {
-                            out.mode = val.to_string();
-                        } else {
-                            out.mode.clear();
-                        }
-                    }
-                    "b3_home" => {
-                        if check_header(val, false) {
-                            out.b3_home = val.to_string();
-                        } else {
-                            out.b3_home.clear();
-                        }
-                    }
-                    "product_root" => {
-                        if check_header(val, false) {
-                            out.product_root = val.to_string();
-                        } else {
-                            out.product_root.clear();
-                        }
-                    }
-                    "repo_common_dir" => {
-                        if check_header(val, false) {
-                            out.repo_common_dir = val.to_string();
-                        } else {
-                            out.repo_common_dir.clear();
-                        }
-                    }
-                    "branch" => {
-                        if check_header(val, false) {
-                            out.branch = val.to_string();
-                        } else {
-                            out.branch.clear();
-                        }
-                    }
-                    "plan_id" => {
-                        if check_header(val, false) {
-                            out.plan_id = val.to_string();
-                        } else {
-                            out.plan_id.clear();
-                        }
-                    }
-                    "plan_version" => {
-                        if check_header(val, false) {
-                            out.plan_version = val.to_string();
-                        } else {
-                            out.plan_version.clear();
-                        }
-                    }
-                    "run_base_sha" => {
-                        if check_header(val, false) {
-                            out.run_base_sha = val.to_string();
-                        } else {
-                            out.run_base_sha.clear();
-                        }
-                    }
-                    "baseline_status" => {
-                        if check_header(val, false) {
-                            out.baseline_status = val.to_string();
-                        } else {
-                            out.baseline_status.clear();
-                        }
-                    }
+                    "run_id" => set_header(&mut out.run_id, val.to_string()),
+                    "mode" => set_header(&mut out.mode, val.to_string()),
+                    "b3_home" => set_header(&mut out.b3_home, val.to_string()),
+                    "product_root" => set_header(&mut out.product_root, val.to_string()),
+                    "repo_common_dir" => set_header(&mut out.repo_common_dir, val.to_string()),
+                    "branch" => set_header(&mut out.branch, val.to_string()),
+                    "plan_id" => set_header(&mut out.plan_id, val.to_string()),
+                    "plan_version" => set_header(&mut out.plan_version, val.to_string()),
+                    "run_base_sha" => set_header(&mut out.run_base_sha, val.to_string()),
+                    "baseline_status" => set_header(&mut out.baseline_status, val.to_string()),
                     "initial_dirty_paths" => {
                         let parsed = parse_norm_paths(val);
                         let mut sorted = parsed.clone();
@@ -4953,35 +4889,10 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                             out.initial_dirty_paths.clear();
                         }
                     }
-                    "pr_number" => {
-                        if check_header(val, false) {
-                            out.pr_number = val.to_string();
-                        } else {
-                            out.pr_number.clear();
-                        }
-                    }
-                    "merge_status" => {
-                        if check_header(val, false) {
-                            out.merge_status = val.to_string();
-                        } else {
-                            out.merge_status.clear();
-                        }
-                    }
-                    "last_wave" => {
-                        if check_header(val, false) {
-                            out.last_wave = val.to_string();
-                        } else {
-                            out.last_wave.clear();
-                        }
-                    }
-                    "run_status" => {
-                        let canon = canonicalize_run_status(val);
-                        if check_header(&canon, false) {
-                            out.run_status = canon;
-                        } else {
-                            out.run_status.clear();
-                        }
-                    }
+                    "pr_number" => set_header(&mut out.pr_number, val.to_string()),
+                    "merge_status" => set_header(&mut out.merge_status, val.to_string()),
+                    "last_wave" => set_header(&mut out.last_wave, val.to_string()),
+                    "run_status" => set_header(&mut out.run_status, canonicalize_run_status(val)),
                     "invocation_inherit" => {
                         let parsed = matches!(
                             val.to_ascii_lowercase().as_str(),
@@ -4994,11 +4905,7 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
                         } else {
                             "false"
                         };
-                        if check_header(canon, true) {
-                            out.invocation_inherit = parsed;
-                        } else {
-                            out.invocation_inherit = false;
-                        }
+                        out.invocation_inherit = check_header(canon, true) && parsed;
                     }
                     _ => {}
                 }

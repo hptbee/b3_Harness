@@ -3245,17 +3245,16 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
                 ));
             }
         };
-        let check_val = if canon == "attempt_seq" {
-            parse_canonical_attempt_seq(&val)
-                .ok_or_else(|| {
-                    fail(
-                        format!("RUN_CHECK_FAIL: invalid --accept-result attempt_seq '{val}'"),
-                        1,
-                    )
-                })?
-                .to_string()
+        let (parsed_seq, check_val) = if canon == "attempt_seq" {
+            let seq = parse_canonical_attempt_seq(&val).ok_or_else(|| {
+                fail(
+                    format!("RUN_CHECK_FAIL: invalid --accept-result attempt_seq '{val}'"),
+                    1,
+                )
+            })?;
+            (Some(seq), seq.to_string())
         } else {
-            val.clone()
+            (None, val.clone())
         };
         if let Some(prev) = seen.get(canon) {
             if prev != &check_val {
@@ -3274,9 +3273,7 @@ fn parse_accept_result_spec(raw: &str) -> Result<AcceptResultSpec, B3Error> {
             "task" => spec.task_id = val,
             "agent" => spec.agent_id = val,
             "attempt_id" => spec.attempt_id = val,
-            "attempt_seq" => {
-                spec.attempt_seq = Some(parse_canonical_attempt_seq(&val).expect("validated"));
-            }
+            "attempt_seq" => spec.attempt_seq = parsed_seq,
             "version" => spec.version = val,
             "fp" => spec.fp = val,
             "stage" => spec.stage = val,

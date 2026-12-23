@@ -987,71 +987,49 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         };
 
         match section {
-            Section::Header => {
-                if let Some(pid) = is_bullet_key(trim, "plan_id") {
-                    record_unique_header(
-                        &mut seen_header_fields,
-                        &mut plan_malformed_fields,
-                        &mut plan_id,
-                        "plan_id",
-                        pid,
-                    );
-                } else if let Some(v) = is_bullet_key(trim, "version") {
-                    record_unique_header(
-                        &mut seen_header_fields,
-                        &mut plan_malformed_fields,
-                        &mut version,
-                        "version",
-                        v,
-                    );
-                } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
-                    record_unique_header(
-                        &mut seen_header_fields,
-                        &mut plan_malformed_fields,
-                        &mut canonical_checks,
-                        "canonical_checks",
-                        cc,
-                    );
-                } else if let Some(rk) = is_bullet_key(trim, "risk") {
-                    let norm = rk.trim().to_ascii_uppercase();
-                    record_unique_header(
-                        &mut seen_header_fields,
-                        &mut plan_malformed_fields,
-                        &mut declared_risk,
-                        "risk",
-                        norm,
-                    );
-                } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    let norm = normalize_declared_size(&sz);
-                    record_unique_header(
-                        &mut seen_header_fields,
-                        &mut plan_malformed_fields,
-                        &mut declared_size,
-                        "estimate",
-                        norm,
-                    );
-                }
-                continue;
-            }
-            Section::SizeCheck => {
+            Section::Header | Section::SizeCheck => {
                 if let Some(rk) = is_bullet_key(trim, "risk") {
-                    let norm = rk.trim().to_ascii_uppercase();
                     record_unique_header(
                         &mut seen_header_fields,
                         &mut plan_malformed_fields,
                         &mut declared_risk,
                         "risk",
-                        norm,
+                        rk.trim().to_ascii_uppercase(),
                     );
                 } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    let norm = normalize_declared_size(&sz);
                     record_unique_header(
                         &mut seen_header_fields,
                         &mut plan_malformed_fields,
                         &mut declared_size,
                         "estimate",
-                        norm,
+                        normalize_declared_size(&sz),
                     );
+                } else if section == Section::Header {
+                    if let Some(pid) = is_bullet_key(trim, "plan_id") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut plan_id,
+                            "plan_id",
+                            pid,
+                        );
+                    } else if let Some(v) = is_bullet_key(trim, "version") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut version,
+                            "version",
+                            v,
+                        );
+                    } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
+                        record_unique_header(
+                            &mut seen_header_fields,
+                            &mut plan_malformed_fields,
+                            &mut canonical_checks,
+                            "canonical_checks",
+                            cc,
+                        );
+                    }
                 }
                 continue;
             }
@@ -1199,19 +1177,28 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                                   val: &str|
          -> bool {
             if let Some(prev) = seen.get(key) {
+                let msg = format!("conflicting task field '{key}'");
                 if prev != val {
-                    let msg = format!("conflicting task field '{key}'");
                     if !malformed.iter().any(|m| m == &msg) {
                         malformed.push(msg);
                     }
                     return false;
                 }
-                return !malformed
-                    .iter()
-                    .any(|m| m == &format!("conflicting task field '{key}'"));
+                return !malformed.iter().any(|m| m == &msg);
             }
             seen.insert(key, val.to_string());
             true
+        };
+        let set_unique_task = |seen: &mut BTreeMap<&'static str, String>,
+                               malformed: &mut Vec<String>,
+                               slot: &mut String,
+                               key: &'static str,
+                               val: String| {
+            if record_unique_task(seen, malformed, key, &val) {
+                *slot = val;
+            } else {
+                slot.clear();
+            }
         };
 
         if let Some(val) =
@@ -1308,28 +1295,22 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
         } else if let Some(val) = is_bullet_key(trim, "question") {
             is_research = true;
-            if record_unique_task(
+            set_unique_task(
                 &mut seen_task_keys,
                 &mut task.malformed_fields,
+                &mut task.question,
                 "question",
-                &val,
-            ) {
-                task.question = val;
-            } else {
-                task.question.clear();
-            }
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "current_knowledge") {
             is_research = true;
-            if record_unique_task(
+            set_unique_task(
                 &mut seen_task_keys,
                 &mut task.malformed_fields,
+                &mut task.current_knowledge,
                 "current_knowledge",
-                &val,
-            ) {
-                task.current_knowledge = val;
-            } else {
-                task.current_knowledge.clear();
-            }
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
             let vtrim = val.trim();
             if vtrim.eq_ignore_ascii_case("none") || vtrim == "[]" {
@@ -1370,16 +1351,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             nested = NestedTarget::AcceptanceCriteria;
         } else if let Some(val) = is_bullet_key(trim, "verification") {
-            if record_unique_task(
+            set_unique_task(
                 &mut seen_task_keys,
                 &mut task.malformed_fields,
+                &mut task.verification,
                 "verification",
-                &val,
-            ) {
-                task.verification = val;
-            } else {
-                task.verification.clear();
-            }
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "required_cases") {
             let vtrim = val.trim();
             if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
@@ -1399,16 +1377,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             nested = NestedTarget::RequiredCases;
         } else if let Some(val) = is_bullet_key(trim, "implication") {
             is_research = true;
-            if record_unique_task(
+            set_unique_task(
                 &mut seen_task_keys,
                 &mut task.malformed_fields,
+                &mut task.implication,
                 "implication",
-                &val,
-            ) {
-                task.implication = val;
-            } else {
-                task.implication.clear();
-            }
+                val,
+            );
         } else if let Some(val) = is_bullet_key(trim, "duration_ms") {
             let dv = val.trim();
             if record_unique_task(

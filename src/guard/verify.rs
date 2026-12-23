@@ -7291,13 +7291,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let known_comma_paths = if relevant_paths.contains(',') {
         match receipt_run.as_deref() {
             Some(rr) => {
-                let is_rs = rr
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    == Some("research-ship");
-                let (plan, _) = super::runs::load_optional_dispatch_context(rr, is_rs, None)?;
+                let (plan, _) =
+                    super::runs::load_optional_dispatch_context(rr, run_dir_is_research(rr), None)?;
                 super::runs::collect_plan_comma_paths(plan.as_ref())
             }
             None => Vec::new(),
