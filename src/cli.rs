@@ -192,6 +192,7 @@ pub struct RunDispatchArgs {
     pub stage: String,
     pub host_confirmed: bool,
     pub outcome: String,
+    pub attempt_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +266,7 @@ pub enum GuardSubcommand {
         required_cases: Vec<String>,
         test_results_format: String,
         test_results_file: String,
+        attempt_id: String,
     },
     VerifyCheck {
         repo_root: String,
@@ -276,6 +278,7 @@ pub enum GuardSubcommand {
         has_target_commit_sha: bool,
         expected_scope: String,
         required_cases: Vec<String>,
+        attempt_id: String,
     },
     CheckWorktree {
         repo_root: String,
@@ -1934,6 +1937,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut required_cases = Vec::new();
             let mut test_results_format = String::new();
             let mut test_results_file = String::new();
+            let mut attempt_id = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -1985,6 +1989,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         test_results_file =
                             take_val(rest, &mut i, "--test-results-file", iv, "VERIFY_RUN_FAIL")?;
                     }
+                    "--attempt-id" => {
+                        attempt_id = take_val(rest, &mut i, "--attempt-id", iv, "VERIFY_RUN_FAIL")?;
+                    }
                     "--timeout-ms" => {
                         let raw = take_val(rest, &mut i, "--timeout-ms", iv, "VERIFY_RUN_FAIL")?;
                         let parsed = raw.trim().parse::<u64>().map_err(|_| {
@@ -2027,6 +2034,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 required_cases,
                 test_results_format,
                 test_results_file,
+                attempt_id,
             })
         }
         "verify-check" => {
@@ -2039,6 +2047,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut has_target_commit_sha = false;
             let mut expected_scope = String::new();
             let mut required_cases = Vec::new();
+            let mut attempt_id = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2085,6 +2094,10 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             "VERIFY_CHECK_FAIL",
                         )?);
                     }
+                    "--attempt-id" => {
+                        attempt_id =
+                            take_val(rest, &mut i, "--attempt-id", iv, "VERIFY_CHECK_FAIL")?;
+                    }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard verify-check [flags]", 0));
                     }
@@ -2107,6 +2120,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 has_target_commit_sha,
                 expected_scope,
                 required_cases,
+                attempt_id,
             })
         }
         "check-worktree" => {
@@ -2202,6 +2216,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--read-paths" => a.read_paths,
                     "--stage" => a.stage,
                     "--outcome" => a.outcome,
+                    "--attempt-id" => a.attempt_id,
                 };
                 bool: {
                     "--host-confirmed" => a.host_confirmed,
@@ -3452,6 +3467,7 @@ mod tests {
                 stage: "execute".into(),
                 host_confirmed: true,
                 outcome: "PASS".into(),
+                attempt_id: String::new(),
             }))
         );
         assert_err(

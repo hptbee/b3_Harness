@@ -3,6 +3,34 @@ use std::io::Write as _;
 use crate::error::{fail, B3Error};
 use crate::fs::{normalize_path_value, sha256_bytes_hex, sort_ordinal, split_csv_list};
 
+/// Version tag for the canonical B3 fingerprint contract shared across PR B, PR D, and PR E (F05).
+pub const CANONICAL_FINGERPRINT_VERSION: &str = "b3-fp-v1";
+
+/// Computes the versioned 64-hex whole-plan fingerprint from normalized plan Markdown
+/// and optional evidence index Markdown.
+pub fn compute_whole_plan_fingerprint(plan_md: &str, evidence_md: Option<&str>) -> String {
+    let norm_plan = plan_md.replace("\r\n", "\n");
+    let norm_ev = evidence_md.map(|e| e.replace("\r\n", "\n"));
+    let mut buf =
+        Vec::with_capacity(norm_plan.len() + norm_ev.as_ref().map_or(0, String::len) + 64);
+    buf.extend_from_slice(CANONICAL_FINGERPRINT_VERSION.as_bytes());
+    buf.extend_from_slice(b"\nkind=whole-plan\n");
+    let _ = write!(buf, "plan:{}:", norm_plan.len());
+    buf.extend_from_slice(norm_plan.as_bytes());
+    buf.push(b'\n');
+    match norm_ev {
+        Some(ref ev) => {
+            let _ = write!(buf, "evidence:{}:", ev.len());
+            buf.extend_from_slice(ev.as_bytes());
+            buf.push(b'\n');
+        }
+        None => {
+            buf.extend_from_slice(b"evidence:none\n");
+        }
+    }
+    sha256_bytes_hex(&buf)
+}
+
 /// Structured inputs defining an effective task or research-unit contract.
 /// Global plan version and unrelated prose are intentionally excluded.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -259,5 +287,17 @@ mod tests {
         assert_ne!(lower_explicit, upper);
         assert_ne!(lower_explicit, title);
         assert_ne!(upper, title);
+    }
+
+    #[test]
+    fn canonical_whole_plan_fingerprint_is_versioned_and_crlf_invariant() {
+        let p_lf = compute_whole_plan_fingerprint("# Plan\n- version: 1\n", None);
+        let p_crlf = compute_whole_plan_fingerprint("# Plan\r\n- version: 1\r\n", None);
+        assert!(is_hex64_lower(&p_lf));
+        assert_eq!(p_lf, p_crlf);
+
+        let p_with_ev =
+            compute_whole_plan_fingerprint("# Plan\n- version: 1\n", Some("| S01 | a.md |\n"));
+        assert_ne!(p_lf, p_with_ev);
     }
 }

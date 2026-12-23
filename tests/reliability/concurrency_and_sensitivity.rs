@@ -353,6 +353,32 @@ fn v293_pra_sens_barrier_concurrent_overlapping_claims() {
         .map(|a| a.len())
         .unwrap_or(0);
     assert_eq!(active_len, 3, "expected 3 active reservations: {ro}");
+
+    // 4. PR B F03: Verify all 3 concurrent winners allocated strictly unique monotonic attempt_seq
+    //    values {1, 2, 3} under lock and .attempt-seq high-water mark equals 3.
+    let disp_dir = run_dir.join("dispatches");
+    let mut seqs: Vec<u64> = Vec::new();
+    for entry in fs::read_dir(&disp_dir).unwrap().filter_map(Result::ok) {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("dispatch") {
+            let text = fs::read_to_string(&p).unwrap();
+            let seq = text
+                .lines()
+                .find_map(|l| l.strip_prefix("attempt_seq="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("missing attempt_seq in {}:\n{text}", p.display()));
+            seqs.push(seq);
+        }
+    }
+    seqs.sort_unstable();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3],
+        "concurrent winners must allocate unique monotonic attempt_seq 1..=3"
+    );
+    let hwm = fs::read_to_string(run_dir.join(".attempt-seq"))
+        .expect("missing .attempt-seq high-water file");
+    assert_eq!(hwm.trim(), "3", "expected .attempt-seq=3, got '{hwm}'");
 }
 
 #[test]

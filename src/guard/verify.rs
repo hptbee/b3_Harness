@@ -18,8 +18,7 @@ use crate::git::{
     run_git_pathspecs, run_git_pathspecs_z, GitZMode,
 };
 use crate::guard::paths::{
-    authorize_verify_write_target, exact_worker_root_path, resolve_artifact_path,
-    verify_run_lock_dir, ArtifactPurpose,
+    exact_worker_root_path, resolve_artifact_path, verify_run_lock_dir, ArtifactPurpose,
 };
 use crate::guard::test_proof::{
     encode_proven_cases_field, evaluate_required_cases, hash_proven_cases,
@@ -75,35 +74,102 @@ pub struct TreeFingerprint {
     pub(crate) unstaged_manifests: Vec<String>,
 }
 
-/// Reads a receipt's `timestamp_utc` only when the receipt is a non-reused
-/// (`duration_ms > 0`), passing, exit-0 verification receipt owned by `expected_task_id`,
-/// and not symlinked, oversized, duplicate-key, or malformed.
-pub(crate) fn peek_receipt_fresh_timestamp_utc(
+#[derive(Debug, Clone)]
+pub(crate) struct PeekedReceiptBinding {
+    pub(crate) attempt_seq: Option<u64>,
+    pub(crate) is_reused_receipt: bool,
+    pub(crate) reused_from_run_id: String,
+    pub(crate) reused_from_receipt: String,
+    pub(crate) reused_from_attempt_id: String,
+    pub(crate) origin_run_id: String,
+    pub(crate) origin_receipt: String,
+    pub(crate) origin_attempt_id: String,
+    pub(crate) reused_read_paths: Vec<String>,
+    pub(crate) reused_base_sha: String,
+    pub(crate) is_fresh_nonzero: bool,
+    pub(crate) fresh_timestamp_utc: Option<String>,
+}
+
+/// Peeks minimal attempt/provenance binding fields from a passing, exit-0 verification receipt
+/// owned by `expected_task_id` without trusting symlinks or malformed files.
+pub(crate) fn peek_receipt_attempt_binding(
     receipt_path: &Path,
     expected_task_id: &str,
-) -> Option<String> {
+) -> Option<PeekedReceiptBinding> {
     let raw =
         super::paths::read_nonlink_file_checked(receipt_path, "verify_receipt", "VERIFY_CORRUPT")
             .ok()?;
     let kv = parse_receipt_kv(&raw).ok()?;
-    if kv.get("schema").map(String::as_str) != Some("b3-verify-v1") {
+    if kv.get("schema").map(String::as_str) != Some("b3-verify-v1")
+        || kv.get("status").map(String::as_str) != Some("PASS")
+        || kv.get("exit_code").map(String::as_str) != Some("0")
+        || kv.get("task_id").map(String::as_str) != Some(expected_task_id)
+    {
         return None;
     }
-    if kv.get("status").map(String::as_str) != Some("PASS") {
-        return None;
-    }
-    if kv.get("exit_code").map(String::as_str) != Some("0") {
-        return None;
-    }
-    if kv.get("task_id").map(String::as_str) != Some(expected_task_id) {
-        return None;
-    }
-    let duration_ms = kv.get("duration_ms")?.parse::<u128>().ok()?;
-    if duration_ms == 0 {
-        return None;
-    }
-    let ts = kv.get("timestamp_utc")?;
-    valid_timestamp_utc(ts).then(|| ts.clone())
+    let attempt_seq = kv
+        .get("attempt_seq")
+        .and_then(|s| super::paths::parse_canonical_attempt_seq(s));
+    let verifier_kind = kv.get("verifier_kind").cloned().unwrap_or_default();
+    let reused_from_run_id = kv.get("reused_from_run_id").cloned().unwrap_or_default();
+    let reused_from_receipt = kv.get("reused_from_receipt").cloned().unwrap_or_default();
+    let reused_from_attempt_id = kv
+        .get("reused_from_attempt_id")
+        .cloned()
+        .unwrap_or_default();
+    let origin_run_id = kv.get("origin_run_id").cloned().unwrap_or_default();
+    let origin_receipt = kv.get("origin_receipt").cloned().unwrap_or_default();
+    let origin_attempt_id = kv.get("origin_attempt_id").cloned().unwrap_or_default();
+    let reused_base_sha = kv.get("reused_base_sha").cloned().unwrap_or_default();
+    let reused_read_paths = kv
+        .get("reused_read_paths")
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let is_reused_receipt = verifier_kind == "reused_receipt"
+        || !reused_from_receipt.is_empty()
+        || !origin_receipt.is_empty()
+        || !reused_read_paths.is_empty()
+        || !reused_base_sha.is_empty();
+    let dur_raw = kv.get("duration_ms").map(|s| s.trim()).unwrap_or("");
+    let canonical_dur = !dur_raw.is_empty()
+        && dur_raw.bytes().all(|b| b.is_ascii_digit())
+        && !(dur_raw.len() > 1 && dur_raw.starts_with('0'))
+        && dur_raw.parse::<u128>().is_ok();
+    let nonzero_dur = canonical_dur && dur_raw.parse::<u128>().is_ok_and(|d| d > 0);
+    let valid_ts = kv
+        .get("timestamp_utc")
+        .filter(|ts| valid_timestamp_utc(ts))
+        .cloned();
+    // P2 #7: Trust explicit `verifier_kind=fresh` even on sub-millisecond (`duration_ms=0`) runs,
+    // while still rejecting non-canonical/missing/tampered duration_ms (`00`, empty, non-numeric)
+    // and falling back to `duration_ms > 0` for legacy receipts lacking `verifier_kind`.
+    let is_fresh_nonzero = valid_ts.is_some()
+        && match verifier_kind.as_str() {
+            "fresh" => canonical_dur,
+            "reused_receipt" => false,
+            _ => nonzero_dur,
+        };
+    let fresh_timestamp_utc = if is_fresh_nonzero { valid_ts } else { None };
+    Some(PeekedReceiptBinding {
+        attempt_seq,
+        is_reused_receipt,
+        reused_from_run_id,
+        reused_from_receipt,
+        reused_from_attempt_id,
+        origin_run_id,
+        origin_receipt,
+        origin_attempt_id,
+        reused_read_paths,
+        reused_base_sha,
+        is_fresh_nonzero,
+        fresh_timestamp_utc,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +190,10 @@ pub(crate) struct ReceiptSummary {
     pub log_path: String,
     pub failure_kind: String,
     pub head_sha: String,
+    pub run_id: String,
+    pub attempt_seq: Option<u64>,
+    pub attempt_id: String,
+    pub contract_fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1955,6 +2025,8 @@ pub(crate) fn test_verify_receipt_checked(
         None,
         None,
         &[],
+        "",
+        None,
     )
     .0
 }
@@ -1984,6 +2056,40 @@ pub(crate) fn test_verify_receipt_checked_with_cases(
         None,
         None,
         required_cases,
+        "",
+        None,
+    )
+    .0
+}
+
+/// Validates a `b3-verify-v1` receipt with optional `--expected-scope`, required cases, and expected attempt ID.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_verify_receipt_checked_with_cases_and_attempt(
+    root: &Path,
+    receipt_arg: &str,
+    ign_paths: &[String],
+    expected_cmd_arg: &str,
+    req_rel_paths_arg: &str,
+    target_commit_sha: &str,
+    expected_scope_arg: &str,
+    required_cases: &[RequiredTestCase],
+    expected_attempt_id: &str,
+) -> VerifyReceiptResult {
+    test_verify_receipt_inner(
+        root,
+        receipt_arg,
+        ign_paths,
+        expected_cmd_arg,
+        req_rel_paths_arg,
+        target_commit_sha,
+        expected_scope_arg,
+        false,
+        false,
+        None,
+        None,
+        required_cases,
+        expected_attempt_id,
+        None,
     )
     .0
 }
@@ -2048,6 +2154,8 @@ pub(crate) fn test_verify_receipt_with_maps_and_cases(
         wt_maps,
         live_head_sha,
         required_cases,
+        "",
+        None,
     );
     (res, summary)
 }
@@ -2074,6 +2182,8 @@ pub(crate) fn test_verify_receipt_for_commit_or_ancestor(
         None,
         None,
         &[],
+        "",
+        None,
     );
     let exact = res.code == 0 && parsed.is_some_and(|p| p.exact_head_match);
     (res, exact)
@@ -2103,12 +2213,612 @@ fn parse_receipt_kv(raw_text: &str) -> Result<HashMap<String, String>, String> {
         }
         let k = ln[..eq_idx].trim().to_string();
         let v = ln[eq_idx + 1..].trim().to_string();
+        // SEC-01: Reject bare `\r` or any control character inside receipt keys/values so
+        // `write_atomic_lf` during `--reuse-from` can never split injected `key=value` lines.
+        if crate::fs::has_control_chars(&k) || crate::fs::has_control_chars(&v) {
+            return Err(format!("control characters in field '{k}'"));
+        }
         if kv.contains_key(&k) {
             return Err(format!("duplicate field '{k}'"));
         }
         kv.insert(k, v);
     }
     Ok(kv)
+}
+
+#[derive(Clone, Copy)]
+struct ReuseDestCtx<'a> {
+    dest_run_dir: Option<&'a Path>,
+    dest_task_id: &'a str,
+    dest_attempt_seq: Option<u64>,
+    dest_contract_fp: &'a str,
+}
+
+fn is_same_run_dir(a: &Path, b: &Path) -> bool {
+    crate::fs::paths_equal_fs(
+        &super::paths::exact_worker_root_path(&a.to_string_lossy()),
+        &super::paths::exact_worker_root_path(&b.to_string_lossy()),
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+fn run_dir_is_research(run_dir: &Path) -> bool {
+    run_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("research-ship"))
+}
+
+fn append_v2_receipt_identity_fields(
+    fields: &mut Vec<String>,
+    run_id: &str,
+    bound_dispatch: Option<&super::paths::BoundDispatchRecord>,
+    plan_fp: &str,
+    contract_fp: &str,
+    verifier_kind: &str,
+) {
+    if !run_id.is_empty() {
+        fields.push(format!("run_id={run_id}"));
+    }
+    if let Some(brec) = bound_dispatch {
+        if let Some(seq) = brec.attempt_seq {
+            fields.push(format!("attempt_seq={seq}"));
+            fields.push(format!("attempt_id={}", brec.attempt_id));
+        }
+    }
+    fields.push(format!(
+        "fp_version={}",
+        super::fingerprint::CANONICAL_FINGERPRINT_VERSION
+    ));
+    if !plan_fp.is_empty() {
+        fields.push(format!("plan_fingerprint={plan_fp}"));
+    }
+    if !contract_fp.is_empty() {
+        fields.push(format!("contract_fingerprint={contract_fp}"));
+    }
+    fields.push(format!("verifier_kind={verifier_kind}"));
+}
+
+fn is_canonical_reused_read_path(p: &str) -> bool {
+    super::paths::is_safe_dispatch_csv_path(p) && !p.ends_with('/')
+}
+
+fn validate_bound_dispatch_live_fps(
+    live_fps: Option<&HashMap<String, String>>,
+    brec: &super::paths::BoundDispatchRecord,
+) -> Result<(), B3Error> {
+    let Some(fps) = live_fps else {
+        return Ok(());
+    };
+    if fps.get(&brec.task_id).map(String::as_str) != Some(brec.dispatch_fingerprint.as_str()) {
+        return Err(fail(
+            format!(
+                "VERIFY_CONTRACT_MISMATCH: bound dispatch '{}' contract invalidated by live plan",
+                brec.attempt_id
+            ),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves `(base_sha, read_paths)` to embed on a `reused_receipt` so source pruning cannot
+/// lose read dependencies. Returns `None` to decline reuse when freshness cannot be encoded
+/// safely (unreadable live dispatch, invalid base SHA, comma/control chars, or conflicting bases).
+fn resolve_reuse_read_provenance(
+    repo_root: &Path,
+    cand_full: &Path,
+    kv: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let has_reused_base = kv.get("reused_base_sha").is_some_and(|s| !s.is_empty());
+    let has_reused_reads = kv.get("reused_read_paths").is_some_and(|s| !s.is_empty());
+    if has_reused_base != has_reused_reads {
+        return None;
+    }
+    let mut base_out = String::new();
+    let mut reads_out: Vec<String> = Vec::new();
+    let mut merge = |base: &str, raw_reads: &[String]| -> bool {
+        if raw_reads.is_empty() {
+            return true;
+        }
+        if !is_hex40(base) {
+            return false;
+        }
+        let mut clean = Vec::with_capacity(raw_reads.len());
+        for p in raw_reads {
+            if p.contains(',') || crate::fs::has_control_chars(p) {
+                return false;
+            }
+            let norm = p.trim().replace('\\', "/");
+            if !norm.is_empty() {
+                clean.push(norm);
+            }
+        }
+        let safe = super::paths::filter_safe_rel_paths(&clean);
+        if safe.is_empty()
+            || safe.len() != clean.len()
+            || !safe.iter().all(|p| is_canonical_reused_read_path(p))
+        {
+            return false;
+        }
+        if !base_out.is_empty() && base_out != base {
+            return false;
+        }
+        base_out = base.to_string();
+        for p in safe {
+            if !reads_out.iter().any(|e| e == &p) {
+                reads_out.push(p);
+            }
+        }
+        true
+    };
+    if let Some(csv) = kv.get("reused_read_paths").filter(|s| !s.is_empty()) {
+        let base = kv
+            .get("reused_base_sha")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let parts: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
+        if parts.is_empty()
+            || !parts.iter().all(|p| is_canonical_reused_read_path(p))
+            || !merge(base, &parts)
+        {
+            return None;
+        }
+    }
+    let cand_rdir = super::paths::run_dir_for_artifact(repo_root, cand_full);
+    if let (Some(src_rdir), Some(aid)) = (
+        cand_rdir.as_deref(),
+        kv.get("attempt_id").filter(|s| !s.is_empty()),
+    ) {
+        if super::paths::read_run_schema_mode(src_rdir).ok()?
+            == super::paths::RunSchemaMode::AttemptAwareV2
+        {
+            let disps = super::paths::load_dispatch_records(src_rdir).ok()?;
+            let src_rec = disps.iter().find(|d| d.attempt_id == *aid)?;
+            let src_reads = src_rec
+                .read_snapshot
+                .as_deref()
+                .unwrap_or(&src_rec.read_paths);
+            if !merge(&src_rec.base_sha, src_reads) {
+                return None;
+            }
+        }
+    }
+    if let (Some(src_rdir), Some(orig_rid), Some(orig_aid)) = (
+        cand_rdir.as_deref(),
+        kv.get("origin_run_id").filter(|s| !s.is_empty()),
+        kv.get("origin_attempt_id").filter(|s| !s.is_empty()),
+    ) {
+        let orig_hint = kv
+            .get("origin_receipt")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let hrdir = super::paths::resolve_sibling_run_dir(src_rdir, orig_rid, orig_hint).ok()?;
+        if let Some(hr) = hrdir {
+            if super::paths::read_run_schema_mode(&hr).ok()?
+                == super::paths::RunSchemaMode::AttemptAwareV2
+            {
+                let hdisps = super::paths::load_dispatch_records(&hr).ok()?;
+                if let Some(orig_rec) = hdisps.iter().find(|d| d.attempt_id == *orig_aid) {
+                    let orig_reads = orig_rec
+                        .read_snapshot
+                        .as_deref()
+                        .unwrap_or(&orig_rec.read_paths);
+                    if !merge(&orig_rec.base_sha, orig_reads) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    reads_out.sort();
+    Some((base_out, reads_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_v2_receipt_attempt_and_provenance(
+    root: &Path,
+    rdir: &Path,
+    receipt_leaf: &str,
+    task_id: &str,
+    scope: &str,
+    rec_attempt_seq: Option<u64>,
+    rec_attempt_id: &str,
+    rec_contract_fp: &str,
+    rec_verifier_kind: &str,
+    rec_reused_from_receipt: &str,
+    rec_reused_from_run_id: &str,
+    rec_reused_from_task_id: &str,
+    rec_reused_from_attempt_id: &str,
+    rec_origin_receipt: &str,
+    rec_origin_run_id: &str,
+    rec_origin_attempt_id: &str,
+    expected_attempt_arg: &str,
+    reuse_dest: Option<ReuseDestCtx<'_>>,
+) -> Result<(), String> {
+    let is_aggregate = (matches!(task_id, "FULL" | "full") && scope_satisfies(scope, "full"))
+        || (matches!(task_id, "BATCH" | "batch") && scope_satisfies(scope, "batch"));
+    let case_ins =
+        cfg!(any(windows, target_os = "macos")) || crate::git::test_repo_case_insensitive(rdir);
+    if !is_aggregate {
+        let known_ids = super::paths::read_run_task_ids(rdir)
+            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+        if !receipt_leaf.is_empty()
+            && !known_ids.is_empty()
+            && known_ids.iter().any(|kid| {
+                super::paths::artifact_leaf_matches_task_id_mode(receipt_leaf, kid, case_ins)
+            })
+            && !super::paths::artifact_leaf_owner_match(receipt_leaf, task_id, &known_ids, case_ins)
+        {
+            return Err(format!("VERIFY_TASK_MISMATCH(got={task_id})"));
+        }
+        let dispatches = super::paths::load_dispatch_records(rdir)
+            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+        let task_disps: Vec<&super::paths::DispatchRecord> = dispatches
+            .iter()
+            .filter(|d| d.task_id.eq_ignore_ascii_case(task_id))
+            .collect();
+        if task_disps.iter().any(|d| d.task_id != task_id) {
+            return Err(format!("VERIFY_TASK_MISMATCH(got={task_id})"));
+        }
+        let has_usable = task_disps
+            .iter()
+            .any(|d| super::paths::is_usable_dispatch(d));
+        let live_fps = super::paths::load_live_plan_task_fps(rdir, run_dir_is_research(rdir))
+            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+        let live_fp = live_fps
+            .as_ref()
+            .and_then(|m| m.get(task_id))
+            .map(String::as_str);
+
+        if let Some(ref map) = live_fps {
+            if !map.contains_key(task_id) && (!task_disps.is_empty() || !rec_contract_fp.is_empty())
+            {
+                return Err(format!(
+                    "VERIFY_CONTRACT_MISMATCH: source task '{task_id}' absent from live plan"
+                ));
+            }
+        }
+
+        if task_disps.is_empty() {
+            if rec_attempt_seq.is_some() || !rec_attempt_id.is_empty() {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: receipt carries attempt_id={rec_attempt_id} for undispatched task '{task_id}'"
+                ));
+            }
+            if let Some(lfp) = live_fp {
+                if (reuse_dest.is_some() && rec_contract_fp.is_empty())
+                    || (!rec_contract_fp.is_empty() && rec_contract_fp != lfp)
+                {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source receipt contract_fingerprint missing or invalidated for '{task_id}'"
+                    ));
+                }
+            }
+            if let Some(dest) = reuse_dest {
+                if dest
+                    .dest_run_dir
+                    .is_some_and(|dd| is_same_run_dir(dd, rdir))
+                    && dest.dest_task_id == task_id
+                    && !dest.dest_contract_fp.is_empty()
+                    && (rec_contract_fp.is_empty() || rec_contract_fp != dest.dest_contract_fp)
+                {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source receipt contract_fingerprint does not match destination for '{task_id}'"
+                    ));
+                }
+            }
+        } else if has_usable {
+            let Some(seq) = rec_attempt_seq else {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISSING: AttemptAwareV2 receipt for dispatched task '{task_id}' missing attempt_seq/attempt_id"
+                ));
+            };
+            let Some(&d) = task_disps.iter().find(|d| d.attempt_seq == Some(seq)) else {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' does not exist in run"
+                ));
+            };
+            if !super::paths::is_usable_dispatch(d) {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' exited with non-completed outcome '{}'",
+                    d.exit_outcome
+                ));
+            }
+            if rec_contract_fp.is_empty() || rec_contract_fp != d.dispatch_fingerprint {
+                return Err(format!(
+                    "VERIFY_CONTRACT_MISMATCH: receipt contract_fingerprint missing or mismatched for attempt '{rec_attempt_id}'"
+                ));
+            }
+            if let Some(lfp) = live_fp {
+                if d.dispatch_fingerprint != lfp || rec_contract_fp != lfp {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source attempt '{rec_attempt_id}' contract invalidated"
+                    ));
+                }
+            }
+            if let Some(dest) = reuse_dest {
+                if d.state == "active" {
+                    let same_active_self = dest
+                        .dest_run_dir
+                        .is_some_and(|dd| is_same_run_dir(dd, rdir))
+                        && dest.dest_task_id == task_id
+                        && dest.dest_attempt_seq == Some(seq);
+                    if !same_active_self {
+                        return Err(format!(
+                            "VERIFY_ATTEMPT_MISMATCH: cannot reuse receipt from still-active attempt '{rec_attempt_id}'"
+                        ));
+                    }
+                }
+                if dest
+                    .dest_run_dir
+                    .is_some_and(|dd| is_same_run_dir(dd, rdir))
+                    && dest.dest_task_id == task_id
+                    && !dest.dest_contract_fp.is_empty()
+                    && rec_contract_fp != dest.dest_contract_fp
+                {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source attempt '{rec_attempt_id}' contract does not match destination"
+                    ));
+                }
+            } else if expected_attempt_arg.trim().is_empty() {
+                let latest_usable_seq = task_disps
+                    .iter()
+                    .filter(|x| super::paths::is_usable_dispatch(x))
+                    .filter_map(|x| x.attempt_seq)
+                    .max();
+                if let Some(max_s) = latest_usable_seq {
+                    if max_s > seq {
+                        return Err(format!(
+                            "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' was superseded by newer attempt '{task_id}#{max_s}'"
+                        ));
+                    }
+                }
+            }
+        } else {
+            if rec_attempt_seq.is_some() || !rec_attempt_id.is_empty() {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: attempt '{rec_attempt_id}' exited with non-completed outcome"
+                ));
+            }
+            if let Some(lfp) = live_fp {
+                if (reuse_dest.is_some() && rec_contract_fp.is_empty())
+                    || (!rec_contract_fp.is_empty() && rec_contract_fp != lfp)
+                {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source receipt contract_fingerprint missing or invalidated for '{task_id}'"
+                    ));
+                }
+            }
+            if let Some(dest) = reuse_dest {
+                if dest
+                    .dest_run_dir
+                    .is_some_and(|dd| is_same_run_dir(dd, rdir))
+                    && dest.dest_task_id == task_id
+                    && !dest.dest_contract_fp.is_empty()
+                    && (rec_contract_fp.is_empty() || rec_contract_fp != dest.dest_contract_fp)
+                {
+                    return Err(format!(
+                        "VERIFY_CONTRACT_MISMATCH: source receipt contract_fingerprint does not match destination for '{task_id}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    if rec_verifier_kind == "reused_receipt" {
+        if rec_reused_from_receipt.is_empty() || rec_origin_receipt.is_empty() {
+            return Err(
+                "VERIFY_CORRUPT: reused_receipt missing reused_from_receipt or origin_receipt"
+                    .to_string(),
+            );
+        }
+        for (hop_run_id, hop_attempt_id, hop_receipt, label) in [
+            (
+                rec_reused_from_run_id,
+                rec_reused_from_attempt_id,
+                rec_reused_from_receipt,
+                "reused_from",
+            ),
+            (
+                rec_origin_run_id,
+                rec_origin_attempt_id,
+                rec_origin_receipt,
+                "origin",
+            ),
+        ] {
+            if hop_attempt_id.is_empty() {
+                if hop_run_id.is_empty() {
+                    if let Some(inferred_rid) =
+                        super::paths::infer_run_id_from_receipt_hint(hop_receipt)
+                    {
+                        let hop_rdir =
+                            super::paths::resolve_sibling_run_dir(rdir, &inferred_rid, hop_receipt)
+                                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                        if let Some(hrdir) = hop_rdir {
+                            if super::paths::read_run_schema_mode(&hrdir)
+                                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?
+                                == super::paths::RunSchemaMode::AttemptAwareV2
+                            {
+                                return Err(format!(
+                                    "VERIFY_CORRUPT: provenance {label}_run_id missing for AttemptAwareV2 source '{inferred_rid}'"
+                                ));
+                            }
+                        }
+                    }
+                    if let Some((hp, hdisp)) =
+                        resolve_artifact_path(root, hop_receipt, ArtifactPurpose::VerifyReceipt)
+                    {
+                        if let Some(hrdir) = super::paths::run_dir_for_artifact(root, &hp) {
+                            if super::paths::read_run_schema_mode(&hrdir)
+                                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?
+                                == super::paths::RunSchemaMode::AttemptAwareV2
+                            {
+                                return Err(format!(
+                                    "VERIFY_CORRUPT: provenance {label}_run_id missing for AttemptAwareV2 source receipt"
+                                ));
+                            }
+                        }
+                        match std::fs::symlink_metadata(&hp) {
+                            Ok(_) => {
+                                let hraw = super::paths::read_nonlink_file_checked(
+                                    &hp,
+                                    &hdisp,
+                                    "VERIFY_CORRUPT",
+                                )
+                                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                                if let Ok(hkv) = parse_receipt_kv(&hraw) {
+                                    if hkv.get("run_id").is_some_and(|s| !s.is_empty())
+                                        || hkv.get("attempt_id").is_some_and(|s| !s.is_empty())
+                                        || hkv.get("attempt_seq").is_some_and(|s| !s.is_empty())
+                                    {
+                                        return Err(format!(
+                                            "VERIFY_CORRUPT: provenance {label}_run_id/{label}_attempt_id missing for source receipt"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "VERIFY_CORRUPT: cannot inspect provenance {label}_receipt: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let hop_rdir = super::paths::resolve_sibling_run_dir(rdir, hop_run_id, hop_receipt)
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                let Some(hrdir) = hop_rdir else {
+                    continue;
+                };
+                let hop_schema = super::paths::read_run_schema_mode(&hrdir)
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                if hop_schema != super::paths::RunSchemaMode::AttemptAwareV2 {
+                    continue;
+                }
+                let mut hkv_opt = None;
+                if let Some((hp, hdisp)) =
+                    resolve_artifact_path(root, hop_receipt, ArtifactPurpose::VerifyReceipt)
+                {
+                    if let Ok(hraw) =
+                        super::paths::read_nonlink_file_checked(&hp, &hdisp, "VERIFY_CORRUPT")
+                    {
+                        if let Ok(hkv) = parse_receipt_kv(&hraw) {
+                            if hkv.get("attempt_id").is_some_and(|s| !s.is_empty())
+                                || hkv.get("attempt_seq").is_some_and(|s| !s.is_empty())
+                            {
+                                return Err(format!(
+                                    "VERIFY_ATTEMPT_MISMATCH: provenance {label}_attempt_id missing for dispatched source receipt"
+                                ));
+                            }
+                            hkv_opt = Some(hkv);
+                        }
+                    }
+                }
+                let hop_task = hkv_opt
+                    .as_ref()
+                    .and_then(|m| m.get("task_id"))
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .or_else(|| {
+                        ((label == "reused_from" || hop_receipt == rec_reused_from_receipt)
+                            && !rec_reused_from_task_id.is_empty())
+                        .then_some(rec_reused_from_task_id)
+                    })
+                    .unwrap_or(task_id);
+                if matches!(hop_task, "FULL" | "full" | "BATCH" | "batch") {
+                    continue;
+                }
+                let hdisps = super::paths::load_dispatch_records(&hrdir)
+                    .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                if hdisps.iter().any(|d| {
+                    d.task_id.eq_ignore_ascii_case(hop_task) && super::paths::is_usable_dispatch(d)
+                }) {
+                    return Err(format!(
+                        "VERIFY_ATTEMPT_MISMATCH: provenance {label}_attempt_id required for dispatched task '{hop_task}'"
+                    ));
+                }
+                if reuse_dest.is_some() {
+                    let hop_fps =
+                        super::paths::load_live_plan_task_fps(&hrdir, run_dir_is_research(&hrdir))
+                            .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                    if let Some(ref map) = hop_fps {
+                        let Some(lfp) = map.get(hop_task).map(String::as_str) else {
+                            return Err(format!(
+                                "VERIFY_CONTRACT_MISMATCH: provenance {label} task '{hop_task}' absent from live plan"
+                            ));
+                        };
+                        if let Some(ref hkv) = hkv_opt {
+                            if hkv.get("contract_fingerprint").map(String::as_str) != Some(lfp) {
+                                return Err(format!(
+                                    "VERIFY_CONTRACT_MISMATCH: provenance {label} task '{hop_task}' contract invalidated"
+                                ));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if hop_run_id.is_empty() {
+                return Err(format!(
+                    "VERIFY_CORRUPT: provenance {label}_attempt_id '{hop_attempt_id}' requires {label}_run_id"
+                ));
+            }
+            let parsed_hop =
+                super::paths::DispatchAttemptId::parse(hop_attempt_id).map_err(|_| {
+                    format!("VERIFY_CORRUPT: invalid {label}_attempt_id '{hop_attempt_id}'")
+                })?;
+            let hop_rdir = super::paths::resolve_sibling_run_dir(rdir, hop_run_id, hop_receipt)
+                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+            let Some(hrdir) = hop_rdir else {
+                continue;
+            };
+            let hop_schema = super::paths::read_run_schema_mode(&hrdir)
+                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+            if hop_schema != super::paths::RunSchemaMode::AttemptAwareV2 {
+                continue;
+            }
+            let hdisps = super::paths::load_dispatch_records(&hrdir)
+                .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+            let Some(hrec) = hdisps
+                .iter()
+                .find(|d| d.task_id == parsed_hop.task_id && d.attempt_seq == Some(parsed_hop.seq))
+            else {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' not found"
+                ));
+            };
+            if hrec.state != "exited" || hrec.exit_outcome != "completed" {
+                return Err(format!(
+                    "VERIFY_ATTEMPT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' is not completed (state={}, outcome={})",
+                    hrec.state, hrec.exit_outcome
+                ));
+            }
+            if reuse_dest.is_some() {
+                let hop_fps =
+                    super::paths::load_live_plan_task_fps(&hrdir, run_dir_is_research(&hrdir))
+                        .map_err(|e| format!("VERIFY_CORRUPT: {}", e.message))?;
+                if let Some(ref map) = hop_fps {
+                    let Some(lfp) = map.get(&parsed_hop.task_id).map(String::as_str) else {
+                        return Err(format!(
+                            "VERIFY_CONTRACT_MISMATCH: provenance {label} task '{}' absent from live plan",
+                            parsed_hop.task_id
+                        ));
+                    };
+                    if hrec.dispatch_fingerprint != lfp {
+                        return Err(format!(
+                            "VERIFY_CONTRACT_MISMATCH: provenance {label} attempt '{hop_attempt_id}' contract invalidated"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2125,6 +2835,8 @@ fn test_verify_receipt_inner(
     wt_maps: Option<&TreeFingerprintMaps>,
     live_head_sha: Option<&str>,
     required_cases: &[RequiredTestCase],
+    expected_attempt_arg: &str,
+    reuse_dest: Option<ReuseDestCtx<'_>>,
 ) -> (
     VerifyReceiptResult,
     Option<ParsedVerifyReceipt>,
@@ -2362,6 +3074,144 @@ fn test_verify_receipt_inner(
     }
 
     let exit_int = kv["exit_code"].parse::<i32>().unwrap_or(-1);
+    let rec_run_id = kv.get("run_id").cloned().unwrap_or_default();
+    if !rec_run_id.is_empty() && !super::paths::valid_run_id(&rec_run_id) {
+        return fail_res(1, "VERIFY_CORRUPT: invalid run_id".to_string());
+    }
+    let (rec_attempt_seq, rec_attempt_id) = match (kv.get("attempt_seq"), kv.get("attempt_id")) {
+        (None, None) => (None, String::new()),
+        (Some(seq_s), Some(aid_s)) => {
+            let Some(seq) = super::paths::parse_canonical_attempt_seq(seq_s) else {
+                return fail_res(1, "VERIFY_CORRUPT: invalid attempt_seq".to_string());
+            };
+            let Ok(parsed_aid) = super::paths::DispatchAttemptId::parse(aid_s) else {
+                return fail_res(1, "VERIFY_CORRUPT: invalid attempt_id".to_string());
+            };
+            if parsed_aid.task_id != kv["task_id"] || parsed_aid.seq != seq {
+                return fail_res(
+                    1,
+                    "VERIFY_CORRUPT: conflicting task_id/attempt_seq/attempt_id".to_string(),
+                );
+            }
+            (Some(seq), parsed_aid.as_string())
+        }
+        _ => {
+            return fail_res(
+                1,
+                "VERIFY_CORRUPT: attempt_seq and attempt_id must appear together".to_string(),
+            );
+        }
+    };
+    let rec_fp_version = kv.get("fp_version").cloned().unwrap_or_default();
+    if !rec_fp_version.is_empty()
+        && rec_fp_version != super::fingerprint::CANONICAL_FINGERPRINT_VERSION
+    {
+        return fail_res(
+            1,
+            format!("VERIFY_CORRUPT: unsupported fp_version '{rec_fp_version}'"),
+        );
+    }
+    let rec_plan_fp = kv.get("plan_fingerprint").cloned().unwrap_or_default();
+    if !rec_plan_fp.is_empty()
+        && !(is_hex64_lower(&rec_plan_fp)
+            || (rec_plan_fp.len() == 16
+                && rec_plan_fp
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))))
+    {
+        return fail_res(1, "VERIFY_CORRUPT: invalid plan_fingerprint".to_string());
+    }
+    let rec_contract_fp = kv.get("contract_fingerprint").cloned().unwrap_or_default();
+    if !rec_contract_fp.is_empty() && !is_hex64_lower(&rec_contract_fp) {
+        return fail_res(
+            1,
+            "VERIFY_CORRUPT: invalid contract_fingerprint".to_string(),
+        );
+    }
+    let rec_verifier_kind = kv.get("verifier_kind").cloned().unwrap_or_default();
+    if !rec_verifier_kind.is_empty()
+        && !matches!(rec_verifier_kind.as_str(), "fresh" | "reused_receipt")
+    {
+        return fail_res(
+            1,
+            format!("VERIFY_CORRUPT: invalid verifier_kind '{rec_verifier_kind}'"),
+        );
+    }
+    let rec_reused_from_receipt = kv.get("reused_from_receipt").cloned().unwrap_or_default();
+    let rec_reused_from_run_id = kv.get("reused_from_run_id").cloned().unwrap_or_default();
+    let rec_reused_from_task_id = kv.get("reused_from_task_id").cloned().unwrap_or_default();
+    let rec_reused_from_attempt_id = kv
+        .get("reused_from_attempt_id")
+        .cloned()
+        .unwrap_or_default();
+    let rec_origin_receipt = kv.get("origin_receipt").cloned().unwrap_or_default();
+    let rec_origin_run_id = kv.get("origin_run_id").cloned().unwrap_or_default();
+    let rec_origin_attempt_id = kv.get("origin_attempt_id").cloned().unwrap_or_default();
+    let rec_reused_read_paths = kv.get("reused_read_paths").cloned().unwrap_or_default();
+    let rec_reused_base_sha = kv.get("reused_base_sha").cloned().unwrap_or_default();
+    let has_reuse_meta = !rec_reused_from_receipt.is_empty()
+        || !rec_reused_from_run_id.is_empty()
+        || !rec_reused_from_task_id.is_empty()
+        || !rec_reused_from_attempt_id.is_empty()
+        || !rec_origin_receipt.is_empty()
+        || !rec_origin_run_id.is_empty()
+        || !rec_origin_attempt_id.is_empty()
+        || !rec_reused_read_paths.is_empty()
+        || !rec_reused_base_sha.is_empty()
+        || kv.contains_key("reused_at_utc");
+    if rec_verifier_kind == "fresh" && has_reuse_meta {
+        return fail_res(
+            1,
+            "VERIFY_CORRUPT: fresh receipt cannot carry reuse provenance fields".to_string(),
+        );
+    }
+    if rec_reused_base_sha.is_empty() != rec_reused_read_paths.is_empty() {
+        return fail_res(
+            1,
+            "VERIFY_CORRUPT: reused_base_sha and reused_read_paths must appear together"
+                .to_string(),
+        );
+    }
+    if !rec_reused_base_sha.is_empty() && !is_hex40(&rec_reused_base_sha) {
+        return fail_res(1, "VERIFY_CORRUPT: invalid reused_base_sha".to_string());
+    }
+    if !rec_reused_read_paths.is_empty() {
+        let raw_entries: Vec<&str> = rec_reused_read_paths.split(',').map(str::trim).collect();
+        if raw_entries.is_empty() || !raw_entries.iter().all(|p| is_canonical_reused_read_path(p)) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid reused_read_paths".to_string());
+        }
+    }
+    for (k, v) in [
+        ("reused_from_receipt", &rec_reused_from_receipt),
+        ("reused_from_task_id", &rec_reused_from_task_id),
+        ("origin_receipt", &rec_origin_receipt),
+    ] {
+        if crate::fs::has_control_chars(v) {
+            return fail_res(1, format!("VERIFY_CORRUPT: invalid {k}"));
+        }
+    }
+    for (k, v) in [
+        ("reused_from_run_id", &rec_reused_from_run_id),
+        ("origin_run_id", &rec_origin_run_id),
+    ] {
+        if !v.is_empty() && !super::paths::valid_run_id(v) {
+            return fail_res(1, format!("VERIFY_CORRUPT: invalid {k}"));
+        }
+    }
+    for (k, v) in [
+        ("reused_from_attempt_id", &rec_reused_from_attempt_id),
+        ("origin_attempt_id", &rec_origin_attempt_id),
+    ] {
+        if !v.is_empty() && super::paths::DispatchAttemptId::parse(v).is_err() {
+            return fail_res(1, format!("VERIFY_CORRUPT: invalid {k}"));
+        }
+    }
+    if let Some(reused_at) = kv.get("reused_at_utc") {
+        if !valid_timestamp_utc(reused_at) {
+            return fail_res(1, "VERIFY_CORRUPT: invalid reused_at_utc".to_string());
+        }
+    }
+
     let summary = ReceiptSummary {
         task_id: kv["task_id"].clone(),
         scope: kv["scope"].clone(),
@@ -2370,8 +3220,21 @@ fn test_verify_receipt_inner(
         log_path: kv["log_path"].clone(),
         failure_kind: kv.get("failure_kind").cloned().unwrap_or_default(),
         head_sha: kv["head_sha"].clone(),
+        run_id: rec_run_id.clone(),
+        attempt_seq: rec_attempt_seq,
+        attempt_id: rec_attempt_id.clone(),
+        contract_fingerprint: rec_contract_fp,
     };
     let fail_sum = |code: i32, msg: String| fail_res_with_summary(code, msg, Some(summary.clone()));
+
+    // F04: Trusted run-level schema check prevents silent legacy downgrade on AttemptAwareV2 runs.
+    let receipt_run_schema = match super::paths::run_dir_for_artifact(root, &full_receipt) {
+        Some(rdir) => match super::paths::read_run_schema_mode(&rdir) {
+            Ok(mode) => Some((rdir, mode)),
+            Err(e) => return fail_sum(1, e.message),
+        },
+        None => None,
+    };
     if kv["status"] == "UNPROVEN" {
         let reason = kv
             .get("unproven_reason")
@@ -2394,6 +3257,84 @@ fn test_verify_receipt_inner(
                 kv["exit_code"], kv["status"]
             ),
         );
+    }
+    if let Some((ref rdir, super::paths::RunSchemaMode::AttemptAwareV2)) = receipt_run_schema {
+        if rec_run_id.is_empty() || rec_fp_version.is_empty() || rec_verifier_kind.is_empty() {
+            return fail_sum(
+                1,
+                "VERIFY_ATTEMPT_MISSING: AttemptAwareV2 receipt missing mandatory identity fields (run_id/fp_version/verifier_kind)".to_string(),
+            );
+        }
+        if let Some(expected_rid) = rdir.file_name().and_then(|n| n.to_str()) {
+            if !super::paths::run_id_eq(&rec_run_id, expected_rid) {
+                return fail_sum(
+                    1,
+                    format!(
+                        "VERIFY_RUN_MISMATCH: receipt run_id={rec_run_id} expected={expected_rid}"
+                    ),
+                );
+            }
+        }
+    }
+    if !expected_attempt_arg.trim().is_empty() {
+        let exp = match super::paths::DispatchAttemptId::parse(expected_attempt_arg) {
+            Ok(v) => v,
+            Err(_) => {
+                return fail_sum(
+                    1,
+                    format!(
+                        "VERIFY_CHECK_FAIL: invalid --attempt-id '{}'",
+                        expected_attempt_arg.trim()
+                    ),
+                );
+            }
+        };
+        if rec_attempt_id.is_empty() {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_ATTEMPT_MISSING: receipt missing attempt_id (expected={})",
+                    exp.as_string()
+                ),
+            );
+        }
+        if rec_attempt_id != exp.as_string() {
+            return fail_sum(
+                1,
+                format!(
+                    "VERIFY_ATTEMPT_MISMATCH: expected={} got={rec_attempt_id}",
+                    exp.as_string()
+                ),
+            );
+        }
+    }
+    if let Some((ref rdir, super::paths::RunSchemaMode::AttemptAwareV2)) = receipt_run_schema {
+        let receipt_leaf = full_receipt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if let Err(msg) = validate_v2_receipt_attempt_and_provenance(
+            root,
+            rdir,
+            receipt_leaf,
+            &kv["task_id"],
+            &kv["scope"],
+            rec_attempt_seq,
+            &rec_attempt_id,
+            &summary.contract_fingerprint,
+            &rec_verifier_kind,
+            &rec_reused_from_receipt,
+            &rec_reused_from_run_id,
+            &rec_reused_from_task_id,
+            &rec_reused_from_attempt_id,
+            &rec_origin_receipt,
+            &rec_origin_run_id,
+            &rec_origin_attempt_id,
+            expected_attempt_arg,
+            reuse_dest,
+        ) {
+            return fail_sum(1, msg);
+        }
     }
     if !required_cases.is_empty() {
         let Some(ref proven) = parsed_proven_cases else {
@@ -4866,12 +5807,13 @@ fn probe_shell_supports_pipefail(shell: &Path) -> bool {
     )
 }
 
-/// Optional required-case proof settings for `verify-run`.
+/// Optional required-case proof and attempt identity settings for `verify-run`.
 #[derive(Debug, Clone, Default)]
 pub struct VerifyCaseOptions<'a> {
     pub required_cases: &'a [String],
     pub test_results_format: &'a str,
     pub test_results_file: &'a str,
+    pub attempt_id: &'a str,
 }
 
 /// Executes `verify_cmd` with optional receipt reuse, explicit timeout, and required-case proof.
@@ -5209,19 +6151,36 @@ fn resolve_dest_log_owner(
         ));
     }
 
-    if let Some(&explicit_owner) = explicit_owners.first() {
-        // Any non-zero-duration legacy producer with a different task_id conflicts with explicit_owner.
-        for (p, kv) in &legacy_claimants {
-            let dur = kv
+    // Helper for `legacy_claimants` (receipts lacking explicit `log_owner`):
+    // new-format fresh receipts with logs always emit `log_owner` and enter `explicit_owners`
+    // above, while `verifier_kind=reused_receipt` explicitly identifies reused copies even if
+    // `log_owner` is absent; legacy copies without `log_owner` fall back to `duration_ms == 0`.
+    let is_reused_copy = |kv: &HashMap<String, String>| -> bool {
+        kv.get("verifier_kind").map(|s| s.trim()) == Some("reused_receipt")
+            || kv
                 .get("duration_ms")
                 .map(|s| s.trim())
-                .and_then(|s| s.parse::<u128>().ok());
+                .and_then(|s| s.parse::<u128>().ok())
+                == Some(0)
+    };
+    let is_original_producer = |kv: &HashMap<String, String>| -> bool {
+        kv.get("verifier_kind").map(|s| s.trim()) != Some("reused_receipt")
+            && kv
+                .get("duration_ms")
+                .map(|s| s.trim())
+                .and_then(|s| s.parse::<u128>().ok())
+                .is_some_and(|d| d > 0)
+    };
+
+    if let Some(&explicit_owner) = explicit_owners.first() {
+        // Any original producer with a different task_id conflicts with explicit_owner.
+        for (p, kv) in &legacy_claimants {
             let tid = kv
                 .get("task_id")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            if dur != Some(0) && tid != explicit_owner {
+            if !is_reused_copy(kv) && tid != explicit_owner {
                 return Err(fail(
                     format!(
                         "VERIFY_RUN_FAIL: ambiguous log ownership for {log_rel}; explicit log_owner {explicit_owner} conflicts with legacy producer {tid} via receipt {}",
@@ -5248,12 +6207,9 @@ fn resolve_dest_log_owner(
     }
     if distinct_tasks.len() == 1 {
         let owner = distinct_tasks[0];
-        let has_nonzero_producer = legacy_claimants.iter().any(|(_, kv)| {
-            kv.get("duration_ms")
-                .map(|s| s.trim())
-                .and_then(|s| s.parse::<u128>().ok())
-                .is_some_and(|d| d > 0)
-        });
+        let has_nonzero_producer = legacy_claimants
+            .iter()
+            .any(|(_, kv)| is_original_producer(kv));
         if !has_nonzero_producer {
             return Err(fail(
                 format!(
@@ -5265,8 +6221,8 @@ fn resolve_dest_log_owner(
         return Ok(Some(owner.to_string()));
     }
 
-    // Multiple distinct legacy task_ids without `log_owner`: prove a unique non-zero-duration
-    // original producer whose provenance tuple matches every `duration_ms=0` reuse copy.
+    // Multiple distinct legacy task_ids without `log_owner`: prove a unique original producer
+    // whose provenance tuple matches every reuse copy.
     type ProvTuple<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
     fn prov_tuple(kv: &HashMap<String, String>) -> Option<ProvTuple<'_>> {
         let get = |k: &str| kv.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -5281,16 +6237,12 @@ fn resolve_dest_log_owner(
     let mut orig_producers: Vec<(&str, ProvTuple<'_>, &PathBuf)> = Vec::new();
     let mut zero_copies: Vec<(&PathBuf, &HashMap<String, String>)> = Vec::new();
     for (p, kv) in &legacy_claimants {
-        let dur = kv
-            .get("duration_ms")
-            .map(|s| s.trim())
-            .and_then(|s| s.parse::<u128>().ok());
         let tid = kv
             .get("task_id")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
-        if dur.is_some_and(|d| d > 0) {
+        if is_original_producer(kv) {
             if let Some(pt) = prov_tuple(kv) {
                 orig_producers.push((tid, pt, p));
             } else {
@@ -5324,8 +6276,7 @@ fn resolve_dest_log_owner(
     }
     let (orig_owner, orig_pt, orig_path) = orig_producers[0];
     for (zp, zkv) in &zero_copies {
-        let z_dur = zkv.get("duration_ms").map(|s| s.trim());
-        if z_dur != Some("0") || prov_tuple(zkv) != Some(orig_pt) {
+        if !is_reused_copy(zkv) || prov_tuple(zkv) != Some(orig_pt) {
             return Err(fail(
                 format!(
                     "VERIFY_RUN_FAIL: ambiguous log ownership for {log_rel}; receipt {} does not match original producer {} provenance",
@@ -5980,9 +6931,92 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             }
         }
     }
-    let receipt_lease =
-        authorize_verify_write_target(&repo_root, &full_receipt, scoped_task, None)?;
-    let log_lease = authorize_verify_write_target(&repo_root, &full_log, scoped_task, None)?;
+    // SEC-02 / P2 #5 / P3 #12: Validate B3_DISPATCH_ATTEMPT_ID strictly (fail closed on
+    // non-UTF-8 or conflict with --attempt-id, and require --task-id whenever attempt_id is set).
+    let env_attempt_opt = match std::env::var("B3_DISPATCH_ATTEMPT_ID") {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: B3_DISPATCH_ATTEMPT_ID contains non-UTF-8 data",
+                1,
+            ));
+        }
+    };
+    let cli_attempt_opt =
+        (!case_opts.attempt_id.trim().is_empty()).then(|| case_opts.attempt_id.trim().to_string());
+    let explicit_attempt = match (cli_attempt_opt, env_attempt_opt) {
+        (Some(cli_raw), Some(env_raw)) => {
+            let cli_p = super::paths::DispatchAttemptId::parse(&cli_raw).map_err(|_| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: invalid --attempt-id '{cli_raw}'"),
+                    1,
+                )
+            })?;
+            let env_p = super::paths::DispatchAttemptId::parse(&env_raw).map_err(|_| {
+                fail(
+                    format!("VERIFY_RUN_FAIL: invalid B3_DISPATCH_ATTEMPT_ID '{env_raw}'"),
+                    1,
+                )
+            })?;
+            if cli_p != env_p {
+                return Err(fail(
+                    format!(
+                        "STATE_OWNERSHIP: --attempt-id '{}' conflicts with B3_DISPATCH_ATTEMPT_ID '{}'",
+                        cli_p.as_string(),
+                        env_p.as_string()
+                    ),
+                    1,
+                ));
+            }
+            Some(cli_p)
+        }
+        (Some(raw), None) => Some(
+            super::paths::DispatchAttemptId::parse(&raw)
+                .map_err(|_| fail(format!("VERIFY_RUN_FAIL: invalid --attempt-id '{raw}'"), 1))?,
+        ),
+        (None, Some(raw)) => Some(super::paths::DispatchAttemptId::parse(&raw).map_err(|_| {
+            fail(
+                format!("VERIFY_RUN_FAIL: invalid B3_DISPATCH_ATTEMPT_ID '{raw}'"),
+                1,
+            )
+        })?),
+        (None, None) => None,
+    };
+    if let Some(ref parsed) = explicit_attempt {
+        match scoped_task {
+            Some(tid) if parsed.task_id == tid => {}
+            Some(tid) => {
+                return Err(fail(
+                    format!(
+                        "VERIFY_RUN_FAIL: --attempt-id '{}' does not match --task-id '{tid}'",
+                        parsed.as_string()
+                    ),
+                    1,
+                ));
+            }
+            None => {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: --attempt-id / B3_DISPATCH_ATTEMPT_ID requires --task-id",
+                    1,
+                ));
+            }
+        }
+    }
+    let receipt_lease = super::paths::authorize_verify_write_target_with_attempt(
+        &repo_root,
+        &full_receipt,
+        scoped_task,
+        explicit_attempt.as_ref(),
+        None,
+    )?;
+    let log_lease = super::paths::authorize_verify_write_target_with_attempt(
+        &repo_root,
+        &full_log,
+        scoped_task,
+        explicit_attempt.as_ref(),
+        None,
+    )?;
     // Receipt and log destinations must always belong to the same canonical run (both for fresh
     // execution and cross-run `--reuse-from`, which materializes destination-run logs).
     let receipt_run = super::paths::run_dir_for_artifact(&repo_root, &full_receipt);
@@ -6016,9 +7050,102 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         ));
     }
     let write_lease = log_lease;
+    let dest_schema_mode = match receipt_run.as_deref() {
+        Some(rr) => super::paths::read_run_schema_mode(rr)?,
+        None => super::paths::RunSchemaMode::LegacyV1,
+    };
+    let dest_run_id = receipt_run
+        .as_deref()
+        .and_then(|rr| rr.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    match std::env::var("B3_RUN_ID") {
+        Ok(v) if !v.trim().is_empty() => {
+            let env_rid = v.trim();
+            if !super::paths::valid_run_id(env_rid) {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: invalid B3_RUN_ID '{env_rid}'"),
+                    1,
+                ));
+            }
+            if dest_run_id.is_empty() || !super::paths::run_id_eq(env_rid, &dest_run_id) {
+                return Err(fail(
+                    format!(
+                        "STATE_OWNERSHIP: B3_RUN_ID '{env_rid}' does not match destination run '{}'",
+                        if dest_run_id.is_empty() {
+                            "none"
+                        } else {
+                            dest_run_id.as_str()
+                        }
+                    ),
+                    1,
+                ));
+            }
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(fail(
+                "STATE_OWNERSHIP: B3_RUN_ID contains non-UTF-8 data",
+                1,
+            ));
+        }
+    }
+    let emit_v2_identity =
+        receipt_run.is_none() || dest_schema_mode == super::paths::RunSchemaMode::AttemptAwareV2;
+    let bound_dispatch_rec = write_lease.bound_dispatch_record().cloned();
+    let (dest_plan_fp, dest_contract_fp) = if emit_v2_identity {
+        let mut plan_fp = String::new();
+        let mut contract_fp = bound_dispatch_rec
+            .as_ref()
+            .map(|b| b.dispatch_fingerprint.clone())
+            .unwrap_or_default();
+        if let Some(rr) = receipt_run.as_deref() {
+            let is_rs = run_dir_is_research(rr);
+            let live_fps = super::paths::load_live_plan_task_fps(rr, is_rs)?;
+            if let Some(ref brec) = bound_dispatch_rec {
+                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+            }
+            if let Ok((Some(plan), _)) =
+                super::runs::load_optional_dispatch_context(rr, is_rs, None)
+            {
+                plan_fp = plan.whole_plan_fingerprint.clone();
+                if contract_fp.is_empty() {
+                    if let Some(tid) = scoped_task {
+                        if let Some(task) = plan.tasks.iter().find(|t| t.id == tid) {
+                            if let Ok(tfp) = super::plan::compute_task_contract_fp(&plan, task) {
+                                contract_fp = tfp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (plan_fp, contract_fp)
+    } else {
+        (String::new(), String::new())
+    };
     let recheck_write_targets = || -> Result<(), B3Error> {
-        authorize_verify_write_target(&repo_root, &full_receipt, scoped_task, Some(&write_lease))?;
-        authorize_verify_write_target(&repo_root, &full_log, scoped_task, Some(&write_lease))?;
+        super::paths::authorize_verify_write_target_with_attempt(
+            &repo_root,
+            &full_receipt,
+            scoped_task,
+            explicit_attempt.as_ref(),
+            Some(&write_lease),
+        )?;
+        super::paths::authorize_verify_write_target_with_attempt(
+            &repo_root,
+            &full_log,
+            scoped_task,
+            explicit_attempt.as_ref(),
+            Some(&write_lease),
+        )?;
+        if emit_v2_identity {
+            if let (Some(rr), Some(brec)) = (receipt_run.as_deref(), bound_dispatch_rec.as_ref()) {
+                let live_fps = super::paths::load_live_plan_task_fps(rr, run_dir_is_research(rr))?;
+                validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
+            }
+        }
         Ok(())
     };
     let acquire_verify_mutation_lock =
@@ -6222,6 +7349,13 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 shared_maps.as_ref(),
                 shared_head,
                 &parsed_required_cases,
+                "",
+                Some(ReuseDestCtx {
+                    dest_run_dir: receipt_run.as_deref(),
+                    dest_task_id: &eff_task_id,
+                    dest_attempt_seq: bound_dispatch_rec.as_ref().and_then(|b| b.attempt_seq),
+                    dest_contract_fp: &dest_contract_fp,
+                }),
             );
             if vr.code == 0 {
                 if let Some(ParsedVerifyReceipt {
@@ -6254,7 +7388,54 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     // Recheck destination non-link status and ownership unconditionally (even when
                     // `same_file` matched via `canonicalize`) to guard against concurrent symlink swaps.
                     check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
-                    if !same_file {
+                    let same_file_identity_matches = !emit_v2_identity
+                        || (match bound_dispatch_rec.as_ref().and_then(|b| b.attempt_seq) {
+                            Some(seq) => {
+                                kv.get("attempt_seq")
+                                    .and_then(|s| super::paths::parse_canonical_attempt_seq(s))
+                                    == Some(seq)
+                            }
+                            None => true,
+                        } && (dest_run_id.is_empty()
+                            || kv
+                                .get("run_id")
+                                .is_some_and(|rid| super::paths::run_id_eq(rid, &dest_run_id)))
+                            && (dest_contract_fp.is_empty()
+                                || kv.get("contract_fingerprint").map(String::as_str)
+                                    == Some(dest_contract_fp.as_str()))
+                            && (dest_plan_fp.is_empty()
+                                || kv.get("plan_fingerprint").map(String::as_str)
+                                    == Some(dest_plan_fp.as_str()))
+                            && kv.get("fp_version").map(String::as_str)
+                                == Some(super::fingerprint::CANONICAL_FINGERPRINT_VERSION)
+                            && kv.get("verifier_kind").is_some_and(|v| !v.is_empty()));
+                    let cand_is_active_self = bound_dispatch_rec.as_ref().is_some_and(|b| {
+                        b.is_active
+                            && b.attempt_seq.is_some()
+                            && existing_task == eff_task_id
+                            && kv
+                                .get("attempt_seq")
+                                .and_then(|s| super::paths::parse_canonical_attempt_seq(s))
+                                == b.attempt_seq
+                            && super::paths::run_dir_for_artifact(&repo_root, &cand_full)
+                                .is_some_and(|cr| {
+                                    receipt_run
+                                        .as_deref()
+                                        .is_some_and(|dr| is_same_run_dir(dr, &cr))
+                                })
+                    });
+                    if cand_is_active_self && (!same_file || !same_file_identity_matches) {
+                        continue;
+                    }
+                    if !same_file || !same_file_identity_matches {
+                        let reuse_read_prov = if emit_v2_identity {
+                            match resolve_reuse_read_provenance(&repo_root, &cand_full, &kv) {
+                                Some(p) => Some(p),
+                                None => continue,
+                            }
+                        } else {
+                            None
+                        };
                         let reused_log_path = kv["log_path"].trim();
                         let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
                             .then(|| kv.get("log_sha256").cloned())
@@ -6448,6 +7629,74 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         {
                             receipt_fields.push(format!("proven_cases={pc}"));
                             receipt_fields.push(format!("proven_cases_sha256={psha}"));
+                        }
+                        if emit_v2_identity {
+                            append_v2_receipt_identity_fields(
+                                &mut receipt_fields,
+                                &dest_run_id,
+                                bound_dispatch_rec.as_ref(),
+                                &dest_plan_fp,
+                                &dest_contract_fp,
+                                "reused_receipt",
+                            );
+                            let src_run_id = kv
+                                .get("run_id")
+                                .filter(|s| !s.is_empty())
+                                .cloned()
+                                .or_else(|| {
+                                    super::paths::run_dir_for_artifact(&repo_root, &cand_full)
+                                        .and_then(|d| {
+                                            d.file_name().map(|n| n.to_string_lossy().into_owned())
+                                        })
+                                })
+                                .unwrap_or_default();
+                            let src_attempt_id = kv.get("attempt_id").cloned().unwrap_or_default();
+                            // P1 #2: When candidate is already a reused receipt, propagate origin_*
+                            // verbatim without mixing intermediate hop's run_id/attempt_id into origin.
+                            let cand_is_reused = kv.get("verifier_kind").map(String::as_str)
+                                == Some("reused_receipt")
+                                || kv.get("origin_receipt").is_some_and(|s| !s.is_empty());
+                            let (orig_receipt, orig_run_id, orig_attempt_id) = if cand_is_reused {
+                                (
+                                    kv.get("origin_receipt")
+                                        .filter(|s| !s.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| cand_disp.clone()),
+                                    kv.get("origin_run_id").cloned().unwrap_or_default(),
+                                    kv.get("origin_attempt_id").cloned().unwrap_or_default(),
+                                )
+                            } else {
+                                (
+                                    cand_disp.clone(),
+                                    src_run_id.clone(),
+                                    src_attempt_id.clone(),
+                                )
+                            };
+                            receipt_fields.push(format!("reused_from_receipt={cand_disp}"));
+                            if !src_run_id.is_empty() {
+                                receipt_fields.push(format!("reused_from_run_id={src_run_id}"));
+                            }
+                            receipt_fields.push(format!("reused_from_task_id={existing_task}"));
+                            if !src_attempt_id.is_empty() {
+                                receipt_fields
+                                    .push(format!("reused_from_attempt_id={src_attempt_id}"));
+                            }
+                            receipt_fields.push(format!("origin_receipt={orig_receipt}"));
+                            if !orig_run_id.is_empty() {
+                                receipt_fields.push(format!("origin_run_id={orig_run_id}"));
+                            }
+                            if !orig_attempt_id.is_empty() {
+                                receipt_fields.push(format!("origin_attempt_id={orig_attempt_id}"));
+                            }
+                            if let Some((ref rbase, ref rreads)) = reuse_read_prov {
+                                if !rreads.is_empty() {
+                                    receipt_fields
+                                        .push(format!("reused_read_paths={}", rreads.join(",")));
+                                    receipt_fields.push(format!("reused_base_sha={rbase}"));
+                                }
+                            }
+                            receipt_fields
+                                .push(format!("reused_at_utc={}", format_utc_iso8601_now()));
                         }
                         receipt_fields.push(format!("timestamp_utc={}", kv["timestamp_utc"]));
                         let receipt_body = receipt_fields.join("\n") + "\n";
@@ -7026,6 +8275,16 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         if let Some(ref lsha) = fresh_log_sha {
             receipt_fields.push(format!("log_sha256={lsha}"));
         }
+        if emit_v2_identity {
+            append_v2_receipt_identity_fields(
+                &mut receipt_fields,
+                &dest_run_id,
+                bound_dispatch_rec.as_ref(),
+                &dest_plan_fp,
+                &dest_contract_fp,
+                "fresh",
+            );
+        }
         receipt_fields.push(format!("timestamp_utc={ts_utc}"));
         if !log_disp_now.eq_ignore_ascii_case("none") {
             receipt_fields.push(format!("log_owner={eff_task_id}"));
@@ -7198,6 +8457,35 @@ pub fn verify_check_with_case_options(
     expected_scope: &str,
     required_cases_raw: &[String],
 ) -> Result<(String, i32), B3Error> {
+    verify_check_with_case_and_attempt_options(
+        repo_root_raw,
+        receipt_path,
+        expected_cmd,
+        relevant_paths,
+        ignore_dirty_paths,
+        target_commit_sha,
+        has_target_commit_sha,
+        expected_scope,
+        required_cases_raw,
+        "",
+    )
+}
+
+/// Validates a `b3-verify-v1` receipt for `verify-check` with optional `--expected-scope`,
+/// repeatable `--required-case` targets, and optional `--attempt-id` binding.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_check_with_case_and_attempt_options(
+    repo_root_raw: &str,
+    receipt_path: &str,
+    expected_cmd: &str,
+    relevant_paths: &str,
+    ignore_dirty_paths: &str,
+    target_commit_sha: &str,
+    has_target_commit_sha: bool,
+    expected_scope: &str,
+    required_cases_raw: &[String],
+    expected_attempt_id: &str,
+) -> Result<(String, i32), B3Error> {
     if has_target_commit_sha && target_commit_sha.trim().is_empty() {
         return Err(fail("VERIFY_CHECK_FAIL: empty --target-commit-sha", 1));
     }
@@ -7209,7 +8497,7 @@ pub fn verify_check_with_case_options(
     })?;
     let ignored = split_path_csv_checked(ignore_dirty_paths, "VERIFY_CHECK_FAIL", true, None)?;
     let repo_root = normalize_repo_root(repo_root_raw)?;
-    let res = test_verify_receipt_checked_with_cases(
+    let res = test_verify_receipt_checked_with_cases_and_attempt(
         &repo_root,
         receipt_path,
         &ignored,
@@ -7218,6 +8506,7 @@ pub fn verify_check_with_case_options(
         target_commit_sha,
         expected_scope,
         &parsed_required_cases,
+        expected_attempt_id,
     );
     Ok((res.message, res.code))
 }
@@ -7680,7 +8969,7 @@ mod tests {
         let cur_env = super::compute_verify_env_hash();
         let mk = |status: &str, exit_code: i32, extra: &str| {
             format!(
-                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code={exit_code}\nstatus={status}\nduration_ms=5\n{extra}command=echo ok\nenv_hash={cur_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code={exit_code}\nstatus={status}\nduration_ms=5\n{extra}command=echo ok\nenv_hash={cur_env}\nlog_path={log_path}\nrun_id={run_id}\nfp_version=b3-fp-v1\nverifier_kind=fresh\ntimestamp_utc=2026-12-01T00:00:00Z\n",
                 fp.tree_hash
             )
         };
@@ -7748,7 +9037,7 @@ mod tests {
         write_atomic_lf(
             Path::new(&rec_path),
             &format!(
-                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code=0\nstatus=PASS\nduration_ms=5\ncommand=echo ok\nenv_hash={mismatched_env}\nlog_path={log_path}\ntimestamp_utc=2026-12-01T00:00:00Z\n",
+                "schema=b3-verify-v1\ntask_id=T1\nscope=scoped\nhead_sha={head_sha}\ntree_hash={}\nrelevant_paths=ALL\nexit_code=0\nstatus=PASS\nduration_ms=5\ncommand=echo ok\nenv_hash={mismatched_env}\nlog_path={log_path}\nrun_id={run_id}\nfp_version=b3-fp-v1\nverifier_kind=fresh\ntimestamp_utc=2026-12-01T00:00:00Z\n",
                 fp.tree_hash
             ),
         )

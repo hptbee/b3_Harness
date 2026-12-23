@@ -857,7 +857,21 @@ fn s02_stale_verify_changed_contracts_and_failed_logs() {
 - verification: echo fail-details; exit 1
 "#;
     h.write_plan(plan_v1);
+    let fp1_v1 = h.task_fp("T001");
     let fp2_v1 = h.task_fp("T002");
+
+    // Register active dispatch for T001 before verify-run so T001.verify binds attempt_id=T001#1.
+    let (dc, do_out, do_err) = h.dispatch_record(
+        "T001",
+        "a1",
+        "2",
+        &fp1_v1,
+        "SHARED_DISJOINT_WRITES",
+        &h.repo,
+        "src/a.rs",
+        "",
+    );
+    assert_eq!(dc, 0, "{do_out}\n{do_err}");
 
     // T001: verify output_ready working tree, then mutate src/a.rs so receipt becomes stale.
     write_lf(&h.repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
@@ -895,18 +909,6 @@ fn s02_stale_verify_changed_contracts_and_failed_logs() {
         header = h.progress_header(&base_sha, "2"),
         fp1 = h.task_fp("T001")
     );
-    // Register active dispatch for T001 so in_progress row is valid.
-    let (dc, do_out, do_err) = h.dispatch_record(
-        "T001",
-        "a1",
-        "2",
-        &h.task_fp("T001"),
-        "SHARED_DISJOINT_WRITES",
-        &h.repo,
-        "src/a.rs",
-        "",
-    );
-    assert_eq!(dc, 0, "{do_out}\n{do_err}");
     h.write_progress(&progress);
 
     // Default (--include-logs=false): compact output omits log body, includes log= path reference.
@@ -1673,7 +1675,17 @@ fn dispatch_snapshot_completed_dispatch_only_input_is_checked() {
         "",
     );
     assert_eq!(code, 0, "{out}\n{err}");
-    assert_stale();
+    let (_, after_retry, raw_retry) = h.run_check_json(&[]);
+    assert!(
+        json_str_array(&after_retry, "valid_completed_work").is_empty(),
+        "{raw_retry}"
+    );
+    assert!(
+        json_str_array(&after_retry, "stale_or_unproven_work")
+            .iter()
+            .any(|reason| reason == "T001:UNPROVEN_SHIP_DISPATCH"),
+        "{raw_retry}"
+    );
 }
 
 #[test]
@@ -2178,7 +2190,7 @@ fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
     assert!(
         json_str_array(&json, "stale_or_unproven_work")
             .iter()
-            .any(|reason| reason.contains(input)),
+            .any(|reason| reason == "T001:UNPROVEN_SHIP_DISPATCH"),
         "{raw}"
     );
     let (_, json, raw) = checkpoint("none");
@@ -2220,7 +2232,14 @@ fn dispatch_snapshot_completed_retry_uses_latest_exit_without_agent() {
             "exited_at_utc=2026-01-01T00:00:02Z",
         ),
     );
-    assert_ambiguous();
+    // PR B F03: In AttemptAwareV2 runs, monotonic attempt_seq resolves same-second timestamp ties
+    // deterministically to a-second (attempt_seq=2), eliminating AMBIGUOUS_COMPLETED_DISPATCH.
+    let (_, json_tie, raw_tie) = checkpoint("none");
+    assert_eq!(
+        json_str_array(&json_tie, "valid_completed_work"),
+        ["T001"],
+        "AttemptAwareV2 attempt_seq must break same-second timestamp tie cleanly: {raw_tie}"
+    );
 
     h.commit_file(
         "src/other.rs",
@@ -3086,10 +3105,12 @@ fn pr104r8_sibling_proof_lifecycle_matrix() {
         h.write_progress(&format!("{hdr}{r1}"));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
-            json_str_array(&j, "stale_or_unproven_work")
-                .iter()
-                .any(|s| s.starts_with("T001:") && s.contains("receipt_predates_dispatch")),
-            "SEC-02a: pre-drift receipt must fail chronology check after retry at D: {raw}"
+            json_str_array(&j, "stale_or_unproven_work").iter().any(|s| {
+                s.starts_with("T001:")
+                    && (s.contains("receipt_predates_dispatch")
+                        || s.contains("VERIFY_ATTEMPT_MISMATCH"))
+            }),
+            "SEC-02a: pre-drift receipt must fail chronology or superseded attempt check after retry at D: {raw}"
         );
         let awaits_integration = |report: &JsonValue| {
             report
@@ -4528,7 +4549,7 @@ fn pr104r6_research_units_retain_reads_reported_only_at_exit() {
     assert!(
         json_str_array(&bound, "stale_or_unproven_work")
             .iter()
-            .any(|reason| reason.starts_with("U001:") && reason.contains(rule)),
+            .any(|reason| reason == "U001:UNPROVEN_RESEARCH_DISPATCH"),
         "{raw}"
     );
 
@@ -5926,9 +5947,41 @@ fn s07_concurrent_dispatch_safety_immutability_and_snapshot_stability() {
         h.dispatch_exit("T001", winner_agent, true, "cancelled").0,
         0
     );
-    let (dup_ex_c, _, dup_ex_e) = h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
-    assert_eq!(dup_ex_c, 2);
-    assert!(dup_ex_e.contains("DISPATCH_IMMUTABLE"), "{dup_ex_e}");
+    // PR B F03: Post-exit same-agent retry allocates monotonic attempt_seq=2 cleanly in AttemptAwareV2
+    // without overwriting attempt #1; close attempt #2 before continuing disjoint T002/T003 checks.
+    let (retry_c, retry_o, retry_e) =
+        h.dispatch_shared("T001", winner_agent, "1", &fp1, "src/t1.rs");
+    assert_eq!(
+        retry_c, 0,
+        "post-exit same-agent retry must succeed: {retry_o}\n{retry_e}"
+    );
+    assert!(
+        retry_o.contains("attempt_seq=2") && retry_o.contains("attempt_id=T001#2"),
+        "expected attempt_seq=2 attempt_id=T001#2: {retry_o}"
+    );
+    let r_str = h.repo_str();
+    let (ex2_c, ex2_o, ex2_e) = h.b3(&[
+        "guard",
+        "run-dispatch",
+        "--repo-root",
+        &r_str,
+        "--namespace",
+        "ship",
+        "--run-id",
+        &h.run_id,
+        "--action",
+        "exit",
+        "--task-id",
+        "T001",
+        "--agent-id",
+        winner_agent,
+        "--attempt-id",
+        "T001#2",
+        "--host-confirmed",
+        "--outcome",
+        "cancelled",
+    ]);
+    assert_eq!(ex2_c, 0, "close T001#2 failed: {ex2_o}\n{ex2_e}");
 
     // Concurrent disjoint dispatches T002 and T003 under .state.lock both succeed cleanly.
     let (r2, r3) = std::thread::scope(|s| {
@@ -6756,7 +6809,21 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
         0
     );
 
-    // Completed & integrated commit in wt_clean (verified while T002 is in_progress on wt_clean, then merged into parent main).
+    // Completed & integrated commit in wt_clean (dispatched and verified while T002 is in_progress on wt_clean, then merged into parent main).
+    assert_eq!(
+        h.dispatch_record(
+            "T002",
+            "a2",
+            "1",
+            &fp2,
+            "ISOLATED_WRITES",
+            &wt_clean,
+            "src/t2.rs",
+            "",
+        )
+        .0,
+        0
+    );
     let c2 = RunHarness::commit_file_in(&wt_clean, "src/t2.rs", "pub fn t2() {}\n", "T002");
     h.write_progress(&format!(
         "{header}| T001 | in_progress | execution | ISOLATED_WRITES | {wa} | {base_sha} | src/t1.rs | none | pending | pending | pending | {fp1} | none | a1 | 1 | {fp1} |\n| T002 | in_progress | execution | ISOLATED_WRITES | {wc} | {base_sha} | src/t2.rs | {c2} | pending | pending | pending | {fp2} | none | a2 | 1 | {fp2} |\n",
@@ -6766,6 +6833,7 @@ fn s14_dirty_and_orphaned_worktree_health_classification_readonly() {
     ));
     let (v2c, v2o, v2e) = h.verify_task(&wt_clean, "T002", "echo ok", "src/t2.rs");
     assert_eq!(v2c, 0, "{v2o}\n{v2e}");
+    assert_eq!(h.dispatch_exit("T002", "a2", true, "completed").0, 0);
     git_in(&h.repo, &["merge", "--ff-only", "-q", "feat/cln"]);
 
     // Dirty uncommitted edit in wt_dirty.
@@ -9223,6 +9291,11 @@ fn s28a_resume_packet_clean_peer_and_oversized_approach() {
     h.write_plan(&plan_ok.replace("First requirement sorted", &huge_req));
     let fp1_huge = h.task_fp("T001");
     let fp2_huge = h.task_fp("T002");
+    // Re-verify T001 against the updated REQ1 contract so contract_fingerprint matches fp1_huge (F05).
+    assert_eq!(
+        h.verify_task(&h.repo, "T001", "echo ok_t1", "src/t1.rs").0,
+        0
+    );
     h.write_progress(&prog_ok.replace(&fp1, &fp1_huge).replace(&fp2, &fp2_huge));
     write_lf(
         &h.run_dir.join("approach/T001.md"),
@@ -16154,7 +16227,8 @@ fn research_phase_consistency_across_pending_invalid_and_exit() {
     write_lf(
         &bad_disp,
         &format!(
-            "schema=b3-dispatch-v1\nstate=active\ntask_id=U001\nagent_id=bad-z\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=docs/u1.md\nread_paths=none\nstage=Z\nrecorded_at_utc=2026-12-18T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n"
+            "schema=b3-dispatch-v1\nrun_id={}\nattempt_seq=99\nattempt_id=U001#99\nstate=active\ntask_id=U001\nagent_id=bad-z\ndispatch_plan_version=1\ndispatch_fingerprint={fp1}\nmode=SHARED_DISJOINT_WRITES\nworker_root={wr}\nbase_sha={base}\nwrite_paths=docs/u1.md\nread_paths=none\nstage=Z\nrecorded_at_utc=2026-12-18T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n",
+            h.run_id
         ),
     );
     h.write_progress(&format!(
@@ -19072,10 +19146,11 @@ fn pr102_sibling_f02_cross_namespace_unresolved_claim_and_confirmed_exit() {
     // Seed matching host-confirmed exited dispatch in research-ship -> releases `worker`.
     let disp_dir = res_dir.join("dispatches");
     fs::create_dir_all(&disp_dir).unwrap();
+    let res_rid = res_dir.file_name().unwrap().to_string_lossy().to_string();
     write_lf(
-        &disp_dir.join("u001__w-res__00000000.dispatch"),
+        &disp_dir.join("u001__a0001__w-res__00000000.dispatch"),
         &format!(
-            "schema=b3-dispatch-v1\nstate=exited\ntask_id=U001\nagent_id=w-res\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=ISOLATED_WRITES\nworker_root={}\nbase_sha={base}\nwrite_paths={file}\nread_paths=none\nstage=G\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=completed\nexited_at_utc=2026-12-21T00:01:00Z\n",
+            "schema=b3-dispatch-v1\nrun_id={res_rid}\nattempt_seq=1\nattempt_id=U001#1\nstate=exited\ntask_id=U001\nagent_id=w-res\ndispatch_plan_version=1\ndispatch_fingerprint={fp}\nmode=ISOLATED_WRITES\nworker_root={}\nbase_sha={base}\nwrite_paths={file}\nread_paths=none\nstage=G\nrecorded_at_utc=2026-12-21T00:00:00Z\nexit_outcome=completed\nexited_at_utc=2026-12-21T00:01:00Z\n",
             worker.to_string_lossy().replace('\\', "/")
         ),
     );
@@ -20501,7 +20576,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                     "if ($LASTEXITCODE -ne 0) {{ exit 92 }}\n",
                     "{copy_prog}",
                     "$env:B3_SUBAGENT = '1'\n",
-                    "& $b3 guard verify-run --repo-root {root} --task-id T001 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} | Out-Null\n",
+                    "& $b3 guard verify-run --repo-root {root} --task-id T001 --attempt-id T001#2 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} | Out-Null\n",
                     "if ($LASTEXITCODE -ne 0) {{ exit 93 }}\n",
                     "1..45 | ForEach-Object {{ Write-Output \"stale-w1-$_\" }}\n"
                 ),
@@ -20539,7 +20614,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                     "\"$B3\" guard run-dispatch --repo-root {root} --namespace ship --run-id {run_id} --action exit --task-id T001 --agent-id w1 --host-confirmed --outcome cancelled >/dev/null\n",
                     "\"$B3\" guard run-dispatch --repo-root {root} --namespace ship --run-id {run_id} --action record --task-id T001 --agent-id w2 --plan-version {new_pv} --fingerprint {new_fp} --mode SHARED_DISJOINT_WRITES --worker-root {root} --write-paths {file_a} >/dev/null\n",
                     "{copy_prog}",
-                    "B3_SUBAGENT=1 \"$B3\" guard verify-run --repo-root {root} --task-id T001 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} >/dev/null\n",
+                    "B3_SUBAGENT=1 \"$B3\" guard verify-run --repo-root {root} --task-id T001 --attempt-id T001#2 --verify-cmd {vcmd} --relevant-paths {file_a} --receipt-path {receipt} --log-path {log} >/dev/null\n",
                     "i=1; while [ $i -le 45 ]; do echo \"stale-w1-$i\"; i=$((i+1)); done\n"
                 ),
                 b3 = r4_shell_quote_posix(b3),
@@ -20665,7 +20740,7 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
             log_body.contains("line-40") && !log_body.contains("stale-w1-"),
             "changed-fp: stale w1 overwrote w2 log: {log_body}"
         );
-        // Valid retry by w2 succeeds.
+        // Valid retry by w2 succeeds (with explicit attempt identity on reused worktree).
         let (rc2, out2, err2) = h.b3_with_env(
             &[
                 "guard",
@@ -20674,6 +20749,8 @@ fn pr102_r4_01_reassigned_task_blocks_stale_verification_across_lifecycle() {
                 &root,
                 "--task-id",
                 "T001",
+                "--attempt-id",
+                "T001#2",
                 "--verify-cmd",
                 verbose_cmd,
                 "--relevant-paths",
@@ -21569,9 +21646,52 @@ fn pr102_r5_replanned_worker_must_not_invalidate_current_parent_receipt() {
 
     let (rc, out, err) = pr102_r5_worker_verify(&h, "T002", b, "echo ok");
     assert_eq!(rc, 0, "unaffected dispatch must remain usable: {out} {err}");
-    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
-    assert_eq!(rc, 0, "parent must remain authorized: {out} {err}");
     let path = h.receipt_path("T001");
+    // While stale w1 (T001#1, fp_a) is still active, neither stale w1 nor parent may bind
+    // current-contract proof to the invalidated active dispatch.
+    let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, "echo ok");
+    assert_ne!(rc, 0, "stale active worker must fail: {out} {err}");
+    assert!(
+        format!("{out} {err}").contains("STATE_OWNERSHIP"),
+        "expected STATE_OWNERSHIP for stale active worker: {out} {err}"
+    );
+    assert!(!Path::new(&path).exists(), "stale worker wrote receipt");
+    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
+    assert_ne!(
+        rc, 0,
+        "parent must not bind new proof to stale active dispatch: {out} {err}"
+    );
+    assert!(
+        format!("{out} {err}").contains("VERIFY_CONTRACT_MISMATCH"),
+        "expected VERIFY_CONTRACT_MISMATCH while stale w1 is active: {out} {err}"
+    );
+    assert!(!Path::new(&path).exists(), "invalid receipt was written");
+
+    // Once stale w1 exit is confirmed cancelled, parent verify-run produces immediately valid proof.
+    let (rc, out, err) = h.dispatch_exit("T001", "w1", true, "cancelled");
+    assert_eq!(rc, 0, "cancel stale w1 failed: {out} {err}");
+    let (rc, out, err) = h.verify_task(&h.repo, "T001", "echo current", a);
+    assert_eq!(rc, 0, "parent must succeed after w1 cancelled: {out} {err}");
+    let parent_text = fs::read_to_string(&path).unwrap();
+    assert!(
+        parent_text.contains(&format!("contract_fingerprint={new_a}"))
+            && !parent_text.contains("attempt_id="),
+        "parent receipt must carry new contract_fingerprint and no attempt_id:\n{parent_text}"
+    );
+    let (vrc, vout, verr) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &root,
+        "--receipt-path",
+        &path,
+        "--relevant-paths",
+        a,
+    ]);
+    assert_eq!(
+        vrc, 0,
+        "parent receipt failed immediate verify-check: {vout} {verr}"
+    );
     let parent = fs::read(&path).unwrap();
     let (rc, out, err) = pr102_r5_worker_verify(&h, "T001", a, "echo ok");
     assert_eq!(

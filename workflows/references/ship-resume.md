@@ -4,13 +4,13 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`); mismatch/peer→`BLOCKED` (`current/*` untouched). Add `--resume-packet` (also sans `PreCompact`) for bounded recovery (`plan_fp`, reqs, invariants, decisions, criteria, `unproven_work`, workers, `eligible`, `logs_dir`; trims `log_excerpts→completed_ids→evidence_attention→open_findings`; `--include-logs`).
+1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`); mismatch/peer→`BLOCKED` (`current/*` untouched). `--resume-packet` (sans `PreCompact`) for recovery (`plan_fp`, reqs, invariants, decisions, criteria, `unproven_work`, workers, `eligible`, `logs_dir`; trims `log_excerpts→completed_ids→evidence_attention→open_findings`; `--include-logs`).
 
 ## 2. Completed & in-progress tasks
 
-1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, is unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
+1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
 2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
-3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`) immutable until `run-dispatch --action exit --host-confirmed`; validate via `run-check --host-workers <csv> --accept-result <kv>` (accept iff identity+`plan_version` match; reject stale, **block redispatch via `--active-specs` while old worker writes**, even on `pending`). Check `mode`, `worker_root` (`check-worktree --require-isolated`, `--expected-base-sha`), `task_base` (`mechanical-check --worker-bases`), `scope`, `integration`; fail closed.
+3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`)+`run_id`/`attempt_id`; forward `B3_RUN_ID=<id>`+`--attempt-id <id>`→`verify-run`, `run-check --run-id <id> --host-workers <csv> --accept-result <kv>`, `run-dispatch --run-id <id> --action exit --attempt-id <id> --host-confirmed` (**block redispatch via `--active-specs` while old workers write**, even `pending`). Verify `mode`,`worker_root` (`check-worktree --require-isolated`/`--expected-base-sha`),`task_base` (`mechanical-check --worker-bases`),`scope`,`integration`.
 
 ## 3. Effective-Contract Reconciliation & Freshness
 

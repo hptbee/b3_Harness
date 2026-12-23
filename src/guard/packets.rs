@@ -326,6 +326,8 @@ pub(crate) fn sanitize_compact_field(raw: &str) -> String {
 pub(crate) struct ReservationSummary {
     pub(crate) task_id: String,
     pub(crate) agent_id: String,
+    pub(crate) attempt_seq: Option<u64>,
+    pub(crate) attempt_id: String,
     pub(crate) mode: String,
     pub(crate) worker_root: String,
     pub(crate) dispatch_plan_version: String,
@@ -582,6 +584,12 @@ fn render_reservation_json(r: &ReservationSummary, include_paths: bool) -> JsonV
         ("host_status", s(r.host_state.as_str())),
         ("classification", s(&r.classification)),
     ];
+    if let Some(seq) = r.attempt_seq {
+        fields.push(("attempt_seq", JsonValue::num_u64(seq)));
+        if !r.attempt_id.is_empty() {
+            fields.push(("attempt_id", s(&r.attempt_id)));
+        }
+    }
     if include_paths {
         fields.push(("write_paths", json_arr(&r.write_paths)));
         fields.push(("read_paths", json_arr(&r.read_paths)));
@@ -783,7 +791,7 @@ pub(crate) fn render_run_report(
         ));
     }
     for res in &st.reservations {
-        lines.push(format!(
+        let mut line = format!(
             "reservation|{}|agent={}|mode={}|v={}|fp={}|host={}|class={}",
             sanitize_line_val(&res.task_id),
             sanitize_line_val(&res.agent_id),
@@ -792,7 +800,14 @@ pub(crate) fn render_run_report(
             sanitize_line_val(&res.dispatch_fingerprint),
             sanitize_line_val(res.host_state.as_str()),
             sanitize_line_val(&res.classification)
-        ));
+        );
+        if let Some(seq) = res.attempt_seq {
+            line.push_str(&format!(
+                "|attempt_seq={seq}|attempt_id={}",
+                sanitize_line_val(&res.attempt_id)
+            ));
+        }
+        lines.push(line);
     }
     if let Some(ref dec) = st.accept_decision {
         lines.push(match dec {
@@ -1694,7 +1709,7 @@ pub(crate) fn render_context_packet(
                 s.to_string()
             }
         };
-        format!(
+        let mut desc = format!(
             "agent={}|mode={}|v={}|fp={}|root={}|host={}",
             f(&r.agent_id),
             f(&r.mode),
@@ -1702,7 +1717,14 @@ pub(crate) fn render_context_packet(
             f(&r.dispatch_fingerprint),
             f(&r.worker_root),
             f(r.host_state.as_str())
-        )
+        );
+        if let Some(seq) = r.attempt_seq {
+            desc.push_str(&format!(
+                "|attempt_seq={seq}|attempt_id={}",
+                f(&r.attempt_id)
+            ));
+        }
+        desc
     };
     let (dispatch_desc, compact_dispatch_desc, active_write_paths, active_read_paths) =
         match active_res {
@@ -1752,7 +1774,7 @@ pub(crate) fn render_context_packet(
             if is_json {
                 let s = |v: &str| JsonValue::str(v);
                 let b = JsonValue::Bool;
-                let obj = json_obj(vec![
+                let mut fields = vec![
                     (
                         "status",
                         s(if exit_code == 0 {
@@ -1763,6 +1785,14 @@ pub(crate) fn render_context_packet(
                     ),
                     ("run_id", s(&st.run_id)),
                     ("task_id", s(&task.id)),
+                ];
+                if let Some(r) = active_res {
+                    if let Some(seq) = r.attempt_seq {
+                        fields.push(("attempt_seq", JsonValue::num_u64(seq)));
+                        fields.push(("attempt_id", s(&r.attempt_id)));
+                    }
+                }
+                fields.extend(vec![
                     ("plan_version", s(&st.plan.version)),
                     ("contract_fingerprint", s(contract_fp)),
                     ("snapshot_stable", b(st.snapshot_stable)),
@@ -1801,20 +1831,29 @@ pub(crate) fn render_context_packet(
                     ("ignore_dirty_paths", s(opts.ignore_dirty_paths)),
                     ("packet_budget", budget.to_json()),
                 ]);
-                obj.to_json_string()
+                json_obj(fields).to_json_string()
             } else {
+                let mut hdr_line = format!(
+                    "PACKET_{}: run={} task={} plan_v={} fp={} ownership={} snapshot_stable={} can_adopt={}",
+                    if exit_code == 0 { "OK" } else { "BLOCKED" },
+                    sanitize_line_val(&st.run_id),
+                    sanitize_line_val(&task.id),
+                    sanitize_line_val(&st.plan.version),
+                    sanitize_line_val(contract_fp),
+                    sanitize_line_val(&st.ownership_status),
+                    st.snapshot_stable,
+                    st.can_adopt
+                );
+                if let Some(r) = active_res {
+                    if let Some(seq) = r.attempt_seq {
+                        hdr_line.push_str(&format!(
+                            " attempt_seq={seq} attempt_id={}",
+                            sanitize_line_val(&r.attempt_id)
+                        ));
+                    }
+                }
                 let mut lines = vec![
-                    format!(
-                        "PACKET_{}: run={} task={} plan_v={} fp={} ownership={} snapshot_stable={} can_adopt={}",
-                        if exit_code == 0 { "OK" } else { "BLOCKED" },
-                        sanitize_line_val(&st.run_id),
-                        sanitize_line_val(&task.id),
-                        sanitize_line_val(&st.plan.version),
-                        sanitize_line_val(contract_fp),
-                        sanitize_line_val(&st.ownership_status),
-                        st.snapshot_stable,
-                        st.can_adopt
-                    ),
+                    hdr_line,
                     format!("objective={}", sanitize_line_val(&objective)),
                     format!(
                         "acs={}",
@@ -2295,7 +2334,7 @@ pub(crate) fn render_resume_packet_compact(
         lines.push("active_workers=none".to_string());
     } else {
         for res in &st.reservations {
-            lines.push(format!(
+            let mut line = format!(
                 "active_worker|{}|agent={}|mode={}|root={}|v={}|fp={}|host={}|class={}|writes={}|reads={}",
                 sanitize_compact_field(&res.task_id),
                 sanitize_compact_field(&res.agent_id),
@@ -2307,7 +2346,14 @@ pub(crate) fn render_resume_packet_compact(
                 sanitize_compact_field(&res.classification),
                 sanitize_compact_field(&join_or_none(&res.write_paths)),
                 sanitize_compact_field(&join_or_none(&res.read_paths))
-            ));
+            );
+            if let Some(seq) = res.attempt_seq {
+                line.push_str(&format!(
+                    "|attempt_seq={seq}|attempt_id={}",
+                    sanitize_compact_field(&res.attempt_id)
+                ));
+            }
+            lines.push(line);
         }
     }
     lines.extend([
