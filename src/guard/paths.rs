@@ -716,6 +716,15 @@ impl IntegrationState {
         }
     }
 
+    pub(crate) fn is_contradictory_for_status(
+        status: &TaskCheckpointStatus,
+        integration: Option<&Self>,
+    ) -> bool {
+        (matches!(integration, Some(Self::Integrated)) && !status.is_completed())
+            || (!status.allows_output_integration()
+                && matches!(integration, Some(Self::OutputReady | Self::Integrated)))
+    }
+
     pub(crate) fn is_unintegrated_worktree_row(
         status: &TaskCheckpointStatus,
         integration: Option<&Self>,
@@ -802,7 +811,10 @@ impl TaskState {
         if proof_invalidated {
             return Self::Invalidated;
         }
-        if IntegrationState::invalid_for_status(status, integration).is_some() {
+        if IntegrationState::invalid_for_status(status, integration).is_some()
+            || (!matches!(status, TaskCheckpointStatus::Blocked)
+                && IntegrationState::is_contradictory_for_status(status, integration))
+        {
             return Self::Failed;
         }
         match status {
@@ -5659,6 +5671,73 @@ mod progress_identity_tests {
             TaskState::from_checkpoint(&TaskCheckpointStatus::Completed, Some(&blank_int)),
             TaskState::Failed
         );
+        for (st, int_opt, exp_contra, exp_ts) in [
+            (
+                TaskCheckpointStatus::Incomplete,
+                Some(IntegrationState::Integrated),
+                true,
+                TaskState::Failed,
+            ),
+            (
+                TaskCheckpointStatus::Pending,
+                Some(IntegrationState::OutputReady),
+                true,
+                TaskState::Failed,
+            ),
+            (
+                TaskCheckpointStatus::InProgress,
+                Some(IntegrationState::Integrated),
+                true,
+                TaskState::Failed,
+            ),
+            (
+                TaskCheckpointStatus::Verified,
+                Some(IntegrationState::Integrated),
+                true,
+                TaskState::Failed,
+            ),
+            (
+                TaskCheckpointStatus::Blocked,
+                Some(IntegrationState::OutputReady),
+                true,
+                TaskState::Blocked,
+            ),
+            (
+                TaskCheckpointStatus::Incomplete,
+                Some(IntegrationState::Pending),
+                false,
+                TaskState::Incomplete,
+            ),
+            (
+                TaskCheckpointStatus::InProgress,
+                Some(IntegrationState::OutputReady),
+                false,
+                TaskState::Running,
+            ),
+            (
+                TaskCheckpointStatus::Verified,
+                Some(IntegrationState::OutputReady),
+                false,
+                TaskState::OutputReady,
+            ),
+            (
+                TaskCheckpointStatus::Completed,
+                None,
+                false,
+                TaskState::Integrated,
+            ),
+        ] {
+            assert_eq!(
+                IntegrationState::is_contradictory_for_status(&st, int_opt.as_ref()),
+                exp_contra,
+                "contra st={st:?} int={int_opt:?}"
+            );
+            assert_eq!(
+                TaskState::from_checkpoint(&st, int_opt.as_ref()),
+                exp_ts,
+                "ts st={st:?} int={int_opt:?}"
+            );
+        }
         assert!(matches!(
             TaskCheckpointStatus::parse("typo"),
             TaskCheckpointStatus::Unknown(_)

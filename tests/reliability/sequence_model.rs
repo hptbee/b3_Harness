@@ -7538,6 +7538,221 @@ fn v293_prc_effective_high_risk_review_state_never_emits_ledger_pass() {
         json_str_array(&ok_res_j, "evidence_attention").is_empty(),
         "positive control resume-packet must have empty evidence_attention: {ok_res_out}"
     );
+
+    // R2-03 Case A: Missing or invalid run_base_sha prevents effective review-gate evaluation;
+    // neither run-check nor resume-packet may publish review-ledger:PASS or LEDGER_PASS.
+    let ok_prog = fs::read_to_string(hs.run_dir.join("progress.md")).expect("read ok progress");
+    let check_ev_list = |j: &b3::json::JsonValue, key: &str| -> Vec<String> {
+        j.get("evidence")
+            .and_then(|e| e.get(key))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    for bad_base in ["", "not-a-sha"] {
+        hs.write_progress(&ok_prog.replace(
+            &format!("- run_base_sha: {base}"),
+            &format!("- run_base_sha: {bad_base}"),
+        ));
+        let (b_rc, b_j, b_raw) = hs.run_check_json(&[]);
+        assert_eq!(b_rc, 2, "bad run_base_sha={bad_base:?}: {b_raw}");
+        let b_gov = b_j.get("governance").expect("governance object");
+        assert_eq!(
+            b_gov.get("editorial_authority").and_then(|v| v.as_str()),
+            Some("INCOMPLETE"),
+            "bad run_base_sha={bad_base:?} must emit INCOMPLETE, not LEDGER_PASS: {b_raw}"
+        );
+        assert_eq!(
+            b_gov.get("release").and_then(|v| v.as_str()),
+            Some("NOT_READY"),
+            "bad run_base_sha={bad_base:?}: {b_raw}"
+        );
+        assert!(
+            !check_ev_list(&b_j, "valid")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "bad run_base_sha={bad_base:?} evidence.valid must omit review-ledger:PASS: {b_raw}"
+        );
+        assert!(
+            check_ev_list(&b_j, "unproven")
+                .iter()
+                .any(|s| s.contains("review-scope:MISSING_RUN_BASE_SHA")),
+            "bad run_base_sha={bad_base:?} must report MISSING_RUN_BASE_SHA: {b_raw}"
+        );
+        let (br_rc, br_out, br_err) = hs.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            &hs.namespace,
+            "--run-id",
+            &hs.run_id,
+            "--resume-packet",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(br_rc, 2, "{br_out}\n{br_err}");
+        let br_j = b3::json::parse_json_strict(&br_out).expect("valid resume json");
+        assert!(
+            !json_str_array(&br_j, "verified_receipts")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "bad run_base_sha={bad_base:?} resume verified_receipts must omit review-ledger:PASS: {br_out}"
+        );
+        assert!(
+            json_str_array(&br_j, "evidence_attention")
+                .iter()
+                .any(|s| s.contains("review-scope:MISSING_RUN_BASE_SHA")),
+            "bad run_base_sha={bad_base:?} resume evidence_attention must report MISSING_RUN_BASE_SHA: {br_out}"
+        );
+    }
+
+    // R2-03 Case B: SCOPE_EVAL_FAILED after base ledger check returns Ready must suppress
+    // review-ledger:PASS and LEDGER_PASS in both run-check and resume-packet.
+    // Gated to Unix because `src/git.rs` intentionally skips `.cmd`/`.bat` git shims on Windows.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        hs.write_progress(&ok_prog);
+        let wrap_dir = hs.tmp.path.join("r2_git_fail_scope");
+        fs::create_dir_all(&wrap_dir).expect("create git wrapper dir");
+        let marker = hs.tmp.path.join("r2_numstat_seen");
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let real_git = std::env::split_paths(&cur_path)
+            .find_map(|dir| {
+                let cand = dir.join("git");
+                cand.is_file().then_some(cand)
+            })
+            .expect("locate real git binary");
+        let script = wrap_dir.join("git");
+        let body = format!(
+            "#!/bin/sh\nMARKER='{}'\nREAL_GIT='{}'\ncase \" $* \" in\n  *\" --numstat \"*)\n    if [ -f \"$MARKER\" ]; then\n      echo \"simulated scope eval failure\" >&2\n      exit 128\n    fi\n    : > \"$MARKER\"\n    ;;\nesac\nexec \"$REAL_GIT\" \"$@\"\n",
+            marker.to_string_lossy().replace('\'', "'\\''"),
+            real_git.to_string_lossy().replace('\'', "'\\''"),
+        );
+        write_lf(&script, &body);
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let mut wrapped_paths = vec![wrap_dir.clone()];
+        wrapped_paths.extend(std::env::split_paths(&cur_path));
+        let wrapped_path_str = std::env::join_paths(wrapped_paths)
+            .expect("join wrapped PATH")
+            .to_string_lossy()
+            .into_owned();
+        let bh_str = RunHarness::b3_home_str();
+        let _ = fs::remove_file(&marker);
+        let (s_rc, s_out, s_err) = hs.b3_with_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                &wr,
+                "--namespace",
+                &hs.namespace,
+                "--run-id",
+                &hs.run_id,
+                "--format",
+                "json",
+            ],
+            &[("PATH", &wrapped_path_str), ("B3_HOME", &bh_str)],
+            &[],
+        );
+        assert_eq!(s_rc, 2, "SCOPE_EVAL_FAILED must exit 2: {s_out}\n{s_err}");
+        let s_j = b3::json::parse_json_strict(&s_out).expect("valid scope-fail json");
+        let s_gov = s_j.get("governance").expect("governance object");
+        assert_eq!(
+            s_gov.get("editorial_authority").and_then(|v| v.as_str()),
+            Some("INCOMPLETE"),
+            "SCOPE_EVAL_FAILED must emit INCOMPLETE, not LEDGER_PASS: {s_out}"
+        );
+        assert_eq!(
+            s_gov.get("engineering").and_then(|v| v.as_str()),
+            Some("FAILED_OR_BLOCKED"),
+            "SCOPE_EVAL_FAILED must emit FAILED_OR_BLOCKED: {s_out}"
+        );
+        assert_eq!(
+            s_gov.get("release").and_then(|v| v.as_str()),
+            Some("NOT_READY"),
+            "SCOPE_EVAL_FAILED must keep release=NOT_READY: {s_out}"
+        );
+        assert!(
+            !check_ev_list(&s_j, "valid")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "SCOPE_EVAL_FAILED evidence.valid must omit review-ledger:PASS: {s_out}"
+        );
+        assert!(
+            check_ev_list(&s_j, "failed")
+                .iter()
+                .any(|s| s.contains("review-scope:SCOPE_EVAL_FAILED")),
+            "SCOPE_EVAL_FAILED must be recorded in evidence.failed: {s_out}"
+        );
+        let _ = fs::remove_file(&marker);
+        let (sr_rc, sr_out, sr_err) = hs.b3_with_env(
+            &[
+                "guard",
+                "run-check",
+                "--repo-root",
+                &wr,
+                "--namespace",
+                &hs.namespace,
+                "--run-id",
+                &hs.run_id,
+                "--resume-packet",
+                "--format",
+                "json",
+            ],
+            &[("PATH", &wrapped_path_str), ("B3_HOME", &bh_str)],
+            &[],
+        );
+        assert_eq!(sr_rc, 2, "{sr_out}\n{sr_err}");
+        let sr_j = b3::json::parse_json_strict(&sr_out).expect("valid scope-fail resume json");
+        assert!(
+            !json_str_array(&sr_j, "verified_receipts")
+                .iter()
+                .any(|s| s.starts_with("review-ledger:PASS")),
+            "SCOPE_EVAL_FAILED resume verified_receipts must omit review-ledger:PASS: {sr_out}"
+        );
+        assert!(
+            json_str_array(&sr_j, "evidence_attention")
+                .iter()
+                .any(|s| s.contains("review-scope:SCOPE_EVAL_FAILED")),
+            "SCOPE_EVAL_FAILED resume evidence_attention must report SCOPE_EVAL_FAILED: {sr_out}"
+        );
+    }
+
+    // Re-verify valid independent HIGH positive control remains unaffected.
+    hs.write_progress(&ok_prog);
+    let (re_ok_rc, re_ok_j, re_ok_raw) = hs.run_check_json(&[]);
+    assert_eq!(re_ok_rc, 0, "{re_ok_raw}");
+    assert_eq!(
+        re_ok_j
+            .get("governance")
+            .and_then(|g| g.get("editorial_authority"))
+            .and_then(|v| v.as_str()),
+        Some("LEDGER_PASS"),
+        "{re_ok_raw}"
+    );
+    assert_eq!(
+        re_ok_j
+            .get("governance")
+            .and_then(|g| g.get("release"))
+            .and_then(|v| v.as_str()),
+        Some("CANDIDATE_READY"),
+        "{re_ok_raw}"
+    );
+    assert!(
+        check_ev_list(&re_ok_j, "valid")
+            .iter()
+            .any(|s| s.starts_with("review-ledger:PASS")),
+        "{re_ok_raw}"
+    );
 }
 
 #[test]
@@ -8376,6 +8591,169 @@ fn v293_prc_r1_f02_legacy_completed_omitted_integration_worktree_cleanup() {
 }
 
 #[test]
+fn v293_prc_r2_01_historical_terminal_run_squash_merge_no_phantom_orphan() {
+    let hs = RunHarness::new("prc-r2-01-squash", "ship");
+    let main_br = git_in(&hs.repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let base = hs.head_sha();
+    let wr = hs.repo_str();
+
+    // Run A executes T001 on a feature branch using a linked isolated worktree.
+    git_in(&hs.repo, &["checkout", "-b", "feat-r2-01"]);
+    let wt_a = hs.tmp.path.join("wt-r2-01-a");
+    let wt_a_str = wt_a.to_string_lossy().replace('\\', "/");
+    git_in(&hs.repo, &["worktree", "add", "-b", "wt-a-br", &wt_a_str]);
+    fs::create_dir_all(wt_a.join("src")).unwrap();
+    write_lf(&wt_a.join("src/a.txt"), "run A output\n");
+    git_in(&wt_a, &["add", "src/a.txt"]);
+    git_in(&wt_a, &["commit", "-m", "feat: T001 in wt_a"]);
+    let c_a = git_in(&wt_a, &["rev-parse", "HEAD"]);
+
+    hs.write_plan(concat!(
+        "# Run A Plan\n- plan_id: test-plan-a\n- version: 1\n- risk: LOW\n- size: XS\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n",
+    ));
+    let fp1 = hs.task_fp("T001");
+    git_in(&hs.repo, &["merge", "--ff-only", &c_a]);
+    let (vrc, vout, verr) = hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt");
+    assert_eq!(vrc, 0, "Run A verification failed: {vout}\n{verr}");
+    let hdr_a = hs
+        .progress_header(&base, "1")
+        .replace("plan_id: test-plan", "plan_id: test-plan-a")
+        .replace("- run_status: running", "- run_status: PASS");
+    hs.write_progress(&format!(
+        "{hdr_a}{}",
+        progress_row(
+            "T001",
+            "completed",
+            "ISOLATED_WRITES",
+            &wt_a_str,
+            &base,
+            "src/a.txt",
+            &c_a,
+            &hs.receipt_path("T001"),
+            "PASS",
+            "integrated",
+            &fp1,
+            "",
+            "",
+            "",
+        )
+    ));
+
+    // Cleanly remove the linked worktree, squash-merge onto main, and drop the old branches
+    // so c_a is no longer an ancestor of main HEAD.
+    git_in(&hs.repo, &["worktree", "remove", "--force", &wt_a_str]);
+    git_in(&hs.repo, &["checkout", &main_br]);
+    git_in(&hs.repo, &["merge", "--squash", "feat-r2-01"]);
+    git_in(&hs.repo, &["commit", "-m", "squash feat-r2-01"]);
+    git_in(&hs.repo, &["branch", "-D", "feat-r2-01", "wt-a-br"]);
+    let main_head = hs.head_sha();
+
+    // Start unrelated Run B in the same repo and state_dir.
+    let (run_b_id, run_b_dir) = RunHarness::create_run(&hs.repo, &hs.state_dir, "ship", "r2b");
+    let plan_b = concat!(
+        "# Run B Plan\n- plan_id: test-plan-b\n- version: 1\n- risk: LOW\n- size: XS\n\n## Tasks\n",
+        "### T002\n- depends_on: []\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n",
+    );
+    write_lf(&run_b_dir.join("master-plan.md"), plan_b);
+    let fp2 = hs.plan_fp_for(&run_b_dir.join("master-plan.md"), None, "T002");
+    let hdr_b = crate::progress_header_full(
+        &run_b_id,
+        &wr,
+        &RunHarness::common_dir_for(&hs.repo),
+        &RunHarness::b3_home_str(),
+        &main_br,
+        "test-plan-b",
+        &main_head,
+        "1",
+        false,
+    );
+    write_lf(
+        &run_b_dir.join("progress.md"),
+        &format!(
+            "{hdr_b}{}",
+            pending_row("T002", &wr, &main_head, "src/b.txt", &fp2)
+        ),
+    );
+
+    let (rb_rc, rb_out, rb_err) = hs.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        "ship",
+        "--run-id",
+        &run_b_id,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        rb_rc, 0,
+        "Run B must not be blocked by historical Run A: {rb_out}\n{rb_err}"
+    );
+    let rb_j = b3::json::parse_json_strict(&rb_out).expect("Run B json");
+    assert_eq!(
+        rb_j.get("status").and_then(|v| v.as_str()),
+        Some("RUN_OK"),
+        "{rb_out}"
+    );
+    assert!(
+        json_str_array(&rb_j, "eligible_candidates")
+            .iter()
+            .any(|t| t == "T002"),
+        "T002 must be eligible in Run B: {rb_out}"
+    );
+    let wt_entries = rb_j
+        .get("worktrees")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&[]);
+    assert!(
+        !wt_entries.iter().any(|e| {
+            e.get("class").and_then(|v| v.as_str()) == Some("orphaned_or_missing")
+                || e.get("root")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.contains("wt-r2-01-a"))
+        }),
+        "historical Run A must not emit phantom orphan in Run B: {rb_out}"
+    );
+
+    let (wh_rc, wh_out, wh_err) = hs.b3(&[
+        "guard",
+        "check-worktree",
+        "--health",
+        "--repo-root",
+        &wr,
+        "--namespace",
+        "research-ship",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        wh_rc, 0,
+        "repo-wide worktree health must be OK: {wh_out}\n{wh_err}"
+    );
+    let wh_j = b3::json::parse_json_strict(&wh_out).expect("worktree health json");
+    assert_eq!(
+        wh_j.get("status").and_then(|v| v.as_str()),
+        Some("WORKTREE_HEALTH_OK"),
+        "{wh_out}"
+    );
+    assert_eq!(
+        wh_j.get("orphaned_or_missing_count")
+            .and_then(|v| v.as_i64()),
+        Some(0),
+        "{wh_out}"
+    );
+    assert_eq!(
+        wh_j.get("dirty_or_unintegrated_count")
+            .and_then(|v| v.as_i64()),
+        Some(0),
+        "{wh_out}"
+    );
+}
+
+#[test]
 fn v293_prc_r1_f03_dispatch_admission_blocks_failed_blocked_malformed() {
     let hs = RunHarness::new("prc-r1-f03-admit", "ship");
     let base = hs.head_sha();
@@ -8419,6 +8797,18 @@ fn v293_prc_r1_f03_dispatch_admission_blocks_failed_blocked_malformed() {
     for (label, status, integ, expected_tag) in [
         ("failed", "failed", "pending", "DISPATCH_BLOCKED"),
         ("blocked", "blocked", "pending", "DISPATCH_BLOCKED"),
+        (
+            "contradictory_incomplete_integrated",
+            "incomplete",
+            "integrated",
+            "DISPATCH_BLOCKED",
+        ),
+        (
+            "contradictory_pending_output_ready",
+            "pending",
+            "output_ready",
+            "DISPATCH_BLOCKED",
+        ),
         (
             "unknown_status",
             "typo_done",
@@ -8469,6 +8859,12 @@ fn v293_prc_r1_f03_dispatch_admission_blocks_failed_blocked_malformed() {
             combined.contains(expected_tag),
             "{label}: expected {expected_tag}, got: {combined}"
         );
+        if label.starts_with("contradictory_") {
+            assert!(
+                combined.contains("CONTRADICTORY_CHECKPOINT_INTEGRATION"),
+                "{label}: expected CONTRADICTORY_CHECKPOINT_INTEGRATION, got: {combined}"
+            );
+        }
         assert_eq!(
             snap_state(),
             baseline,

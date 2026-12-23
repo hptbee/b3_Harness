@@ -2540,15 +2540,21 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     )?;
     if let Some(ref prog) = disp_prog_opt {
         for row in prog.rows.iter().filter(|r| r.id == tid) {
-            let ts = TaskState::from_checkpoint(
-                &row.checkpoint_status(),
-                row.integration_state().as_ref(),
-            );
+            let cp_status = row.checkpoint_status();
+            let int_state = row.integration_state();
+            let ts = TaskState::from_checkpoint(&cp_status, int_state.as_ref());
             if !ts.admits_new_dispatch() {
+                let reason = if IntegrationState::is_contradictory_for_status(
+                    &cp_status,
+                    int_state.as_ref(),
+                ) {
+                    "CONTRADICTORY_CHECKPOINT_INTEGRATION"
+                } else {
+                    ts.checkpoint_blocker().unwrap_or("INVALID_TASK_STATUS")
+                };
                 return Err(fail(
                     format!(
-                        "DISPATCH_BLOCKED: task '{tid}' cannot be dispatched in checkpoint state ({}); reset or recover checkpoint first",
-                        ts.checkpoint_blocker().unwrap_or("INVALID_TASK_STATUS")
+                        "DISPATCH_BLOCKED: task '{tid}' cannot be dispatched in checkpoint state ({reason}); reset or recover checkpoint first"
                     ),
                     2,
                 ));
@@ -3647,6 +3653,17 @@ fn collect_repo_wide_active_worktree_hints(
                             for row in &parsed.rows {
                                 if !is_safe_abs_worker_root(&row.worker_root) {
                                     continue;
+                                }
+                                if !is_active_run {
+                                    let has_live_linked_git = fs::symlink_metadata(
+                                        Path::new(&row.worker_root).join(".git"),
+                                    )
+                                    .is_ok_and(|m| {
+                                        !is_reparse_or_symlink_meta(&m) && m.file_type().is_file()
+                                    });
+                                    if !has_live_linked_git {
+                                        continue;
+                                    }
                                 }
                                 let cp_status = row.checkpoint_status();
                                 let int_state = row.integration_state();
@@ -7273,28 +7290,32 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         let risk_rank = |r: &str| -> u8 { RiskTier::parse(r).map_or(0, |t| t as u8) };
         let size_rank = |s: &str| -> u8 { SizeClass::parse(s).map_or(0, |sc| (sc as u8) + 1) };
         let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
+        let all_tasks_proven =
+            !plan.tasks.is_empty() && proofs.valid_completed_work.len() == plan.tasks.len();
+        let finalizing = progress.run_status == "PASS" || all_tasks_proven;
         if !plan.declared_risk.is_empty() && RiskTier::parse(&plan.declared_risk).is_err() {
             eval.ev.failed.push(format!(
                 "plan-risk:INVALID_DECLARED_RISK: {}",
                 plan.declared_risk
             ));
+            eff_gate_state = Some(ReviewState::Incomplete);
         }
         if !plan.declared_size.is_empty() && SizeClass::parse(&plan.declared_size).is_none() {
             eval.ev.failed.push(format!(
                 "plan-size:INVALID_DECLARED_SIZE: {}",
                 plan.declared_size
             ));
+            eff_gate_state = Some(ReviewState::Incomplete);
         }
-        let all_tasks_proven =
-            !plan.tasks.is_empty() && proofs.valid_completed_work.len() == plan.tasks.len();
-        let finalizing = progress.run_status == "PASS" || all_tasks_proven;
         if let Some(err) = cfg_res.key_validation_error("review.bugbot") {
             eval.ev
                 .failed
                 .push(format!("review-config:CONFIG_INVALID: {err}"));
+            eff_gate_state = Some(ReviewState::Incomplete);
         } else if finalizing {
             if !is_hex40(&progress.run_base_sha) {
                 ledger_required = true;
+                eff_gate_state = Some(ReviewState::Incomplete);
                 eval.ev.unproven.push(
                     "review-scope:MISSING_RUN_BASE_SHA: valid 40-hex run_base_sha is required before PASS/readiness"
                         .to_string(),
@@ -7357,6 +7378,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                             }
                         }
                         Err(e) => {
+                            eff_gate_state = Some(ReviewState::Incomplete);
                             eval.ev
                                 .failed
                                 .push(format!("review-scope:SCOPE_EVAL_FAILED: {}", e.message));
@@ -7415,6 +7437,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                             committed_scope_opt = Some(committed_scope);
                         }
                         Err(e) => {
+                            eff_gate_state = Some(ReviewState::Incomplete);
                             eval.ev
                                 .failed
                                 .push(format!("review-scope:SCOPE_EVAL_FAILED: {}", e.message));
@@ -7485,9 +7508,10 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                         cfg_res.config.review.bugbot.as_str(),
                         eff_guidance.final_review_required
                     ));
-                } else if ledger_inspection
-                    .as_ref()
-                    .is_some_and(|l| matches!(l.state, ReviewState::Ready { .. }))
+                } else if eff_gate_state.is_none()
+                    && ledger_inspection
+                        .as_ref()
+                        .is_some_and(|l| matches!(l.state, ReviewState::Ready { .. }))
                     && (high_or_critical_run
                         || eff_guidance.final_review_required
                         || broad_size
