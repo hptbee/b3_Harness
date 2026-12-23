@@ -1720,13 +1720,38 @@ pub(crate) fn load_optional_dispatch_context(
     };
     let plan_opt = match read_optional_nonlink(&plan_file, plan_label)? {
         Some(plan_raw) => {
-            // Closing one reservation needs file inputs, not the evidence registry.
+            // Closing one reservation (`only_task.is_some()`) needs file inputs, not the evidence
+            // registry or sibling validation, so a worker can always exit cleanly and release its lock.
             let ev_raw = if only_task.is_none() {
                 read_optional_nonlink(&run_dir.join("evidence-index.md"), "evidence-index.md")?
             } else {
                 None
             };
-            Some(parse_plan_markdown(&plan_raw, ev_raw.as_deref()))
+            let plan = parse_plan_markdown(&plan_raw, ev_raw.as_deref());
+            if only_task.is_some() {
+                (!plan.tasks.is_empty()).then_some(plan)
+            } else if plan.tasks.is_empty() {
+                if crate::guard::paths::empty_plan_is_malformed_or_shadowing(
+                    run_dir,
+                    is_research,
+                    plan_label,
+                    &plan_raw,
+                ) {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: {plan_label} has no parseable task/unit entries"),
+                        1,
+                    ));
+                }
+                None
+            } else {
+                if let Err(e) = validate_plan(&plan, "") {
+                    return Err(fail(
+                        format!("DISPATCH_FAIL: {plan_label} invalid: {}", e.message),
+                        1,
+                    ));
+                }
+                Some(plan)
+            }
         }
         None => None,
     };
@@ -3618,9 +3643,14 @@ fn collect_repo_wide_active_worktree_hints(
                                 "WORKTREE_FAIL",
                             )?;
                             let parsed = parse_progress_markdown(&raw, is_research_ns);
+                            let product_root_ok = !parsed
+                                .malformed_reasons
+                                .iter()
+                                .any(|r| r == "contradictory_header_product_root")
+                                && is_safe_abs_worker_root(&parsed.product_root);
                             if is_active_run
                                 && res_state.has_active_or_unreconciled_work
-                                && is_safe_abs_worker_root(&parsed.product_root)
+                                && product_root_ok
                             {
                                 let entry = worktree_hint_entry(hints_map, &parsed.product_root);
                                 entry.has_active_pointer = true;
@@ -3631,7 +3661,7 @@ fn collect_repo_wide_active_worktree_hints(
                                 .filter(|owt| !is_worktree_missing(owt))
                                 .map(|owt| exact_worker_root_path(owt))
                                 .or_else(|| {
-                                    is_safe_abs_worker_root(&parsed.product_root)
+                                    product_root_ok
                                         .then(|| exact_worker_root_path(&parsed.product_root))
                                 })
                                 .unwrap_or_else(|| {
@@ -6578,12 +6608,28 @@ impl<'a> RunEvaluator<'a> {
         );
         let changed_sources_joined: String =
             changed_source_ids.into_iter().collect::<Vec<_>>().join(",");
-        let graph_init = compute_graph(
+        let graph_init = match compute_graph(
             self.plan,
             &proofs.proven_verified_outputs.join(","),
             &active_tasks_csv,
             &format!("[{}]", proofs.valid_completed_work.join(",")),
-        )?;
+        ) {
+            Ok(g) => g,
+            Err(_) if !self.malformed_reasons.is_empty() => {
+                return Ok(DagReconcileOutcome {
+                    inv: crate::guard::plan::InvalidationReport {
+                        items: Vec::new(),
+                        added: Vec::new(),
+                        unaffected: Vec::new(),
+                        widened_reason: None,
+                    },
+                    affected_transitive_deps: Vec::new(),
+                    eligible_candidates: Vec::new(),
+                    blocked_tasks: Vec::new(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let plan_opts = PlanCheckOptions {
             changed_tasks_csv: &changed_tasks_joined,
             changed_reqs_csv: self.opts.changed_reqs_csv,

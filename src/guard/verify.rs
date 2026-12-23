@@ -7229,9 +7229,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             if let Some(ref brec) = bound_dispatch_rec {
                 validate_bound_dispatch_live_fps(live_fps.as_ref(), brec)?;
             }
-            if let Ok((Some(plan), _)) =
-                super::runs::load_optional_dispatch_context(rr, is_rs, None)
-            {
+            if let (Some(plan), _) = super::runs::load_optional_dispatch_context(rr, is_rs, None)? {
                 plan_fp = plan.whole_plan_fingerprint.clone();
                 if contract_fp.is_empty() {
                     if let Some(tid) = scoped_task {
@@ -7291,20 +7289,19 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     };
 
     let known_comma_paths = if relevant_paths.contains(',') {
-        receipt_run
-            .as_deref()
-            .and_then(|rr| {
+        match receipt_run.as_deref() {
+            Some(rr) => {
                 let is_rs = rr
                     .parent()
                     .and_then(|p| p.parent())
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
                     == Some("research-ship");
-                super::runs::load_optional_dispatch_context(rr, is_rs, None)
-                    .ok()
-                    .map(|(plan, _)| super::runs::collect_plan_comma_paths(plan.as_ref()))
-            })
-            .unwrap_or_default()
+                let (plan, _) = super::runs::load_optional_dispatch_context(rr, is_rs, None)?;
+                super::runs::collect_plan_comma_paths(plan.as_ref())
+            }
+            None => Vec::new(),
+        }
     } else {
         Vec::new()
     };

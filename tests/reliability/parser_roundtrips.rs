@@ -419,8 +419,16 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
         &repo.join("src/app/[id]/page.tsx"),
         "export const id = 1;\n",
     );
+    write_lf(
+        &repo.join("src/app/[...slug]/page.tsx"),
+        "export const slug = 1;\n",
+    );
+    write_lf(
+        &repo.join("src/app/[[...slug]]/page.tsx"),
+        "export const optSlug = 1;\n",
+    );
     git_in(&repo, &["add", "."]);
-    git_in(&repo, &["commit", "-qm", "add dynamic route file"]);
+    git_in(&repo, &["commit", "-qm", "add dynamic route files"]);
 
     let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
     let r = repo.to_string_lossy().into_owned();
@@ -503,20 +511,135 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
         "positive control context-cache --action record on src/app.txt must succeed: {ok_o}\n{ok_e}"
     );
 
-    // 4. CONFIRMED_DEFECT (PR D): `context-cache --action record` rejects `[` and `]` in split_strict_paths.
-    let cache_path = run_dir.join("context-cache-route.ctx");
-    let (cc, co, ce) = run_b3_env_combined(
+    // 4. PR D: `context-cache` and `evidence-check` must accept dynamic-route bracket paths
+    //    (`[id]`, `[...slug]`, `[[...slug]]`), detect mutations as STALE, and still reject unsafe paths.
+    for (idx, route) in [
+        "src/app/[id]/page.tsx",
+        "src/app/[...slug]/page.tsx",
+        "src/app/[[...slug]]/page.tsx",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cache_path = run_dir.join(format!("context-cache-route-{idx}.ctx"));
+        let (cc, co, ce) = run_b3_env_combined(
+            &[
+                "guard",
+                "context-cache",
+                "--repo-root",
+                &r,
+                "--action",
+                "record",
+                "--cache-path",
+                cache_path.to_str().unwrap(),
+                "--scope-id",
+                &format!("route_scope_{idx}"),
+                "--anchor-paths",
+                route,
+                "--scope-paths",
+                route,
+                "--summary-ref",
+                summary_path.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            cc, 0,
+            "context-cache --action record must accept {route}: {co}\n{ce}"
+        );
+        let (ck_c, ck_o, ck_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "context-cache",
+                "--repo-root",
+                &r,
+                "--action",
+                "check",
+                "--cache-path",
+                cache_path.to_str().unwrap(),
+                "--scope-id",
+                &format!("route_scope_{idx}"),
+                "--anchor-paths",
+                route,
+                "--scope-paths",
+                route,
+                "--summary-ref",
+                summary_path.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            ck_c, 0,
+            "context-cache --action check must return FRESH for {route}: {ck_o}\n{ck_e}"
+        );
+        assert!(ck_o.contains("CONTEXT_FRESH:"), "{ck_o}");
+
+        let m_path = run_dir.join(format!("evidence/route-{idx}.manifest"));
+        let m_s = m_path.to_string_lossy().into_owned();
+        let (ew_c, ew_o, ew_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r,
+                "--source-paths",
+                route,
+                "--manifest-path",
+                &m_s,
+                "--write-manifest",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            ew_c, 0,
+            "evidence-check --write-manifest must accept {route}: {ew_o}\n{ew_e}"
+        );
+        let (ec_c, ec_o, ec_e) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r,
+                "--source-paths",
+                route,
+                "--manifest-path",
+                &m_s,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(
+            ec_c, 0,
+            "evidence-check must return FRESH for {route}: {ec_o}\n{ec_e}"
+        );
+        assert!(ec_o.contains("EVIDENCE_FRESH:"), "{ec_o}");
+    }
+
+    // Mutate [id] route -> both context-cache and evidence-check must report STALE.
+    write_lf(
+        &repo.join("src/app/[id]/page.tsx"),
+        "export const id = 2;\n",
+    );
+    let c0 = run_dir.join("context-cache-route-0.ctx");
+    let (cs_c, cs_o, _cs_e) = run_b3_env_combined(
         &[
             "guard",
             "context-cache",
             "--repo-root",
             &r,
             "--action",
-            "record",
+            "check",
             "--cache-path",
-            cache_path.to_str().unwrap(),
+            c0.to_str().unwrap(),
             "--scope-id",
-            "route_scope",
+            "route_scope_0",
             "--anchor-paths",
             "src/app/[id]/page.tsx",
             "--scope-paths",
@@ -528,14 +651,65 @@ fn v293_pra_parser_dynamic_route_brackets_cross_guard_matrix() {
         &envs,
         &[],
     );
-    assert_ne!(
-        cc, 0,
-        "v2.9.2 CONFIRMED_DEFECT baseline: context-cache currently rejects [id] route (PR D will flip to exit 0): {co}\n{ce}"
+    assert_ne!(cs_c, 0, "mutated [id] route must stale context-cache");
+    assert!(cs_o.contains("CONTEXT_STALE"), "{cs_o}");
+
+    let m0 = run_dir.join("evidence/route-0.manifest");
+    let (es_c, es_o, _es_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/app/[id]/page.tsx",
+            "--manifest-path",
+            m0.to_str().unwrap(),
+        ],
+        None,
+        &envs,
+        &[],
     );
-    assert!(
-        format!("{co}\n{ce}").contains("CONTEXT_ERROR: invalid path src/app/[id]/page.tsx"),
-        "expected exact split_strict_paths rejection for src/app/[id]/page.tsx: {co}\n{ce}"
-    );
+    assert_ne!(es_c, 0, "mutated [id] route must stale evidence-check");
+    assert!(es_o.contains("EVIDENCE_STALE"), "{es_o}");
+
+    // Negative controls: traversal, wildcards, backticks, control chars remain rejected.
+    let bad_cache = run_dir.join("context-cache-bad.ctx");
+    for bad in [
+        "../outside.tsx",
+        "src/app/*.tsx",
+        "src/app/?.tsx",
+        "`src/app/page.tsx`",
+        "src/app/bad\x07.tsx",
+    ] {
+        let (bc, _bo, _be) = run_b3_env_combined(
+            &[
+                "guard",
+                "context-cache",
+                "--repo-root",
+                &r,
+                "--action",
+                "record",
+                "--cache-path",
+                bad_cache.to_str().unwrap(),
+                "--scope-id",
+                "bad_scope",
+                "--anchor-paths",
+                bad,
+                "--scope-paths",
+                bad,
+                "--summary-ref",
+                summary_path.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(
+            bc, 0,
+            "unsafe path {bad:?} must fail closed in context-cache"
+        );
+    }
 }
 
 #[test]
@@ -649,17 +823,15 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
     );
     assert_eq!(uc, 0, "review-ledger update failed: {uo}\n{ue}");
     let updated = fs::read_to_string(&ledger_path).unwrap();
-    // CONFIRMED_DEFECT (PR D): serialize_review_ledger drops unknown meta keys on rewrite.
+    // PR D: unknown optional metadata keys MUST survive update and remain stable across reloads.
     assert!(
-        !updated.contains("future_v293_key=keep_me"),
-        "v2.9.2 CONFIRMED_DEFECT baseline: serialize_review_ledger drops unknown meta keys"
+        updated.contains("future_v293_key=keep_me"),
+        "PR D: serialize_review_ledger must preserve unknown optional meta keys: {updated}"
     );
-    // CURRENT_BEHAVIOR: ledger.rs lossily rewrites `|` in rationale to space while preserving
-    // surrounding text so reload still passes (lossless `\|` escaping is PROPOSED_INVARIANT for PR D).
+    // PR D: literal `|` in rationale must be losslessly escaped as `\|` and reload cleanly.
     assert!(
-        updated.contains("| checked a   b invariant |")
-            && !updated.contains("checked a | b invariant"),
-        "v2.9.2 CURRENT_BEHAVIOR: `|` in rationale must be sanitized to space without dropping text: {updated}"
+        updated.contains(r"| checked a \| b invariant |"),
+        "PR D: literal `|` in rationale must escape losslessly as `\\|`: {updated}"
     );
     let (ck_c, ck_o, ck_e) = run_b3_env_combined(
         &[
@@ -680,7 +852,207 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
     );
     assert_eq!(
         ck_c, 0,
-        "sanitized ledger must reload cleanly in v2.9.2: {ck_o}\n{ck_e}"
+        "losslessly escaped ledger must reload cleanly: {ck_o}\n{ck_e}"
+    );
+
+    // Literal backslashes + pipes round-trip cleanly across two repeated updates without double-escaping.
+    let complex_rat = r"src\foo.rs | bar";
+    let mut prev_bytes = Vec::new();
+    for cycle in 0..2 {
+        let (rc2, o2, e2) = run_b3_env_combined(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &r,
+                "--action",
+                "update",
+                "--ledger-path",
+                &ledger_s,
+                "--base-sha",
+                &base_sha,
+                "--unit-id",
+                &unit_id,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                r"none",
+                "--rationale",
+                complex_rat,
+                "--receipt-path",
+                rcpt.to_str().unwrap(),
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(rc2, 0, "cycle {cycle} update failed: {o2}\n{e2}");
+        let cur = fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            cur.contains("future_v293_key=keep_me"),
+            "cycle {cycle}: unknown meta key lost: {cur}"
+        );
+        assert!(
+            cur.contains(r"| src\\foo.rs \| bar |"),
+            "cycle {cycle}: expected exact escaped cell (no double-escaping): {cur}"
+        );
+        let (cc2, co2, ce2) = run_b3_env_combined(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &r,
+                "--action",
+                "check",
+                "--ledger-path",
+                &ledger_s,
+                "--base-sha",
+                &base_sha,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_eq!(cc2, 0, "cycle {cycle} check failed: {co2}\n{ce2}");
+        if cycle == 0 {
+            prev_bytes = fs::read(&ledger_path).unwrap();
+        } else {
+            let cur_bytes = fs::read(&ledger_path).unwrap();
+            let norm = |b: &[u8]| -> String {
+                String::from_utf8_lossy(b)
+                    .lines()
+                    .filter(|l| !l.starts_with("passes_used=") && !l.starts_with("pass|"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                norm(&cur_bytes),
+                norm(&prev_bytes),
+                "repeated update/reload cycle must remain stable"
+            );
+        }
+    }
+
+    // Multiline and control-char inputs must fail closed WITHOUT mutating persisted ledger.
+    let before_bad = fs::read(&ledger_path).unwrap();
+    for bad_rat in ["line1\nline2", "line1\rline2", "bad\x07bell"] {
+        let (bc, _bo, _be) = run_b3_env_combined(
+            &[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                &r,
+                "--action",
+                "update",
+                "--ledger-path",
+                &ledger_s,
+                "--base-sha",
+                &base_sha,
+                "--unit-id",
+                &unit_id,
+                "--rationale",
+                bad_rat,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(
+            bc, 0,
+            "multiline/control-char rationale {bad_rat:?} must fail closed"
+        );
+        assert_eq!(
+            fs::read(&ledger_path).unwrap(),
+            before_bad,
+            "rejected update must leave ledger byte-for-byte unchanged"
+        );
+    }
+
+    // Duplicate metadata key & bare CR in persisted ledger fail closed as LEDGER_CORRUPT.
+    let good_text = String::from_utf8(before_bad.clone()).unwrap();
+    write_lf(
+        &ledger_path,
+        &good_text.replace(
+            "schema=b3-review-ledger-v1\n",
+            "schema=b3-review-ledger-v1\nschema=b3-review-ledger-v1\n",
+        ),
+    );
+    let (dk_c, dk_o, dk_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(dk_c, 0, "duplicate metadata key must fail closed");
+    assert!(
+        format!("{dk_o}\n{dk_e}").contains("LEDGER_CORRUPT"),
+        "{dk_o}\n{dk_e}"
+    );
+
+    fs::write(
+        &ledger_path,
+        good_text.replace("future_v293_key=keep_me", "future_v293_key=a\rb"),
+    )
+    .unwrap();
+    let (cr_c, cr_o, cr_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(cr_c, 0, "bare CR in persisted ledger must fail closed");
+    assert!(
+        format!("{cr_o}\n{cr_e}").contains("LEDGER_CORRUPT"),
+        "{cr_o}\n{cr_e}"
+    );
+
+    // Legacy v2.9.2 unescaped Windows/regex backslash `src\foo.rs` still reloads cleanly.
+    write_lf(
+        &ledger_path,
+        &good_text.replace(r"| src\\foo.rs \| bar |", r"| src\foo.rs |"),
+    );
+    let (lg_c, lg_o, lg_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        lg_c, 0,
+        "legacy v2.9.2 unescaped backslash in rationale must reload cleanly: {lg_o}\n{lg_e}"
     );
 }
 
@@ -739,10 +1111,10 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
     assert_eq!(cc, 0, "golden v2.9.2 manifest check failed: {co}\n{ce}");
     assert!(co.contains("EVIDENCE_FRESH:"), "got: {co}");
 
-    // Unknown metadata line in b3-evidence-v1 currently fails closed (CURRENT_BEHAVIOR, PR D opens optional keys).
+    // PR D: compatible additive optional metadata lines are accepted while preserving freshness checks.
     let with_unknown = format!("{golden_manifest}future_key=v293\n");
     write_lf(&manifest_path, &with_unknown);
-    let (uk_c, _uk_o, _uk_e) = run_b3_env_combined(
+    let (uk_c, uk_o, uk_e) = run_b3_env_combined(
         &[
             "guard",
             "evidence-check",
@@ -757,9 +1129,98 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
         &envs,
         &[],
     );
-    assert_ne!(
+    assert_eq!(
         uk_c, 0,
-        "v2.9.2 CURRENT_BEHAVIOR: b3-evidence-v1 rejects unknown metadata lines"
+        "PR D: b3-evidence-v1 must accept compatible additive optional metadata: {uk_o}\n{uk_e}"
+    );
+    assert!(uk_o.contains("EVIDENCE_FRESH:"), "{uk_o}");
+
+    // Negative controls: duplicate authoritative/optional keys, UTF-8 byte-64 boundary,
+    // trailing/extra leading space on file=, bare CR, and non-UTF-8 manifest bytes fail closed as INVALID.
+    let dup_schema = format!("schema=b3-evidence-v1\n{golden_manifest}");
+    let dup_opt = format!("{golden_manifest}future_key=a\nfuture_key=b\n");
+    let utf8_64 = format!(
+        "{golden_manifest}file={}ééééééééééé src/app.txt\n",
+        "a".repeat(63)
+    );
+    let trailing_sp = golden_manifest
+        .lines()
+        .map(|l| {
+            if l.starts_with("file=") {
+                format!("{l}   ")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let double_sp = golden_manifest.replace(" src/app.txt", "  src/app.txt");
+    let bare_cr = format!("{golden_manifest}future_key=a\rb\n");
+    for (label, bad_bytes) in [
+        ("dup_schema", dup_schema.into_bytes()),
+        ("dup_opt", dup_opt.into_bytes()),
+        ("utf8_64", utf8_64.into_bytes()),
+        ("trailing_sp", trailing_sp.into_bytes()),
+        ("double_sp", double_sp.into_bytes()),
+        ("bare_cr", bare_cr.into_bytes()),
+        ("non_utf8", vec![0xff, 0xfe, b'\n']),
+    ] {
+        fs::write(&manifest_path, &bad_bytes).unwrap();
+        let (bc, bo, be) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &r,
+                "--source-paths",
+                "src/app.txt,docs/guide.md",
+                "--manifest-path",
+                &m_str,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        assert_ne!(
+            bc, 0,
+            "{label}: malformed manifest must fail closed: {bo}\n{be}"
+        );
+        if label == "non_utf8" {
+            assert!(
+                !format!("{bo}\n{be}").contains("missing manifest"),
+                "non-UTF-8 manifest must report INVALID, not MISSING: {bo}\n{be}"
+            );
+        }
+    }
+
+    // Restore valid manifest, then verify literal comma path fails before overwriting it.
+    write_lf(&manifest_path, &golden_manifest);
+    write_lf(&repo.join("src/a,b.txt"), "comma file\n");
+    let (cm_c, _cm_o, _cm_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &r,
+            "--source-paths",
+            "src/a,b.txt",
+            "--manifest-path",
+            &m_str,
+            "--write-manifest",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_ne!(
+        cm_c, 0,
+        "literal comma path must fail closed before writing manifest"
+    );
+    assert_eq!(
+        fs::read_to_string(&manifest_path).unwrap(),
+        golden_manifest,
+        "rejected --write-manifest must leave existing manifest unchanged"
     );
 
     // Restore valid manifest, then mutate source bytes -> must report stale.
@@ -1151,4 +1612,309 @@ fn v293_pra_parser_cross_platform_path_shapes_and_unicode() {
         ),
         "unsafe file:// URLs must never prove a required test case"
     );
+}
+
+#[test]
+fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
+    use b3::fs::{split_path_csv_checked, test_contained_repo_path};
+    use b3::guard::plan::{parse_evidence_index, parse_plan_markdown, validate_plan};
+    use std::path::Path;
+
+    let esc_cell = |raw: &str| -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '|' => out.push_str("\\|"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    };
+
+    // 1. 256 deterministic trials: Markdown table cell round-trip via parse_evidence_index
+    //    (pipes, backslashes, Unicode, empty optional cells, legacy \x).
+    let atoms = [
+        "a",
+        " | ",
+        "|",
+        "\\",
+        r"\|",
+        r"\\",
+        "日本語",
+        "tệp",
+        "ed 2026",
+        " ",
+    ];
+    let n_table = run_seeded_trials("prd-md-table-roundtrip", 256, |_idx, _seed, rng| {
+        let parts = 1 + rng.gen_range(5);
+        let mut raw = String::new();
+        for _ in 0..parts {
+            raw.push_str(atoms[rng.gen_range(atoms.len())]);
+        }
+        let expected = raw.trim().to_string();
+        let ref_esc = esc_cell(&raw);
+        let md = format!(
+            "## Sources\n| source_id | ref_and_edition | local_path | manifest_ref | freshness |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | S1 | {ref_esc} | docs/s1.md | | ok |\n"
+        );
+        let (sources, _claims) = parse_evidence_index(&md);
+        assert_eq!(
+            sources.len(),
+            1,
+            "escaped row must parse as 1 source: {md:?}"
+        );
+        assert_eq!(sources[0].ref_and_edition, expected, "raw={raw:?}");
+        assert_eq!(sources[0].manifest_ref, "", "empty cell must stay empty");
+    });
+    assert!(n_table >= 250 || std::env::var_os("B3_TEST_SEED").is_some());
+
+    // 2. 256 deterministic trials: plan control-field duplicates, contradictions, and valid controls.
+    let header_keys = ["plan_id", "version", "canonical_checks", "risk", "estimate"];
+    let task_keys = ["verification", "duration_ms"];
+    let n_plan = run_seeded_trials("prd-plan-duplicates", 256, |idx, _seed, rng| {
+        let kind = rng.gen_range(5);
+        let md = match kind {
+            0 => {
+                // Conflicting header field must fail validate_plan.
+                let k = header_keys[rng.gen_range(header_keys.len())];
+                let (v1, v2) = match k {
+                    "risk" => ("LOW", "HIGH"),
+                    "estimate" => ("XS", "L"),
+                    _ => ("alpha", "beta"),
+                };
+                format!(
+                    "# P\n- plan_id: p\n- version: 1\n- {k}: {v1}\n- {k}: {v2}\n\n\
+                     ## Tasks\n### T001\n- depends_on: []\n- scope: src/a.rs\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+                )
+            }
+            1 => {
+                // Conflicting task single-value key must fail validate_plan.
+                let k = task_keys[rng.gen_range(task_keys.len())];
+                let (v1, v2) = if k == "duration_ms" {
+                    ("10", "20")
+                } else {
+                    ("echo 1", "echo 2")
+                };
+                format!(
+                    "# P\n- plan_id: p\n- version: 1\n\n\
+                     ## Tasks\n### T001\n- depends_on: []\n- scope: src/a.rs\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n- {k}: {v1}\n- {k}: {v2}\n"
+                )
+            }
+            2 => {
+                // Contradictory depends_on: none/[] plus T001 must fail validate_plan.
+                let empty = if idx % 2 == 0 { "none" } else { "[]" };
+                format!(
+                    "# P\n- plan_id: p\n- version: 1\n\n\
+                     ## Tasks\n### T001\n- depends_on: []\n- scope: src/a.rs\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\
+                     ### T002\n- depends_on: {empty}\n- depends_on: T001\n- scope: src/b.rs\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+                )
+            }
+            3 => {
+                // Contradictory interfaces: none plus produces must fail validate_plan.
+                "# P\n- plan_id: p\n- version: 1\n\n\
+                     ## Tasks\n### T001\n- depends_on: []\n- interfaces: none\n\
+                     - interfaces: produces: api\n- scope: src/a.rs\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+                    .to_string()
+            }
+            _ => {
+                // Positive control: identical duplicate header and dynamic-route scope pass.
+                let route = match rng.gen_range(3) {
+                    0 => "src/app/[id]/page.tsx",
+                    1 => "src/app/[...slug]/page.tsx",
+                    _ => "src/app/[[...slug]]/page.tsx",
+                };
+                format!(
+                    "# P\n- plan_id: p\n- plan_id: p\n- version: 1\n- version: 1\n\n\
+                     ## Tasks\n### T001\n- depends_on: []\n- scope: {route}\n\
+                     - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
+                )
+            }
+        };
+        let parsed = parse_plan_markdown(&md, None);
+        let res = validate_plan(&parsed, "");
+        if kind < 4 {
+            assert!(
+                res.is_err(),
+                "kind={kind} must reject malformed plan:\n{md}"
+            );
+        } else {
+            assert!(
+                res.is_ok(),
+                "positive control must pass:\n{md}\nerr={:?}",
+                res.err()
+            );
+        }
+    });
+    assert!(n_plan >= 250 || std::env::var_os("B3_TEST_SEED").is_some());
+
+    // 3. 256 deterministic trials: cross-platform path-shape matrix across CSV and containment.
+    let tmp = TempDirGuard::new("prd-path-prop");
+    let root = Path::new(&tmp.path);
+    let safe_segments = [
+        "src",
+        "app",
+        "[id]",
+        "[...slug]",
+        "[[...slug]]",
+        "with space",
+        "tệp",
+        "模块",
+        "a-b_c.d",
+    ];
+    let bad_paths = [
+        "../outside.tsx",
+        "src/../../etc/passwd",
+        "/abs/unix.tsx",
+        r"C:\win\abs.tsx",
+        r"\\server\share\x.tsx",
+        r"C:rel\x.tsx",
+        "src/app/*.tsx",
+        "src/app/?.tsx",
+        "`src/app/page.tsx`",
+        "src/bad\x07.tsx",
+        "src/nl\n.tsx",
+    ];
+    // Leading/trailing ASCII whitespace is trimmed around CSV tokens (`a.rs, b.rs`)
+    // but must be rejected as an exact single-path identity in test_contained_repo_path.
+    for ws_path in [" src/leading.tsx", "\tsrc/leading.tsx", "src/trailing.tsx "] {
+        assert!(
+            test_contained_repo_path(root, ws_path).is_none(),
+            "whitespace-padded path must be rejected by test_contained_repo_path: {ws_path:?}"
+        );
+    }
+    let n_path = run_seeded_trials("prd-path-shapes", 256, |_idx, _seed, rng| {
+        if rng.gen_range(2) == 0 {
+            let s1 = safe_segments[rng.gen_range(safe_segments.len())];
+            let s2 = safe_segments[rng.gen_range(safe_segments.len())];
+            let leaf = if rng.gen_range(2) == 0 {
+                "page.tsx"
+            } else {
+                "route file.ts"
+            };
+            let rel = format!("{s1}/{s2}/{leaf}");
+            assert!(
+                test_contained_repo_path(root, &rel).is_some(),
+                "safe path rejected by test_contained_repo_path: {rel:?}"
+            );
+            let csv = split_path_csv_checked(&rel, "ERR", true, None)
+                .unwrap_or_else(|e| panic!("safe path rejected by CSV parser: {rel:?}: {e}"));
+            assert_eq!(csv, vec![rel]);
+        } else {
+            let bad = bad_paths[rng.gen_range(bad_paths.len())];
+            assert!(
+                test_contained_repo_path(root, bad).is_none(),
+                "unsafe path accepted by test_contained_repo_path: {bad:?}"
+            );
+            assert!(
+                split_path_csv_checked(bad, "ERR", true, None).is_err(),
+                "unsafe path accepted by CSV parser: {bad:?}"
+            );
+        }
+    });
+    assert!(n_path >= 250 || std::env::var_os("B3_TEST_SEED").is_some());
+
+    // 4. Evidence manifest boundary matrix via real evidence-check CLI
+    //    (additive optional metadata, UTF-8 multi-byte crossing byte 64, duplicate keys, bare CR, trailing space).
+    //    256-trial fuzz of inspect_manifest_with_hash_cache lives in src/guard/evidence.rs unit tests.
+    let ev_tmp = TempDirGuard::new("prd-ev-prop");
+    let repo = ev_tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_dir = ev_tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let repo_s = repo.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+    let src_file = repo.join("src/a.txt");
+    write_lf(&src_file, "hello\n");
+    let src_sha = b3::fs::sha256_bytes_hex(b"hello\n");
+    let m_path = run_dir.join("evidence/test.manifest");
+    fs::create_dir_all(m_path.parent().unwrap()).unwrap();
+    let m_str = m_path.to_string_lossy().into_owned();
+    let cases = [
+        (
+            "opt-meta",
+            format!(
+                "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
+                 opt_key_1=val-é\nfile={src_sha} src/a.txt\n"
+            ),
+            true,
+        ),
+        (
+            "dup-schema",
+            format!(
+                "schema=b3-evidence-v1\nschema=b3-evidence-v1\nhead_sha=NO_HEAD\n\
+                 timestamp_utc=2026-12-22T00:00:00Z\nfile={src_sha} src/a.txt\n"
+            ),
+            false,
+        ),
+        (
+            "dup-opt",
+            format!(
+                "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
+                 opt_a=1\nopt_a=2\nfile={src_sha} src/a.txt\n"
+            ),
+            false,
+        ),
+        (
+            "utf8-64-boundary",
+            format!(
+                "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
+                 file={} src/a.txt\n",
+                "é".repeat(40)
+            ),
+            false,
+        ),
+        (
+            "bare-cr",
+            format!(
+                "schema=b3-evidence-v1\rhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
+                 file={src_sha} src/a.txt\n"
+            ),
+            false,
+        ),
+        (
+            "trailing-space",
+            format!(
+                "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
+                 file={src_sha} src/a.txt \n"
+            ),
+            false,
+        ),
+    ];
+    for (label, body, expect_ok) in cases {
+        write_lf(&m_path, &body);
+        let (code, out, err) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &repo_s,
+                "--source-paths",
+                "src/a.txt",
+                "--manifest-path",
+                &m_str,
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        if expect_ok {
+            assert_eq!(code, 0, "{label} must pass: {out}\n{err}");
+            assert!(out.contains("EVIDENCE_FRESH"), "{label}: {out}");
+        } else {
+            assert_ne!(code, 0, "{label} must fail: {out}\n{err}");
+            assert!(
+                out.contains("EVIDENCE_MISSING: invalid manifest"),
+                "{label} must classify invalid (not missing): {out}\n{err}"
+            );
+        }
+    }
 }

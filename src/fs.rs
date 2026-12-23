@@ -439,6 +439,34 @@ pub fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
+/// Strips a single pair of balanced outer `[` and `]` around a CSV list while
+/// preserving inner brackets such as Next.js dynamic routes (`src/app/[id]/page.tsx`).
+fn strip_balanced_outer_brackets(trimmed: &str) -> &str {
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2) {
+        return trimmed;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 && idx + ch.len_utf8() < trimmed.len() {
+                    // Outer `[` closes before the end (e.g. `[id]/a.tsx,[slug]/b.tsx`),
+                    // so the brackets belong to items rather than wrapping the list.
+                    return trimmed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
 /// Splits a CSV list (optionally wrapped in `[...]`) into deduplicated items,
 /// preserving first-seen order and skipping empty/`none` items.
 pub fn split_csv_list(csv: &str) -> Vec<String> {
@@ -447,11 +475,7 @@ pub fn split_csv_list(csv: &str) -> Vec<String> {
     if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
         return out;
     }
-    let cleaned = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let cleaned = strip_balanced_outer_brackets(trimmed);
     for part in cleaned.split(',') {
         let item = part.trim();
         if item.is_empty() || item == "none" {
@@ -493,11 +517,7 @@ pub(crate) fn reject_literal_comma_csv(
     if !trimmed.contains(',') {
         return Ok(());
     }
-    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let inner = strip_balanced_outer_brackets(trimmed);
     let segs: Vec<&str> = inner.split(',').collect();
     if segs.len() < 2 {
         return Ok(());
@@ -557,11 +577,7 @@ fn split_path_csv_inner(
     if trimmed.is_empty() || trimmed == "[]" || trimmed == "none" {
         return Ok(list);
     }
-    let cleaned = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let cleaned = strip_balanced_outer_brackets(trimmed);
 
     for part in cleaned.split(',') {
         let tok = part.trim();
@@ -1168,17 +1184,20 @@ pub fn resolve_safe_repo_write_path(root: &Path, path_arg: &str) -> Option<(Path
 }
 
 /// Validates a repo-relative path strictly contained in `root` (blocks wildcards,
-/// brackets, `.git`, reparse segments), matching `Test-ContainedRepoPath`.
+/// backticks, leading/trailing spaces, `.git`, reparse segments). Allows
+/// dynamic-route brackets such as `src/app/[id]/page.tsx`.
 pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf, String)> {
     if path_arg.is_empty()
         || has_control_chars(path_arg)
         || path_arg.trim().is_empty()
+        || path_arg.starts_with(' ')
+        || path_arg.starts_with('\t')
         || path_arg.ends_with(' ')
     {
         return None;
     }
     let trimmed = path_arg.trim();
-    if trimmed.contains(':') {
+    if trimmed.contains(':') || trimmed.contains('`') {
         return None;
     }
     let raw_slash = trimmed.replace('\\', "/");
@@ -1186,7 +1205,7 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
         return None;
     }
     let p = normalize_path_value(trimmed);
-    if p.contains('[') || !test_safe_repo_path_segments(&p, true) {
+    if !test_safe_repo_path_segments(&p, true) {
         return None;
     }
     // C3: Expand Windows 8.3 short-name aliases on existing prefixes and re-validate segments
@@ -1199,7 +1218,6 @@ pub fn test_contained_repo_path(root: &Path, path_arg: &str) -> Option<(PathBuf,
     let rel = get_repo_relative_path(&root_eff, &full);
     if rel.is_empty()
         || rel == "."
-        || rel.contains('[')
         || Path::new(&rel).is_absolute()
         || !test_safe_repo_path_segments(&rel, true)
     {

@@ -1459,21 +1459,6 @@ fn eval_completion(event: &NormalizedEvent) -> HookOutcome {
     check_receipt_freshness_advisory(&root, &receipt_path)
 }
 
-fn parse_run_status_from_progress(raw: &str) -> Option<&str> {
-    for line in raw.lines() {
-        if let Some(after_dash) = line.strip_prefix('-') {
-            let trimmed = after_dash.trim_start_matches([' ', '\t']);
-            if let Some(after_key) = trimmed.strip_prefix("run_status:") {
-                let val = after_key.trim();
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn current_pointer_mtime(
     state_root: &Path,
     wt_root: &Path,
@@ -1521,7 +1506,11 @@ fn inspect_active_run_readonly(event: &NormalizedEvent) -> Option<(String, &'sta
                 continue;
             }
             if let Some(prog_raw) = read_bounded_nonlink_file(&prog_path, 65_536) {
-                if parse_run_status_from_progress(&prog_raw) == Some("PASS") {
+                if crate::guard::paths::read_header_run_status(&prog_raw)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| st.eq_ignore_ascii_case("PASS"))
+                {
                     continue;
                 }
             }

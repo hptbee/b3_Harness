@@ -38,6 +38,7 @@ pub struct PlanTask {
     pub scope: Vec<String>,
     pub watched_paths: Vec<String>,
     pub depends_on: Vec<DepEdge>,
+    pub(crate) depends_on_explicit_empty: bool,
     pub raw_depends_on_errors: Vec<String>,
     pub order_after: Vec<String>,
     pub reqs: Vec<String>,
@@ -90,6 +91,7 @@ pub struct CanonicalPlan {
     pub invariants_registry: BTreeMap<String, String>,
     pub shared_contracts: BTreeMap<String, String>,
     duplicate_registry_id: Option<(String, &'static str)>,
+    pub(crate) plan_malformed_fields: Vec<String>,
     pub unindexed_reqs: Vec<String>,
     pub unindexed_invariants: Vec<String>,
     pub unindexed_contracts: Vec<String>,
@@ -823,6 +825,9 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
     let mut invariants_registry = BTreeMap::new();
     let mut shared_contracts = BTreeMap::new();
     let mut duplicate_registry_id = None;
+    let mut plan_malformed_fields: Vec<String> = Vec::new();
+    let mut seen_header_fields: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut seen_task_keys: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut unindexed_reqs = Vec::new();
     let mut unindexed_invariants = Vec::new();
     let mut unindexed_contracts = Vec::new();
@@ -956,31 +961,97 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                     id: tid,
                     ..Default::default()
                 });
+                seen_task_keys.clear();
                 continue;
             }
             continue;
         }
 
+        let record_unique_header = |seen: &mut BTreeMap<&'static str, String>,
+                                    malformed: &mut Vec<String>,
+                                    slot: &mut String,
+                                    key: &'static str,
+                                    canon_val: String| {
+            if let Some(prev) = seen.get(key) {
+                if prev != &canon_val {
+                    let msg = format!("conflicting plan field '{key}'");
+                    if !malformed.iter().any(|m| m == &msg) {
+                        malformed.push(msg);
+                    }
+                    slot.clear();
+                }
+            } else {
+                seen.insert(key, canon_val.clone());
+                *slot = canon_val;
+            }
+        };
+
         match section {
             Section::Header => {
                 if let Some(pid) = is_bullet_key(trim, "plan_id") {
-                    plan_id = pid;
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut plan_id,
+                        "plan_id",
+                        pid,
+                    );
                 } else if let Some(v) = is_bullet_key(trim, "version") {
-                    version = v;
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut version,
+                        "version",
+                        v,
+                    );
                 } else if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
-                    canonical_checks = cc;
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut canonical_checks,
+                        "canonical_checks",
+                        cc,
+                    );
                 } else if let Some(rk) = is_bullet_key(trim, "risk") {
-                    declared_risk = merge_declared_risk(&declared_risk, &rk);
+                    let norm = rk.trim().to_ascii_uppercase();
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_risk,
+                        "risk",
+                        norm,
+                    );
                 } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    declared_size = merge_declared_size(&declared_size, &sz);
+                    let norm = normalize_declared_size(&sz);
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_size,
+                        "estimate",
+                        norm,
+                    );
                 }
                 continue;
             }
             Section::SizeCheck => {
                 if let Some(rk) = is_bullet_key(trim, "risk") {
-                    declared_risk = merge_declared_risk(&declared_risk, &rk);
+                    let norm = rk.trim().to_ascii_uppercase();
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_risk,
+                        "risk",
+                        norm,
+                    );
                 } else if let Some(sz) = is_bullet_key(trim, "estimate") {
-                    declared_size = merge_declared_size(&declared_size, &sz);
+                    let norm = normalize_declared_size(&sz);
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut declared_size,
+                        "estimate",
+                        norm,
+                    );
                 }
                 continue;
             }
@@ -994,7 +1065,13 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             Section::TechnicalContext => {
                 if let Some(cc) = is_bullet_key(trim, "canonical_checks") {
-                    canonical_checks = cc;
+                    record_unique_header(
+                        &mut seen_header_fields,
+                        &mut plan_malformed_fields,
+                        &mut canonical_checks,
+                        "canonical_checks",
+                        cc,
+                    );
                 }
                 continue;
             }
@@ -1084,7 +1161,12 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                         task.acceptance_criteria.push(item.to_string());
                     }
                     NestedTarget::Interfaces => {
-                        push_interface_entry(task, item);
+                        if task.interfaces_explicit_empty {
+                            task.malformed_fields
+                                .push("contradictory interfaces".to_string());
+                        } else {
+                            push_interface_entry(task, item);
+                        }
                     }
                     NestedTarget::ConsumedOutputs => {
                         push_consumed_raw_entry(&mut task.consumed_outputs, item);
@@ -1111,6 +1193,27 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         }
         nested = NestedTarget::None;
 
+        let record_unique_task = |seen: &mut BTreeMap<&'static str, String>,
+                                  malformed: &mut Vec<String>,
+                                  key: &'static str,
+                                  val: &str|
+         -> bool {
+            if let Some(prev) = seen.get(key) {
+                if prev != val {
+                    let msg = format!("conflicting task field '{key}'");
+                    if !malformed.iter().any(|m| m == &msg) {
+                        malformed.push(msg);
+                    }
+                    return false;
+                }
+                return !malformed
+                    .iter()
+                    .any(|m| m == &format!("conflicting task field '{key}'"));
+            }
+            seen.insert(key, val.to_string());
+            true
+        };
+
         if let Some(val) =
             is_bullet_key(trim, "scope").or_else(|| is_bullet_key(trim, "owned_files"))
         {
@@ -1135,10 +1238,26 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         } else if let Some(val) = is_bullet_key(trim, "depends_on") {
             let trimmed_v = val.trim();
             if is_tbd_placeholder(trimmed_v) {
-                task.raw_depends_on_errors
-                    .push(format!("malformed dependency '{trimmed_v}'"));
+                if task.depends_on_explicit_empty {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                } else {
+                    task.raw_depends_on_errors
+                        .push(format!("malformed dependency '{trimmed_v}'"));
+                }
+            } else if trimmed_v == "none" || trimmed_v == "[]" {
+                task.depends_on_explicit_empty = true;
+                if !task.depends_on.is_empty() {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                }
             } else {
-                for item in task_id_list(trimmed_v) {
+                let items = task_id_list(trimmed_v);
+                if !items.is_empty() && task.depends_on_explicit_empty {
+                    task.raw_depends_on_errors
+                        .push("contradictory depends_on".to_string());
+                }
+                for item in items {
                     match parse_dep_item(&item) {
                         Ok(edge) => {
                             if !task.depends_on.iter().any(|e| e == &edge) {
@@ -1189,16 +1308,43 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
         } else if let Some(val) = is_bullet_key(trim, "question") {
             is_research = true;
-            task.question = val;
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "question",
+                &val,
+            ) {
+                task.question = val;
+            } else {
+                task.question.clear();
+            }
         } else if let Some(val) = is_bullet_key(trim, "current_knowledge") {
             is_research = true;
-            task.current_knowledge = val;
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "current_knowledge",
+                &val,
+            ) {
+                task.current_knowledge = val;
+            } else {
+                task.current_knowledge.clear();
+            }
         } else if let Some(val) = is_bullet_key(trim, "interfaces") {
             let vtrim = val.trim();
             if vtrim.eq_ignore_ascii_case("none") || vtrim == "[]" {
                 task.interfaces_explicit_empty = true;
+                if !task.interfaces.is_empty() {
+                    task.malformed_fields
+                        .push("contradictory interfaces".to_string());
+                }
             } else if !vtrim.is_empty() {
-                push_interface_entry(task, vtrim);
+                if task.interfaces_explicit_empty {
+                    task.malformed_fields
+                        .push("contradictory interfaces".to_string());
+                } else {
+                    push_interface_entry(task, vtrim);
+                }
             }
             nested = NestedTarget::Interfaces;
         } else if let Some(val) = is_bullet_key(trim, "consumed_outputs") {
@@ -1224,7 +1370,16 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             }
             nested = NestedTarget::AcceptanceCriteria;
         } else if let Some(val) = is_bullet_key(trim, "verification") {
-            task.verification = val;
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "verification",
+                &val,
+            ) {
+                task.verification = val;
+            } else {
+                task.verification.clear();
+            }
         } else if let Some(val) = is_bullet_key(trim, "required_cases") {
             let vtrim = val.trim();
             if !vtrim.is_empty() && !vtrim.eq_ignore_ascii_case("none") && vtrim != "[]" {
@@ -1244,11 +1399,30 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
             nested = NestedTarget::RequiredCases;
         } else if let Some(val) = is_bullet_key(trim, "implication") {
             is_research = true;
-            task.implication = val;
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "implication",
+                &val,
+            ) {
+                task.implication = val;
+            } else {
+                task.implication.clear();
+            }
         } else if let Some(val) = is_bullet_key(trim, "duration_ms") {
-            match val.trim().parse::<u64>() {
-                Ok(ms) if ms > 0 => task.duration_ms = Some(ms),
-                _ => task.malformed_fields.push(format!("duration_ms:{val}")),
+            let dv = val.trim();
+            if record_unique_task(
+                &mut seen_task_keys,
+                &mut task.malformed_fields,
+                "duration_ms",
+                dv,
+            ) {
+                match dv.parse::<u64>() {
+                    Ok(ms) if ms > 0 => task.duration_ms = Some(ms),
+                    _ => task.malformed_fields.push(format!("duration_ms:{val}")),
+                }
+            } else {
+                task.duration_ms = None;
             }
         }
     }
@@ -1314,6 +1488,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
         invariants_registry,
         shared_contracts,
         duplicate_registry_id,
+        plan_malformed_fields,
         unindexed_reqs,
         unindexed_invariants,
         unindexed_contracts,
@@ -1346,11 +1521,9 @@ pub fn parse_evidence_index(md: &str) -> (Vec<PlanSource>, Vec<PlanClaim>) {
         if !trim.starts_with('|') {
             continue;
         }
-        let cols: Vec<String> = trim
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
+        let Some(cols) = crate::guard::paths::split_md_table_cells(trim) else {
+            continue;
+        };
         if cols.is_empty()
             || cols
                 .iter()
@@ -1430,58 +1603,19 @@ fn tshirt_size_rank(s: &str) -> Option<u8> {
     }
 }
 
-fn merge_declared_risk(existing: &str, raw: &str) -> String {
-    let next = raw.trim().to_ascii_uppercase();
-    if next.is_empty() {
-        return existing.to_string();
-    }
-    if existing.is_empty() {
-        return next;
-    }
-    match (
-        crate::guard::scope::risk_tier_rank(existing),
-        crate::guard::scope::risk_tier_rank(&next),
-    ) {
-        (Some(er), Some(nr)) => {
-            if nr > er {
-                next
-            } else {
-                existing.to_string()
-            }
-        }
-        (None, _) => existing.to_string(),
-        (_, None) => next,
-    }
-}
-
-fn merge_declared_size(existing: &str, raw: &str) -> String {
-    let next = raw
-        .split('(')
+fn normalize_declared_size(raw: &str) -> String {
+    raw.split('(')
         .next()
         .unwrap_or(raw)
         .trim()
-        .to_ascii_uppercase();
-    if next.is_empty() {
-        return existing.to_string();
-    }
-    if existing.is_empty() {
-        return next;
-    }
-    match (tshirt_size_rank(existing), tshirt_size_rank(&next)) {
-        (Some(er), Some(nr)) => {
-            if nr > er {
-                next
-            } else {
-                existing.to_string()
-            }
-        }
-        (None, _) => existing.to_string(),
-        (_, None) => next,
-    }
+        .to_ascii_uppercase()
 }
 
 /// Validates plan structure, unique identities, DAG integrity, stages, and declared references.
 pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Error> {
+    if let Some(mf) = plan.plan_malformed_fields.first() {
+        return Err(plan_err("MALFORMED_FIELD", "plan", mf));
+    }
     if !plan.declared_risk.is_empty()
         && crate::guard::scope::risk_tier_rank(&plan.declared_risk).is_none()
     {
@@ -1590,6 +1724,13 @@ pub fn validate_plan(plan: &CanonicalPlan, mode_hint: &str) -> Result<(), B3Erro
             }
         }
         for p in &t.watched_paths {
+            if p.contains(',') {
+                return Err(plan_err(
+                    "MALFORMED_FIELD",
+                    &t.id,
+                    &format!("unsupported comma in watched path '{p}'"),
+                ));
+            }
             if !is_safe_plan_rel_path(p) {
                 return Err(plan_err(
                     "MALFORMED_FIELD",

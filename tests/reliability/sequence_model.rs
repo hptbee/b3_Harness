@@ -9172,3 +9172,352 @@ fn v293_prc_r1_f03_dispatch_admission_blocks_failed_blocked_malformed() {
         );
     }
 }
+
+#[test]
+fn v293_prd_canonical_plan_and_progress_contract_consistency() {
+    // Scope A: duplicate authoritative plan/task control fields must fail consistently across
+    // plan-check, run-check, --packet, --resume-packet, run-dispatch, --accept-result, and verify-run.
+    let hs = RunHarness::new("prd-plan-progress", "ship");
+    let wr = hs.repo_str();
+
+    let valid_plan = concat!(
+        "# Valid Plan\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n- size: XS\n\n## Tasks\n",
+        "### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: a implemented\n- verification: echo ok\n\n",
+        "### T002\n- depends_on: []\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: b implemented\n- verification: echo ok\n",
+    );
+    write_lf(&hs.repo.join("src/a.txt"), "a\n");
+    write_lf(&hs.repo.join("src/b.txt"), "b\n");
+    git_in(&hs.repo, &["add", "."]);
+    git_in(&hs.repo, &["commit", "-qm", "seed a and b"]);
+    let base = hs.head_sha();
+    let hdr = hs.progress_header(&base, "1");
+
+    hs.write_plan(valid_plan);
+    let fp1 = hs.task_fp("T001");
+    let fp2 = hs.task_fp("T002");
+
+    // Seed an existing completed attempt so .attempt-seq == 1 and dispatches/ is non-empty.
+    assert_eq!(
+        hs.dispatch_record(
+            "T002",
+            "w-seed",
+            "1",
+            &fp2,
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/b.txt",
+            "",
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        dispatch_exit_attempt(&hs, "T002", "w-seed", "T002#1", true, "completed").0,
+        0
+    );
+    let snap_dispatches = || -> (BTreeMap<String, Vec<u8>>, Vec<u8>) {
+        let mut files = BTreeMap::new();
+        for ent in fs::read_dir(hs.run_dir.join("dispatches")).unwrap() {
+            let e = ent.unwrap();
+            files.insert(
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap(),
+            );
+        }
+        let seq = fs::read(hs.run_dir.join(".attempt-seq")).unwrap();
+        (files, seq)
+    };
+    let disp_baseline = snap_dispatches();
+
+    let clean_progress = format!(
+        "{hdr}{}{}",
+        pending_row("T001", &wr, &base, "src/a.txt", &fp1),
+        pending_row("T002", &wr, &base, "src/b.txt", &fp2),
+    );
+    hs.write_progress(&clean_progress);
+
+    // 1. Duplicate/contradictory plan & task control fields rejected everywhere.
+    let bad_plans = [
+        (
+            "dup_version",
+            "# P\n- plan_id: test-plan\n- version: 1\n- version: 2\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        ),
+        (
+            "dup_plan_id",
+            "# P\n- plan_id: a\n- plan_id: b\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        ),
+        (
+            "conflict_risk",
+            "# P\n- plan_id: test-plan\n- version: 1\n- risk: LOW\n## Size and split check\n- risk: HIGH\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        ),
+        (
+            "dup_verification",
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: TBD\n- verification: echo ok\n",
+        ),
+        (
+            "contradictory_depends_none",
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n### T001\n- depends_on: none\n- depends_on: [T002]\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T002\n- depends_on: []\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        ),
+        (
+            "contradictory_interfaces_none",
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- interfaces: none\n- interfaces: produces: a\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        ),
+    ];
+    for (label, bad_md) in bad_plans {
+        hs.write_plan(bad_md);
+        let plan_p = hs.plan_path().to_string_lossy().into_owned();
+        let (pc, po, pe) = hs.b3(&[
+            "guard",
+            "plan-check",
+            "--repo-root",
+            &wr,
+            "--plan-path",
+            &plan_p,
+        ]);
+        assert_ne!(pc, 0, "{label}: plan-check must reject: {po}\n{pe}");
+
+        let (rc, _j, raw) = hs.run_check_json(&[]);
+        assert_eq!(
+            rc, 2,
+            "{label}: run-check must return exit 2 RUN_BLOCKED: {raw}"
+        );
+        assert!(raw.contains("RUN_BLOCKED"), "{label}: {raw}");
+
+        let (pk_rc, pk_out, pk_err) = hs.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            &hs.namespace,
+            "--run-id",
+            &hs.run_id,
+            "--packet",
+            "T001",
+        ]);
+        assert_eq!(
+            pk_rc, 2,
+            "{label}: --packet must return exit 2: {pk_out}\n{pk_err}"
+        );
+
+        let (rs_rc, rs_out, rs_err) = hs.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            &hs.namespace,
+            "--run-id",
+            &hs.run_id,
+            "--resume-packet",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(
+            rs_rc, 2,
+            "{label}: --resume-packet must return exit 2: {rs_out}\n{rs_err}"
+        );
+
+        let (dc, do_, de) = hs.dispatch_record(
+            "T001",
+            "w-bad",
+            "1",
+            &fp1,
+            "SHARED_DISJOINT_WRITES",
+            &hs.repo,
+            "src/a.txt",
+            "",
+        );
+        assert_ne!(
+            dc, 0,
+            "{label}: dispatch must reject malformed plan: {do_}\n{de}"
+        );
+        assert_eq!(
+            snap_dispatches(),
+            disp_baseline,
+            "{label}: rejected dispatch must leave dispatches/ and .attempt-seq unchanged"
+        );
+
+        let (vc, vo, ve) = hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt");
+        assert_ne!(
+            vc, 0,
+            "{label}: verify-run must reject malformed plan: {vo}\n{ve}"
+        );
+    }
+
+    // 2. Missing dependency target & duplicate task IDs must return exit 2 RUN_BLOCKED (NOT exit 1 DEPENDENCY_CYCLE).
+    for (label, bad_md, expected_substr) in [
+        (
+            "missing_dep",
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n### T001\n- depends_on: [T999]\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "T999",
+        ),
+        (
+            "dup_task_id",
+            "# P\n- plan_id: test-plan\n- version: 1\n## Tasks\n### T001\n- depends_on: []\n- scope: src/a.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n### T001\n- depends_on: []\n- scope: src/b.txt\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+            "DUPLICATE",
+        ),
+    ] {
+        hs.write_plan(bad_md);
+        let (rc, _j, raw) = hs.run_check_json(&[]);
+        assert_eq!(rc, 2, "{label}: expected exit 2 RUN_BLOCKED (not exit 1 cycle): {raw}");
+        assert!(
+            raw.contains("RUN_BLOCKED") && raw.contains(expected_substr),
+            "{label}: expected RUN_BLOCKED + {expected_substr}: {raw}"
+        );
+        let (rs_rc, rs_out, rs_err) = hs.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            &hs.namespace,
+            "--run-id",
+            &hs.run_id,
+            "--resume-packet",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(rs_rc, 2, "{label}: --resume-packet: {rs_out}\n{rs_err}");
+    }
+
+    // 3. Scope A positive controls: replan preserves unaffected T002 fingerprint; table-only stub accepted.
+    hs.write_plan(valid_plan);
+    let replanned = valid_plan
+        .replace("- version: 1", "- version: 2")
+        .replace("- AC1: a implemented", "- AC1: a revised");
+    hs.write_plan(&replanned);
+    let fp2_after = hs.task_fp("T002");
+    assert_eq!(
+        fp2_after, fp2,
+        "unaffected task T002 b3-fp-v1 must stay unchanged across replan"
+    );
+
+    hs.write_plan("# Stub Plan\n\n## Tasks\n| id | title |\n|---|---|\n| T001 | pending |\n");
+    let (stub_rc, stub_out, stub_err) = hs.verify_task(&hs.repo, "T001", ok_cmd(), "src/a.txt");
+    assert_eq!(
+        stub_rc, 0,
+        "table-only stub plan must stay accepted for verify-run: {stub_out}\n{stub_err}"
+    );
+
+    // 4. Scope E: contradictory progress.md header control fields & approach bullets fail closed.
+    hs.write_plan(valid_plan);
+    for (label, extra_hdr, expected_tag) in [
+        (
+            "initial_dirty_paths",
+            "- initial_dirty_paths: docs/x.md\n- initial_dirty_paths: src/a.txt\n",
+            "contradictory_header_initial_dirty_paths",
+        ),
+        (
+            "merge_status",
+            "- merge_status: NONE\n- merge_status: MERGED\n",
+            "contradictory_header_merge_status",
+        ),
+        (
+            "baseline_status",
+            "- baseline_status: PASS\n- baseline_status: FAIL\n",
+            "contradictory_header_baseline_status",
+        ),
+        (
+            "invocation_inherit",
+            "- invocation_inherit: true\n- invocation_inherit: false\n",
+            "contradictory_header_invocation_inherit",
+        ),
+        (
+            "run_status_empty_override",
+            "- run_status: \n",
+            "contradictory_header_run_status",
+        ),
+    ] {
+        let bad_prog = if label == "run_status_empty_override" {
+            clean_progress.replace(
+                "- run_status: running\n",
+                "- run_status: running\n- run_status: \n",
+            )
+        } else {
+            clean_progress.replace(
+                "- run_status: running\n",
+                &format!("- run_status: running\n{extra_hdr}"),
+            )
+        };
+        hs.write_progress(&bad_prog);
+        let (rc, _j, raw) = hs.run_check_json(&[]);
+        assert_eq!(rc, 2, "{label}: expected exit 2: {raw}");
+        assert!(
+            raw.contains(expected_tag),
+            "{label}: expected {expected_tag} in malformed_reasons: {raw}"
+        );
+    }
+
+    // Conflicting duplicate approach bullets fail closed.
+    let bad_approach = format!(
+        "{clean_progress}\n## Approach\n### T001\n- readiness: draft\n- readiness: ready\n"
+    );
+    hs.write_progress(&bad_approach);
+    let (ap_rc, _ap_j, ap_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        ap_rc, 2,
+        "contradictory approach bullet must fail closed: {ap_raw}"
+    );
+    assert!(
+        ap_raw.contains("contradictory_approach_T001_readiness"),
+        "expected contradictory_approach_T001_readiness: {ap_raw}"
+    );
+
+    // 5. Scope E: progress.md row with escaped pipes `\|`, literal `\\`, and empty cells parses cleanly.
+    let esc_row = format!(
+        "| T001 | incomplete | | SHARED_DISJOINT_WRITES | {wr} | {base} | src/a.txt | none | pending | pending | pending | {fp1} | ref\\|a\\\\b | | | |\n"
+    );
+    hs.write_progress(&format!(
+        "{hdr}{esc_row}{}",
+        pending_row("T002", &wr, &base, "src/b.txt", &fp2),
+    ));
+    let (es_rc, es_j, es_raw) = hs.run_check_json(&[]);
+    assert_eq!(
+        es_rc, 0,
+        "escaped pipe/backslash progress row must pass RUN_OK: {es_raw}"
+    );
+    assert!(
+        json_str_array(&es_j, "malformed_reasons").is_empty(),
+        "escaped pipe row must not be malformed: {es_raw}"
+    );
+
+    // 6. Research-ship evidence-index.md with escaped pipe cell parses cleanly without column mismatch.
+    let rhs = RunHarness::new("prd-research-ev", "research-ship");
+    let rbase = rhs.head_sha();
+    let rwr = rhs.repo_str();
+    write_lf(&rhs.repo.join("docs/src.md"), "source text\n");
+    git_in(&rhs.repo, &["add", "docs/src.md"]);
+    git_in(&rhs.repo, &["commit", "-qm", "seed research source"]);
+    let rplan = concat!(
+        "# Research Plan\n- plan_id: r-plan\n- version: 1\n## Units\n",
+        "### U001\n- depends_on: []\n- claims: [C001]\n- required_sources: [S001]\n- owned_files: docs/out.md\n- implication: research-only\n- acceptance_criteria:\n  - AC1: claim supported\n- verification: echo ok\n",
+    );
+    let ev_idx = concat!(
+        "# Evidence Index\n\n## Sources\n",
+        "| source_id | class | ref | local_path | note |\n",
+        "| --- | --- | --- | --- | --- |\n",
+        "| S001 | primary | ref-a\\|b | docs/src.md | ok \\\\ note |\n\n",
+        "## Claims\n",
+        "| claim_id | unit | class | dispute_status | depends_on | sources | statement |\n",
+        "| --- | --- | --- | --- | --- | --- | --- |\n",
+        "| C001 | U001 | established | none | [] | [S001] | a \\| b holds |\n",
+    );
+    write_lf(&rhs.run_dir.join("research-plan.md"), rplan);
+    write_lf(&rhs.run_dir.join("evidence-index.md"), ev_idx);
+    let (rp_rc, rp_out, rp_err) = rhs.b3(&[
+        "guard",
+        "plan-check",
+        "--repo-root",
+        &rwr,
+        "--plan-path",
+        rhs.run_dir.join("research-plan.md").to_str().unwrap(),
+        "--evidence-index",
+        rhs.run_dir.join("evidence-index.md").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        rp_rc, 0,
+        "research plan with escaped pipes in evidence-index must pass: {rp_out}\n{rp_err}"
+    );
+    let _ = rbase;
+}

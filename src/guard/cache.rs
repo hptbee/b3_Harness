@@ -200,8 +200,7 @@ fn split_strict_paths(
             || tok.contains(':')
             || tok.contains('*')
             || tok.contains('?')
-            || tok.contains('[')
-            || tok.contains(']')
+            || tok.contains('`')
         {
             return Err(tok.to_string());
         }
@@ -1853,7 +1852,7 @@ mod tests {
         let repo_str = repo.to_string_lossy().to_string();
 
         // Create repo with nested route, local AGENTS.md, and Cargo.toml manifest.
-        let route_rel = "apps/web/src/app/users/page.tsx";
+        let route_rel = "apps/web/src/app/users/[id]/page.tsx";
         write_atomic_lf(&repo.join(route_rel), "export default function Page() {}\n").unwrap();
         write_atomic_lf(&repo.join("apps/web/AGENTS.md"), "# web rules v1\n").unwrap();
         write_atomic_lf(&repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();

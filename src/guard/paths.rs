@@ -16,7 +16,7 @@ use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
-use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown};
+use crate::guard::plan::{compute_task_contract_fp, parse_plan_markdown, validate_plan};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -1430,13 +1430,18 @@ pub fn resolve_artifact_path(
     path_arg: &str,
     purpose: ArtifactPurpose,
 ) -> Option<(PathBuf, String)> {
-    if path_arg.is_empty() || has_control_chars(path_arg) || path_arg.ends_with(' ') {
+    if path_arg.is_empty()
+        || has_control_chars(path_arg)
+        || path_arg.starts_with(' ')
+        || path_arg.starts_with('\t')
+        || path_arg.ends_with(' ')
+    {
         return None;
     }
     let trimmed = path_arg.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('~')
-        || trimmed.contains('[')
+        || trimmed.contains('`')
         || trimmed.contains('*')
         || trimmed.contains('?')
     {
@@ -1527,13 +1532,59 @@ pub fn resolve_artifact_path(
     Some((full, repo_rel))
 }
 
-pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<&str>> {
-    if !trimmed.starts_with('|') {
-        return None;
+/// Escapes backslashes and pipe delimiters for canonical Markdown table cells.
+pub(crate) fn escape_md_table_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
     }
-    let after_open = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = after_open.strip_suffix('|').unwrap_or(after_open);
-    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    out
+}
+
+/// Splits a Markdown table row on unescaped `|` delimiters, unescaping `\|` -> `|` and
+/// `\\` -> `\` while preserving legacy unescaped `\x` verbatim (for any `x` other than `|`/`\`).
+pub(crate) fn split_md_table_cells(trimmed: &str) -> Option<Vec<String>> {
+    let after_open = trimmed.strip_prefix('|')?;
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = after_open.chars().peekable();
+    let mut ended_with_unescaped_pipe = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.peek().copied() {
+                Some('|') => {
+                    chars.next();
+                    cur.push('|');
+                    ended_with_unescaped_pipe = false;
+                }
+                Some('\\') => {
+                    chars.next();
+                    cur.push('\\');
+                    ended_with_unescaped_pipe = false;
+                }
+                _ => {
+                    cur.push('\\');
+                    ended_with_unescaped_pipe = false;
+                }
+            },
+            '|' => {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+                ended_with_unescaped_pipe = true;
+            }
+            _ => {
+                cur.push(ch);
+                ended_with_unescaped_pipe = false;
+            }
+        }
+    }
+    if !(ended_with_unescaped_pipe && cur.trim().is_empty()) {
+        cells.push(cur.trim().to_string());
+    }
     if cells
         .iter()
         .all(|c| !c.is_empty() && c.bytes().all(|b| b == b'-' || b == b':'))
@@ -1552,7 +1603,7 @@ pub(crate) fn run_dir_is_research_namespace(run_dir: &Path) -> bool {
         .is_some_and(|ns| ns.eq_ignore_ascii_case("research-ship"))
 }
 
-fn empty_plan_is_malformed_or_shadowing(
+pub(crate) fn empty_plan_is_malformed_or_shadowing(
     run_dir: &Path,
     is_research: bool,
     plan_name: &str,
@@ -1657,6 +1708,12 @@ pub(crate) fn load_live_plan_task_fps(
             ));
         }
         return Ok(None);
+    }
+    if let Err(e) = validate_plan(&plan, "") {
+        return Err(fail(
+            format!("STATE_OWNERSHIP: {plan_name} invalid: {}", e.message),
+            1,
+        ));
     }
     let mut fps = HashMap::with_capacity(plan.tasks.len());
     for task in &plan.tasks {
@@ -2075,19 +2132,17 @@ pub(crate) fn read_header_run_status(raw: &str) -> Result<Option<String>, ()> {
         if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
             if k.trim() == "run_status" {
                 let val = v.trim();
-                if !val.is_empty() {
-                    if let Some(ref prev) = found {
-                        if !prev.eq_ignore_ascii_case(val) {
-                            return Err(());
-                        }
-                    } else {
-                        found = Some(val.to_string());
+                if let Some(ref prev) = found {
+                    if !prev.eq_ignore_ascii_case(val) {
+                        return Err(());
                     }
+                } else {
+                    found = Some(val.to_string());
                 }
             }
         }
     }
-    Ok(found)
+    Ok(found.filter(|s| !s.is_empty()))
 }
 
 pub(crate) fn read_run_status(run_dir: &Path) -> String {
@@ -2656,16 +2711,26 @@ pub(crate) fn row_has_confirmed_exit_ci(
 }
 
 fn read_run_plan_scopes(run_dir: &Path) -> HashMap<String, Vec<String>> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let ev_path = run_dir.join("evidence-index.md");
+    let ev_raw =
+        matches!(fs::symlink_metadata(&ev_path), Ok(m) if m.is_file() && !is_reparse_or_symlink_meta(&m))
+            .then(|| read_nonlink_file_checked(&ev_path, "evidence-index.md", "DISPATCH_FAIL").ok())
+            .flatten();
     for name in ["master-plan.md", "research-plan.md"] {
         let p = run_dir.join(name);
         if matches!(fs::symlink_metadata(&p), Ok(m) if m.is_file() && !is_reparse_or_symlink_meta(&m))
         {
             if let Ok(raw) = read_nonlink_file_checked(&p, name, "DISPATCH_FAIL") {
-                let parsed = parse_plan_markdown(&raw, None);
+                let parsed = parse_plan_markdown(&raw, ev_raw.as_deref());
+                // Reservation overlap checks stay strictly conservative: never drop valid tasks'
+                // scopes due to a sibling validation error, and union scopes on duplicate task IDs.
                 for t in parsed.tasks {
                     if !t.scope.is_empty() {
-                        map.entry(t.id).or_insert(t.scope);
+                        let entry = map.entry(t.id).or_default();
+                        for s in t.scope {
+                            push_unique_str(entry, s);
+                        }
                     }
                 }
             }
@@ -4590,6 +4655,13 @@ pub(crate) fn apply_approach_bullet(row: &mut ParsedProgressRow, key: &str, raw_
     }
 }
 
+fn record_contradictory(malformed: &mut Vec<String>, tag: &str) -> bool {
+    if !malformed.iter().any(|r| r == tag) {
+        malformed.push(tag.to_string());
+    }
+    true
+}
+
 pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> ParsedProgress {
     let mut out = ParsedProgress {
         is_research: expected_research,
@@ -4599,6 +4671,8 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
     let mut cur_approach_id = String::new();
     let mut table_cols: Vec<String> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_headers: HashMap<String, String> = HashMap::new();
+    let mut seen_approach_keys: HashMap<(String, String), String> = HashMap::new();
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
@@ -4635,62 +4709,150 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
             if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
                 let key = k.trim();
                 let val = v.trim();
-                let set_unique = |slot: &mut String, malformed: &mut Vec<String>| {
-                    if !val.is_empty() {
-                        if !slot.is_empty() && slot.as_str() != val {
-                            let tag = format!("contradictory_header_{key}");
-                            if !malformed.iter().any(|r| r == &tag) {
-                                malformed.push(tag);
-                            }
-                            slot.clear();
-                        } else if !malformed
-                            .iter()
-                            .any(|r| r == &format!("contradictory_header_{key}"))
-                        {
-                            *slot = val.to_string();
+                let tag = format!("contradictory_header_{key}");
+                let mut check_header = |canon_val: &str, ci: bool| -> bool {
+                    if let Some(prev) = seen_headers.get(key) {
+                        let same = if ci {
+                            prev.eq_ignore_ascii_case(canon_val)
+                        } else {
+                            prev == canon_val
+                        };
+                        if !same {
+                            record_contradictory(&mut out.malformed_reasons, &tag);
+                            return false;
                         }
+                        return !out.malformed_reasons.iter().any(|r| r == &tag);
                     }
+                    seen_headers.insert(key.to_string(), canon_val.to_string());
+                    true
                 };
                 match key {
-                    "run_id" => set_unique(&mut out.run_id, &mut out.malformed_reasons),
-                    "mode" => set_unique(&mut out.mode, &mut out.malformed_reasons),
-                    "b3_home" => set_unique(&mut out.b3_home, &mut out.malformed_reasons),
-                    "product_root" => set_unique(&mut out.product_root, &mut out.malformed_reasons),
-                    "repo_common_dir" => {
-                        set_unique(&mut out.repo_common_dir, &mut out.malformed_reasons)
+                    "run_id" => {
+                        if check_header(val, false) {
+                            out.run_id = val.to_string();
+                        } else {
+                            out.run_id.clear();
+                        }
                     }
-                    "branch" => set_unique(&mut out.branch, &mut out.malformed_reasons),
-                    "plan_id" => set_unique(&mut out.plan_id, &mut out.malformed_reasons),
-                    "plan_version" => set_unique(&mut out.plan_version, &mut out.malformed_reasons),
-                    "run_base_sha" => set_unique(&mut out.run_base_sha, &mut out.malformed_reasons),
-                    "baseline_status" => out.baseline_status = val.to_string(),
-                    "initial_dirty_paths" => out.initial_dirty_paths = parse_norm_paths(val),
-                    "pr_number" => out.pr_number = val.to_string(),
-                    "merge_status" => out.merge_status = val.to_string(),
-                    "last_wave" => out.last_wave = val.to_string(),
+                    "mode" => {
+                        if check_header(val, false) {
+                            out.mode = val.to_string();
+                        } else {
+                            out.mode.clear();
+                        }
+                    }
+                    "b3_home" => {
+                        if check_header(val, false) {
+                            out.b3_home = val.to_string();
+                        } else {
+                            out.b3_home.clear();
+                        }
+                    }
+                    "product_root" => {
+                        if check_header(val, false) {
+                            out.product_root = val.to_string();
+                        } else {
+                            out.product_root.clear();
+                        }
+                    }
+                    "repo_common_dir" => {
+                        if check_header(val, false) {
+                            out.repo_common_dir = val.to_string();
+                        } else {
+                            out.repo_common_dir.clear();
+                        }
+                    }
+                    "branch" => {
+                        if check_header(val, false) {
+                            out.branch = val.to_string();
+                        } else {
+                            out.branch.clear();
+                        }
+                    }
+                    "plan_id" => {
+                        if check_header(val, false) {
+                            out.plan_id = val.to_string();
+                        } else {
+                            out.plan_id.clear();
+                        }
+                    }
+                    "plan_version" => {
+                        if check_header(val, false) {
+                            out.plan_version = val.to_string();
+                        } else {
+                            out.plan_version.clear();
+                        }
+                    }
+                    "run_base_sha" => {
+                        if check_header(val, false) {
+                            out.run_base_sha = val.to_string();
+                        } else {
+                            out.run_base_sha.clear();
+                        }
+                    }
+                    "baseline_status" => {
+                        if check_header(val, false) {
+                            out.baseline_status = val.to_string();
+                        } else {
+                            out.baseline_status.clear();
+                        }
+                    }
+                    "initial_dirty_paths" => {
+                        let parsed = parse_norm_paths(val);
+                        let mut sorted = parsed.clone();
+                        sorted.sort();
+                        let canon = sorted.join(",");
+                        if check_header(&canon, false) {
+                            out.initial_dirty_paths = parsed;
+                        } else {
+                            out.initial_dirty_paths.clear();
+                        }
+                    }
+                    "pr_number" => {
+                        if check_header(val, false) {
+                            out.pr_number = val.to_string();
+                        } else {
+                            out.pr_number.clear();
+                        }
+                    }
+                    "merge_status" => {
+                        if check_header(val, false) {
+                            out.merge_status = val.to_string();
+                        } else {
+                            out.merge_status.clear();
+                        }
+                    }
+                    "last_wave" => {
+                        if check_header(val, false) {
+                            out.last_wave = val.to_string();
+                        } else {
+                            out.last_wave.clear();
+                        }
+                    }
                     "run_status" => {
-                        if !val.is_empty() {
-                            let conflict = out
-                                .malformed_reasons
-                                .iter()
-                                .any(|r| r == "contradictory_header_run_status");
-                            if !conflict
-                                && !out.run_status.is_empty()
-                                && !out.run_status.eq_ignore_ascii_case(val)
-                            {
-                                out.malformed_reasons
-                                    .push("contradictory_header_run_status".to_string());
-                                out.run_status.clear();
-                            } else if !conflict {
-                                out.run_status = val.to_string();
-                            }
+                        if check_header(val, true) {
+                            out.run_status = val.to_string();
+                        } else {
+                            out.run_status.clear();
                         }
                     }
                     "invocation_inherit" => {
-                        out.invocation_inherit = matches!(
+                        let parsed = matches!(
                             val.to_ascii_lowercase().as_str(),
                             "true" | "1" | "yes" | "inherit"
                         );
+                        let canon = if val.is_empty() {
+                            ""
+                        } else if parsed {
+                            "true"
+                        } else {
+                            "false"
+                        };
+                        if check_header(canon, true) {
+                            out.invocation_inherit = parsed;
+                        } else {
+                            out.invocation_inherit = false;
+                        }
                     }
                     _ => {}
                 }
@@ -4710,8 +4872,59 @@ pub(crate) fn parse_progress_markdown(raw: &str, expected_research: bool) -> Par
 
         if section == "approach" && !cur_approach_id.is_empty() {
             if let Some((k, v)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) {
-                if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id) {
-                    apply_approach_bullet(row, k, v);
+                let key = k.trim();
+                let canon_key = match key {
+                    "attempt_id" => "dispatch_attempt_id",
+                    other => other,
+                };
+                if matches!(
+                    canon_key,
+                    "readiness"
+                        | "plan_version"
+                        | "approach_at_sha"
+                        | "task_spec_fingerprint"
+                        | "dispatch_attempt_id"
+                        | "watched_paths"
+                        | "read_only_deps"
+                ) {
+                    let clean_v = clean_opt_cell(v);
+                    let canon_val = match canon_key {
+                        "readiness" => clean_v.to_ascii_lowercase(),
+                        "watched_paths" | "read_only_deps" => {
+                            let mut sorted = parse_norm_paths(&clean_v);
+                            sorted.sort();
+                            sorted.join(",")
+                        }
+                        _ => clean_v,
+                    };
+                    let map_key = (cur_approach_id.clone(), canon_key.to_string());
+                    let tag = format!("contradictory_approach_{cur_approach_id}_{canon_key}");
+                    if let Some(prev) = seen_approach_keys.get(&map_key) {
+                        if prev != &canon_val {
+                            record_contradictory(&mut out.malformed_reasons, &tag);
+                            if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id)
+                            {
+                                match canon_key {
+                                    "readiness" => row.readiness.clear(),
+                                    "plan_version" => row.plan_version.clear(),
+                                    "approach_at_sha" => row.approach_at_sha.clear(),
+                                    "task_spec_fingerprint" => row.spec_fingerprint.clear(),
+                                    "dispatch_attempt_id" => row.dispatch_attempt_id.clear(),
+                                    "watched_paths" => row.watched_paths.clear(),
+                                    "read_only_deps" => row.read_only_deps.clear(),
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                    } else {
+                        seen_approach_keys.insert(map_key, canon_val);
+                    }
+                    if !out.malformed_reasons.iter().any(|r| r == &tag) {
+                        if let Some(row) = out.rows.iter_mut().find(|r| r.id == cur_approach_id) {
+                            apply_approach_bullet(row, k, v);
+                        }
+                    }
                 }
             }
             continue;
@@ -5759,6 +5972,100 @@ mod progress_identity_tests {
         );
         assert!(
             TaskState::Integrated.unlocks_dependents_in_mode(Some(DispatchMode::IsolatedWrites))
+        );
+    }
+
+    #[test]
+    fn v293_prd_md_table_cell_roundtrip_and_progress_duplicates() {
+        use super::{escape_md_table_cell, read_header_run_status, split_md_table_cells};
+        for raw in [
+            "",
+            "plain",
+            "a | b",
+            r"src\foo.rs",
+            r"a\|b",
+            r"a\\|b",
+            "trail\\",
+            "日本語 | emoji",
+            "|leading",
+            "trailing|",
+        ] {
+            let row = format!("| {} | {} |", escape_md_table_cell(raw), "ok");
+            let parsed = split_md_table_cells(&row).expect("non-separator row");
+            assert_eq!(parsed.len(), 2, "raw={raw:?} row={row:?}");
+            assert_eq!(parsed[0], raw, "raw={raw:?} row={row:?}");
+            assert_eq!(parsed[1], "ok");
+        }
+        // Legacy unescaped single backslash before non-special char is preserved verbatim.
+        let legacy = split_md_table_cells(r"| src\foo.rs | ok |").unwrap();
+        assert_eq!(legacy[0], r"src\foo.rs");
+        assert!(split_md_table_cells("| --- | :---: |").is_none());
+
+        // Empty-override duplicate run_status conflicts in both parsers.
+        let dup_empty = "# Progress\n- run_status: PASS\n- run_status:\n\n## Tasks\n";
+        assert!(read_header_run_status(dup_empty).is_err());
+        let p = parse_progress_markdown(dup_empty, false);
+        assert!(p
+            .malformed_reasons
+            .iter()
+            .any(|r| r == "contradictory_header_run_status"));
+        assert!(p.run_status.is_empty());
+
+        // Duplicate conflicting approach bullet flags malformed and clears field.
+        let dup_app =
+            "# Progress\n## Approach\n### T001\n- readiness: READY\n- readiness: BLOCKED\n";
+        let pa = parse_progress_markdown(dup_app, false);
+        assert!(pa
+            .malformed_reasons
+            .iter()
+            .any(|r| r == "contradictory_approach_T001_readiness"));
+        assert!(pa.rows[0].readiness.is_empty());
+
+        // Identical duplicates stay clean (including reordered approach path lists).
+        let same = "# Progress\n- run_status: PASS\n- run_status: pass\n- initial_dirty_paths: [src/b.rs, src/a.rs]\n- initial_dirty_paths: [src/a.rs, src/b.rs]\n## Approach\n### T001\n- watched_paths: [src/b.rs, src/a.rs]\n- watched_paths: [src/a.rs, src/b.rs]\n";
+        assert_eq!(read_header_run_status(same), Ok(Some("PASS".to_string())));
+        assert!(parse_progress_markdown(same, false)
+            .malformed_reasons
+            .is_empty());
+
+        // read_run_plan_scopes stays conservative on sibling validation errors, duplicate task IDs,
+        // and valid research-ship plans referencing evidence-index.md claims.
+        let rd = crate::guard::test_support::TempDirGuard::new("prd-plan-scopes");
+        std::fs::write(
+            rd.path.join("master-plan.md"),
+            "# P\n- plan_id: p\n- version: 1\n## Tasks\n\
+             ### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\
+             ### T001\n- depends_on: []\n- scope: src/a2.rs\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\
+             ### T002\n- scope: src/b.rs\n",
+        )
+        .unwrap();
+        let scopes = super::read_run_plan_scopes(&rd.path);
+        assert_eq!(
+            scopes.get("T001").unwrap(),
+            &vec!["src/a.rs".to_string(), "src/a2.rs".to_string()]
+        );
+        assert_eq!(scopes.get("T002").unwrap(), &vec!["src/b.rs".to_string()]);
+        std::fs::remove_file(rd.path.join("master-plan.md")).unwrap();
+        std::fs::write(
+            rd.path.join("research-plan.md"),
+            "# Research Plan: R\n- plan_id: r\n- version: 1\n## Units\n\
+             ### U001\n- depends_on: []\n- claims: CLM-1\n- owned_files: docs/u1.md\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\
+             ### U002\n- depends_on: [CLM-1@C:output_ready]\n- owned_files: docs/u2.md\n- acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rd.path.join("evidence-index.md"),
+            "## Claims\n| claim_id | unit | class | source_id_and_location | depends_on_claims | conditions | dispute_status | uncertainty |\n|---|---|---|---|---|---|---|---|\n| CLM-1 | U001 | primary | S1 | [] | ok | AGREED | low |\n",
+        )
+        .unwrap();
+        let rscopes = super::read_run_plan_scopes(&rd.path);
+        assert_eq!(
+            rscopes.get("U001").unwrap(),
+            &vec!["docs/u1.md".to_string()]
+        );
+        assert_eq!(
+            rscopes.get("U002").unwrap(),
+            &vec!["docs/u2.md".to_string()]
         );
     }
 }
