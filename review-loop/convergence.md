@@ -30,7 +30,7 @@ When fixing `CONFIRMED` findings (only inside fix-enabled workflows):
 2. Search affected scope across all applicable sibling surfaces (`review-quality.md` §5) for equivalent defects before patching; escalate explicit scope expansion when siblings lie outside owned files.
 3. Consolidate symptoms sharing one root cause, fix at the authoritative decision point (prefer removing conflicting logic over adding exceptions), batch compatible non-conflicting edits cleanly, and keep distinct defect locations independently verified.
 4. Allow parallel fixes only under verified disjoint ownership (`check-wave --partition`) and verify integrated post-merge behavior rather than assuming unit passes compose.
-5. Reassess previous fixes that became redundant and review the cumulative remediation diff when complexity grows; reject symptom-only patches, partial caller fixes, unrelated refactoring, independent defensive layers, lowered test assertions, or unmeasured performance/complexity regressions.
+5. Reassess previous fixes that became redundant and review the cumulative remediation diff when complexity grows; reject symptom-only patches, partial caller fixes, unrelated refactoring, speculative or demonstrably redundant defensive layers, lowered test assertions, or unmeasured performance/complexity regressions (preserve justified guards protecting correctness, security, concurrency, recovery, lifecycle transitions, TOCTOU, trust boundaries, and necessary validation at distinct lifecycle points).
 
 ## 4. Adaptive Convergence & Trajectory Control
 

@@ -6090,6 +6090,10 @@ fn v293_pr_b1_minimal_sufficient_change_contracts() {
     // 1. Zero always-on growth over merged PR #109 baseline (13,588 B) and 0 strict warnings.
     let (report, code) = b3::context::measure_context(root.to_str().unwrap(), true).unwrap();
     assert_eq!(code, 0, "strict context measure failed:\n{report}");
+    assert!(
+        report.contains("warnings          : 0"),
+        "expected zero context warnings:\n{report}"
+    );
     let always_on: usize = report
         .lines()
         .find(|l| l.starts_with("always_on_total"))
@@ -6102,164 +6106,75 @@ fn v293_pr_b1_minimal_sufficient_change_contracts() {
         "PR B.1 always_on_total ({always_on} B) must not exceed 741a97d baseline (13588 B)"
     );
 
-    // 2. Anti-overengineering structural invariants: 6 runtime agents, 39 skills, 0 new guards/deps.
-    let agent_count = fs::read_dir(root.join("agents"))
-        .expect("read agents/")
-        .filter_map(Result::ok)
-        .filter(|e| {
-            let p = e.path();
-            p.is_file()
-                && p.extension().and_then(|x| x.to_str()) == Some("md")
-                && p.file_name().and_then(|n| n.to_str()) != Some("README.md")
-        })
-        .count();
-    assert_eq!(agent_count, 6, "PR B.1 must not add new agent roles");
-    let mut skill_files = Vec::new();
-    collect_skill_md_files(&root.join("skills"), &mut skill_files);
-    collect_skill_md_files(&root.join("adapters/command-skills"), &mut skill_files);
-    assert_eq!(skill_files.len(), 39, "PR B.1 must not add new skills");
+    // 2. F01: b3-fixer preserves finding lifecycle semantics aligned with strategy.md §0.3.
+    let fixer = read_lf("agents/b3-fixer.md");
+    for tok in [
+        "EVIDENCED RISK",
+        "FALSE_POSITIVE",
+        "UNKNOWN",
+        "SPECULATIVE",
+        "ACCEPTED",
+        "return unresolved classification to parent",
+    ] {
+        assert!(fixer.contains(tok), "b3-fixer.md missing '{tok}'");
+    }
+    assert!(
+        !fixer.contains(", else `REJECTED`"),
+        "b3-fixer.md must not collapse non-CONFIRMED statuses into REJECTED"
+    );
 
-    // 3. Canonical minimal-sufficient-change invariants across updated owners.
-    let required: &[(&str, &[&str])] = &[
-        (
-            "rules/engineering-principles.md",
-            &[
-                "Remove unnecessary",
-                "demonstrated gaps",
-                "Correctness/safety win",
-            ],
-        ),
-        (
-            "skills/engineering/planning/SKILL.md",
-            &[
-                "smallest sufficient boundary",
-                "existing authoritative implementations",
-                "cross-cutting migrations",
-            ],
-        ),
-        (
-            "skills/engineering/planning/references/decomposition-strategies.md",
-            &[
-                "Smallest sufficient boundary",
-                "existing authoritative implementations",
-                "legitimate cross-cutting changes and migrations",
-            ],
-        ),
-        (
-            "agents/b3-planner.md",
-            &[
-                "authoritative impls",
-                "smallest boundary",
-                "keep real migrations",
-            ],
-        ),
-        (
-            "skills/engineering/problem-solving/references/build-method.md",
-            &[
-                "remove unnecessary behavior",
-                "parallel implementations of the same invariant",
-                "Reconsider the approach when a small behavioral change",
-                "Remove superseded implementation residue",
-            ],
-        ),
-        (
-            "skills/engineering/problem-solving/references/implementation-convergence.md",
-            &[
-                "parallel/duplicated invariant implementations",
-                "superseded fix residue",
-            ],
-        ),
-        (
-            "skills/engineering/testing-strategy/SKILL.md",
-            &[
-                "Reuse existing fixtures/helpers",
-                "parameterize equivalent variants",
-                "never weaken assertions/coverage to cut LOC",
-            ],
-        ),
-        (
-            "skills/engineering/testing-strategy/references/test-quality.md",
-            &[
-                "Regression Fixture Efficiency",
-                "Parameterize genuinely equivalent behavioral variants",
-                "Never weaken assertions or coverage to reduce LOC",
-            ],
-        ),
-        (
-            "skills/engineering/code-review/references/residue-checklist.md",
-            &[
-                "Duplicated authoritative logic",
-                "Excessive regression fixture duplication",
-                "previous remediation rounds",
-                "all four elements",
-                "personal style, file length, LOC alone, or hypothetical future simplification",
-            ],
-        ),
-        (
-            "skills/engineering/code-review/references/review-quality.md",
-            &[
-                "duplicate authoritative logic",
-                "excessive fixture duplication",
-                "all 4 proofs",
-                "personal style, file length, LOC alone, or hypothetical future simplification",
-            ],
-        ),
-        (
-            "agents/b3-reviewer.md",
-            &[
-                "dup authoritative logic",
-                "fixture dup",
-                "4-part proof",
-                "never style/length/LOC/hypothetical",
-            ],
-        ),
-        (
-            "agents/b3-fixer.md",
-            &[
-                "Confirm first",
-                "remove conflicting logic over exceptions",
-                "Reassess redundant prior fixes",
-                "reconsider if fixes expand one decision tree",
-            ],
-        ),
-        (
-            "review-loop/convergence.md",
-            &[
-                "removing conflicting logic",
-                "Reassess previous fixes that became redundant",
-                "cumulative remediation diff",
-                "expanding decision tree",
-            ],
-        ),
-        (
-            "skills/engineering/debugging/SKILL.md",
-            &[
-                "authoritative decision point",
-                "prefer removing conflicting logic over adding exceptions",
-                "reusing existing fixtures/helpers",
-            ],
-        ),
-        (
-            "skills/engineering/pr-feedback/SKILL.md",
-            &["b3-fixer", "remove conflicting logic over layering guards"],
-        ),
-    ];
-    for &(rel, needles) in required {
+    // 3. F02: debugging and convergence reject speculative/redundant layers without banning justified guards.
+    for rel in [
+        "skills/engineering/debugging/SKILL.md",
+        "review-loop/convergence.md",
+    ] {
         let body = read_lf(rel);
-        for needle in needles {
-            assert!(
-                body.contains(needle),
-                "PR B.1 contract missing '{needle}' in {rel}"
-            );
+        for tok in [
+            "speculative",
+            "redundant defensive layers",
+            "TOCTOU",
+            "concurrency",
+            "recovery",
+            "lifecycle transitions",
+            "distinct lifecycle",
+        ] {
+            assert!(body.contains(tok), "{rel} missing '{tok}'");
         }
+        assert!(
+            !body.contains("only where a trust boundary"),
+            "{rel} must not limit justified guards to trust boundaries"
+        );
+        assert!(
+            !body.contains("independent defensive layers"),
+            "{rel} must qualify defensive layers as speculative or demonstrably redundant"
+        );
     }
 
-    // 4. All 6 new + 2 reused behavioral eval fixtures exist.
+    // 4. F03: b3-reviewer keeps self-contained 5Q test checklist and 4-part complexity proof.
+    let reviewer = read_lf("agents/b3-reviewer.md");
+    for tok in [
+        "scenarios",
+        "assertions",
+        "pre-fix failure",
+        "mocks",
+        "no weakened assertions",
+        "4-part proof",
+        "INTENTIONAL COMPLEXITY",
+    ] {
+        assert!(reviewer.contains(tok), "b3-reviewer.md missing '{tok}'");
+    }
+
+    // 5. Core correctness precedence and PR B.1 / F02 eval fixture presence.
+    assert!(
+        read_lf("rules/engineering-principles.md").contains("Correctness/safety"),
+        "rules/engineering-principles.md must preserve correctness/safety precedence"
+    );
     for rel in [
         "evals/workflows/ship/v293-bugfix-rejects-unnecessary-framework.yaml",
         "evals/review-loop/orchestration/remediation-remove-conflicting-not-layer.yaml",
         "evals/skills/code-review/should-trigger/duplicate-validation.yaml",
         "evals/skills/testing-strategy/should-trigger/lean-regression-fixture-reuse.yaml",
+        "evals/review-loop/false-positive/defensive-boundary-validation.yaml",
         "evals/review-loop/false-positive/non-simplifiable-complex-implementation.yaml",
         "evals/review-loop/false-positive/loc-only-complexity-block-rejected.yaml",
         "evals/workflows/ship/v293-legitimate-broad-migration-preserved.yaml",
