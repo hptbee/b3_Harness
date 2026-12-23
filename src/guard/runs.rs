@@ -441,8 +441,9 @@ fn ensure_previous_current_replaceable(
             ));
         }
     }
-    let active: Vec<String> = load_dispatch_records(&prev_dir)?
-        .into_iter()
+    let prev_dispatches = load_dispatch_records(&prev_dir)?;
+    let active: Vec<String> = prev_dispatches
+        .iter()
         .filter(|d| d.state.is_active())
         .map(|d| format!("{}:{}", d.task_id, d.agent_id))
         .collect();
@@ -463,7 +464,13 @@ fn ensure_previous_current_replaceable(
     } else {
         Some(wt_norm.as_str())
     };
-    let state = collect_run_reservation_state(&prev_dir, is_research, owner_hint, err_prefix)?;
+    let state = collect_run_reservation_state_with_dispatches(
+        &prev_dir,
+        is_research,
+        &prev_dispatches,
+        owner_hint,
+        err_prefix,
+    )?;
     if state.has_active_or_unreconciled_work {
         let detail = if !state.effective_records.is_empty() {
             state
@@ -1236,12 +1243,19 @@ pub(crate) fn active_shared_dispatches_for_repo(
             .unwrap_or("");
         let scan = scan_current_pointers(&layout.current_dir, own_key, &wt_root, "PRECOMMIT_FAIL")?;
         let is_research = ns == "research-ship";
-        let live_owner_by_run = collect_live_owner_map_for_ns(
-            &layout.current_dir,
-            &layout.runs_dir,
-            is_research,
-            "PRECOMMIT_FAIL",
-        )?;
+        let mut live_owner_by_run = scan.live_owners;
+        for stale in &scan.stale {
+            if run_requires_owner_retention(
+                &layout.runs_dir.join(&stale.run_id),
+                is_research,
+                Some(&stale.wt_root),
+            ) {
+                live_owner_by_run.insert(
+                    crate::guard::paths::run_id_key(&stale.run_id),
+                    stale.wt_root.clone(),
+                );
+            }
+        }
         let mut checked_keys = HashSet::new();
         for run_id in &scan.protected_exact_ids {
             let run_dir = layout.runs_dir.join(run_id);
@@ -1897,12 +1911,16 @@ fn check_dispatch_recovery(
     run_dir: &Path,
     is_research: bool,
     dispatches: &[DispatchRecord],
+    preloaded_progress: Option<Option<&ParsedProgress>>,
+    preloaded_plan: Option<&CanonicalPlan>,
     case_ins: bool,
 ) -> Result<(), B3Error> {
-    let state = collect_run_reservation_state_with_dispatches_ci(
+    let state = collect_run_reservation_state_with_parsed(
         run_dir,
         is_research,
         dispatches,
+        preloaded_progress,
+        preloaded_plan,
         None,
         "DISPATCH_FAIL",
         case_ins,
@@ -2007,7 +2025,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         let (target_path, mut rec) = if schema_mode == RunSchemaMode::AttemptAwareV2
             || explicit_attempt.is_some()
         {
-            let dispatches = load_dispatch_records(&run_dir)?;
+            let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
             if let Some(ref exp) = explicit_attempt {
                 let Some(found) = dispatches
                     .into_iter()
@@ -2066,7 +2084,14 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             let r = parse_dispatch_file(&legacy_disp_path)?;
             (legacy_disp_path.clone(), r)
         };
-        check_run_write_target(&wt_root, &target_path, RunWriteAccess::OwnerOnly)?;
+        if target_path.parent() != Some(disp_dir.as_path())
+            || resolve_safe_repo_write_path(&disp_dir, &display_clean(&target_path)).is_none()
+        {
+            return Err(fail(
+                "DISPATCH_FAIL: unsafe dispatch target path outside authorized run dispatches directory",
+                1,
+            ));
+        }
         let next_state = match rec.state.transition_exit(outcome) {
             Ok(s) => s,
             Err(_) => {
@@ -2239,7 +2264,7 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
             1,
         ));
     }
-    let dispatches = load_dispatch_records(&run_dir)?;
+    let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
     if schema_mode == RunSchemaMode::LegacyV1 {
         if legacy_disp_path.exists() {
             let prev = parse_dispatch_file(&legacy_disp_path)?;
@@ -2645,6 +2670,8 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         &run_dir,
         layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship"),
         &dispatches,
+        Some(disp_prog_opt.as_ref()),
+        disp_plan_opt.as_ref(),
         case_insensitive,
     )?;
     if let Some(ref prog) = disp_prog_opt {
@@ -3452,6 +3479,7 @@ pub fn check_worktree_health(
         &tgt.run_id,
         None,
         None,
+        None,
         &[],
         None,
     )?;
@@ -3724,12 +3752,36 @@ fn collect_repo_wide_active_worktree_hints(
                     let owner_hint = live_owner_by_run
                         .get(&crate::guard::paths::run_id_key(rid))
                         .map(String::as_str);
-                    let res_state = collect_run_reservation_state_with_dispatches(
+                    let prog_file = rdir.join("progress.md");
+                    let prog_raw_and_parsed = match fs::symlink_metadata(&prog_file) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => None,
+                        Err(e) => {
+                            return Err(fail(
+                                format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                                1,
+                            ));
+                        }
+                        Ok(_) => {
+                            let raw = read_nonlink_file_checked(
+                                &prog_file,
+                                "progress.md",
+                                "WORKTREE_FAIL",
+                            )?;
+                            let parsed = parse_progress_markdown(&raw, is_research_ns);
+                            Some((raw, parsed))
+                        }
+                    };
+                    let ci = *repo_case_ins_cache
+                        .get_or_insert_with(|| test_repo_case_insensitive(repo_wt));
+                    let res_state = collect_run_reservation_state_with_parsed(
                         &rdir,
                         is_research_ns,
                         &disps,
+                        Some(prog_raw_and_parsed.as_ref().map(|(_, p)| p)),
+                        None,
                         owner_hint,
                         "WORKTREE_FAIL",
+                        ci,
                     )?;
                     for claim in &res_state.effective_records {
                         if is_safe_abs_worker_root(&claim.worker_root) {
@@ -3749,27 +3801,18 @@ fn collect_repo_wide_active_worktree_hints(
                     let is_target = target_ns_and_run.is_some_and(|(tns, trid)| {
                         ns.eq_ignore_ascii_case(tns) && crate::guard::paths::run_id_eq(rid, trid)
                     });
-                    let is_active_run =
-                        !is_run_completed_idle(&rdir) || res_state.has_active_or_unreconciled_work;
+                    let is_completed_idle =
+                        prog_raw_and_parsed.as_ref().is_some_and(|(raw, parsed)| {
+                            read_header_run_status(raw)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|st| is_terminal_run_status(&st))
+                                && parsed.malformed_reasons.is_empty()
+                                && !res_state.has_active_or_unreconciled_work
+                        });
+                    let is_active_run = !is_completed_idle;
                     if !is_target {
-                        let prog_file = rdir.join("progress.md");
-                        let has_prog = match fs::symlink_metadata(&prog_file) {
-                            Err(e) if e.kind() == ErrorKind::NotFound => false,
-                            Err(e) => {
-                                return Err(fail(
-                                    format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
-                                    1,
-                                ));
-                            }
-                            Ok(_) => true,
-                        };
-                        if has_prog {
-                            let raw = read_nonlink_file_checked(
-                                &prog_file,
-                                "progress.md",
-                                "WORKTREE_FAIL",
-                            )?;
-                            let parsed = parse_progress_markdown(&raw, is_research_ns);
+                        if let Some((_, ref parsed)) = prog_raw_and_parsed {
                             let product_root_ok = !parsed
                                 .malformed_reasons
                                 .iter()
@@ -3854,7 +3897,7 @@ fn collect_repo_wide_active_worktree_hints(
                                 push_unique_str(&mut entry.owner_tasks, row.id.clone());
                                 if is_active_run
                                     && cp_status.is_in_progress()
-                                    && !row_has_confirmed_exit(row, &parsed, &disps, is_research_ns)
+                                    && !row_has_confirmed_exit(row, parsed, &disps, is_research_ns)
                                 {
                                     entry.has_active_dispatch = true;
                                 }
@@ -3888,7 +3931,8 @@ fn build_worktree_hints_for_run(
     wt_root: &Path,
     run_dir: &Path,
     target_run_id: &str,
-    progress_opt: Option<&ParsedProgress>,
+    progress_opt: Option<Option<&ParsedProgress>>,
+    plan_opt: Option<&CanonicalPlan>,
     dispatches_opt: Option<&[DispatchRecord]>,
     unintegrated_tasks: &[String],
     case_ins_opt: Option<bool>,
@@ -3897,29 +3941,35 @@ fn build_worktree_hints_for_run(
     let mut hints_map: BTreeMap<String, KnownWorktreeHint> = BTreeMap::new();
     let is_research = layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship");
     let owned_progress;
-    let progress = match progress_opt {
-        Some(p) => p,
-        None => {
-            let p_path = run_dir.join("progress.md");
-            let has_prog = match fs::symlink_metadata(&p_path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(fail(
-                        format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
-                        1,
-                    ));
+    let (progress, preloaded_progress_for_res): (&ParsedProgress, Option<Option<&ParsedProgress>>) =
+        match progress_opt {
+            Some(Some(p)) => (p, Some(Some(p))),
+            Some(None) => {
+                owned_progress = ParsedProgress::default();
+                (&owned_progress, Some(None))
+            }
+            None => {
+                let p_path = run_dir.join("progress.md");
+                let has_prog = match fs::symlink_metadata(&p_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(fail(
+                            format!("WORKTREE_FAIL: cannot inspect progress.md: {e}"),
+                            1,
+                        ));
+                    }
+                    Ok(_) => true,
+                };
+                if has_prog {
+                    let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
+                    owned_progress = parse_progress_markdown(&raw, is_research);
+                    (&owned_progress, Some(Some(&owned_progress)))
+                } else {
+                    owned_progress = ParsedProgress::default();
+                    (&owned_progress, Some(None))
                 }
-                Ok(_) => true,
-            };
-            owned_progress = if has_prog {
-                let raw = read_nonlink_file_checked(&p_path, "progress.md", "WORKTREE_FAIL")?;
-                parse_progress_markdown(&raw, is_research)
-            } else {
-                ParsedProgress::default()
-            };
-            &owned_progress
-        }
-    };
+            }
+        };
     let owned_dispatches;
     let dispatches = match dispatches_opt {
         Some(d) => d,
@@ -3979,12 +4029,15 @@ fn build_worktree_hints_for_run(
         )?;
     }
 
-    let res_state = collect_run_reservation_state_with_dispatches(
+    let res_state = collect_run_reservation_state_with_parsed(
         run_dir,
         is_research,
         dispatches,
+        preloaded_progress_for_res,
+        plan_opt,
         Some(&run_owner_root_norm),
         "WORKTREE_FAIL",
+        case_ins,
     )?;
     for claim in &res_state.effective_records {
         if is_safe_abs_worker_root(&claim.worker_root) {
@@ -4699,7 +4752,9 @@ impl<'a> RunEvaluator<'a> {
         changed_source_ids
     }
 
-    fn collect_context_and_ledger_evidence(&mut self) -> (Option<LedgerInspection>, Vec<String>) {
+    fn collect_context_and_ledger_evidence(
+        &mut self,
+    ) -> (Option<LedgerInspection>, Option<PathBuf>, Vec<String>) {
         let mut open_findings = Vec::new();
         if !self.is_packet_mode {
             if let Ok(rd) = fs::read_dir(self.run_dir) {
@@ -4802,7 +4857,7 @@ impl<'a> RunEvaluator<'a> {
 
         let review_dir = self.run_dir.join("review-loop");
         if self.is_packet_mode {
-            return (None, open_findings);
+            return (None, None, open_findings);
         }
         let ledger_path = match resolve_active_review_ledger(&review_dir) {
             Ok(Some(p)) => p,
@@ -4813,11 +4868,11 @@ impl<'a> RunEvaluator<'a> {
                             .to_string(),
                     );
                 }
-                return (None, open_findings);
+                return (None, None, open_findings);
             }
             Err(msg) => {
                 self.malformed_reasons.push(msg);
-                return (None, open_findings);
+                return (None, None, open_findings);
             }
         };
         let lp_str = display_clean(&ledger_path);
@@ -4870,7 +4925,7 @@ impl<'a> RunEvaluator<'a> {
                 }
             )),
         }
-        (Some(li), open_findings)
+        (Some(li), Some(ledger_path), open_findings)
     }
 
     fn research_proof_dispatch(
@@ -7454,10 +7509,11 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     let live_head = stamp_before.live_head.clone();
 
     let mut malformed_reasons: Vec<String> = Vec::new();
-    let progress = if prog_file.is_file() {
+    let prog_exists = prog_file.is_file();
+    let progress = if prog_exists {
         let prog_raw = read_nonlink_file_checked(&prog_file, "progress.md", "RUN_CHECK_FAIL")?;
         let mut p = parse_progress_markdown(&prog_raw, is_research_ns);
-        malformed_reasons.append(&mut p.malformed_reasons);
+        malformed_reasons.extend(p.malformed_reasons.iter().cloned());
         for row in &mut p.rows {
             if !is_valid_task_id(&row.id) {
                 malformed_reasons.push(format!("invalid_approach_task_id:{}", row.id));
@@ -7526,7 +7582,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     }
 
     let schema_mode = read_run_schema_mode(&run_dir)?;
-    let dispatches = load_dispatch_records(&run_dir)?;
+    let dispatches = load_dispatch_records_with_schema(&run_dir, schema_mode)?;
     let historical_artifacts = collect_historical_artifacts(&run_dir, &dispatches);
 
     let mut combined_ignore: Vec<String> = Vec::new();
@@ -7587,7 +7643,19 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         ancestry_cache: HashMap::new(),
         diff_cache: HashMap::new(),
         file_hash_cache: HashMap::new(),
-        evidence_index: EvidenceDirIndex::for_run_dir(&run_dir),
+        evidence_index: match read_run_task_ids_with_preloaded(
+            &run_dir,
+            Some(&dispatches),
+            prog_exists.then_some(&progress),
+            plan_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|name| (name, &plan)),
+            Some(schema_mode),
+        ) {
+            Ok(ids) => EvidenceDirIndex::from_known_ids(&run_dir, ids, case_insensitive),
+            Err(_) => EvidenceDirIndex::for_run_dir(&run_dir),
+        },
         identity_blockers,
         malformed_reasons,
         ev: EvidenceSets::default(),
@@ -7596,16 +7664,21 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
     // Stage 2: Validate resume identity, research manifests, context/ledger evidence, and task proofs.
     eval.validate_identity();
     let changed_source_ids = eval.validate_research_sources();
-    let (ledger_inspection, open_findings) = eval.collect_context_and_ledger_evidence();
+    let (ledger_inspection, active_ledger_path, open_findings) =
+        eval.collect_context_and_ledger_evidence();
     let mut proofs = eval.evaluate_task_proofs()?;
     let mut ledger_required = ledger_inspection.is_some();
     let mut needs_independent_review = false;
     let mut has_task_single_agent_limit = false;
     let mut eff_gate_state: Option<ReviewState> = None;
-    if !is_packet_mode {
+    let resolved_cfg_res = if !is_packet_mode {
+        Some(crate::config::resolve_config(Some(&wt_root), None, &[]))
+    } else {
+        None
+    };
+    if let Some(ref cfg_res) = resolved_cfg_res {
         let risk_rank = |r: &str| -> u8 { RiskTier::parse(r).map_or(0, |t| t as u8) };
         let size_rank = |s: &str| -> u8 { SizeClass::parse(s).map_or(0, |sc| (sc as u8) + 1) };
-        let cfg_res = crate::config::resolve_config(Some(&wt_root), None, &[]);
         let all_tasks_proven =
             !plan.tasks.is_empty() && proofs.valid_completed_work.len() == plan.tasks.len();
         let finalizing = progress.run_status == "PASS" || all_tasks_proven;
@@ -7861,7 +7934,11 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
                                 *sp == "." || path_matches_prefix(cp, sp, case_insensitive)
                             })
                         });
-                    match resolve_active_review_ledger(&run_dir.join("review-loop")) {
+                    let ledger_res = match active_ledger_path.as_ref() {
+                        Some(lp) => Ok(Some(lp.clone())),
+                        None => resolve_active_review_ledger(&run_dir.join("review-loop")),
+                    };
+                    match ledger_res {
                         Ok(Some(lp)) => {
                             if let Err(e) = crate::guard::ledger::check_ledger_effective_run_gates(
                                 &wt_root,
@@ -7970,7 +8047,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             &wt_root,
             &run_dir,
             &target_run_id,
-            Some(&progress),
+            Some(prog_exists.then_some(&progress)),
+            Some(&plan),
             Some(&dispatches),
             &proofs.unintegrated_tasks,
             Some(case_insensitive),
@@ -8016,6 +8094,7 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         .map(|spec| eval.evaluate_accept_result(spec, snapshot_stable, &dag, &proofs.task_fps));
 
     let mut ev = eval.ev;
+    let mut evidence_index = eval.evidence_index;
     let identity_blockers = eval.identity_blockers;
     let malformed_reasons = eval.malformed_reasons;
 
@@ -8171,9 +8250,17 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
 
     // Stage 4: Report (task-scoped Context Packet, bounded Resume Packet, or full reconciliation summary).
     if is_packet_mode {
-        Ok(render_context_packet(&state, pkt_id, opts, fmt))
+        Ok(render_context_packet(
+            &state,
+            &mut evidence_index,
+            pkt_id,
+            opts,
+            fmt,
+        ))
     } else if opts.resume_packet {
-        let resolved_cfg = crate::config::resolve_config(Some(&state.wt_root), None, &[]).config;
+        let resolved_cfg = resolved_cfg_res.map(|r| r.config).unwrap_or_else(|| {
+            crate::config::resolve_config(Some(&state.wt_root), None, &[]).config
+        });
         let max_concurrency =
             super::wave::resolve_wave_concurrency(0, &resolved_cfg, "RUN_FAIL")? as usize;
         Ok(render_resume_packet(

@@ -32,20 +32,28 @@ pub(crate) struct EvidenceDirIndex {
 
 impl EvidenceDirIndex {
     pub(crate) fn for_run_dir(run_dir: &Path) -> Self {
-        let (known_ids, ids_err) = match read_run_task_ids(run_dir) {
-            Ok(ids) => (ids, false),
-            Err(_) => (Vec::new(), true),
-        };
+        let case_insensitive = cfg!(any(windows, target_os = "macos"))
+            || crate::git::test_repo_case_insensitive(run_dir);
+        match read_run_task_ids(run_dir) {
+            Ok(ids) => Self::from_known_ids(run_dir, ids, case_insensitive),
+            Err(_) => Self {
+                case_insensitive,
+                ev_incomplete: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(crate) fn from_known_ids(
+        run_dir: &Path,
+        known_ids: Vec<String>,
+        case_insensitive: bool,
+    ) -> Self {
         let mut idx = Self {
             known_ids,
-            case_insensitive: cfg!(any(windows, target_os = "macos"))
-                || crate::git::test_repo_case_insensitive(run_dir),
-            ev_incomplete: ids_err,
+            case_insensitive,
             ..Self::default()
         };
-        if ids_err {
-            return idx;
-        }
         let ev_dir = run_dir.join("evidence");
         let ev_ok = fs::symlink_metadata(&ev_dir)
             .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir());
@@ -1577,6 +1585,7 @@ pub(crate) fn plan_file_display(st: &RunState) -> String {
 
 pub(crate) fn render_context_packet(
     st: &RunState,
+    ev_index: &mut EvidenceDirIndex,
     pkt_id: &str,
     opts: &RunCheckOptions<'_>,
     fmt: &str,
@@ -1660,7 +1669,6 @@ pub(crate) fn render_context_packet(
     }
 
     let claim_to_unit = build_claim_to_unit_map(&st.plan);
-    let mut ev_index = EvidenceDirIndex::for_run_dir(&st.run_dir);
     let mut prereq_outputs: Vec<String> = Vec::new();
     for pid in collect_direct_prereq_units(&st.plan, task, &claim_to_unit) {
         let eff_int =

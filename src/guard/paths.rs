@@ -16,7 +16,9 @@ use crate::git::{
     find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
-use crate::guard::plan::{parse_plan_markdown, validate_plan, PlanContractContext, PlanKind};
+use crate::guard::plan::{
+    parse_plan_markdown, validate_plan, CanonicalPlan, PlanContractContext, PlanKind,
+};
 use crate::guard::push_unique_str;
 
 use crate::json::parse_json_strict;
@@ -2349,8 +2351,20 @@ fn is_run_idle_matching<F: FnOnce(&str) -> bool>(run_dir: &Path, status_ok: F) -
     if !parsed.malformed_reasons.is_empty() {
         return false;
     }
-    collect_run_reservation_state(run_dir, is_research, None, "RUN_CHECK_FAIL")
-        .is_ok_and(|state| !state.has_active_or_unreconciled_work)
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return false;
+    };
+    collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        &dispatches,
+        Some(Some(&parsed)),
+        None,
+        None,
+        "RUN_CHECK_FAIL",
+        cfg!(any(windows, target_os = "macos")),
+    )
+    .is_ok_and(|state| !state.has_active_or_unreconciled_work)
 }
 
 /// Returns true when `run_dir` still has active dispatches, unreconciled progress/active-table
@@ -2367,25 +2381,39 @@ pub(crate) fn run_requires_owner_retention(
         Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => return true,
         Ok(_) => {}
     }
-    let state_ok =
-        collect_run_reservation_state(run_dir, is_research, owner_wt_hint, "RUN_CHECK_FAIL")
-            .is_ok_and(|st| !st.has_active_or_unreconciled_work);
-    if !state_ok {
-        return true;
-    }
     let prog_path = run_dir.join("progress.md");
-    match fs::symlink_metadata(&prog_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(_) => true,
-        Ok(_) => !read_nonlink_file_checked(&prog_path, "progress.md", "RUN_CHECK_FAIL").is_ok_and(
-            |raw| {
-                read_header_run_status(&raw).is_ok()
-                    && parse_progress_markdown(&raw, is_research)
-                        .malformed_reasons
-                        .is_empty()
-            },
-        ),
-    }
+    let parsed_opt = match fs::symlink_metadata(&prog_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return true,
+        Ok(_) => {
+            let Ok(raw) = read_nonlink_file_checked(&prog_path, "progress.md", "RUN_CHECK_FAIL")
+            else {
+                return true;
+            };
+            if read_header_run_status(&raw).is_err() {
+                return true;
+            }
+            let parsed = parse_progress_markdown(&raw, is_research);
+            if !parsed.malformed_reasons.is_empty() {
+                return true;
+            }
+            Some(parsed)
+        }
+    };
+    let Ok(dispatches) = load_dispatch_records(run_dir) else {
+        return true;
+    };
+    !collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        &dispatches,
+        Some(parsed_opt.as_ref()),
+        None,
+        owner_wt_hint,
+        "RUN_CHECK_FAIL",
+        cfg!(any(windows, target_os = "macos")),
+    )
+    .is_ok_and(|st| !st.has_active_or_unreconciled_work)
 }
 
 pub(crate) fn filter_safe_rel_paths(paths: &[String]) -> Vec<String> {
@@ -2960,6 +2988,29 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
     err_prefix: &str,
     case_ins: bool,
 ) -> Result<RunReservationState, B3Error> {
+    collect_run_reservation_state_with_parsed(
+        run_dir,
+        is_research,
+        dispatches,
+        None,
+        None,
+        owner_wt_hint,
+        err_prefix,
+        case_ins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_run_reservation_state_with_parsed(
+    run_dir: &Path,
+    is_research: bool,
+    dispatches: &[DispatchRecord],
+    preloaded_progress: Option<Option<&ParsedProgress>>,
+    preloaded_plan: Option<&CanonicalPlan>,
+    owner_wt_hint: Option<&str>,
+    err_prefix: &str,
+    case_ins: bool,
+) -> Result<RunReservationState, B3Error> {
     let mut effective_records = Vec::new();
     let mut by_task = HashMap::new();
     let mut recovery_err: Option<B3Error> = None;
@@ -2983,26 +3034,41 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
         }
     }
 
-    let path = run_dir.join("progress.md");
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+    let owned_progress;
+    let progress: &ParsedProgress = match preloaded_progress {
+        Some(Some(p)) => p,
+        Some(None) => {
             return Ok(RunReservationState {
                 has_active_or_unreconciled_work: has_active_dispatch || recovery_err.is_some(),
                 effective_records,
                 recovery_err,
             });
         }
-        Err(err) => {
-            return Err(fail(
-                format!("{err_prefix}: cannot inspect progress.md: {err}"),
-                1,
-            ));
+        None => {
+            let path = run_dir.join("progress.md");
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Ok(RunReservationState {
+                        has_active_or_unreconciled_work: has_active_dispatch
+                            || recovery_err.is_some(),
+                        effective_records,
+                        recovery_err,
+                    });
+                }
+                Err(err) => {
+                    return Err(fail(
+                        format!("{err_prefix}: cannot inspect progress.md: {err}"),
+                        1,
+                    ));
+                }
+            }
+            let raw = read_nonlink_file_checked(&path, "progress.md", err_prefix)?;
+            owned_progress = parse_progress_markdown(&raw, is_research);
+            &owned_progress
         }
-    }
-    let raw = read_nonlink_file_checked(&path, "progress.md", err_prefix)?;
-    let progress = parse_progress_markdown(&raw, is_research);
-    let owner_fallback = resolve_owner_root_hint(owner_wt_hint, &progress);
+    };
+    let owner_fallback = resolve_owner_root_hint(owner_wt_hint, progress);
     let mut plan_scopes: Option<HashMap<String, Vec<String>>> = None;
 
     let has_malformed_row_state = progress.rows.iter().any(|r| {
@@ -3127,7 +3193,7 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
                 row_unresolved = true;
             }
         } else if is_in_progress
-            && !row_has_confirmed_exit_ci(row, &progress, dispatches, is_research, case_ins)
+            && !row_has_confirmed_exit_ci(row, progress, dispatches, is_research, case_ins)
         {
             row_unresolved = true;
         }
@@ -3155,8 +3221,14 @@ pub(crate) fn collect_run_reservation_state_with_dispatches_ci(
                         || !paths_equal_fs(&wr, &owner_fallback, case_ins));
                 if !wr.is_empty() && (delegated_worker || peer_worker_root) {
                     let mut write_paths = filter_safe_rel_paths(&row.scope);
-                    let scopes_map =
-                        plan_scopes.get_or_insert_with(|| read_run_plan_scopes(run_dir));
+                    let scopes_map = plan_scopes.get_or_insert_with(|| match preloaded_plan {
+                        Some(plan) => plan
+                            .tasks
+                            .iter()
+                            .map(|t| (t.id.clone(), t.scope.clone()))
+                            .collect(),
+                        None => read_run_plan_scopes(run_dir),
+                    });
                     if let Some(p_scopes) = scopes_map.get(&row.id) {
                         for s in filter_safe_rel_paths(p_scopes) {
                             push_unique_str(&mut write_paths, s);
@@ -4131,6 +4203,7 @@ pub(crate) struct CurrentPointersScan {
     pub(crate) protected_exact_ids: Vec<String>,
     pub(crate) stale: Vec<StalePointerCandidate>,
     pub(crate) live_peer_ids: HashSet<String>,
+    pub(crate) live_owners: HashMap<String, String>,
 }
 
 pub(crate) fn is_ignored_pointer_filename(fname: &str) -> bool {
@@ -4159,12 +4232,14 @@ pub(crate) fn scan_current_pointers(
     let mut protected_exact_ids = Vec::new();
     let mut stale = Vec::new();
     let mut live_peer_ids = HashSet::new();
+    let mut live_owners = HashMap::new();
     if !current_dir.exists() {
         return Ok(CurrentPointersScan {
             protected,
             protected_exact_ids,
             stale,
             live_peer_ids,
+            live_owners,
         });
     }
     let entries = fs::read_dir(current_dir).map_err(|e| {
@@ -4227,6 +4302,9 @@ pub(crate) fn scan_current_pointers(
                 .as_deref()
                 .map_or(true, |recorded| pointer_wt_matches(recorded, wt_root));
         if is_own_pointer {
+            if let Some(wt) = ptr_wt_root {
+                live_owners.insert(id_key.clone(), wt);
+            }
             if protected.insert(id_key) {
                 protected_exact_ids.push(id);
             }
@@ -4241,6 +4319,7 @@ pub(crate) fn scan_current_pointers(
                 });
                 continue;
             }
+            live_owners.insert(id_key.clone(), wt_root);
         }
         live_peer_ids.insert(id_key.clone());
         if protected.insert(id_key) {
@@ -4252,6 +4331,7 @@ pub(crate) fn scan_current_pointers(
         protected_exact_ids,
         stale,
         live_peer_ids,
+        live_owners,
     })
 }
 
