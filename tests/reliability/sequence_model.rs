@@ -9765,7 +9765,6 @@ fn v293_prd_r1_corrective_regressions() {
             &fp1,
             "w1b",
         )
-        .replace("| none | 1 |", "| w1b | 1 |")
     ));
     let (d_rc, d_j, d_raw) = hs.run_check_json(&[]);
     assert_eq!(

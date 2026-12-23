@@ -1114,6 +1114,78 @@ fn v293_pra_parser_review_ledger_pipes_and_meta_characterization() {
         after_ap.contains(r"| a\\\|b |"),
         "F04: expected backslash-run-before-pipe encoding a\\\\\\|b:\n{after_ap}"
     );
+    let (apc_c, apc_o, apc_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        apc_c, 0,
+        "F04 check after a\\|b write must succeed: {apc_o}\n{apc_e}"
+    );
+    let (apu_c, apu_o, apu_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+            "--unit-id",
+            &unit_id,
+            "--findings",
+            "none",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        apu_c, 0,
+        "F04 unrelated update after a\\|b must succeed: {apu_o}\n{apu_e}"
+    );
+    let after_ap_rt = fs::read_to_string(&ledger_path).unwrap();
+    assert!(
+        after_ap_rt.contains(r"| a\\\|b |"),
+        "F04: a\\|b must survive reload/rewrite losslessly:\n{after_ap_rt}"
+    );
+    let (apc2_c, apc2_o, apc2_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "review-ledger",
+            "--repo-root",
+            &r,
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger_s,
+            "--base-sha",
+            &base_sha,
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        apc2_c, 0,
+        "F04 check after unrelated rewrite must succeed: {apc2_o}\n{apc2_e}"
+    );
 }
 
 #[test]
@@ -1200,8 +1272,9 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
     let dup_schema = format!("schema=b3-evidence-v1\n{golden_manifest}");
     let dup_opt = format!("{golden_manifest}future_key=a\nfuture_key=b\n");
     let utf8_64 = format!(
-        "{golden_manifest}file={}ééééééééééé src/app.txt\n",
-        "a".repeat(63)
+        "{golden_manifest}file={}é{} src/app.txt\n",
+        "a".repeat(63),
+        "b".repeat(10)
     );
     let trailing_sp = golden_manifest
         .lines()
@@ -1242,14 +1315,23 @@ fn v293_pra_parser_evidence_manifest_and_verify_receipt_golden_v292() {
             &envs,
             &[],
         );
+        let combined = format!("{bo}\n{be}");
         assert_ne!(
             bc, 0,
-            "{label}: malformed manifest must fail closed: {bo}\n{be}"
+            "{label}: malformed manifest must fail closed: {combined}"
+        );
+        assert!(
+            !combined.contains("panicked"),
+            "{label}: malformed manifest must not panic: {combined}"
+        );
+        assert!(
+            combined.contains("EVIDENCE_MISSING"),
+            "{label}: expected EVIDENCE_MISSING error: {combined}"
         );
         if label == "non_utf8" {
             assert!(
-                !format!("{bo}\n{be}").contains("missing manifest"),
-                "non-UTF-8 manifest must report INVALID, not MISSING: {bo}\n{be}"
+                !combined.contains("missing manifest"),
+                "non-UTF-8 manifest must report INVALID, not MISSING: {combined}"
             );
         }
     }
@@ -1836,6 +1918,7 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
                 // Conflicting header field must fail validate_plan.
                 let k = header_keys[rng.gen_range(header_keys.len())];
                 let (v1, v2) = match k {
+                    "version" => ("1", "2"),
                     "risk" => ("LOW", "HIGH"),
                     "estimate" => ("XS", "L"),
                     _ => ("alpha", "beta"),
@@ -1861,13 +1944,22 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
                 )
             }
             2 => {
-                // Contradictory depends_on: none/[] plus T001 must fail validate_plan.
-                let empty = if idx % 2 == 0 { "none" } else { "[]" };
+                // Contradictory depends_on: none/[]/() plus T001 (in either order) must fail validate_plan.
+                let empty = match idx % 3 {
+                    0 => "none",
+                    1 => "[]",
+                    _ => "()",
+                };
+                let deps = if (idx / 3) % 2 == 0 {
+                    format!("- depends_on: {empty}\n- depends_on: T001")
+                } else {
+                    format!("- depends_on: [T001]\n- depends_on: {empty}")
+                };
                 format!(
                     "# P\n- plan_id: p\n- version: 1\n\n\
                      ## Tasks\n### T001\n- depends_on: []\n- scope: src/a.rs\n\
                      - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n\
-                     ### T002\n- depends_on: {empty}\n- depends_on: T001\n- scope: src/b.rs\n\
+                     ### T002\n{deps}\n- scope: src/b.rs\n\
                      - acceptance_criteria:\n  - AC1: ok\n- verification: echo ok\n"
                 )
             }
@@ -1900,6 +1992,13 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
                 res.is_err(),
                 "kind={kind} must reject malformed plan:\n{md}"
             );
+            if kind == 2 {
+                let err_msg = res.unwrap_err().message;
+                assert!(
+                    err_msg.contains("contradictory depends_on"),
+                    "kind=2 expected contradictory depends_on, got: {err_msg}\n{md}"
+                );
+            }
         } else {
             assert!(
                 res.is_ok(),
@@ -2023,8 +2122,9 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
             "utf8-64-boundary",
             format!(
                 "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
-                 file={} src/a.txt\n",
-                "é".repeat(40)
+                 file={}é{} src/a.txt\n",
+                "a".repeat(63),
+                "b".repeat(10)
             ),
             false,
         ),
@@ -2066,11 +2166,108 @@ fn v293_prd_parser_seeded_roundtrip_and_boundary_properties() {
             assert_eq!(code, 0, "{label} must pass: {out}\n{err}");
             assert!(out.contains("EVIDENCE_FRESH"), "{label}: {out}");
         } else {
-            assert_ne!(code, 0, "{label} must fail: {out}\n{err}");
+            let combined = format!("{out}\n{err}");
+            assert_ne!(code, 0, "{label} must fail: {combined}");
             assert!(
-                out.contains("EVIDENCE_MISSING: invalid manifest"),
-                "{label} must classify invalid (not missing): {out}\n{err}"
+                !combined.contains("panicked"),
+                "{label} must not panic: {combined}"
+            );
+            assert!(
+                combined.contains("EVIDENCE_MISSING: invalid manifest"),
+                "{label} must classify invalid (not missing): {combined}"
             );
         }
     }
+}
+
+#[test]
+fn v293_prd_evidence_subrepo_comma_path_fails_closed() {
+    let tmp = TempDirGuard::new("v293-ev-subrepo-comma");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let state_dir = tmp.path.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let run_dir = ensure_test_run_dir(&repo, Some(&state_dir), "ship");
+    let sub_s = sub.to_string_lossy().into_owned();
+    let sd = state_dir.to_string_lossy().into_owned();
+    let envs = [("B3_STATE_DIR", sd.as_str())];
+
+    // Create comma files AND matching split fragments so missing comma detection would succeed silently.
+    write_lf(&repo.join("src/a,b.rs"), "comma source\n");
+    write_lf(&repo.join("src/a"), "fragment a\n");
+    write_lf(&repo.join("b.rs"), "fragment b\n");
+    write_lf(&repo.join("src/b.rs"), "valid b\n");
+    let state_comma = run_dir.join("notes/a,b.md");
+    fs::create_dir_all(state_comma.parent().unwrap()).unwrap();
+    write_lf(&state_comma, "state comma file\n");
+    write_lf(&run_dir.join("notes/a"), "state frag a\n");
+    write_lf(&repo.join("b.md"), "repo frag b\n");
+
+    let manifest_path = run_dir.join("evidence/subrepo.manifest");
+    let m_str = manifest_path.to_string_lossy().into_owned();
+    let repo_slash = repo.to_string_lossy().replace('\\', "/");
+    let abs_repo_comma = format!("{repo_slash}/src/a,b.rs");
+    let abs_state_comma = state_comma.to_string_lossy().replace('\\', "/");
+
+    for (label, src_arg) in [
+        ("abs_repo_comma", abs_repo_comma.as_str()),
+        ("rel_repo_comma", "src/a,b.rs"),
+        ("abs_state_comma", abs_state_comma.as_str()),
+    ] {
+        let (code, out, err) = run_b3_env_combined(
+            &[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                &sub_s,
+                "--source-paths",
+                src_arg,
+                "--manifest-path",
+                &m_str,
+                "--write-manifest",
+            ],
+            None,
+            &envs,
+            &[],
+        );
+        let combined = format!("{out}\n{err}");
+        assert_ne!(
+            code, 0,
+            "R001 {label}: sub-repo comma path must fail closed: {combined}"
+        );
+        assert!(
+            combined.contains("EVIDENCE_MISSING") && combined.contains("unsupported comma path"),
+            "R001 {label}: expected EVIDENCE_MISSING + unsupported comma path: {combined}"
+        );
+        assert!(
+            !manifest_path.exists(),
+            "R001 {label}: rejected write must not create manifest"
+        );
+    }
+
+    // Positive control: valid multi-file CSV from --repo-root <repo>/sub succeeds.
+    let valid_csv = format!("{repo_slash}/src/a,{repo_slash}/src/b.rs");
+    let (ok_c, ok_o, ok_e) = run_b3_env_combined(
+        &[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            &sub_s,
+            "--source-paths",
+            &valid_csv,
+            "--manifest-path",
+            &m_str,
+            "--write-manifest",
+        ],
+        None,
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        ok_c, 0,
+        "R001 positive control multi-file CSV must succeed: {ok_o}\n{ok_e}"
+    );
 }

@@ -318,8 +318,17 @@ pub fn run(
         return Err(fail("EVIDENCE_MISSING: invalid manifest path", 1));
     };
 
-    let state_root = crate::guard::paths::resolve_repo_state_root_for_wt(&repo_root).ok();
-    let mut comma_bases = vec![repo_root.as_path()];
+    let wt_root = crate::guard::paths::checked_wt_root(&repo_root).ok();
+    let state_root = wt_root
+        .as_deref()
+        .and_then(|wt| crate::guard::paths::resolve_repo_state_root_for_wt(wt).ok());
+    let mut comma_bases: Vec<&Path> = Vec::with_capacity(3);
+    if let Some(ref wt) = wt_root {
+        comma_bases.push(wt.as_path());
+    }
+    if wt_root.as_deref() != Some(repo_root.as_path()) {
+        comma_bases.push(repo_root.as_path());
+    }
     if let Some(ref sr) = state_root {
         comma_bases.push(sr.as_path());
     }
@@ -493,8 +502,9 @@ mod tests {
                 ),
                 3 => format!(
                     "schema=b3-evidence-v1\nhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\
-                     file={} src/a.rs\n",
-                    "é".repeat(32 + (i % 10))
+                     file={}é{} src/a.rs\n",
+                    "a".repeat(63),
+                    "b".repeat(1 + (i % 10))
                 ),
                 4 => format!(
                     "schema=b3-evidence-v1\rhead_sha=NO_HEAD\ntimestamp_utc=2026-12-22T00:00:00Z\n\

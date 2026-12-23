@@ -553,12 +553,16 @@ pub(crate) fn reject_literal_comma_csv(
                         let rel = get_repo_relative_path(&b_eff, Path::new(&norm));
                         !rel.is_empty()
                             && rel != "."
+                            && !rel.starts_with('/')
+                            && !rel.contains(':')
                             && !Path::new(&rel).is_absolute()
                             && !has_dotdot_segment(&rel)
                             && (known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&rel))
                                 || b_eff.join(&rel).symlink_metadata().is_ok())
                     }
                 })
+            } else if norm.contains(':') {
+                false
             } else {
                 let matched_known = known_norm.iter().any(|kp| kp.eq_ignore_ascii_case(&norm));
                 let matched_fs = bases
@@ -2544,7 +2548,8 @@ mod unix_tests {
 
 #[cfg(test)]
 mod common_tests {
-    use super::is_valid_task_id;
+    use super::{is_valid_task_id, reject_literal_comma_csv};
+    use std::fs;
 
     #[test]
     fn sec7_is_valid_task_id_rejects_dot_segments() {
@@ -2554,5 +2559,79 @@ mod common_tests {
         assert!(!is_valid_task_id("..."));
         assert!(is_valid_task_id("T001"));
         assert!(is_valid_task_id("task.1_a-b"));
+    }
+
+    #[test]
+    fn reject_literal_comma_csv_bounds_probing_to_bases() {
+        let root = std::env::temp_dir().join(format!(
+            "b3-fs-comma-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let base = root.join("base");
+        let outside = root.join("outside");
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("src/a,b.rs"), "in base\n").unwrap();
+        fs::write(outside.join("x,y.rs"), "outside\n").unwrap();
+
+        // In-base comma path is rejected.
+        let err = reject_literal_comma_csv("src/a,b.rs", &[base.as_path()], &[], "ERR")
+            .expect_err("in-base comma path must fail");
+        assert!(
+            err.message.contains("unsupported comma path"),
+            "{}",
+            err.message
+        );
+
+        // Root-relative path without drive letter (e.g. "/dir/x,y.rs") and Windows drive-relative
+        // ("C:x,y.rs") must never probe outside `bases`.
+        assert!(reject_literal_comma_csv(
+            "/nonexistent_root/x,y.rs",
+            &[base.as_path()],
+            &[],
+            "ERR"
+        )
+        .is_ok());
+        let outside_no_drive = outside
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start_matches(':')
+            .to_string();
+        if outside_no_drive.starts_with('/') {
+            let root_rel = format!("{outside_no_drive}/x,y.rs");
+            assert!(
+                reject_literal_comma_csv(&root_rel, &[base.as_path()], &[], "ERR").is_ok(),
+                "root-relative path outside base must not be probed: {root_rel}"
+            );
+        }
+        let colon_known = ["C:x,y.rs".to_string()];
+        assert!(
+            reject_literal_comma_csv("C:x,y.rs", &[base.as_path()], &colon_known, "ERR").is_ok(),
+            "drive-relative path must not probe cwd or match via colon-bearing rel"
+        );
+        let base_slash = base.to_string_lossy().replace('\\', "/");
+        let abs_with_colon_rel = format!("{base_slash}/C:x,y.rs");
+        assert!(
+            reject_literal_comma_csv(&abs_with_colon_rel, &[base.as_path()], &colon_known, "ERR")
+                .is_ok(),
+            "abs path whose repo-relative suffix contains ':' must not probe or match: {abs_with_colon_rel}"
+        );
+        // Positive control: safe in-base known_comma_paths still rejects even if file does not exist on disk.
+        let safe_known = ["src/known,only.rs".to_string()];
+        let known_err =
+            reject_literal_comma_csv("src/known,only.rs", &[base.as_path()], &safe_known, "ERR")
+                .expect_err("safe in-base known comma path must fail");
+        assert!(
+            known_err.message.contains("unsupported comma path"),
+            "{}",
+            known_err.message
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

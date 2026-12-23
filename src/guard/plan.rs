@@ -1232,7 +1232,7 @@ pub fn parse_plan_markdown(plan_md: &str, evidence_md: Option<&str>) -> Canonica
                     task.raw_depends_on_errors
                         .push(format!("malformed dependency '{trimmed_v}'"));
                 }
-            } else if trimmed_v == "none" || trimmed_v == "[]" {
+            } else if trimmed_v == "none" || trimmed_v == "[]" || trimmed_v == "()" {
                 task.depends_on_explicit_empty = true;
                 if !task.depends_on.is_empty() {
                     task.raw_depends_on_errors
