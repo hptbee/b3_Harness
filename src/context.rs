@@ -1345,6 +1345,30 @@ fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[Strin
         .collect()
 }
 
+#[derive(Default)]
+struct CachedRootContext {
+    canon_root: PathBuf,
+    canon_start: PathBuf,
+    dir_cache: std::collections::HashMap<PathBuf, Option<Vec<&'static str>>>,
+}
+
+/// Invocation-scoped per-root directory cache for `resolve_context_paths_cached`.
+/// Keys strictly by `(repo_root, host)` and never persists across invocations or worktrees.
+#[derive(Default)]
+pub(crate) struct ContextResolutionCache {
+    roots: std::collections::HashMap<(PathBuf, u8), CachedRootContext>,
+}
+
+fn host_cache_key(host: ContextHost) -> u8 {
+    match host {
+        ContextHost::Auto => 0,
+        ContextHost::Cursor => 1,
+        ContextHost::Codex => 2,
+        ContextHost::Claude => 3,
+        ContextHost::Antigravity => 4,
+    }
+}
+
 /// Resolves root vs ancestor-to-descendant directory-local native instructions and
 /// deterministic path-derived advisory skill hints using pure filesystem traversal (`0` Git calls).
 pub fn resolve_context_paths(
@@ -1353,19 +1377,51 @@ pub fn resolve_context_paths(
     read_only_paths: &[String],
     host: ContextHost,
 ) -> Result<ResolvedContext, B3Error> {
-    let (canon_root, canon_start) = resolve_context_repo_root(repo_root)?;
-    let eff_writable = normalize_nested_cli_paths(&canon_root, &canon_start, writable_paths);
-    let eff_read_only = normalize_nested_cli_paths(&canon_root, &canon_start, read_only_paths);
+    let mut local_cache = ContextResolutionCache::default();
+    resolve_context_paths_cached(
+        repo_root,
+        writable_paths,
+        read_only_paths,
+        host,
+        &mut local_cache,
+    )
+}
+
+pub(crate) fn resolve_context_paths_cached(
+    repo_root: &Path,
+    writable_paths: &[String],
+    read_only_paths: &[String],
+    host: ContextHost,
+    cache: &mut ContextResolutionCache,
+) -> Result<ResolvedContext, B3Error> {
+    let key = (repo_root.to_path_buf(), host_cache_key(host));
+    if !cache.roots.contains_key(&key) {
+        let (canon_root, canon_start) = resolve_context_repo_root(repo_root)?;
+        cache.roots.insert(
+            key.clone(),
+            CachedRootContext {
+                canon_root,
+                canon_start,
+                dir_cache: std::collections::HashMap::new(),
+            },
+        );
+    }
+    let entry = cache
+        .roots
+        .get_mut(&key)
+        .expect("root cache entry just inserted");
+    let eff_writable =
+        normalize_nested_cli_paths(&entry.canon_root, &entry.canon_start, writable_paths);
+    let eff_read_only =
+        normalize_nested_cli_paths(&entry.canon_root, &entry.canon_start, read_only_paths);
 
     let mut instruction_errors: Vec<String> = Vec::new();
     let root_instructions: Vec<String> =
-        resolve_dir_instructions(&canon_root, "", host, &mut instruction_errors)
+        resolve_dir_instructions(&entry.canon_root, "", host, &mut instruction_errors)
             .into_iter()
             .map(str::to_string)
             .collect();
 
-    let mut dir_cache: std::collections::HashMap<PathBuf, Option<Vec<&'static str>>> =
-        std::collections::HashMap::new();
     let mut found: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
     let mut suggested_set: BTreeSet<String> = BTreeSet::new();
     let mut rejected_paths: Vec<String> = Vec::new();
@@ -1376,14 +1432,14 @@ pub fn resolve_context_paths(
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                 continue;
             }
-            match validate_contained_context_path(&canon_root, trimmed) {
+            match validate_contained_context_path(&entry.canon_root, trimmed) {
                 Ok(rel) => {
                     collect_local_instructions_for_rel(
-                        &canon_root,
+                        &entry.canon_root,
                         &rel,
                         scope,
                         host,
-                        &mut dir_cache,
+                        &mut entry.dir_cache,
                         &mut found,
                         &mut instruction_errors,
                     );

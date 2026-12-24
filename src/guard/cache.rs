@@ -542,6 +542,12 @@ type PreMapsCtx<'a> = (
     &'a mut HashMap<(String, String), bool>,
 );
 
+#[derive(Default)]
+struct ReuseEvalShared {
+    live_worktree_id: Option<String>,
+    live_manifest_fp: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_context_cache_inner(
     repo_root: &Path,
@@ -554,6 +560,7 @@ fn check_context_cache_inner(
     caller_summary: Option<&str>,
     scope_arr: &[String],
     mut pre_maps: Option<PreMapsCtx<'_>>,
+    mut shared: Option<&mut ReuseEvalShared>,
     reuse_mode: bool,
 ) -> ContextCacheInspection {
     let early = |scope_id: String, status: &'static str, detail: String| ContextCacheInspection {
@@ -658,7 +665,22 @@ fn check_context_cache_inner(
 
     let mut reasons: Vec<String> = Vec::new();
     if let Some(rec_wt) = &parsed.worktree_id {
-        if *rec_wt != compute_worktree_id(repo_root) {
+        let live_wt = if let Some(sh) = shared.as_deref_mut() {
+            sh.live_worktree_id
+                .get_or_insert_with(|| compute_worktree_id(repo_root))
+                .as_str()
+        } else {
+            // Compute directly when no shared invocation cache is passed.
+            ""
+        };
+        let owned_wt;
+        let live_wt_ref = if !live_wt.is_empty() {
+            live_wt
+        } else {
+            owned_wt = compute_worktree_id(repo_root);
+            &owned_wt
+        };
+        if rec_wt != live_wt_ref {
             reasons.push("worktree_mismatch".into());
         }
     }
@@ -763,6 +785,22 @@ fn check_context_cache_inner(
             let dirty_hit = if reuse_mode {
                 if committed_hit {
                     true
+                } else if let Some(wt_maps) = pre_wt.filter(|m| m.indexed_scope.is_none()) {
+                    wt_maps
+                        .dirty_all
+                        .iter()
+                        .chain(wt_maps.untracked_all.iter())
+                        .any(|dp| {
+                            !dp.is_empty()
+                                && !is_ignored_cache_path(dp, ign_paths)
+                                && (crate::fs::test_ownership_path_match(
+                                    dp,
+                                    &watched_paths,
+                                    cache_ci,
+                                ) || watched_paths
+                                    .iter()
+                                    .any(|wp| crate::fs::path_matches_prefix(wp, dp, cache_ci)))
+                        })
                 } else {
                     match collect_dirty_paths_z(
                         repo_root,
@@ -862,7 +900,22 @@ fn check_context_cache_inner(
     }
 
     if let Some(rec_manifest) = &parsed.manifest_hash {
-        match compute_manifest_fingerprint(repo_root) {
+        let live_manifest_res: Result<String, B3Error> = if let Some(sh) = shared {
+            if let Some(cached) = &sh.live_manifest_fp {
+                Ok(cached.clone())
+            } else {
+                match compute_manifest_fingerprint(repo_root) {
+                    Ok(fp) => {
+                        sh.live_manifest_fp = Some(fp.clone());
+                        Ok(fp)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        } else {
+            compute_manifest_fingerprint(repo_root)
+        };
+        match live_manifest_res {
             Ok(live_manifest) if live_manifest != *rec_manifest => {
                 reasons.push("manifest_changed".into());
             }
@@ -1025,6 +1078,7 @@ pub(crate) fn inspect_context_cache_with_maps(
         None,
         &[],
         Some((wt_maps, ancestry_cache)),
+        None,
         false,
     )
 }
@@ -1079,6 +1133,10 @@ fn evaluate_reuse_candidates(
     let mut error_count = 0usize;
     let mut last_error_detail: Option<String> = None;
 
+    let mut shared_wt_maps: Option<TreeFingerprintMaps> = None;
+    let mut ancestry_cache: HashMap<(String, String), bool> = HashMap::new();
+    let mut shared_eval = ReuseEvalShared::default();
+
     for &cand_raw in &candidates {
         if cand_raw.is_empty() || cand_raw == "none" || has_control_chars(cand_raw) {
             push_unique_str(&mut miss_reasons, "invalid_candidate".to_string());
@@ -1097,6 +1155,15 @@ fn evaluate_reuse_candidates(
                 }
             };
 
+        if candidates.len() >= 2 && shared_wt_maps.is_none() {
+            if let Ok(maps) =
+                crate::guard::verify::collect_tree_fingerprint_maps(repo_root, &[], ign_arr, "")
+            {
+                shared_wt_maps = Some(maps);
+            }
+        }
+        let pre_ctx = shared_wt_maps.as_ref().map(|m| (m, &mut ancestry_cache));
+
         let insp = check_context_cache_inner(
             repo_root,
             live_head_sha,
@@ -1107,7 +1174,8 @@ fn evaluate_reuse_candidates(
             caller_graph,
             caller_summary,
             scope_arr,
-            None,
+            pre_ctx,
+            Some(&mut shared_eval),
             true,
         );
         if !insp.scope_id.is_empty() {
@@ -1170,7 +1238,6 @@ fn evaluate_reuse_candidates(
                 record_reusable("summary");
             }
             if insp.graph_index_status == "FRESH"
-                && !has_reason("head_changed")
                 && !has_reason("graph_index_mismatch")
                 && !has_reason("watched_dirty")
             {
@@ -1444,6 +1511,7 @@ pub fn run(
         caller_graph_val.as_deref(),
         caller_summary_val.as_deref(),
         &scope_arr,
+        None,
         None,
         false,
     );
