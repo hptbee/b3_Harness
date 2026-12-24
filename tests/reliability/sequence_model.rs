@@ -2883,26 +2883,8 @@ fn v293_prb_review_security_hardening_regressions() {
         "r32 baseline must include T001: {r32_ok_raw}"
     );
 
-    // Mutate src/dep.txt from #1 -> MUST invalidate reused #2 despite different base B1 != B0!
-    let d_sha = hs_r32.commit_file("src/dep.txt", "dep v2\n", "mutate dep D");
-    let (r32_bad, r32_bad_j, r32_bad_raw) = hs_r32.run_check_json(&[]);
-    assert_eq!(
-        r32_bad, 2,
-        "R3-2: mutating src/dep.txt from #1 must invalidate reused #2 across B0->B1: {r32_bad_raw}"
-    );
-    assert!(
-        !json_str_array(&r32_bad_j, "valid_completed_work").contains(&"T001".to_string()),
-        "R3-2: T001 must be evicted from valid_completed_work: {r32_bad_raw}"
-    );
-    assert!(
-        json_str_array(&r32_bad_j, "stale_or_unproven_work")
-            .iter()
-            .any(|s| s.contains("src/dep.txt")),
-        "R3-2: expected src/dep.txt in stale_or_unproven_work: {r32_bad_raw}"
-    );
-
-    // R3-2 review follow-up: undispatched inline task in run-2 reusing dispatched T001#1 (which
-    // read src/dep.txt at B0) must still detect src/dep.txt mutation between B0 and HEAD (D).
+    // R3-2 review follow-up: prepare undispatched inline task in run-2 reusing dispatched T001#1
+    // (which read src/dep.txt at B0) BEFORE src/dep.txt mutates so reuse succeeds cleanly.
     let (r32_r2_id, r32_r2_dir) =
         RunHarness::create_run(&hs_r32.repo, &hs_r32.state_dir, "ship", "r32-inline-r2");
     write_lf(
@@ -2932,7 +2914,7 @@ fn v293_prb_review_security_hardening_regressions() {
     assert_eq!(ir_c, 0, "inline cross-run reuse failed: {ir_o}\n{ir_e}");
     assert!(
         ir_o.contains("VERIFY_REUSED"),
-        "expected VERIFY_REUSED for inline cross-run reuse: {ir_o}\n{ir_e}"
+        "expected VERIFY_REUSED for inline cross-run reuse before dep mutation: {ir_o}\n{ir_e}"
     );
     let r32_r2_hdr = hs_r32.progress_header(&b1, "1").replace(
         &format!("- run_id: {}", hs_r32.run_id),
@@ -2951,6 +2933,42 @@ fn v293_prb_review_security_hardening_regressions() {
             fps_r32["T001"]
         ),
     );
+    assert_eq!(
+        hs_r32
+            .b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &r_r32,
+                "--namespace",
+                "ship",
+                "--run-id",
+                &hs_r32.run_id,
+                "--set-current",
+            ])
+            .0,
+        0
+    );
+
+    // Mutate src/dep.txt from #1 -> MUST invalidate reused #2 despite different base B1 != B0!
+    let d_sha = hs_r32.commit_file("src/dep.txt", "dep v2\n", "mutate dep D");
+    let (r32_bad, r32_bad_j, r32_bad_raw) = hs_r32.run_check_json(&[]);
+    assert_eq!(
+        r32_bad, 2,
+        "R3-2: mutating src/dep.txt from #1 must invalidate reused #2 across B0->B1: {r32_bad_raw}"
+    );
+    assert!(
+        !json_str_array(&r32_bad_j, "valid_completed_work").contains(&"T001".to_string()),
+        "R3-2: T001 must be evicted from valid_completed_work: {r32_bad_raw}"
+    );
+    assert!(
+        json_str_array(&r32_bad_j, "stale_or_unproven_work")
+            .iter()
+            .any(|s| s.contains("src/dep.txt")),
+        "R3-2: expected src/dep.txt in stale_or_unproven_work: {r32_bad_raw}"
+    );
+
+    // R3-2 inline cross-run reuse receipt issued before dep mutation must now fail run-check.
     let (ir_rc, ir_j, ir_raw) =
         hs_r32.run_check_extra(&hs_r32.repo, &["--run-id", &r32_r2_id, "--format", "json"]);
     let ir_parsed = parse_json(&ir_j).unwrap();
@@ -2963,6 +2981,53 @@ fn v293_prb_review_security_hardening_regressions() {
             .iter()
             .any(|s| s.contains("src/dep.txt")),
         "R3-2 inline cross-run reuse expected src/dep.txt violation: {ir_j}\n{ir_raw}"
+    );
+
+    // PR #115 F02: attempting first-hop reuse of T001#1 AFTER src/dep.txt mutated must decline
+    // stale reuse and fall through to fresh execution instead of emitting VERIFY_REUSED.
+    assert_eq!(
+        hs_r32
+            .b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &r_r32,
+                "--namespace",
+                "ship",
+                "--run-id",
+                &r32_r2_id,
+                "--set-current",
+            ])
+            .0,
+        0
+    );
+    let r32_r2_post_rcpt = r32_r2_dir
+        .join("evidence/T001_post.verify")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (irp_c, irp_o, irp_e) = hs_r32.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &r_r32,
+        "--task-id",
+        "T001",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r32_r2_post_rcpt,
+        "--relevant-paths",
+        "src/f1.txt",
+        "--reuse-from",
+        r32_a1_copy.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        irp_c, 0,
+        "post-mutation verify-run fallback failed: {irp_o}\n{irp_e}"
+    );
+    assert!(
+        !irp_o.contains("VERIFY_REUSED") && irp_o.contains("VERIFY_PASS"),
+        "PR #115 F02: post-mutation first-hop reuse must decline stale receipt and run fresh: {irp_o}\n{irp_e}"
     );
 
     // Restore current pointer to hs_r32 before recording fresh retry #3.

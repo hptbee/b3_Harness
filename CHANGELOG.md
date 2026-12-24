@@ -3,6 +3,16 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.9.4] — Pre-v3.0 Integration Hardening (`2026-12-24`)
+
+Applies pre-v3.0 integration hardening across core guards, workflows, host adapters, CI, and context efficiency in `#115` and aligns the `R3-2` inline cross-run reuse regression test with `#115`'s first-hop reuse freshness guard, without adding Cargo dependencies, new runtime roles, or always-on context bytes (`always_on_total: 13,567 B`, `0 B` vs `2.9.3`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Pre-v3.0 integration hardening (`#115`; `src/{context,fs}.rs`, `src/guard/{cache,ledger,packets,runs,verify,wave}.rs`, `src/hook/install.rs`, `.github/workflows/{ci,release}.yml`, `adapters/`, `agents/`, `commands/`, `skills/`, `workflows/`, `docs/`, `tests/`):**
+  - Hardened verification (including first-hop reuse read freshness), wave admission, context resolution, cache reuse, ledger state, and hook installation boundaries, backed by expanded tests in `tests/{adapters_and_hosts,bootstrap_lifecycle,eval_contracts,plan_intelligence,run_intelligence}.rs` and `tests/fixtures/v292/paired-pilot/`.
+  - Updated CI/release workflows, agent/skill/command guidance, and documentation (`docs/{ci-architecture,configuration,context-routing,engineering-philosophy,evaluation,hooks,roadmap}.md`).
+- **Regression test alignment (`tests/reliability/sequence_model.rs`):**
+  - Updated `v293_prb_review_security_hardening_regressions` (`R3-2` follow-up) to create the pre-mutation inline cross-run reuse receipt before mutating `src/dep.txt`, keep the `run-check` invalidation check, and explicitly verify `#115`'s post-mutation first-hop reuse fallback (`VERIFY_PASS`, not `VERIFY_REUSED`).
+
 ## [2.9.3] — Core Reliability, Typed Lifecycle, Parse-Once & Doc Alignment (`2026-12-24`)
 
 Consolidates deterministic reliability testing, unified evidence/dispatch identity, minimal sufficient change guidance, centralized typed lifecycle transitions, canonical contract serialization, parse-once hot paths, and v3.0 documentation alignment across `#108`–`#114` without adding Cargo dependencies, new runtime roles, or always-on context bytes (`always_on_total: 13,567 B`, `-21 B` vs `2.9.2`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
