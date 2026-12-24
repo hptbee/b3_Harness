@@ -3,6 +3,23 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.9.3] — Core Reliability, Typed Lifecycle, Parse-Once & Doc Alignment (`2026-12-24`)
+
+Consolidates deterministic reliability testing, unified evidence/dispatch identity, minimal sufficient change guidance, centralized typed lifecycle transitions, canonical contract serialization, parse-once hot paths, and v3.0 documentation alignment across `#108`–`#114` without adding Cargo dependencies, new runtime roles, or always-on context bytes (`always_on_total: 13,567 B`, `-21 B` vs `2.9.2`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Reliability test foundation (`#108`; `tests/reliability/{parser_roundtrips,sequence_model,concurrency_and_sensitivity}.rs`, `tests/common/prop.rs`, `tests/{guard_security_and_behavior,plan_intelligence,run_intelligence,eval_contracts}.rs`):**
+  - Added seeded property/roundtrip, state-machine sequence, and concurrency/sensitivity regression suites mounted inside existing integration binaries.
+- **Unified evidence lifecycle & dispatch attempt identity (`#109`; `src/guard/{runs,verify,paths,packets,fingerprint}.rs`, `src/{cli,lib}.rs`, `workflows/{ship,research-ship}.md`, `workflows/references/{ship,research-ship}-resume.md`, `tests/`):**
+  - Unified worker evidence lifecycle and explicit dispatch attempt identity across `run-dispatch`, `run-check`, verification reuse, and resume paths.
+- **Minimal sufficient change guidance (`#110`; `rules/engineering-principles.md`, `agents/`, `skills/engineering/`, `review-loop/`, `evals/`, `tests/eval_contracts.rs`):**
+  - Consolidated minimal sufficient change guidance without weakening correctness, security, or boundary validation, backed by 6 new eval fixtures.
+- **Centralized typed lifecycle transitions & canonical contracts (`#111`, `#112`; `src/guard/{ledger,merge_policy,packets,paths,plan,precommit,runs,verify,worktree}.rs`, `src/hook/dispatch.rs`, `tests/reliability/`):**
+  - Centralized typed lifecycle state transitions and unified canonical contract parsing/serialization across plans, packets, ledgers, and dispatch records.
+- **Core simplification, parse-once evaluation & subprocess deduplication (`#114`; `src/guard/{fingerprint,freshness,packets,paths,plan,runs,verify}.rs`, `tests/reliability/sequence_model.rs`):**
+  - Eliminated redundant parsing and subprocess invocations on `plan`, `runs`, `verify`, `paths`, and `freshness` hot paths while preserving recovery and ownership invariants.
+- **Human-facing documentation simplification & v3.0 roadmap alignment (`#113`; `README.md`, `docs/{ci-architecture,evaluation,roadmap,system-lifecycle}.md`, `knowledge/README.md`):**
+  - Reduced human-facing documentation by `-17,072 B` (`-115 L`), fixed stale subagent/fixture counts (`6` roles, `473` eval fixtures, `13` integration binaries), and aligned `docs/roadmap.md` to post-PR A–D milestones toward `v3.0 Stable`.
+
 ## [2.9.2] — Implementation Quality Before Review & Domain Skill Effectiveness (`2026-12-22`)
 
 Adds required-case verification proofs (`--required-case` / `b3-test-results-v1` / `node-test-events`), the unified Build method, paired pilot fixtures, and sharper frontend/backend/Three.js domain skills with tighter activation precision across `#106`–`#107` without adding Cargo dependencies, new runtime roles, or always-on context bytes (`always_on_total: 13,588 B`, `-48 B` vs `2.9.1`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
