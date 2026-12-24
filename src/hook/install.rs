@@ -777,14 +777,22 @@ fn write_json_with_backup_rollback(
     }
 }
 
-fn install_json_host(
+struct PreparedJsonHostInstall {
+    host: JsonHost,
+    scope: HookScope,
+    dest: PathBuf,
+    existing_bytes: Option<Vec<u8>>,
+    updated: JsonValue,
+    changed: bool,
+}
+
+fn prepare_json_host_install(
     host: JsonHost,
     scope: HookScope,
     repo_root: Option<&Path>,
     user_home: &Path,
     formatted_bin: &str,
-    dry_run: bool,
-) -> Result<String, B3Error> {
+) -> Result<PreparedJsonHostInstall, B3Error> {
     let stop_at = scope_base_dir(scope, repo_root, user_home)?;
     let dest = host.config_path(scope, repo_root, user_home)?;
     assert_safe_config_ancestors(&dest, &stop_at)?;
@@ -795,33 +803,47 @@ fn install_json_host(
         (None, JsonValue::Object(Vec::new()))
     };
     let (updated, changed) = apply_json_install(host, &current_val, formatted_bin)?;
-    if !changed {
+    Ok(PreparedJsonHostInstall {
+        host,
+        scope,
+        dest,
+        existing_bytes,
+        updated,
+        changed,
+    })
+}
+
+fn apply_json_host_install(
+    plan: PreparedJsonHostInstall,
+    dry_run: bool,
+) -> Result<String, B3Error> {
+    if !plan.changed {
         return Ok(format!(
             "{} ({}): unchanged ({})",
-            host.as_str(),
-            scope.as_str(),
-            dest.display()
+            plan.host.as_str(),
+            plan.scope.as_str(),
+            plan.dest.display()
         ));
     }
     if dry_run {
         return Ok(format!(
             "dry-run: {} ({}) -> {}",
-            host.as_str(),
-            scope.as_str(),
-            dest.display()
+            plan.host.as_str(),
+            plan.scope.as_str(),
+            plan.dest.display()
         ));
     }
-    write_json_with_backup_rollback(&dest, &updated, existing_bytes.as_deref())?;
-    let verb = if existing_bytes.is_some() {
+    write_json_with_backup_rollback(&plan.dest, &plan.updated, plan.existing_bytes.as_deref())?;
+    let verb = if plan.existing_bytes.is_some() {
         "updated"
     } else {
         "created"
     };
     Ok(format!(
         "{} ({}): {verb} ({})",
-        host.as_str(),
-        scope.as_str(),
-        dest.display()
+        plan.host.as_str(),
+        plan.scope.as_str(),
+        plan.dest.display()
     ))
 }
 
@@ -1169,17 +1191,30 @@ struct GitHookBackup {
     prior_backup: Option<(Vec<u8>, Option<fs::Permissions>)>,
 }
 
-fn install_git_hooks(
+struct PreparedGitHook {
+    hook_name: &'static str,
+    hook_path: PathBuf,
+    user_backup: PathBuf,
+    shim_text: String,
+    unchanged: bool,
+    backup_plan: Option<GitHookBackup>,
+}
+
+struct PreparedGitHooksInstall {
+    hooks_dir: PathBuf,
+    hooks: Vec<PreparedGitHook>,
+}
+
+fn prepare_git_hooks_install(
     repo_root: Option<&Path>,
     b3_bin: &str,
-    dry_run: bool,
     force: bool,
-) -> Result<String, B3Error> {
+) -> Result<PreparedGitHooksInstall, B3Error> {
     let root = resolve_project_root_dir(repo_root)?;
     let hooks_dir = resolve_git_hooks_dir(&root)?;
     assert_regular_dir_or_missing(&hooks_dir, "git hooks directory")?;
 
-    let mut details = Vec::new();
+    let mut hooks = Vec::with_capacity(GIT_HOOK_NAMES.len());
     for &hook_name in GIT_HOOK_NAMES {
         let hook_path = hooks_dir.join(hook_name);
         let user_backup = hooks_dir.join(format!("{hook_name}.b3-user"));
@@ -1187,6 +1222,7 @@ fn install_git_hooks(
         assert_regular_file_or_missing(&user_backup, "git hook backup")?;
 
         let shim_text = build_git_hook_shim(hook_name, b3_bin, &root);
+        let mut unchanged = false;
         let mut backup_plan: Option<GitHookBackup> = None;
 
         if hook_path.exists() {
@@ -1200,11 +1236,7 @@ fn install_git_hooks(
             let existing_str = String::from_utf8_lossy(&existing_bytes);
             if existing_str.contains(GIT_HOOK_MARKER) {
                 if existing_str == shim_text {
-                    if !dry_run {
-                        set_executable_if_unix(&hook_path)?;
-                    }
-                    details.push(format!("{hook_name}=unchanged"));
-                    continue;
+                    unchanged = true;
                 }
             } else {
                 let prior_backup = if user_backup.exists() {
@@ -1232,11 +1264,36 @@ fn install_git_hooks(
                 });
             }
         }
+        hooks.push(PreparedGitHook {
+            hook_name,
+            hook_path,
+            user_backup,
+            shim_text,
+            unchanged,
+            backup_plan,
+        });
+    }
+    Ok(PreparedGitHooksInstall { hooks_dir, hooks })
+}
 
+fn apply_git_hooks_install(
+    prepared: PreparedGitHooksInstall,
+    dry_run: bool,
+) -> Result<String, B3Error> {
+    let mut details = Vec::with_capacity(prepared.hooks.len());
+    for h in prepared.hooks {
+        if h.unchanged {
+            if !dry_run {
+                set_executable_if_unix(&h.hook_path)?;
+            }
+            details.push(format!("{}=unchanged", h.hook_name));
+            continue;
+        }
         if dry_run {
             details.push(format!(
-                "{hook_name}=dry-run({})",
-                if backup_plan.is_some() {
+                "{}=dry-run({})",
+                h.hook_name,
+                if h.backup_plan.is_some() {
                     "backup+install"
                 } else {
                     "install"
@@ -1244,39 +1301,38 @@ fn install_git_hooks(
             ));
             continue;
         }
-
-        if let Some(ref plan) = backup_plan {
-            write_atomic_bytes(&user_backup, &plan.orig_bytes)?;
-            apply_permissions_opt(&user_backup, plan.orig_perms.as_ref())?;
+        if let Some(ref plan) = h.backup_plan {
+            write_atomic_bytes(&h.user_backup, &plan.orig_bytes)?;
+            apply_permissions_opt(&h.user_backup, plan.orig_perms.as_ref())?;
         }
-        if let Err(e) =
-            write_atomic_lf(&hook_path, &shim_text).and_then(|_| set_executable_if_unix(&hook_path))
+        if let Err(e) = write_atomic_lf(&h.hook_path, &h.shim_text)
+            .and_then(|_| set_executable_if_unix(&h.hook_path))
         {
-            if let Some(ref plan) = backup_plan {
-                let _ = write_atomic_bytes(&hook_path, &plan.orig_bytes);
-                let _ = apply_permissions_opt(&hook_path, plan.orig_perms.as_ref());
+            if let Some(ref plan) = h.backup_plan {
+                let _ = write_atomic_bytes(&h.hook_path, &plan.orig_bytes);
+                let _ = apply_permissions_opt(&h.hook_path, plan.orig_perms.as_ref());
                 match &plan.prior_backup {
                     Some((prev_bytes, prev_perms)) => {
-                        let _ = write_atomic_bytes(&user_backup, prev_bytes);
-                        let _ = apply_permissions_opt(&user_backup, prev_perms.as_ref());
+                        let _ = write_atomic_bytes(&h.user_backup, prev_bytes);
+                        let _ = apply_permissions_opt(&h.user_backup, prev_perms.as_ref());
                     }
                     None => {
-                        let _ = fs::remove_file(&user_backup);
+                        let _ = fs::remove_file(&h.user_backup);
                     }
                 }
             }
             return Err(e);
         }
-        details.push(if backup_plan.is_some() {
-            format!("{hook_name}=installed(chained .b3-user)")
+        details.push(if h.backup_plan.is_some() {
+            format!("{}=installed(chained .b3-user)", h.hook_name)
         } else {
-            format!("{hook_name}=installed")
+            format!("{}=installed", h.hook_name)
         });
     }
     Ok(format!(
         "git (project): {} ({})",
         details.join(", "),
-        hooks_dir.display()
+        prepared.hooks_dir.display()
     ))
 }
 
@@ -1429,7 +1485,7 @@ pub(crate) fn install_hooks(
     reject_global_git(host, scope)?;
     let home = resolve_user_home_checked(user_home)?;
     let bin = resolve_b3_bin_str(b3_bin)?;
-    let mut lines = Vec::new();
+    let mut prepared_json = Vec::new();
     let json_hosts = json_hosts_for_target(host);
     if !json_hosts.is_empty() {
         let formatted_bin = format_shell_bin_for_json(&bin)?;
@@ -1439,21 +1495,30 @@ pub(crate) fn install_hooks(
             ));
         }
         for &jh in json_hosts {
-            lines.push(install_json_host(
+            prepared_json.push(prepare_json_host_install(
                 jh,
                 scope,
                 repo_root,
                 &home,
                 &formatted_bin,
-                dry_run,
             )?);
         }
     }
+    let prepared_git = if includes_git(host) && scope == HookScope::Project {
+        Some(prepare_git_hooks_install(repo_root, &bin, force)?)
+    } else {
+        None
+    };
+
+    // Preflight succeeded for all targets; apply writes now.
+    let mut lines = Vec::new();
+    for plan in prepared_json {
+        lines.push(apply_json_host_install(plan, dry_run)?);
+    }
     if includes_git(host) {
-        lines.push(if scope == HookScope::Project {
-            install_git_hooks(repo_root, &bin, dry_run, force)?
-        } else {
-            "git (global): skipped (project-scope only)".to_string()
+        lines.push(match prepared_git {
+            Some(git_plan) => apply_git_hooks_install(git_plan, dry_run)?,
+            None => "git (global): skipped (project-scope only)".to_string(),
         });
     }
     Ok((lines.join("\n"), 0))
@@ -2200,6 +2265,111 @@ mod tests {
         let claude_after =
             parse_json(&fs::read_to_string(proj.join(".claude/settings.json")).unwrap()).unwrap();
         assert!(claude_after.get("hooks").is_none());
+
+        let _ = (fs::remove_dir_all(&proj), fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn ia22_hook_install_preflight_prevents_partial_mutation_on_conflict() {
+        let (proj, home) = (temp_dir("ia22_proj"), temp_dir("ia22_home"));
+        git_ok(&proj, &["init", "-q"]);
+        let hooks_dir = proj.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+
+        // Seed user pre-commit and a conflicting pre-push + pre-push.b3-user backup.
+        let pc_orig = "#!/bin/sh\necho user-pre-commit\n";
+        let pp_orig = "#!/bin/sh\necho user-pre-push-v2\n";
+        let pp_bak_orig = "#!/bin/sh\necho user-pre-push-v1\n";
+        fs::write(hooks_dir.join("pre-commit"), pc_orig).unwrap();
+        fs::write(hooks_dir.join("pre-push"), pp_orig).unwrap();
+        fs::write(hooks_dir.join("pre-push.b3-user"), pp_bak_orig).unwrap();
+
+        // 1. Git-only install without --force must fail preflight and leave pre-commit untouched.
+        let err_git = install_hooks(
+            HookHostTarget::Git,
+            HookScope::Project,
+            Some(&proj),
+            Some(&home),
+            Some("b3"),
+            false,
+            false,
+        )
+        .expect_err("pre-push backup conflict must fail preflight");
+        assert!(
+            err_git
+                .message
+                .contains("existing user hook backup differs"),
+            "{}",
+            err_git.message
+        );
+        assert_eq!(
+            fs::read_to_string(hooks_dir.join("pre-commit")).unwrap(),
+            pc_orig,
+            "pre-commit must remain untouched when pre-push fails preflight"
+        );
+        assert!(
+            !hooks_dir.join("pre-commit.b3-user").exists(),
+            "pre-commit backup must not be created on preflight failure"
+        );
+
+        // 2. `--host all` install without --force must fail preflight BEFORE writing any JSON host configs.
+        let err_all = install_hooks(
+            HookHostTarget::All,
+            HookScope::Project,
+            Some(&proj),
+            Some(&home),
+            Some("b3"),
+            false,
+            false,
+        )
+        .expect_err("pre-push conflict must fail --host all preflight");
+        assert!(
+            err_all
+                .message
+                .contains("existing user hook backup differs"),
+            "{}",
+            err_all.message
+        );
+        for cfg_rel in [
+            ".cursor/hooks.json",
+            ".claude/settings.json",
+            ".codex/hooks.json",
+            ".agents/hooks.json",
+        ] {
+            assert!(
+                !proj.join(cfg_rel).exists(),
+                "{cfg_rel} must not be created when git hook preflight fails"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(hooks_dir.join("pre-commit")).unwrap(),
+            pc_orig
+        );
+
+        // 3. Re-running `--host all --force` succeeds cleanly and installs all hosts + git hooks.
+        let (_, code) = install_hooks(
+            HookHostTarget::All,
+            HookScope::Project,
+            Some(&proj),
+            Some(&home),
+            Some("b3"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            ver(HookHostTarget::All, HookScope::Project, Some(&proj), &home),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(hooks_dir.join("pre-commit.b3-user")).unwrap(),
+            pc_orig
+        );
+        assert_eq!(
+            fs::read_to_string(hooks_dir.join("pre-push.b3-user")).unwrap(),
+            pp_orig
+        );
 
         let _ = (fs::remove_dir_all(&proj), fs::remove_dir_all(&home));
     }
