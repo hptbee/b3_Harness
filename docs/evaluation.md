@@ -1,10 +1,14 @@
 # Evaluation
 
-This repository evaluates **itself**: whether the right artifact activates, whether the result is good, whether failure is honest, and whether the review loop actually improves the work. Deterministic YAML and contract suites run today; semantic LLM and capability benchmarks remain deferred.
+This repository evaluates **itself**: whether the right artifact activates, whether the result is good, whether failure is honest, and whether the review loop actually improves the work. Deterministic YAML and contract suites run today; limited manual live implementation evidence is recorded below, while formal semantic LLM and capability benchmark campaigns remain deferred.
 
 Application test suites for product work live in those products. Evals for B3 itself live under `evals/`.
 
 **Status:** YAML schema, activation, boundary, rule, command, review-loop, and workflow fixtures live under `evals/` and run deterministically in CI (`.github/workflows/ci.yml`) via `cargo test --test eval_contracts`. Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM eval runner, LLM-eval CI, live IDE activation/hook checks (`NOT_VERIFIED`), and capability benchmarks remain **deferred** (decision-005). See [`evals/README.md`](../evals/README.md) for current fixture counts/layout and [`ci-architecture.md`](ci-architecture.md) for the test ownership matrix.
+
+## Reported live implementation evidence
+
+The [v2.9.4 Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) records six live implementation attempts on three matched starter tasks (one repetition per arm): Native 2/3 and B3 3/3 hidden-graded task passes, with B3 observed before independent review. All candidates passed public tests. This is a descriptive smoke pilot only: the full Ship lifecycle and matched observation boundaries are incomplete, filesystem isolation was partial, and actual subagent model/effort and runtime cost are unknown. It does not replace deterministic regression evidence or establish a controlled harness-efficiency baseline.
 
 ## What to test
 

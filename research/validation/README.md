@@ -20,6 +20,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-4-adaptive-context-eval.md](v2-4-adaptive-context-eval.md) | v2.4 Adaptive Execution & Context Intelligence: before/after CLI comparison, 8-scenario corpus & 4-host status matrix |
 | [v2-9-1-implementation-quality.md](v2-9-1-implementation-quality.md) | v2.9.1 Implementation Quality, Adaptive Planning & Defect Prevention validation & regression record |
 | [v2-9-2-domain-skill-effectiveness.md](v2-9-2-domain-skill-effectiveness.md) | v2.9.2 PR B Domain Skill Effectiveness & Optimization: D0 vs D1 context/activation/defect-discriminator audit & D2/D3 protocol |
+| [v2-9-4-antigravity-pilot-results.md](v2-9-4-antigravity-pilot-results.md) | v2.9.4 Antigravity six-run implementation pilot: hidden task passes Native 2/3 vs B3 3/3 pre-review; lifecycle incomplete and cost unknown |
 | [research-ship-pilot-notes.md](research-ship-pilot-notes.md) | Sanitized historical `/b3-research-ship` external-pilot boundary & governance validation notes (relocated from `docs/research-ship-tuvi-pilot.md`) |
 | [composition-results.md](composition-results.md) | Multi-skill stacks |
 | [review-loop-results.md](review-loop-results.md) | Four manual loops + two agents (**tabletop v1**; current procedure is `review-loop/strategy.md`) |
