@@ -8,7 +8,7 @@ Application test suites for product work live in those products. Evals for B3 it
 
 ## Reported live implementation evidence
 
-The [v2.9.4 Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) records six live implementation attempts on three matched starter tasks (one repetition per arm): Native 2/3 and B3 3/3 hidden-graded task passes, with B3 observed before independent review. All candidates passed public tests. This is a descriptive smoke pilot only: the full Ship lifecycle and matched observation boundaries are incomplete, filesystem isolation was partial, and actual subagent model/effort and runtime cost are unknown. It does not replace deterministic regression evidence or establish a controlled harness-efficiency baseline.
+The [v2.9.4 Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) records six live implementation attempts on three matched starter tasks (one repetition per arm): Native 2/3 and B3 3/3 hidden-graded task passes, with B3 observed before independent review. All candidates passed public tests. This is a descriptive smoke pilot only: the full Ship lifecycle and matched observation boundaries are incomplete, filesystem isolation was partial, and actual subagent model/effort and runtime cost are unknown. The updated report includes observed B3 pre-review spans of 95–183 s (mean 130 s) and verification receipt durations of 260–263 ms. Native start times are unknown and sessions overlapped; no matched end-to-end latency or speedup is established. It does not replace deterministic regression evidence or establish a controlled harness-efficiency baseline.
 
 ## What to test
 

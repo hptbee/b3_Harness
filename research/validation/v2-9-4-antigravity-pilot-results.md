@@ -54,6 +54,39 @@ These are identifiers from the local experiment, not links to publicly available
 - **P05 — async UI selection race:** Native passed the public tests but omitted cancellation of superseded requests. The B3 candidate covered cancellation and stale-response handling, including re-entrancy, and added focused regression tests (125 added test lines). This is an observed requirement-coverage difference on one task, before independent B3 review.
 - **P08 — SQLite transaction and retry:** Both arms passed all hidden checks. B3 also added nested savepoint handling; the pilot does not establish whether that extra behavior was necessary. More code is not automatically better.
 
+## Observed timing (not controlled wall-clock)
+
+The updated operator report extracted the following local timestamps (2026-12-24, UTC+7) from files, snapshots and verification receipts. Native chat-start times were not recorded, sessions partially overlapped, and every B3 run paused before independent review. End-to-end duration and comparative speedup therefore remain UNKNOWN.
+
+### B3: observed pre-review spans
+
+The observed span runs from the recorded `new-run` timestamp to the later of the recorded verification receipt timestamp and the last `progress.md` write. It excludes any activity before `new-run` and the remaining review, remediation and finalization phases; it is not full chat duration.
+
+| Run / task | New run | Source edit | Verify receipt timestamp | Progress last write | Observed span | Receipt duration |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| R02 / P01 | 19:08:23 | 19:09:08 | 19:10:07 | 19:10:15 | ~112 s (1m 52s) | 261 ms |
+| R03 / P05 | 19:08:13 | 19:10:05 | 19:11:16 | 19:11:13 | ~183 s (3m 03s) | 260 ms |
+| R06 / P08 | 19:09:17 | 19:10:12 | 19:10:52 | 19:10:44 | ~95 s (1m 35s) | 263 ms |
+
+- Mean observed pre-review span: **130 s (2m 10s)**; sum of per-run spans: 390 s, not batch elapsed time.
+- Mean recorded verification duration: **261.3 ms** (range 260–263 ms). These are receipt-reported verification durations, not an isolated Rust-core microbenchmark or total agent runtime.
+- Overlapping B3 batch envelope: **183 s (3m 03s)**, from 19:08:13 to 19:11:16. This is an inter-session timestamp envelope, not a demonstration of internal parallel orchestration speedup.
+- P01 had a source edit at +45 s and another ~67 s elapsed before the last recorded event. This is an overhead investigation signal, not an isolated measurement of planning or verification overhead.
+
+### Native: observed edit and snapshot timestamps
+
+| Run / task | Chat start | Source edit | Snapshot A | Snapshot B | Edit to B |
+| --- | --- | --- | --- | --- | ---: |
+| R01 / P01 | UNKNOWN | 19:01:02 | 19:02:19 | 19:03:59 | 177 s |
+| R04 / P05 | UNKNOWN | 19:01:50 | UNKNOWN | 19:03:21 | 91 s |
+| R05 / P08 | UNKNOWN | 19:02:20 | UNKNOWN | 19:03:22 | 62 s |
+
+Native mode was restarted before the tasks and a mis-pasted prompt was recorded. Neither the restart nor that prompt establishes a valid per-run start timestamp. Edit-to-snapshot elapsed intervals can include operator delays and other activity; they cannot be compared to the B3 pre-review spans as equivalent task durations.
+
+### Timing interpretation
+
+All three B3 candidates passed the hidden grader within the observed pre-review captures. The timing data describes this pilot only: no controlled Native-versus-B3 latency ratio, small-task overhead percentage, throughput gain, or time per verified completed lifecycle is established. Future trials should record prompt submission and matched A/B/finalization timestamps, active execution time versus operator waits, and overlap separately.
+
 ## Evidence and limitations
 
 The supplied operator report records 12/12 hidden-grader controls passing (9 known-bad rejected and 3 known-good accepted), clean matched starting trees, and snapshot captures preserving the original index and working-tree status. All three B3 candidates had verification receipts, but all paused at `SNAPSHOT_A_READY` before independent review and commit. Receipt presence is not proof of full Ship completion.
@@ -69,7 +102,8 @@ The supplied operator report records 12/12 hidden-grader controls passing (9 kno
 | Product-test discrepancy | Native 1/3 public-green/hidden-red; B3 0/3 on captured pre-review candidates |
 | Full-lifecycle false PASS | UNKNOWN; no completed B3 Ship lifecycle to assess |
 | Runtime tokens, cost, quota delta | UNKNOWN |
-| Total task latency / small-task overhead | UNKNOWN |
+| Observed B3 pre-review timing | 95–183 s; mean 130 s (timestamp-derived, overlapping runs) |
+| Full task latency / comparative speedup / small-task overhead | UNKNOWN; Native start times unavailable, unmatched observation boundaries and incomplete B3 lifecycle |
 | Cost per verified result | UNKNOWN; incomplete lifecycle and billing evidence |
 | Environment restoration | Required by the operator report; not confirmed by this evidence |
 
@@ -79,4 +113,4 @@ This pilot is a useful descriptive quality signal, not a completed controlled co
 
 For subsequent trials, verify hard worker filesystem isolation and independent state roots, capture matched A and B boundaries, preserve mandatory review through finalization, use complete operator-approved budgets, and repeat matched pairs. Keep these small fixtures as smoke checks; use representative multi-module product tasks for larger planning, parallelism, integration and recovery comparisons. Use a telemetry-capable host when measuring actual lifecycle tokens or billed cost. No benchmark infrastructure or release-policy change is implied.
 
-**Provenance:** Sanitized summary of the supplied local `v2_9_4_antigravity_pilot_results.md` report (2026-12-24). The experiment, raw records, candidate trees and hidden suites were not independently rerun or inspected for this documentation update. Local paths, personal configuration, raw transcripts and hidden grader contents are intentionally not published. The [validation index](README.md) preserves this point-in-time result separately from deterministic regression fixtures.
+**Provenance:** Sanitized summary of the supplied local `v2_9_4_antigravity_pilot_results.md` report (2026-12-24), including its updated observed timing section. Timing arithmetic was derived from the supplied timestamps; raw timestamp sources were not independently inspected. The experiment, raw records, candidate trees and hidden suites were not independently rerun or inspected for this documentation update. Local paths, personal configuration, raw transcripts and hidden grader contents are intentionally not published. The [validation index](README.md) preserves this point-in-time result separately from deterministic regression fixtures.
