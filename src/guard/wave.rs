@@ -1356,4 +1356,181 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn ia01_wave_dynamic_route_conflicts_protected_and_verified_dirty() {
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-ia01-wave-dyn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("[id]")).unwrap();
+        fs::create_dir_all(tmp.join("[slug]")).unwrap();
+        fs::create_dir_all(tmp.join("[...slug]")).unwrap();
+        fs::create_dir_all(tmp.join("id")).unwrap();
+        fs::write(tmp.join("[id]/page.tsx"), "export const a = 1;\n").unwrap();
+        fs::write(tmp.join("[slug]/page.tsx"), "export const b = 1;\n").unwrap();
+        fs::write(tmp.join("[...slug]/page.tsx"), "export const c = 1;\n").unwrap();
+        fs::write(tmp.join("id/page.tsx"), "export const d = 1;\n").unwrap();
+
+        let no_env: [(&str, &str); 0] = [];
+        let _ = run_git(&tmp, &["init", "-q"], &no_env, None);
+        let _ = run_git(&tmp, &["config", "user.email", "t@b3.test"], &no_env, None);
+        let _ = run_git(&tmp, &["config", "user.name", "t"], &no_env, None);
+        let _ = run_git(&tmp, &["add", "."], &no_env, None);
+        let _ = run_git(&tmp, &["commit", "-q", "-m", "init"], &no_env, None);
+        let root_str = tmp.to_string_lossy().to_string();
+
+        // 1. Multi-item `[id],[slug]` conflicts with `./[id]/page.tsx` (previously corrupted to `id],[slug`).
+        let err_c = run(
+            &root_str,
+            "T1=[id],[slug];T2=./[id]/page.tsx",
+            "",
+            "",
+            4,
+            false,
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+        )
+        .expect_err("overlapping dynamic routes must report WAVE_CONFLICT when partition=false");
+        assert_eq!(err_c.code, 2);
+        assert!(
+            err_c
+                .message
+                .contains("WAVE_CONFLICT: [id]<->[id]/page.tsx(T1,T2)"),
+            "expected canonical [id] conflict, got: {}",
+            err_c.message
+        );
+        let (out_c, code_c) = run(
+            &root_str,
+            "T1=[id],[slug];T2=./[id]/page.tsx",
+            "",
+            "",
+            4,
+            true,
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+        )
+        .expect("wave dynamic route partition");
+        assert_eq!(
+            code_c, 2,
+            "overlapping dynamic routes must serialize: {out_c}"
+        );
+        assert!(
+            out_c.contains("waves=2 max_parallel=1"),
+            "expected sequential waves on overlap: {out_c}"
+        );
+
+        // 2. Non-overlapping `T1=./[id]/page.tsx` vs `T2=id/page.tsx` run in parallel.
+        let (out_p, code_p) = run(
+            &root_str,
+            "T1=./[id]/page.tsx;T2=id/page.tsx",
+            "",
+            "",
+            4,
+            false,
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+        )
+        .expect("wave dynamic route parallel");
+        assert_eq!(
+            code_p, 0,
+            "distinct [id] vs id must run in parallel: {out_p}"
+        );
+        assert!(out_p.contains("WAVE_OK:"), "{out_p}");
+
+        // 3. Protected dynamic-route paths `[id],[slug]` cannot be bypassed by bracket parsing.
+        let err_prot = run(
+            &root_str,
+            "T1=./[id]/page.tsx",
+            "",
+            "",
+            4,
+            false,
+            "[id],[slug]",
+            false,
+            "",
+            "",
+            "",
+            "",
+        )
+        .expect_err("protected [id],[slug] must reject T1=./[id]/page.tsx");
+        assert!(
+            err_prot.message.contains("protected path"),
+            "{}",
+            err_prot.message
+        );
+
+        // Protected `[id],[slug]` does NOT falsely block unrelated `id/page.tsx`.
+        let (out_ok, code_ok) = run(
+            &root_str,
+            "T1=id/page.tsx;T2=./[...slug]/page.tsx",
+            "",
+            "",
+            4,
+            false,
+            "[id],[slug]",
+            false,
+            "",
+            "",
+            "",
+            "",
+        )
+        .expect("unrelated paths must pass protected [id],[slug]");
+        assert_eq!(code_ok, 0, "{out_ok}");
+
+        // 4. Continuous dirty-scope & verified-dirty-paths handle `[id],[slug]` and `./[...slug]`.
+        fs::write(tmp.join("[id]/page.tsx"), "export const a = 2;\n").unwrap();
+        fs::write(tmp.join("[...slug]/page.tsx"), "export const c = 2;\n").unwrap();
+        let (out_vd, code_vd) = run(
+            &root_str,
+            "T2=./[id]/page.tsx;T3=./[slug]/page.tsx;T4=id/other.tsx",
+            "",
+            "",
+            3,
+            true,
+            "",
+            true,
+            "./[...slug]",
+            "T1=id/page.tsx",
+            "",
+            "[id],[slug]",
+        )
+        .expect("verified dirty dynamic routes");
+        assert_eq!(code_vd, 0, "{out_vd}");
+        assert!(
+            out_vd.contains("user_dirty=[...slug]/page.tsx\n"),
+            "ignore-dirty-paths ./[...slug] must classify [...slug]/page.tsx as user_dirty: {out_vd}"
+        );
+        assert!(
+            out_vd.contains("verified_dirty=[id]/page.tsx\n"),
+            "verified-dirty-paths [id],[slug] must classify [id]/page.tsx as verified_dirty: {out_vd}"
+        );
+        assert!(
+            out_vd.contains("conflicts=verified_uncommitted:[id]<->[id]/page.tsx(T2),verified_uncommitted:[slug]<->[slug]/page.tsx(T3)"),
+            "T2 and T3 must defer on verified_dirty [id],[slug]: {out_vd}"
+        );
+        assert!(
+            out_vd.contains("admitted_tasks=T4\n"),
+            "T4 on clean id/other.tsx must admit: {out_vd}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

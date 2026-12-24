@@ -1589,16 +1589,14 @@ pub fn convert_to_wave_paths(
             explicit_empty: false,
         });
     }
-    let mut cleaned = csv.trim();
+    let cleaned = csv.trim();
     if cleaned == "[]" || cleaned == "none" {
         return Ok(ParsedWavePaths {
             paths: Vec::new(),
             explicit_empty: true,
         });
     }
-    if cleaned.starts_with('[') && cleaned.ends_with(']') && cleaned.len() >= 2 {
-        cleaned = &cleaned[1..cleaned.len() - 1];
-    }
+    let cleaned = strip_balanced_outer_brackets(cleaned);
 
     let mut list = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2663,5 +2661,103 @@ mod common_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ia01_convert_to_wave_paths_dynamic_routes_and_list_wrappers() {
+        use super::convert_to_wave_paths;
+
+        // Multi-item dynamic-route CSV must NOT strip outer `[` / `]` across separate items.
+        let multi = convert_to_wave_paths("[id],[slug]", false, false, "WAVE_FAIL").unwrap();
+        assert_eq!(multi.paths, vec!["[id]", "[slug]"]);
+        assert!(!multi.explicit_empty);
+
+        let mixed =
+            convert_to_wave_paths("[id]/page.tsx,[slug]", false, false, "WAVE_FAIL").unwrap();
+        assert_eq!(mixed.paths, vec!["[id]/page.tsx", "[slug]"]);
+
+        // Explicitly wrapped CLI lists strip exactly one balanced outer bracket pair.
+        let wrapped_dyn =
+            convert_to_wave_paths("[[id],[slug]]", false, false, "WAVE_FAIL").unwrap();
+        assert_eq!(wrapped_dyn.paths, vec!["[id]", "[slug]"]);
+
+        let wrapped_std =
+            convert_to_wave_paths("[src/a.rs,src/b.rs]", false, false, "WAVE_FAIL").unwrap();
+        assert_eq!(wrapped_std.paths, vec!["src/a.rs", "src/b.rs"]);
+
+        // CLI list-wrapper grammar parity with PR D (`split_path_csv_checked` / `plan.rs`):
+        // bare single bracketed tokens unwrap one balanced pair; `./`-prefixed and trailing-slash
+        // forms name standalone root-level dynamic-route directories unambiguously.
+        assert_eq!(
+            convert_to_wave_paths("[id]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["id"]
+        );
+        assert_eq!(
+            convert_to_wave_paths("[...slug]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["...slug"]
+        );
+        assert_eq!(
+            convert_to_wave_paths("[[...slug]]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["[...slug]"]
+        );
+        assert_eq!(
+            convert_to_wave_paths("./[id]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["[id]"]
+        );
+        assert_eq!(
+            convert_to_wave_paths("./[...slug]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["[...slug]"]
+        );
+        assert!(
+            convert_to_wave_paths("././[...slug]", false, false, "WAVE_FAIL").is_err(),
+            "internal /./ segment must remain rejected"
+        );
+        assert_eq!(
+            convert_to_wave_paths("./[[...slug]]", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["[[...slug]]"]
+        );
+        assert_eq!(
+            convert_to_wave_paths("[id]/", false, false, "WAVE_FAIL")
+                .unwrap()
+                .paths,
+            vec!["[id]"]
+        );
+
+        // Nested dynamic-route paths remain untouched.
+        let nested = convert_to_wave_paths(
+            "src/app/[id]/page.tsx,src/app/[...slug]/page.tsx,src/app/[[...slug]]/page.tsx",
+            false,
+            false,
+            "WAVE_FAIL",
+        )
+        .unwrap();
+        assert_eq!(
+            nested.paths,
+            vec![
+                "src/app/[id]/page.tsx",
+                "src/app/[...slug]/page.tsx",
+                "src/app/[[...slug]]/page.tsx"
+            ]
+        );
+
+        // Empty lists and `none`.
+        let empty = convert_to_wave_paths("", false, false, "WAVE_FAIL").unwrap();
+        assert!(empty.paths.is_empty() && !empty.explicit_empty);
+        for tok in ["[]", "none"] {
+            let parsed = convert_to_wave_paths(tok, false, false, "WAVE_FAIL").unwrap();
+            assert!(parsed.paths.is_empty() && parsed.explicit_empty, "{tok}");
+        }
     }
 }

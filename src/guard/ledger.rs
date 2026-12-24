@@ -1907,8 +1907,8 @@ fn persist_abandoned_bugbot_exhausted(
         }
     }
     let rendered = serialize_review_ledger(ledger)?;
-    write_atomic_lf(ledger_full, &rendered)?;
     flush_pending_coord_writes(pending, true, eff_max_chk)?;
+    write_atomic_lf(ledger_full, &rendered)?;
     update_active_ledger_pointer(ledger_full)?;
     Ok(())
 }
@@ -7233,5 +7233,91 @@ mod tests {
             ReviewState::from_ledger_error_msg("LEDGER_CORRUPT: parse"),
             ReviewState::Corrupt
         );
+    }
+
+    #[test]
+    fn ia26_persist_abandoned_bugbot_exhausted_flushes_coord_before_ledger() {
+        use super::{
+            persist_abandoned_bugbot_exhausted, BugbotCoordState, PendingCoordWrite, ReviewLedger,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        let tmp = std::env::temp_dir().join(format!(
+            "b3-ia26-coord-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ledger_path = tmp.join("ledger.md");
+        let orig_ledger = "# Review Ledger\n- passes_used: 1\n- bugbot_status: pending\n";
+        fs::write(&ledger_path, orig_ledger).unwrap();
+
+        // Create a regular file where coord dir should be so flush_pending_coord_writes fails.
+        let bad_coord_dir = tmp.join("blocked-coord-dir");
+        fs::write(&bad_coord_dir, "not a directory\n").unwrap();
+
+        let mut ledger = ReviewLedger {
+            meta: HashMap::new(),
+            units: Vec::new(),
+            pass_entries: Vec::new(),
+            verified_receipts: Vec::new(),
+        };
+        ledger
+            .meta
+            .insert("schema".to_string(), "b3-review-ledger-v1".to_string());
+        ledger
+            .meta
+            .insert("passes_used".to_string(), "1".to_string());
+        let pending = vec![PendingCoordWrite {
+            dir: bad_coord_dir.clone(),
+            state: BugbotCoordState {
+                snapshot_id: "snap1".to_string(),
+                attempt_seq: 1,
+                epoch: "1".to_string(),
+                status: "incomplete".to_string(),
+                dispatch_id: "d1".to_string(),
+                dispatched_at: 0,
+                owner_ledger: "owner1".to_string(),
+                tree_hash: "0".repeat(40),
+                scope: "final".to_string(),
+                base_sha: "0".repeat(40),
+                head_sha: "0".repeat(40),
+                spent_passes: 2,
+                effective_max_passes: 2,
+                budget_exhausted: true,
+                blockers: BTreeMap::new(),
+            },
+            mark_exhausted_if_ledger_exhausted: false,
+        }];
+
+        let err = persist_abandoned_bugbot_exhausted(
+            &mut ledger,
+            &ledger_path,
+            "owner1",
+            &tmp.join("live-coord"),
+            "snap1",
+            "final",
+            "d1",
+            2,
+            2,
+            "bugbot_abandoned",
+            pending,
+        )
+        .expect_err("coord flush failure must fail persist_abandoned_bugbot_exhausted");
+        assert!(
+            !err.message.is_empty(),
+            "expected error message on coord flush failure"
+        );
+        assert_eq!(
+            fs::read_to_string(&ledger_path).unwrap(),
+            orig_ledger,
+            "ledger must remain untouched when coord persistence fails"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
