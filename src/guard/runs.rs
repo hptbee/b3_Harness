@@ -8647,7 +8647,10 @@ mod tests {
         );
 
         // Excessively deep nested directory under evidence/ must fail closed instead of silently truncating.
+        #[cfg(windows)]
         fs::remove_dir(&sym).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&sym).unwrap();
         let too_deep = nested.join("d2").join("d3");
         fs::create_dir_all(&too_deep).unwrap();
         let err_depth = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev)

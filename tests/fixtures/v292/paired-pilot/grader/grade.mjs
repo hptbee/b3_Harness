@@ -660,6 +660,11 @@ function runDeterministicPairedChecks(manifest) {
     });
   }
 
+  const replayFixtureTasks = checks.map((c) => c.task_id);
+  const manifestSpecOnlyTasks = manifest.tasks
+    .map((t) => t.id)
+    .filter((id) => !replayFixtureTasks.includes(id));
+
   return {
     schema: 'b3-paired-pilot-report-v1',
     base_sha: manifest.base_sha,
@@ -667,6 +672,8 @@ function runDeterministicPairedChecks(manifest) {
     platform: process.platform,
     manifest_valid: true,
     total_assigned_tasks: manifest.tasks.length,
+    replay_fixture_tasks: replayFixtureTasks,
+    manifest_spec_only_tasks: manifestSpecOnlyTasks,
     deterministic_checks: checks,
     live_host_trials: {
       status: 'NOT_RUN_OFFLINE',

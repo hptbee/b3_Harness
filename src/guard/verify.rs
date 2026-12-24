@@ -2336,6 +2336,56 @@ struct ParsedVerifyReceipt {
     disp_path: String,
     kv: HashMap<String, String>,
     exact_head_match: bool,
+    cur_head_sha: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_reused_read_paths_freshness(
+    root: &Path,
+    head_sha: &str,
+    reused_base_sha: &str,
+    reused_reads: &[String],
+    owned_scope: &[String],
+    ign_paths: &[String],
+    target_trim: &str,
+    wt_maps: Option<&TreeFingerprintMaps>,
+    case_ins: bool,
+) -> Result<(), B3Error> {
+    if reused_reads.is_empty() || reused_base_sha.is_empty() {
+        return Ok(());
+    }
+    let owned_dirty;
+    let dirty_slice: &[String] = if !target_trim.is_empty() {
+        &[]
+    } else if let Some(maps) = wt_maps.filter(|m| m.indexed_scope.is_none()) {
+        &maps.dirty_all
+    } else {
+        owned_dirty = crate::git::collect_dirty_paths_z(
+            root,
+            "HEAD",
+            reused_reads,
+            true,
+            "VERIFY_CHECK_FAIL",
+        )?;
+        &owned_dirty
+    };
+    let mut rev_cache = HashMap::new();
+    let mut anc_cache = HashMap::new();
+    let mut diff_cache = HashMap::new();
+    crate::guard::freshness::check_freshness_with_snapshot(
+        root,
+        head_sha,
+        reused_base_sha,
+        reused_base_sha,
+        reused_reads,
+        owned_scope,
+        ign_paths,
+        dirty_slice,
+        case_ins,
+        &mut rev_cache,
+        &mut anc_cache,
+        &mut diff_cache,
+    )
 }
 
 /// Canonical key=value parser for `b3-verify-v1` receipts.
@@ -3941,45 +3991,21 @@ fn test_verify_receipt_inner(
             .map(String::from)
             .collect();
         if !reused_reads.is_empty() {
-            let owned_dirty;
-            let dirty_slice: &[String] = if !target_trim.is_empty() {
-                &[]
-            } else if let Some(maps) = wt_maps.filter(|m| m.indexed_scope.is_none()) {
-                &maps.dirty_all
-            } else {
-                owned_dirty = match crate::git::collect_dirty_paths_z(
-                    root,
-                    "HEAD",
-                    &reused_reads,
-                    true,
-                    "VERIFY_CHECK_FAIL",
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return fail_sum(1, e.message),
-                };
-                &owned_dirty
-            };
             let case_ins = preload.map(|p| p.case_insensitive).unwrap_or_else(|| {
                 cfg!(any(windows, target_os = "macos"))
                     || crate::git::test_repo_case_insensitive(root)
             });
             let owned_scope: &[String] = if rec_is_all { &[] } else { &rel_spec };
-            let mut rev_cache = HashMap::new();
-            let mut anc_cache = HashMap::new();
-            let mut diff_cache = HashMap::new();
-            if let Err(e) = crate::guard::freshness::check_freshness_with_snapshot(
+            if let Err(e) = check_reused_read_paths_freshness(
                 root,
                 &cur.head_sha,
-                &rec_reused_base_sha,
                 &rec_reused_base_sha,
                 &reused_reads,
                 owned_scope,
                 ign_paths,
-                dirty_slice,
+                target_trim,
+                wt_maps,
                 case_ins,
-                &mut rev_cache,
-                &mut anc_cache,
-                &mut diff_cache,
             ) {
                 let code = if e.code == 2 { 2 } else { 1 };
                 let msg = if code == 2 {
@@ -4016,6 +4042,7 @@ fn test_verify_receipt_inner(
             disp_path,
             kv,
             exact_head_match,
+            cur_head_sha: cur.head_sha,
         }),
         Some(summary),
     )
@@ -7716,6 +7743,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     full_path: cand_full,
                     disp_path: cand_disp,
                     kv,
+                    cur_head_sha,
                     ..
                 }) = parsed
                 {
@@ -7781,15 +7809,59 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     if cand_is_active_self && (!same_file || !same_file_identity_matches) {
                         continue;
                     }
-                    if !same_file || !same_file_identity_matches {
-                        let reuse_read_prov = if emit_v2_identity {
-                            match resolve_reuse_read_provenance(&repo_root, &cand_full, &kv) {
-                                Some(p) => Some(p),
-                                None => continue,
+                    // F02: Resolve source dispatch read provenance and enforce freshness BEFORE
+                    // accepting first reuse (fresh receipts have no reused_read_paths yet) or
+                    // self-reuse. Stale or unresolvable provenance declines the candidate so
+                    // verify-run falls through to fresh execution instead of publishing a stale receipt.
+                    let need_prov_check =
+                        emit_v2_identity || kv.get("attempt_id").is_some_and(|s| !s.is_empty());
+                    let reuse_read_prov = if need_prov_check {
+                        match resolve_reuse_read_provenance(&repo_root, &cand_full, &kv) {
+                            Some(p) => Some(p),
+                            None => continue,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((ref rbase, ref rreads)) = reuse_read_prov {
+                        if !rreads.is_empty() {
+                            let already_checked = kv.get("reused_base_sha").map(String::as_str)
+                                == Some(rbase.as_str())
+                                && kv.get("reused_read_paths").map(String::as_str)
+                                    == Some(rreads.join(",").as_str());
+                            if !already_checked {
+                                let cand_rel_spec = if kv["relevant_paths"].trim() == "ALL" {
+                                    Vec::new()
+                                } else {
+                                    valid_receipt_rel_list(&kv["relevant_paths"])
+                                        .unwrap_or_default()
+                                };
+                                let cand_owned: &[String] = if kv["relevant_paths"].trim() == "ALL"
+                                    || cand_rel_spec.iter().any(|p| p == ".")
+                                {
+                                    &[]
+                                } else {
+                                    &cand_rel_spec
+                                };
+                                if check_reused_read_paths_freshness(
+                                    &repo_root,
+                                    &cur_head_sha,
+                                    rbase,
+                                    rreads,
+                                    cand_owned,
+                                    &ignored,
+                                    "",
+                                    shared_maps.as_ref(),
+                                    repo_case_ins,
+                                )
+                                .is_err()
+                                {
+                                    continue;
+                                }
                             }
-                        } else {
-                            None
-                        };
+                        }
+                    }
+                    if !same_file || !same_file_identity_matches {
                         let reused_log_path = kv["log_path"].trim();
                         let reused_log_sha = (!reused_log_path.eq_ignore_ascii_case("none"))
                             .then(|| kv.get("log_sha256").cloned())
@@ -13917,6 +13989,187 @@ mod tests {
                 && !err_mp_c.message.contains("LOCAL_ELIGIBLE_ONLY"),
             "expected merge-policy to reject via reused_read_paths_changed, got: {}",
             err_mp_c.message
+        );
+    }
+
+    #[test]
+    fn pr115_f02_first_reuse_rejects_stale_fresh_source_read_dep() {
+        use super::{verify_check, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::runs::{run_dispatch, RunDispatchOptions};
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (repo, _state) = init_test_repo("pr115-f02-first-reuse");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        write_atomic_lf(&repo.join("src/dep.txt"), "dep=v1\n").unwrap();
+        write_atomic_lf(&repo.join("src/other.txt"), "other=v1\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "base"]);
+        let b0 = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let repo_s = repo.as_str();
+        // Run 1: fresh receipt for T001 with out-of-scope read_paths=src/dep.txt (no reused_read_paths yet).
+        let r1_id =
+            crate::guard::runs::new_run(&repo_s, "f02-r1", "20261224-0201", "ship").unwrap();
+        let r1_dir = crate::guard::runs::resolve_run(&repo_s, &r1_id, "ship", false).unwrap();
+        write_atomic_lf(
+            &Path::new(&r1_dir).join("master-plan.md"),
+            "# Plan R1\n- version: 1\n\n## Tasks\n\n### T001\n- depends_on: []\n- scope: src/a.rs\n- read_only_deps: [src/dep.txt]\n- acceptance_criteria:\n  - AC1: works\n- verification: echo ok\n",
+        )
+        .unwrap();
+        write_atomic_lf(
+            &Path::new(&r1_dir).join("progress.md"),
+            &format!("# Progress\n- run_id: {r1_id}\n- run_base_sha: {b0}\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n|T001|pending||||||||||||\n"),
+        )
+        .unwrap();
+        let r1_fp = crate::guard::paths::load_live_plan_task_fps(Path::new(&r1_dir), false)
+            .unwrap()
+            .unwrap()["T001"]
+            .clone();
+        assert_eq!(
+            run_dispatch(&RunDispatchOptions {
+                repo_root: &repo_s,
+                namespace: "ship",
+                run_id: &r1_id,
+                action: "record",
+                task_id: "T001",
+                agent_id: "worker-1",
+                plan_version: "1",
+                fingerprint: &r1_fp,
+                mode: "SEQUENTIAL",
+                worker_root: &repo_s,
+                base_sha: &b0,
+                write_paths: "src/a.rs",
+                read_paths: "src/dep.txt",
+                stage: "",
+                host_confirmed: false,
+                outcome: "",
+                attempt_id: "",
+            })
+            .unwrap()
+            .1,
+            0
+        );
+        let r1_rec = format!("{r1_dir}/evidence/T001.verify");
+        let (vm1, vc1) = verify_run_with_options(
+            &repo_s, "echo ok", &r1_rec, "T001", "scoped", "src/a.rs", "", "", "none", None,
+        )
+        .unwrap();
+        assert_eq!(vc1, 0, "{vm1}");
+        let r1_txt = fs::read_to_string(&r1_rec).unwrap();
+        assert!(
+            !r1_txt.contains("reused_read_paths="),
+            "fresh R1 receipt must not pre-populate reused_read_paths: {r1_txt}"
+        );
+        assert_eq!(
+            run_dispatch(&RunDispatchOptions {
+                repo_root: &repo_s,
+                namespace: "ship",
+                run_id: &r1_id,
+                action: "exit",
+                task_id: "T001",
+                agent_id: "worker-1",
+                plan_version: "",
+                fingerprint: "",
+                mode: "",
+                worker_root: "",
+                base_sha: "",
+                write_paths: "",
+                read_paths: "",
+                stage: "",
+                host_confirmed: true,
+                outcome: "completed",
+                attempt_id: "T001#1",
+            })
+            .unwrap()
+            .1,
+            0
+        );
+
+        // Positive control: unrelated edit to src/other.txt preserves first reuse from fresh R1.
+        write_atomic_lf(&repo.join("src/other.txt"), "other=dirty\n").unwrap();
+        let r_ok_id =
+            crate::guard::runs::new_run(&repo_s, "f02-ok", "20261224-0202", "ship").unwrap();
+        let r_ok_dir = crate::guard::runs::resolve_run(&repo_s, &r_ok_id, "ship", false).unwrap();
+        let r_ok_rec = format!("{r_ok_dir}/evidence/T001.verify");
+        let (m_ok, c_ok) = verify_run_with_options(
+            &repo_s, "echo ok", &r_ok_rec, "T001", "scoped", "src/a.rs", "", "", &r1_rec, None,
+        )
+        .unwrap();
+        assert_eq!(c_ok, 0, "{m_ok}");
+        assert!(
+            m_ok.starts_with("VERIFY_REUSED:"),
+            "unrelated edit must preserve valid first reuse: {m_ok}"
+        );
+        assert_eq!(
+            verify_check(&repo_s, &r_ok_rec, "echo ok", "src/a.rs", "", "", false)
+                .unwrap()
+                .1,
+            0
+        );
+        write_atomic_lf(&repo.join("src/other.txt"), "other=v1\n").unwrap();
+
+        // 1. Uncommitted edit to R1's read_paths (src/dep.txt) while src/a.rs is unchanged:
+        //    first reuse R2 --reuse-from R1 MUST decline reuse and run fresh verification.
+        write_atomic_lf(&repo.join("src/dep.txt"), "dep=dirty\n").unwrap();
+        let r2_wt_id =
+            crate::guard::runs::new_run(&repo_s, "f02-wt", "20261224-0203", "ship").unwrap();
+        let r2_wt_dir = crate::guard::runs::resolve_run(&repo_s, &r2_wt_id, "ship", false).unwrap();
+        let r2_wt_rec = format!("{r2_wt_dir}/evidence/T001.verify");
+        let (m_wt, c_wt) = verify_run_with_options(
+            &repo_s, "echo ok", &r2_wt_rec, "T001", "scoped", "src/a.rs", "", "", &r1_rec, None,
+        )
+        .unwrap();
+        assert_eq!(c_wt, 0, "{m_wt}");
+        assert!(
+            !m_wt.starts_with("VERIFY_REUSED:"),
+            "F02: dirty source read dep must decline first reuse from fresh R1: {m_wt}"
+        );
+        let (chk_wt, chk_wt_c) =
+            verify_check(&repo_s, &r2_wt_rec, "echo ok", "src/a.rs", "", "", false).unwrap();
+        assert_eq!(
+            chk_wt_c, 0,
+            "fresh fallback receipt after declining stale R1 must pass verify-check: {chk_wt}"
+        );
+
+        // 2. Committed edit to R1's read_paths (src/dep.txt) while src/a.rs is unchanged:
+        //    first reuse R2 --reuse-from R1 MUST decline reuse and publish a valid fresh receipt.
+        git_ok(&repo, &["add", "src/dep.txt"]);
+        git_ok(&repo, &["commit", "-m", "edit dep"]);
+        let r2_c_id =
+            crate::guard::runs::new_run(&repo_s, "f02-commit", "20261224-0204", "ship").unwrap();
+        let r2_c_dir = crate::guard::runs::resolve_run(&repo_s, &r2_c_id, "ship", false).unwrap();
+        let r2_c_rec = format!("{r2_c_dir}/evidence/T001.verify");
+        let (m_c, c_c) = verify_run_with_options(
+            &repo_s, "echo ok", &r2_c_rec, "T001", "scoped", "src/a.rs", "", "", &r1_rec, None,
+        )
+        .unwrap();
+        assert_eq!(c_c, 0, "{m_c}");
+        assert!(
+            !m_c.starts_with("VERIFY_REUSED:"),
+            "F02: committed source read dep must decline first reuse from fresh R1: {m_c}"
+        );
+        let (chk_c, chk_c_code) =
+            verify_check(&repo_s, &r2_c_rec, "echo ok", "src/a.rs", "", "", false).unwrap();
+        assert_eq!(
+            chk_c_code, 0,
+            "fresh fallback receipt after committed source read drift must pass verify-check: {chk_c}"
+        );
+
+        // 3. Sibling check: `--reuse-from self` on R1 after committed source read drift must also
+        //    decline reuse and re-run fresh verification instead of returning VERIFY_REUSED.
+        crate::guard::runs::resolve_run(&repo_s, &r1_id, "ship", true).unwrap();
+        let (m_self, c_self) = verify_run_with_options(
+            &repo_s, "echo ok", &r1_rec, "T001", "scoped", "src/a.rs", "", "", "self", None,
+        )
+        .unwrap();
+        assert_eq!(c_self, 0, "{m_self}");
+        assert!(
+            !m_self.starts_with("VERIFY_REUSED:"),
+            "F02 sibling: stale source read dep must decline --reuse-from self: {m_self}"
         );
     }
 

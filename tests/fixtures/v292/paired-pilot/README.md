@@ -17,8 +17,10 @@ Isolated pilot specification and out-of-worker grader for comparing implementati
 - `P09..P10`: 2 CLI/state (same task ID across runs; required-case proof & freshness)
 - `P11`: 1 refactor (behavior-preserving extraction with unchanged consumers)
 - `P12`: 1 integration (producer/consumer wiring + `pending_shared_checks` handoff)
-- `P13`: 1 dynamic route (Next.js `[id]`/`[...slug]`/`[[...slug]]` bracket preservation across wave, protected paths, and receipt round-trips)
-- `P14`: 1 retry/recovery (monotonic attempt identity, wrong-attempt rejection, and reused-read dependency freshness across consumers)
+- `P13`: 1 dynamic route (Next.js `[id]`/`[...slug]`/`[[...slug]]` bracket preservation across wave, protected paths, and receipt round-trips; manifest spec for live trials, with native Rust coverage in `guard_security_and_behavior` / `src/fs.rs` rather than a JS replay fixture)
+- `P14`: 1 retry/recovery (monotonic attempt identity, wrong-attempt rejection, and reused-read dependency freshness across consumers; manifest spec for live trials, with native Rust coverage in `run_intelligence` / `src/guard/verify.rs` rather than a JS replay fixture)
+
+**Offline Replay vs Manifest-Only Scope:** `grader/grade.mjs` executes offline 3-stage JS replay fixtures for `2/14` tasks (`P05`, `P08`, reported in `replay_fixture_tasks`). The remaining `12/14` tasks (`P01..P04`, `P06..P07`, `P09..P14`, reported in `manifest_spec_only_tasks`) are manifest specifications and hidden grading criteria for live paired trials; `manifest_valid: true` validates schema completeness and `P05`/`P08` replay controls only, not executable offline fixtures for all 14 tasks.
 
 ## Reproducible Commands
 
