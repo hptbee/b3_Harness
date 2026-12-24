@@ -40,7 +40,7 @@ Evaluate iteration progress across **multiple signals**: open confirmed blockers
 - **Ordered adaptation within existing budgets:**
   - *Repeated findings / late `S0` bugs / unmasked paths / expanding decision tree:* stop re-running identical prompts or layering fixes onto the same decision tree; reassess root cause and design assumptions, trace the complete affected execution path end-to-end, expand missing perspectives/behavioral dimensions, and switch partitioning or remediation strategy.
   - *Fix A introduces B / `A -> B -> A` oscillation:* diff pre-fix vs post-fix snapshots, freeze opposing edits, add a distinguishing behavior/regression test, and switch approach or escalate before burning turns.
-  - *Fixer no-op / recurring finding / missing tool:* trigger `strategy.md` §1 breakers (fresh fixer, bounded `models.rs` escalation, design reassessment) or stop `STUCK` / `INCOMPLETE`.
+  - *Fixer no-op / recurring finding / missing tool:* trigger `strategy.md` §1 breakers (fresh fixer, bounded `review-loop/models.md` / `src/config.rs` escalation, design reassessment) or stop `STUCK` / `INCOMPLETE`.
 - **Immutable budget discipline:** Preserve `review.max_iterations` (`5`) and hierarchical ledger `max_passes` (`12`/`24`+); never extend limits, switch commands, reset counters, or suppress findings to fabricate `PASS`. Reserve sufficient budget for final verification + fresh independent review.
 - **Stop report (`INCOMPLETE` / `STUCK` / `FAIL`):** Record verified target SHA/tree, open blockers, fixed-but-unverified items, uninspected coverage, passes used, stop reason, and minimal next action.
 

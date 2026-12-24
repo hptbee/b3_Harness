@@ -10,7 +10,7 @@ clarification_gate = true
 understanding_threshold = 96   # integer 1..=100
 ```
 
-- **Defaults & precedence:** `per-invocation --override > env vars (B3_PLANNING_*) > <project>/.b3/config.toml > ~/.b3/config.toml (B3_CONFIG_PERSONAL) > built-in defaults (true, 96)`.
+- **Defaults & precedence:** `per-invocation --override > env vars (B3_CLARIFICATION_GATE, B3_UNDERSTANDING_THRESHOLD) > <project>/.b3/config.toml > ~/.b3/config.toml (B3_CONFIG_PERSONAL) > built-in defaults (true, 96)`.
 - **Resolve once & per-field fallback:** Parent resolves `[planning]` **once per invocation** without mutating config/host files; missing or invalid fields fall back **per field to the next valid layer**, then defaults (never blocks on bad config).
 
 ## Risk-Based Proportionality & Assessment
