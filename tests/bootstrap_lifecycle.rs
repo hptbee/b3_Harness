@@ -399,7 +399,7 @@ fn bootstrap_rejects_bad_checksum_malformed_ambiguous_missing_and_invalid_inputs
     assert_eq!(sha256_file_hex(&dest_bin), active_sha);
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[test]
 fn pr101sol_failed_publication_preserves_active_and_previous_versions() {
     let tmp = TempDirGuard::new("pr101sol-rollback");
@@ -428,7 +428,7 @@ fn pr101sol_failed_publication_preserves_active_and_previous_versions() {
         assert_eq!(sha256_file_hex(&active), b3::fs::sha256_bytes_hex(&current));
         assert_eq!(sha256_file_hex(&prev), b3::fs::sha256_bytes_hex(&older));
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for bin in [&active, &prev] {
@@ -1690,7 +1690,7 @@ exit $LASTEXITCODE
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn pr101r5_failed_backup_and_restore_preserve_recovery_material_and_report_truthfully() {
     use std::os::unix::fs::PermissionsExt;

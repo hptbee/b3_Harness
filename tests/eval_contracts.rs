@@ -2883,11 +2883,16 @@ fn ci_workflow_verify_shards_cover_all_integration_test_targets() {
         validate_windows_ci_shards(&prefix_collided, &stems).is_err(),
         "prefix-colliding test name must not satisfy exact '--test {first_stem}'"
     );
-    let no_win_lib = ci_yml.replace("cargo test --lib ", "cargo test ");
+    let no_win_lib = ci_yml.replace(" --lib ", " ");
     assert!(
         validate_windows_ci_shards(&no_win_lib, &stems).is_err(),
         "removing --lib from Windows shards must fail even if fast-gate runs --lib"
     );
+    let rel_yml = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml")
+        .replace("\r\n", "\n");
+    validate_windows_ci_shards(&rel_yml, &stems)
+        .unwrap_or_else(|e| panic!(".github/workflows/release.yml: {e}"));
 }
 
 #[test]
@@ -3466,17 +3471,38 @@ fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
     );
     for req in [
         "verify-release:",
+        "verify-release-matrix:",
         "needs: verify-version",
         "EXACT_SHA: ${{ github.sha }}",
         "needs: [verify-release, package]",
         "cargo fmt --all -- --check",
-        "cargo clippy --all-targets -- -D warnings",
+        "cargo clippy --locked --all-targets -- -D warnings",
         "b3 context measure --strict",
         "cargo test --locked",
+        "macos-latest",
+        "windows-latest",
+        "1.75.0",
     ] {
         assert!(
             rel_yml.contains(req),
-            "release.yml missing F03 release-integrity guard '{req}'"
+            "release.yml missing F03/IA-05 release-integrity guard '{req}'"
+        );
+    }
+
+    let ci_yml = normalize_lf(
+        &fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml"),
+    );
+    for req in [
+        "msrv:",
+        "toolchain: \"1.75.0\"",
+        "cargo check --locked --all-targets",
+        "cargo test --locked --lib",
+        "needs: [fast-gate, msrv, verify]",
+        "timeout-minutes: 25",
+    ] {
+        assert!(
+            ci_yml.contains(req),
+            "ci.yml missing IA-06/IA-25 MSRV or CI-hardening guard '{req}'"
         );
     }
 

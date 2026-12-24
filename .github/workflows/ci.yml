@@ -45,19 +45,47 @@ jobs:
           rustc --version
           cargo clippy --version
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo build --bin b3
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked --bin b3
 
       - name: Check strict context budget
         run: ./target/debug/b3 context measure --strict
 
       - name: Run Rust unit tests & eval contracts
-        run: cargo test --lib --test eval_contracts
+        run: cargo test --locked --lib --test eval_contracts
+
+  msrv:
+    name: MSRV (Rust 1.75.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1/master
+        with:
+          toolchain: "1.75.0"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-msrv-1.75.0-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'src/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-msrv-1.75.0-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Verify MSRV 1.75.0 compilation and library tests
+        run: |
+          rustc --version
+          cargo check --locked --all-targets
+          cargo test --locked --lib
 
   verify:
     name: Verify (${{ matrix.os }} / ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -65,25 +93,30 @@ jobs:
           - os: ubuntu-latest
             shard: all
             run_smoke: true
-            test_cmd: cargo test
+            run_clippy: false
+            test_cmd: cargo test --locked
           - os: macos-latest
             shard: all
             run_smoke: true
-            test_cmd: cargo test
+            run_clippy: true
+            test_cmd: cargo test --locked
           - os: windows-latest
             shard: core
             run_smoke: true
-            test_cmd: cargo test --lib --test run_intelligence --test pr_feedback_lifecycle --test native_core_behaviors --test state_home_worktrees --test bootstrap_lifecycle --test adapters_and_hosts --test config_and_routing --test plan_intelligence --test eval_contracts
+            run_clippy: true
+            test_cmd: cargo test --locked --lib --test run_intelligence --test pr_feedback_lifecycle --test native_core_behaviors --test state_home_worktrees --test bootstrap_lifecycle --test adapters_and_hosts --test config_and_routing --test plan_intelligence --test eval_contracts
           - os: windows-latest
             shard: security
             run_smoke: false
-            test_cmd: cargo test --test merge_policy_security --test guard_security_and_behavior --test hook_integration --test review_convergence_acceptance
+            run_clippy: false
+            test_cmd: cargo test --locked --test merge_policy_security --test guard_security_and_behavior --test hook_integration --test review_convergence_acceptance
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1/master
         with:
           toolchain: "1.100.0"
+          components: clippy
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -95,6 +128,10 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'src/**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Run platform Clippy lints
+        if: matrix.run_clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run native Rust tests (${{ matrix.shard }})
         run: ${{ matrix.test_cmd }}
@@ -115,7 +152,7 @@ jobs:
   ci-gate:
     name: CI Acceptance Gate
     if: always()
-    needs: [fast-gate, verify]
+    needs: [fast-gate, msrv, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -123,12 +160,14 @@ jobs:
         shell: bash
         env:
           RES_FAST: ${{ needs.fast-gate.result }}
+          RES_MSRV: ${{ needs.msrv.result }}
           RES_VERIFY: ${{ needs.verify.result }}
         run: |
           set -euo pipefail
           echo "Job fast-gate: ${RES_FAST}"
+          echo "Job msrv: ${RES_MSRV}"
           echo "Job verify: ${RES_VERIFY}"
-          if [[ "${RES_FAST}" != "success" || "${RES_VERIFY}" != "success" ]]; then
+          if [[ "${RES_FAST}" != "success" || "${RES_MSRV}" != "success" || "${RES_VERIFY}" != "success" ]]; then
             echo "CI Acceptance Gate FAILED: one or more required jobs did not succeed." >&2
             exit 1
           fi

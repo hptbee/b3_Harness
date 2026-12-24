@@ -58,14 +58,16 @@ jobs:
           echo "expected_version=${cargo_toml_ver}" >> "$GITHUB_OUTPUT"
           echo "Verified version integrity: ${cargo_toml_ver}"
 
-  verify-release:
-    name: Verify release commit tests
+  verify-release-check:
+    name: Check exact-SHA CI evidence
     needs: verify-version
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: read
       actions: read
+    outputs:
+      ci_verified: ${{ steps.ci_check.outputs.ci_verified }}
     steps:
       - name: Check existing passing CI run for exact release SHA
         id: ci_check
@@ -104,44 +106,125 @@ jobs:
             fi
           fi
           if [[ "$ci_verified" == "true" ]]; then
-            echo "Verified passing exact-SHA CI run ${passed_run} for ${EXACT_SHA}; skipping redundant test run."
+            echo "Verified passing exact-SHA CI run ${passed_run} for ${EXACT_SHA}; skipping redundant matrix."
           else
-            echo "No verified passing exact-SHA CI run found for ${EXACT_SHA}; running full verification."
+            echo "No verified passing exact-SHA CI run found for ${EXACT_SHA}; running full multi-OS + MSRV matrix."
           fi
           echo "ci_verified=${ci_verified}" >> "$GITHUB_OUTPUT"
 
+  verify-release-matrix:
+    name: Verify release (${{ matrix.os }} / ${{ matrix.shard }})
+    needs: [verify-version, verify-release-check]
+    if: needs.verify-release-check.outputs.ci_verified != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shard: full
+            toolchain: "1.100.0"
+            components: rustfmt, clippy
+            run_fmt_ctx: true
+            run_clippy: true
+            test_cmd: cargo test --locked
+          - os: ubuntu-latest
+            shard: msrv-1.75
+            toolchain: "1.75.0"
+            components: ""
+            run_fmt_ctx: false
+            run_clippy: false
+            test_cmd: cargo check --locked --all-targets && cargo test --locked --lib
+          - os: macos-latest
+            shard: full
+            toolchain: "1.100.0"
+            components: clippy
+            run_fmt_ctx: false
+            run_clippy: true
+            test_cmd: cargo test --locked
+          - os: windows-latest
+            shard: core
+            toolchain: "1.100.0"
+            components: clippy
+            run_fmt_ctx: false
+            run_clippy: true
+            test_cmd: cargo test --locked --lib --test run_intelligence --test pr_feedback_lifecycle --test native_core_behaviors --test state_home_worktrees --test bootstrap_lifecycle --test adapters_and_hosts --test config_and_routing --test plan_intelligence --test eval_contracts
+          - os: windows-latest
+            shard: security
+            toolchain: "1.100.0"
+            components: ""
+            run_fmt_ctx: false
+            run_clippy: false
+            test_cmd: cargo test --locked --test merge_policy_security --test guard_security_and_behavior --test hook_integration --test review_convergence_acceptance
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.ci_check.outputs.ci_verified != 'true'
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1/master
-        if: steps.ci_check.outputs.ci_verified != 'true'
         with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.components }}
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.ci_check.outputs.ci_verified != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-verify-release-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ hashFiles('src/**/*.rs') }}
+          key: ${{ runner.os }}-verify-release-${{ matrix.shard }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ hashFiles('src/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-verify-release-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
-            ${{ runner.os }}-verify-release-1.100.0-
+            ${{ runner.os }}-verify-release-${{ matrix.shard }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
+            ${{ runner.os }}-verify-release-${{ matrix.shard }}-${{ matrix.toolchain }}-
 
-      - name: Run full verification suite on exact release SHA
-        if: steps.ci_check.outputs.ci_verified != 'true'
+      - name: Check formatting and strict context budget
+        if: matrix.run_fmt_ctx
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
           cargo build --locked --bin b3
           ./target/debug/b3 context measure --strict
-          cargo test --locked
+
+      - name: Check Clippy lints
+        if: matrix.run_clippy
+        shell: bash
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run release verification suite (${{ matrix.shard }})
+        shell: bash
+        run: ${{ matrix.test_cmd }}
+
+  verify-release:
+    name: Verify release commit gate
+    if: always()
+    needs: [verify-version, verify-release-check, verify-release-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require exact-SHA CI or full multi-OS + MSRV verification matrix
+        shell: bash
+        env:
+          RES_CHECK: ${{ needs.verify-release-check.result }}
+          CI_VERIFIED: ${{ needs.verify-release-check.outputs.ci_verified }}
+          RES_MATRIX: ${{ needs.verify-release-matrix.result }}
+        run: |
+          set -euo pipefail
+          echo "verify-release-check=${RES_CHECK} ci_verified=${CI_VERIFIED} verify-release-matrix=${RES_MATRIX}"
+          if [[ "${RES_CHECK}" != "success" ]]; then
+            echo "Release verification FAILED: exact-SHA CI check job did not succeed." >&2
+            exit 1
+          fi
+          if [[ "${CI_VERIFIED}" == "true" ]]; then
+            echo "Release verification PASSED via exact-SHA multi-OS + MSRV CI run."
+            exit 0
+          fi
+          if [[ "${RES_MATRIX}" == "success" ]]; then
+            echo "Release verification PASSED via exact-SHA fallback multi-OS + MSRV matrix."
+            exit 0
+          fi
+          echo "Release verification FAILED: neither exact-SHA CI nor fallback multi-OS + MSRV matrix succeeded." >&2
+          exit 1
 
   build:
     name: Build ${{ matrix.target }}
