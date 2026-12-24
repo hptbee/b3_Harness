@@ -1,6 +1,6 @@
-# B3 Harness
+# B3 Harness — AI Coding Agent Harness for Cursor, Codex, Claude Code & Antigravity
 
-A personal AI-assisted software engineering system built on a **host-neutral canonical core** supporting **Cursor**, **Codex**, **Claude Code**, and **Antigravity**. The conceptual core (`25` canonical Agent Skills + `14` command-skills = `39` total `SKILL.md` files, `5` rules, `14` commands, `6` agents, workflows, review-loop, eval fixtures, research) stays portable and provider-neutral; thin host wrappers and adapters map it onto each product without duplicating prose.
+A personal AI coding agent harness and AI-assisted software engineering system built on a **host-neutral canonical core** supporting **Cursor**, **Codex**, **Claude Code**, and **Antigravity**. The conceptual core (`25` canonical Agent Skills + `14` command-skills = `39` total `SKILL.md` files, `5` rules, `14` commands, `6` agents, workflows, review-loop, eval fixtures, research) stays portable and provider-neutral; thin host wrappers and adapters map it onto each product without duplicating prose.
 
 B3 provides engineering workflows and deterministic checks for existing coding agents. The host runs the model and tools. The [roadmap](docs/roadmap.md) keeps external CLI integration conditional on a concrete need.
 
