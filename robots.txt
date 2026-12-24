@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://hptbee.github.io/b3_Harness/sitemap.xml

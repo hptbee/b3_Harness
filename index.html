@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B3 Harness — AI Coding Agent Meta-Harness</title>
+  <meta name="description" content="B3 Harness is an open-source AI coding agent meta-harness for Cursor, Codex, Claude Code, and Antigravity. One host-neutral core with adaptive orchestration, context engineering, deterministic verification, and automated code review.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://hptbee.github.io/b3_Harness/">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="B3 Harness">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="B3 Harness — AI Coding Agent Meta-Harness">
+  <meta property="og:description" content="One host-neutral engineering core with deterministic verification, context budgets, and independent review loops for Cursor, Codex, Claude Code, and Antigravity.">
+  <meta property="og:url" content="https://hptbee.github.io/b3_Harness/">
+  <meta property="og:image" content="https://hptbee.github.io/b3_Harness/assets/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="B3 Harness — AI Coding Agent Meta-Harness for Cursor, Codex, Claude Code, and Antigravity">
+
+  <!-- Twitter / X -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="B3 Harness — AI Coding Agent Meta-Harness">
+  <meta name="twitter:description" content="Open-source AI coding agent harness with adaptive orchestration, context engineering, deterministic verification, and automated code review.">
+  <meta name="twitter:image" content="https://hptbee.github.io/b3_Harness/assets/og-image.png">
+  <meta name="twitter:image:alt" content="B3 Harness — AI Coding Agent Meta-Harness preview card">
+
+  <meta name="theme-color" content="#0d1115" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f7f6f2" media="(prefers-color-scheme: light)">
+
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+
+  <script>
+    (function () {
+      var r = document.documentElement;
+      r.classList.add("js");
+      var saved = null;
+      try { saved = localStorage.getItem("b3-site-theme"); } catch (_e) {}
+      if (saved === "light" || saved === "dark") {
+        r.setAttribute("data-theme", saved);
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        r.setAttribute("data-theme", "light");
+      } else {
+        r.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://hptbee.github.io/b3_Harness/#website",
+        "name": "B3 Harness",
+        "alternateName": ["B3 AI Coding Harness", "b3_Harness"],
+        "url": "https://hptbee.github.io/b3_Harness/",
+        "description": "Official website for B3 Harness, an open-source multi-host AI coding agent meta-harness.",
+        "inLanguage": "en"
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://hptbee.github.io/b3_Harness/#software",
+        "name": "B3 Harness",
+        "alternateName": ["B3 AI Coding Harness", "B3 Harness CLI"],
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "AI Coding Agent Harness",
+        "operatingSystem": "Windows, Linux, macOS",
+        "softwareVersion": "2.9.4",
+        "datePublished": "2026-12-24",
+        "description": "Host-neutral AI coding agent meta-harness adding adaptive orchestration, context engineering, deterministic verification, and automated code review alongside Cursor, Codex, Claude Code, and Antigravity.",
+        "url": "https://hptbee.github.io/b3_Harness/",
+        "codeRepository": "https://github.com/hptbee/b3_Harness",
+        "downloadUrl": "https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4",
+        "releaseNotes": "https://github.com/hptbee/b3_Harness/blob/main/CHANGELOG.md",
+        "license": "https://opensource.org/licenses/MIT",
+        "image": "https://hptbee.github.io/b3_Harness/assets/og-image.png",
+        "programmingLanguage": "Rust",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <div id="copy-status" class="sr-only" role="status" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="B3 Harness home">
+        <img class="brand-mark" src="./assets/favicon.svg" alt="B3 Harness logo" width="30" height="30">
+        <span>B3 Harness</span>
+      </a>
+
+      <nav aria-label="Primary navigation">
+        <ul class="nav-links">
+          <li><a href="#capabilities">Capabilities</a></li>
+          <li><a href="#hosts">Hosts</a></li>
+          <li><a href="#quick-start">Quick Start</a></li>
+          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#commands">Commands</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
+          <li><a href="#docs">Docs</a></li>
+          <li><a href="#releases">Releases</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Switch to light theme" aria-pressed="false" title="Toggle color theme">
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+
+        <a class="icon-btn" href="https://github.com/hptbee/b3_Harness" rel="noopener" aria-label="B3 Harness on GitHub">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.56 0-.27-.01-1.18-.02-2.14-3.2.69-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.68 1.25 3.34.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.9 10.9 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.76-.01 3.14 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/>
+          </svg>
+        </a>
+
+        <button id="menu-toggle" class="icon-btn menu-toggle" type="button" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-nav">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation">
+      <ul>
+        <li><a href="#capabilities">Capabilities</a></li>
+        <li><a href="#hosts">Supported Hosts</a></li>
+        <li><a href="#quick-start">Quick Start</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#benchmarks">Benchmarks</a></li>
+        <li><a href="#docs">Documentation</a></li>
+        <li><a href="#releases">Releases</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section id="top" class="hero">
+      <div class="container hero-grid">
+        <div>
+          <p class="hero-kicker">Open-Source Software Engineering Harness &middot; v2.9.4</p>
+          <h1>B3 Harness</h1>
+          <p class="hero-subtitle">AI Coding Agent Meta-Harness</p>
+          <p class="hero-desc">
+            Coding agents drift across hosts, skip verification, and bloat context windows. B3 Harness (<code>hptbee/b3_Harness</code>) layers one host-neutral engineering core and a zero-dependency Rust CLI alongside Cursor, Codex, Claude Code, and Antigravity for structured agent orchestration, context engineering, deterministic verification, and automated code review.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#quick-start">Get Started</a>
+            <a class="btn btn-secondary" href="https://github.com/hptbee/b3_Harness" rel="noopener">View on GitHub</a>
+          </div>
+          <div class="hero-facts" aria-label="Verified core metrics">
+            <span><strong>0</strong> Cargo deps</span>
+            <span><strong>13,567 B</strong> static context</span>
+            <span><strong>4</strong> hosts</span>
+            <span><strong>39</strong> skills</span>
+            <span><strong>14</strong> commands</span>
+            <span><strong>MIT</strong> license</span>
+          </div>
+        </div>
+
+        <div class="terminal" aria-label="Example B3 CLI verification output">
+          <div class="terminal-bar">
+            <span class="terminal-title">b3 &mdash; deterministic checks</span>
+            <button class="copy-btn" type="button" data-copy-target="hero-cmd" aria-label="Copy hero commands">Copy</button>
+          </div>
+          <pre id="hero-cmd"><span class="t-comment"># Sync one host-neutral core to your IDE or CLI host</span>
+<span class="t-prompt">$</span> b3 sync --host cursor
+
+<span class="t-comment"># Enforce static always-on context budgets</span>
+<span class="t-prompt">$</span> b3 context measure --strict
+<span class="t-ok">always_on_total   :  13567 B  (warnings: 0)</span>
+<span class="t-key">telemetry_scope   :  static_file_bytes_only</span>
+
+<span class="t-comment"># Run deterministic plan &amp; worktree verification</span>
+<span class="t-prompt">$</span> b3 guard check-worktree --health
+<span class="t-ok">WORKTREE_HEALTH_OK</span></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Capabilities -->
+    <section id="capabilities" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Core Capabilities</p>
+          <h2>Built for reliable engineering under real context limits</h2>
+          <p class="section-lead">
+            B3 AI Coding Harness is designed specifically for software engineering workflows &mdash; distinct from unrelated B3 or B3IQ products. The host owns model inference and tools; B3 supplies portable engineering contracts and deterministic checks.
+          </p>
+        </div>
+
+        <div class="cap-grid">
+          <article class="cap-item">
+            <span class="cap-index">01</span>
+            <h3>Multi-host support</h3>
+            <p>One canonical core of <code>5</code> rules, <code>25</code> domain skills, <code>14</code> command-skills, <code>14</code> commands, and <code>6</code> subagent roles maps cleanly onto Cursor, Codex, Claude Code, and Antigravity via thin generated adapters without duplicating prose.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">02</span>
+            <h3>Adaptive autonomy</h3>
+            <p>Matches guidance depth (<code>inline</code>, <code>notes</code>, <code>detailed</code>) and minimal-sufficient-change planning to task risk and uncertainty. Simple changes stay lightweight while high-risk work enforces strict authorization, verification, and review gates.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">03</span>
+            <h3>Intelligent orchestration</h3>
+            <p>Four-mode wave dispatch coordinates parallel workers with read/write conflict detection, isolated worktrees, attempt-bound dispatch records, and automatic <code>SEQUENTIAL</code> fallback when a host lacks parallel isolation.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">04</span>
+            <h3>Context engineering and memory</h3>
+            <p>Progressive disclosure keeps always-on overhead capped via <code>b3 context measure --strict</code> (<code>13,567 B</code> static). Scoped packets, validated cross-run cache reuse, and durable <code>knowledge/</code> &amp; <code>research/</code> stores avoid repeated reading.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">05</span>
+            <h3>Deterministic verification</h3>
+            <p>The zero-dependency Rust <code>b3</code> CLI produces tamper-checked <code>b3-verify-v1</code> receipts, bounded failure excerpts, SHA-256 source manifests, DAG plan checks, and typed lifecycle state transitions &mdash; failing closed instead of emitting fake <code>PASS</code> results.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">06</span>
+            <h3>Implementation quality</h3>
+            <p>Domain skills covering API design, security, databases, concurrency, React, TypeScript contracts, accessibility, .NET, Node.js, and Three.js pair with required-case test proofs (<code>b3-test-results-v1</code>) and minimal-sufficient-change discipline.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">07</span>
+            <h3>Automated review and review loops</h3>
+            <p>Single-pass <code>/b3-review</code> and iterative <code>/b3-review-loop</code> pair independent reviewer and fixer roles, mechanical and symbol checks, risk-tiered review ledgers, and optional PR thread lifecycle automation via <code>b3 pr</code>.</p>
+          </article>
+          <article class="cap-item">
+            <span class="cap-index">08</span>
+            <h3>Engineering lifecycle automation</h3>
+            <p>End-to-end <code>/b3-ship</code> and research-first <code>/b3-research-ship</code> workflows manage checkpoints, resume packets, atomic commits, precommit receipt boundaries, and provider-neutral <code>merge-policy-check</code> gates.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Supported Hosts -->
+    <section id="hosts" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Supported Hosts</p>
+          <h2>Four verified host adapters, one source of truth</h2>
+          <p class="section-lead">
+            Generated host paths are gitignored and managed by native <code>b3 sync</code> and <code>b3 install</code> commands with SHA-256 ownership manifests and coexistence guards. B3 distinguishes automated adapter checks from live IDE runtime verification.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Host</th>
+                <th scope="col">Rules / Context</th>
+                <th scope="col">Skills &amp; Commands</th>
+                <th scope="col">Subagents &amp; Hooks</th>
+                <th scope="col">Verification Tier</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="cmd-name">
+                  <strong><a href="https://github.com/hptbee/b3_Harness/blob/main/adapters/cursor/README.md" rel="noopener">Cursor</a></strong>
+                </td>
+                <td><code>AGENTS.md</code> + generated <code>.cursor/rules/*.mdc</code> or global user rules</td>
+                <td><code>.cursor/skills</code> &rarr; <code>skills/</code>; <code>.cursor/commands</code> &rarr; <code>commands/</code></td>
+                <td><code>.cursor/agents</code> &rarr; <code>agents/</code>; opt-in <code>.cursor/hooks.json</code></td>
+                <td><span class="badge badge-pending">CLI verified &middot; live hooks N/V</span></td>
+              </tr>
+              <tr>
+                <td class="cmd-name">
+                  <strong><a href="https://github.com/hptbee/b3_Harness/blob/main/adapters/codex/README.md" rel="noopener">Codex</a></strong>
+                </td>
+                <td><code>AGENTS.md</code></td>
+                <td>Flattened <code>.agents/skills/&lt;name&gt;</code> (<code>$b3-ship</code>, <code>$b3-plan</code>, &hellip;)</td>
+                <td>Delegated role prompts from <code>agents/*.md</code>; opt-in <code>.codex/hooks.json</code></td>
+                <td><span class="badge badge-pending">CLI verified &middot; live cloud N/V</span></td>
+              </tr>
+              <tr>
+                <td class="cmd-name">
+                  <strong><a href="https://github.com/hptbee/b3_Harness/blob/main/adapters/claude/README.md" rel="noopener">Claude Code</a></strong>
+                </td>
+                <td><code>CLAUDE.md</code> (<code>@AGENTS.md</code> bridge)</td>
+                <td>Flattened <code>.claude/skills/&lt;name&gt;</code> (unified skills &amp; command-skills)</td>
+                <td><code>.claude/agents</code> &rarr; <code>agents/</code>; opt-in <code>.claude/settings.json</code></td>
+                <td><span class="badge badge-pending">CLI verified &middot; live hooks N/V</span></td>
+              </tr>
+              <tr>
+                <td class="cmd-name">
+                  <strong><a href="https://github.com/hptbee/b3_Harness/blob/main/adapters/antigravity/README.md" rel="noopener">Antigravity</a></strong>
+                </td>
+                <td><code>AGENTS.md</code> or plugin <code>rules/AGENTS.md</code></td>
+                <td><code>.agents/skills.json</code>, flattened <code>.agents/skills/</code>, or plugin <code>skills/</code></td>
+                <td>Generated plugin <code>agents/*.md</code> or dynamic subagents; opt-in <code>hooks.json</code></td>
+                <td><span class="badge badge-verified">Workspace observed</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="note-bar">
+          <strong>Honest capability boundaries:</strong> Deterministic CLI adapters, checksums, state locks, and link/junction generation are <code>VERIFIED</code> by automated test suites. Targeted in-workspace Antigravity dispatch is observed in <a href="https://github.com/hptbee/b3_Harness/blob/main/research/validation/antigravity-host-v1.md" rel="noopener"><code>antigravity-host-v1.md</code></a>. Live IDE auto-discovery, live event hooks, Codex Cloud containers, and Antigravity Remote Agents remain <code>SUPPORTED BUT NOT LIVE-VERIFIED</code> (<code>N/V</code>). Single-agent sessions degrade cleanly to <code>SEQUENTIAL</code> and record <code>SINGLE_AGENT_LIMIT</code> rather than faking independent review.
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quick-start" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Quick Start</p>
+          <h2>Install the native CLI, attach a host, verify locally</h2>
+          <p class="section-lead">
+            End users need only <code>git</code> (and optional <code>gh</code> for PR lifecycle commands). The compiled <code>b3</code> binary has zero runtime dependencies on Rust, Node.js, Python, or shell interpreters.
+          </p>
+        </div>
+
+        <div class="qs-grid">
+          <!-- Step 1 -->
+          <article class="qs-step" data-tab-group>
+            <div class="qs-step-head">
+              <h3>1. Install the native <code>b3</code> binary</h3>
+              <span class="qs-step-meta">SHA-256 verified bootstrapper or source build</span>
+            </div>
+            <p>Use the sole zero-Rust bootstrapper to download and checksum-verify a release, or build from source on any platform supporting Rust 1.75+ (required for Linux/macOS prebuilt-free releases such as <code>v2.9.4</code>).</p>
+
+            <div class="tab-list" role="tablist" aria-label="Install method">
+              <button class="tab-btn" type="button" role="tab" id="tab-src" aria-controls="panel-src" aria-selected="true">Build from source</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="false">Windows (prebuilt)</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="false">Linux / macOS (bootstrap)</button>
+            </div>
+
+            <div id="panel-src" class="tab-panel" role="tabpanel" aria-labelledby="tab-src">
+              <p class="nojs-label">Build from source (Linux, macOS, Windows &mdash; Rust 1.75+):</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">shell &mdash; clone &amp; build</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-install-src" aria-label="Copy source build commands">Copy</button>
+                </div>
+                <pre id="cmd-install-src">git clone https://github.com/hptbee/b3_Harness.git
+cd b3_Harness
+cargo build --release --locked
+./target/release/b3 --version</pre>
+              </div>
+            </div>
+
+            <div id="panel-win" class="tab-panel" role="tabpanel" aria-labelledby="tab-win">
+              <p class="nojs-label">Windows PowerShell (verified v2.9.4 prebuilt):</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">powershell &mdash; scripts/bootstrap-b3.ps1</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-install-win" aria-label="Copy Windows bootstrap command">Copy</button>
+                </div>
+                <pre id="cmd-install-win">git clone https://github.com/hptbee/b3_Harness.git
+cd b3_Harness
+.\scripts\bootstrap-b3.ps1 -Version v2.9.4
+.\target\release\b3.exe --version</pre>
+              </div>
+            </div>
+
+            <div id="panel-unix" class="tab-panel" role="tabpanel" aria-labelledby="tab-unix">
+              <p class="nojs-label">Linux / macOS Bash bootstrapper (supports offline --release-dir):</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">bash &mdash; scripts/bootstrap-b3.sh</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-install-unix" aria-label="Copy Bash bootstrap command">Copy</button>
+                </div>
+                <pre id="cmd-install-unix"># Download release bundle matching host triple (or pass --release-dir DIR)
+./scripts/bootstrap-b3.sh --version latest --dry-run
+./scripts/bootstrap-b3.sh --version latest
+./target/release/b3 --version</pre>
+              </div>
+            </div>
+          </article>
+
+          <!-- Step 2 -->
+          <article class="qs-step" data-tab-group>
+            <div class="qs-step-head">
+              <h3>2. Activate B3 in your host or product repository</h3>
+              <span class="qs-step-meta">Zero skill duplication &middot; safe rollback</span>
+            </div>
+            <p>Generate gitignored activation links/manifests inside the B3 checkout, attach a separate product repo via <code>.b3/home</code>, or install machine-globally for Cursor and Antigravity.</p>
+
+            <div class="tab-list" role="tablist" aria-label="Activation scope">
+              <button class="tab-btn" type="button" role="tab" id="tab-sync" aria-controls="panel-sync" aria-selected="true">Sync B3 checkout</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-prod" aria-controls="panel-prod" aria-selected="false">Attach product repo</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-glob" aria-controls="panel-glob" aria-selected="false">Machine-global</button>
+            </div>
+
+            <div id="panel-sync" class="tab-panel" role="tabpanel" aria-labelledby="tab-sync">
+              <p class="nojs-label">Sync local B3 checkout:</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">shell &mdash; b3 sync</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-act-sync" aria-label="Copy b3 sync commands">Copy</button>
+                </div>
+                <pre id="cmd-act-sync">b3 sync --host cursor        # or: codex | claude | antigravity
+b3 sync --host cursor --verify-only</pre>
+              </div>
+            </div>
+
+            <div id="panel-prod" class="tab-panel" role="tabpanel" aria-labelledby="tab-prod">
+              <p class="nojs-label">Attach a separate product repo (writes .b3/home, never copies skills/):</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">shell &mdash; b3 install product</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-act-prod" aria-label="Copy product attach command">Copy</button>
+                </div>
+                <pre id="cmd-act-prod">b3 install product --product-root /path/to/your-repo --host cursor
+# Swap --host for: codex | claude | antigravity</pre>
+              </div>
+            </div>
+
+            <div id="panel-glob" class="tab-panel" role="tabpanel" aria-labelledby="tab-glob">
+              <p class="nojs-label">Machine-global install (Cursor &amp; Antigravity):</p>
+              <div class="terminal">
+                <div class="terminal-bar">
+                  <span class="terminal-title">shell &mdash; b3 install global</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-act-glob" aria-label="Copy global install command">Copy</button>
+                </div>
+                <pre id="cmd-act-glob">b3 install global --action install --host all
+# Per-host: b3 install cursor | b3 install antigravity
+# Actions: install | verify | update | uninstall (--dry-run, --force)</pre>
+              </div>
+            </div>
+          </article>
+
+          <!-- Step 3 -->
+          <article class="qs-step">
+            <div class="qs-step-head">
+              <h3>3. Configure preferences &amp; verify setup</h3>
+              <span class="qs-step-meta">Personal config stays outside Git</span>
+            </div>
+            <p>Advisory preferences live in gitignored <code>~/.b3/config.toml</code>; trunk-tracked governance policy lives separately in <code>&lt;project&gt;/.b3/policy.toml</code>. See <a href="https://github.com/hptbee/b3_Harness/blob/main/docs/configuration.md" rel="noopener"><code>docs/configuration.md</code></a>.</p>
+            <div class="terminal">
+              <div class="terminal-bar">
+                <span class="terminal-title">shell &mdash; config &amp; health check</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-verify" aria-label="Copy config and verify commands">Copy</button>
+              </div>
+              <pre id="cmd-verify">b3 config init
+b3 config validate
+b3 context measure --strict
+b3 guard check-worktree --health</pre>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Architecture</p>
+          <h2>An engineering harness layer around existing coding agents</h2>
+          <p class="section-lead">
+            B3 does not replace your IDE, host runtime, or LLM provider. Rust <code>b3</code> never runs agents, daemons, or a model gateway &mdash; it enforces deterministic checks while the host executes model inference and tool loops.
+          </p>
+        </div>
+
+        <div class="arch-diagram" role="region" aria-label="B3 Harness 4-layer architecture diagram">
+          <svg viewBox="0 0 980 340" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+            <title id="arch-svg-title">B3 Harness four-layer system architecture</title>
+            <desc id="arch-svg-desc">Canonical core definitions feed the zero-dependency Rust b3 CLI, which generates thin host activation links and enforces deterministic checks alongside Cursor, Codex, Claude Code, and Antigravity host runtimes.</desc>
+            <defs>
+              <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+              </marker>
+              <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-3)"/>
+              </marker>
+            </defs>
+
+            <!-- Layer 1: Canonical Core -->
+            <rect x="20" y="24" width="292" height="292" rx="12" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="38" y="54" fill="var(--accent-text)" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">1. CANONICAL CORE (COMMITTED)</text>
+            <rect x="36" y="72" width="260" height="58" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="50" y="96" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Entrypoints</text>
+            <text x="50" y="115" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10.5">AGENTS.md &middot; CLAUDE.md bridge</text>
+
+            <rect x="36" y="144" width="260" height="82" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="50" y="168" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Host-Neutral Definitions</text>
+            <text x="50" y="188" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10.5">rules/ (5) &middot; skills/ (25+14)</text>
+            <text x="50" y="206" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10.5">commands/ (14) &middot; agents/ (6)</text>
+
+            <rect x="36" y="240" width="260" height="58" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="50" y="264" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Evidence &amp; Provenance</text>
+            <text x="50" y="283" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10">workflows/ &middot; review-loop/ &middot; evals/</text>
+
+            <!-- Layer 2: Host Activation -->
+            <rect x="352" y="24" width="286" height="142" rx="12" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="370" y="54" fill="var(--accent-text)" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">2. HOST ACTIVATION (GENERATED)</text>
+            <rect x="368" y="72" width="254" height="76" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="382" y="97" fill="var(--text)" font-family="system-ui, sans-serif" font-size="12.5" font-weight="600">Gitignored Links &amp; Manifests</text>
+            <text x="382" y="117" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10.5">.cursor/ &middot; .agents/ &middot; .claude/</text>
+            <text x="382" y="134" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10.5">~/.gemini/config/plugins/</text>
+
+            <!-- Layer 3: Rust CLI -->
+            <rect x="352" y="184" width="286" height="132" rx="12" fill="var(--surface-2)" stroke="var(--accent)" stroke-width="1.5"/>
+            <text x="370" y="214" fill="var(--accent-text)" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">3. NATIVE RUST CLI (NO LLM)</text>
+            <rect x="368" y="230" width="254" height="68" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="382" y="253" fill="var(--text)" font-family="system-ui, sans-serif" font-size="12.5" font-weight="600">Deterministic Guard Core</text>
+            <text x="382" y="272" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10">b3 sync &middot; install &middot; config &middot; pr</text>
+            <text x="382" y="288" fill="var(--text-3)" font-family="ui-monospace, Menlo, monospace" font-size="10">b3 guard &middot; hook &middot; context</text>
+
+            <!-- Layer 4: Hosts -->
+            <rect x="678" y="24" width="282" height="292" rx="12" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+            <text x="696" y="54" fill="var(--verified-text)" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">4. CODING AGENT HOSTS</text>
+            <text x="696" y="74" fill="var(--text-3)" font-family="system-ui, sans-serif" font-size="12">Own LLM inference, tools &amp; sessions</text>
+
+            <rect x="694" y="90" width="250" height="44" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="819" y="117" text-anchor="middle" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Cursor</text>
+
+            <rect x="694" y="144" width="250" height="44" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="819" y="171" text-anchor="middle" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Codex</text>
+
+            <rect x="694" y="198" width="250" height="44" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="819" y="225" text-anchor="middle" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Claude Code</text>
+
+            <rect x="694" y="252" width="250" height="44" rx="8" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="819" y="279" text-anchor="middle" fill="var(--text)" font-family="system-ui, sans-serif" font-size="13" font-weight="600">Antigravity</text>
+
+            <!-- Connectors -->
+            <line x1="312" y1="184" x2="350" y2="112" stroke="var(--text-3)" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+            <line x1="312" y1="226" x2="350" y2="250" stroke="var(--text-3)" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+            <line x1="638" y1="108" x2="676" y2="108" stroke="var(--text-3)" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+            <line x1="638" y1="252" x2="676" y2="252" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow-amber)" marker-start="url(#arrow-amber)"/>
+          </svg>
+        </div>
+
+        <div class="arch-pillars">
+          <div class="arch-pillar">
+            <h3>Canonical Core</h3>
+            <p>Portable Markdown rules, skills, commands, workflows, and subagent roles &mdash; written once, never forked per IDE.</p>
+          </div>
+          <div class="arch-pillar">
+            <h3>Thin Host Activation</h3>
+            <p>Symlinks, NTFS junctions, wrappers, and plugin manifests track ownership with SHA-256 sidecars and fail closed on conflicts.</p>
+          </div>
+          <div class="arch-pillar">
+            <h3>Deterministic CLI</h3>
+            <p>Zero-dependency Rust binary handles planning, wave admission, receipts, review ledgers, merge policy, and context budgets.</p>
+          </div>
+          <div class="arch-pillar">
+            <h3>Host-Owned Runtime</h3>
+            <p>Cursor, Codex, Claude Code, and Antigravity run models, tool calls, and agent sessions using B3 exit codes and compact JSON.</p>
+          </div>
+        </div>
+
+        <div class="flow-strip" aria-label="B3 engineering feedback loop">
+          Rules constrain<span>&rarr;</span>Skills provide methods<span>&rarr;</span>Commands start work<span>&rarr;</span>Agents isolate roles<span>&rarr;</span>Verification &amp; Review Loop check<span>&rarr;</span>Lessons<span>&rarr;</span>Knowledge
+        </div>
+      </div>
+    </section>
+
+    <!-- Commands -->
+    <section id="commands" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Commands</p>
+          <h2>Fourteen canonical <code>/b3-*</code> actions</h2>
+          <p class="section-lead">
+            Commands select skills and workflows without duplicating prose. Cursor exposes them via <code>.cursor/commands</code>; Codex, Claude Code, and Antigravity invoke the same procedures through <code>adapters/command-skills/</code>. All 14 commands inherit invocation-level <code>--inherit</code> routing.
+          </p>
+        </div>
+
+        <div class="filter-bar" role="group" aria-label="Filter commands by category">
+          <button class="filter-btn" type="button" data-filter="all" aria-pressed="true">All (14)</button>
+          <button class="filter-btn" type="button" data-filter="standalone" aria-pressed="false">Standalone (7)</button>
+          <button class="filter-btn" type="button" data-filter="review" aria-pressed="false">Review &amp; PR (5)</button>
+          <button class="filter-btn" type="button" data-filter="lifecycle" aria-pressed="false">Full Lifecycle (2)</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Command</th>
+                <th scope="col">Category</th>
+                <th scope="col">Purpose</th>
+                <th scope="col">Docs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-plan</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Risk-adaptive implementation plan with AC-to-check mapping; plan-only stop.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-plan.md" rel="noopener">b3-plan.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-implement</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Single-hop feature or fix execution with guards, risk-sensitive review, and bounded fixes.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-implement.md" rel="noopener">b3-implement.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-debug</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Root-cause analysis, cheapest hypothesis, sibling sweep, regression test, and 3-attempt escalation.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-debug.md" rel="noopener">b3-debug.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-research</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Lightweight read-only code investigation, technical research, or option comparison.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-research.md" rel="noopener">b3-research.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-audit</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Read-only baseline audit of existing files or subsystems, including when Git diff is empty.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-audit.md" rel="noopener">b3-audit.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-refactor</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Behavior-preserving refactor, residue cleanup, and measured optimization without escalating to Ship.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-refactor.md" rel="noopener">b3-refactor.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="standalone">
+                <td class="cmd-name">/b3-verify</td>
+                <td><span class="badge badge-neutral">Standalone</span></td>
+                <td>Executed verification evidence for a named claim via <code>b3-verify-v1</code> receipts.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-verify.md" rel="noopener">b3-verify.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="review">
+                <td class="cmd-name">/b3-review</td>
+                <td><span class="badge badge-accent">Review</span></td>
+                <td>Single-pass delta-first code review with local guards, <code>symbol-check</code>, and optional PR posting.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-review.md" rel="noopener">b3-review.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="review">
+                <td class="cmd-name">/b3-review-loop</td>
+                <td><span class="badge badge-accent">Review Loop</span></td>
+                <td>Iterative independent reviewer/fixer loop to gate, stagnation, or limit with honest <code>SINGLE_AGENT_LIMIT</code>.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-review-loop.md" rel="noopener">b3-review-loop.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="review">
+                <td class="cmd-name">/b3-pr-resolve</td>
+                <td><span class="badge badge-accent">PR Feedback</span></td>
+                <td>Validate PR review threads, fix confirmed root causes, verify, reply, and resolve eligible threads.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-pr-resolve.md" rel="noopener">b3-pr-resolve.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="review">
+                <td class="cmd-name">/b3-pr-reply</td>
+                <td><span class="badge badge-accent">PR Feedback</span></td>
+                <td>Reply to selected PR review threads or comments with verified evidence (read-only on repo files).</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-pr-reply.md" rel="noopener">b3-pr-reply.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="review">
+                <td class="cmd-name">/b3-pr-comment</td>
+                <td><span class="badge badge-accent">PR Feedback</span></td>
+                <td>Publish an existing verified B3 review result to a PR with SHA freshness checks.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-pr-comment.md" rel="noopener">b3-pr-comment.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="lifecycle">
+                <td class="cmd-name">/b3-ship</td>
+                <td><span class="badge badge-verified">Lifecycle</span></td>
+                <td>Full lifecycle: Preflight &rarr; Plan &rarr; Wave Build/Verify/Review/Commit &rarr; Finalize with checkpoints.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-ship.md" rel="noopener">b3-ship.md</a></td>
+              </tr>
+              <tr class="cmd-row" data-category="lifecycle">
+                <td class="cmd-name">/b3-research-ship</td>
+                <td><span class="badge badge-verified">Lifecycle</span></td>
+                <td>Research-first Phases A&ndash;K with SHA-256 source provenance, dual gates, and governed merge policy.</td>
+                <td><a href="https://github.com/hptbee/b3_Harness/blob/main/commands/b3-research-ship.md" rel="noopener">b3-research-ship.md</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="cli-summary">
+          <p><strong>Native CLI surface:</strong> <code>b3 config</code>, <code>b3 guard</code>, <code>b3 hook</code>, <code>b3 pr</code>, <code>b3 sync</code>, <code>b3 install</code>, and <code>b3 context</code>.</p>
+          <a class="btn btn-secondary btn-sm" href="https://github.com/hptbee/b3_Harness/blob/main/scripts/README.md" rel="noopener">CLI &amp; Exit-Code Reference</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Benchmarks &amp; Validation</p>
+          <h2>Evidence over opinion &mdash; measured facts separated from targets</h2>
+          <p class="section-lead">
+            B3 reports only verified measurements and marks unavailable runtime data as <code>UNKNOWN</code>. Static file sizes never imply runtime token savings, and descriptive pilots are never presented as controlled speedup claims.
+          </p>
+        </div>
+
+        <!-- Measured Deterministic -->
+        <div class="bench-block">
+          <div class="bench-head">
+            <h3>Measured deterministic baseline</h3>
+            <span class="badge badge-verified">Measured &middot; v2.9.4</span>
+          </div>
+          <div class="metric-strip">
+            <div class="metric">
+              <div class="metric-val">13,567 B</div>
+              <div class="metric-label">Static always-on context</div>
+              <div class="metric-scope">0 warnings &middot; runtime_tokens=UNKNOWN</div>
+            </div>
+            <div class="metric">
+              <div class="metric-val">0</div>
+              <div class="metric-label">External Cargo dependencies</div>
+              <div class="metric-scope">Rust 1.75 MSRV &middot; std-only core</div>
+            </div>
+            <div class="metric">
+              <div class="metric-val">473</div>
+              <div class="metric-label">YAML eval fixtures</div>
+              <div class="metric-scope">tests/eval_contracts.rs</div>
+            </div>
+            <div class="metric">
+              <div class="metric-val">13</div>
+              <div class="metric-label">Rust integration test binaries</div>
+              <div class="metric-scope">Includes reliability property suites</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Experimental Pilot -->
+        <div class="bench-block">
+          <div class="bench-head">
+            <h3>Experimental live pilot &mdash; v2.9.4 Windows Antigravity</h3>
+            <span class="badge badge-pending">Experimental &middot; Pre-review</span>
+          </div>
+          <p class="bench-desc">
+            Six live implementation attempts across three starter tasks (one repetition per arm, independent hidden grader, <code>2026-12-24</code>). B3 paused before independent review on all three runs; Native chat-start times were not recorded and sessions overlapped. Full report: <a href="https://github.com/hptbee/b3_Harness/blob/main/research/validation/v2-9-4-antigravity-pilot-results.md" rel="noopener"><code>v2-9-4-antigravity-pilot-results.md</code></a>.
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Task / Risk</th>
+                  <th scope="col">Arm</th>
+                  <th scope="col">Public Tests</th>
+                  <th scope="col">Hidden Grader</th>
+                  <th scope="col">Observed Timing / Receipt</th>
+                  <th scope="col">Lifecycle Boundary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>P01</strong> &middot; Timeout label (XS / LOW)</td>
+                  <td>NATIVE</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-verified">PASS</span></td>
+                  <td class="num">Edit&rarr;B: 177 s</td>
+                  <td>Reported complete</td>
+                </tr>
+                <tr>
+                  <td><strong>P01</strong> &middot; Timeout label (XS / LOW)</td>
+                  <td>B3 v2.9.4</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-verified">PASS</span></td>
+                  <td class="num">Span ~112 s &middot; verify 261 ms</td>
+                  <td><span class="badge badge-pending">Pre-review (A only)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>P05</strong> &middot; Async UI race (M / HIGH)</td>
+                  <td>NATIVE</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-neutral">FAIL (4/5)</span></td>
+                  <td class="num">Edit&rarr;B: 91 s</td>
+                  <td>Missed request cancellation</td>
+                </tr>
+                <tr>
+                  <td><strong>P05</strong> &middot; Async UI race (M / HIGH)</td>
+                  <td>B3 v2.9.4</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-verified">PASS (5/5)</span></td>
+                  <td class="num">Span ~183 s &middot; verify 260 ms</td>
+                  <td><span class="badge badge-pending">Pre-review (A only)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>P08</strong> &middot; SQLite retry (M / HIGH)</td>
+                  <td>NATIVE</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-verified">PASS</span></td>
+                  <td class="num">Edit&rarr;B: 62 s</td>
+                  <td>Reported complete</td>
+                </tr>
+                <tr>
+                  <td><strong>P08</strong> &middot; SQLite retry (M / HIGH)</td>
+                  <td>B3 v2.9.4</td>
+                  <td>PASS</td>
+                  <td><span class="badge badge-verified">PASS</span></td>
+                  <td class="num">Span ~95 s &middot; verify 263 ms</td>
+                  <td><span class="badge badge-pending">Pre-review (A only)</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="note-bar">
+            <strong>Unknowns &amp; limitations:</strong> <code>12/12</code> hidden-grader controls passed. This descriptive smoke pilot does <strong>not</strong> establish generalized pass-rate gains, comparative latency speedup, small-task overhead percentage, billed cost savings, or runtime token reductions &mdash; B3 stopped before independent review (<code>0/3</code> completed), filesystem isolation was partial, and actual subagent model/effort and billed token deltas remain <code>UNKNOWN</code>.
+          </div>
+        </div>
+
+        <!-- Future Targets -->
+        <div class="bench-block">
+          <div class="bench-head">
+            <h3>Future evaluation targets &mdash; roadmap hypotheses</h3>
+            <span class="badge badge-neutral">Unmeasured &middot; NOT claimed results</span>
+          </div>
+          <p class="bench-desc">
+            Tracked in <a href="https://github.com/hptbee/b3_Harness/blob/main/docs/roadmap.md" rel="noopener"><code>docs/roadmap.md</code></a> (proposed <code>v2.9.7</code> milestone) as hypotheses awaiting matched live multi-module measurement. None are currently claimed as achieved results.
+          </p>
+          <div class="target-list">
+            <div class="target-item"><strong>&ge; 85%</strong><span>First-pass acceptance target</span></div>
+            <div class="target-item"><strong>&minus;50% / &minus;70%</strong><span>Pre-review / high-critical defects</span></div>
+            <div class="target-item"><strong>&minus;70% / &minus;60%</strong><span>Missed requirements / edge cases</span></div>
+            <div class="target-item"><strong>&minus;30% / &lt; 5%</strong><span>Total tokens / small-task overhead</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Documentation -->
+    <section id="docs" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Documentation</p>
+          <h2>Canonical docs hosted in the repository</h2>
+          <p class="section-lead">
+            Rather than duplicating prose onto this landing page, every guide links straight to its single authoritative file in <code>hptbee/b3_Harness</code>.
+          </p>
+        </div>
+
+        <div class="doc-grid">
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/architecture.md" rel="noopener">
+            <div>
+              <h3>System Architecture</h3>
+              <p>Harness boundary, 4-layer diagram, and feedback-loop model.</p>
+            </div>
+            <span class="doc-path">docs/architecture.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/adapters/README.md" rel="noopener">
+            <div>
+              <h3>Installation &amp; 4-Host Matrix</h3>
+              <p>Per-host activation, coexistence guards, and capability tiers.</p>
+            </div>
+            <span class="doc-path">adapters/README.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/commands/README.md" rel="noopener">
+            <div>
+              <h3>Commands, Skills &amp; Agents</h3>
+              <p>Canonical catalog for the 14 commands, 39 skills, and 6 roles.</p>
+            </div>
+            <span class="doc-path">commands/README.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/ship-and-review-guide.md" rel="noopener">
+            <div>
+              <h3>Ship &amp; Review Guide</h3>
+              <p>Wave dispatch, review-loop contracts, and research-ship flows.</p>
+            </div>
+            <span class="doc-path">docs/ship-and-review-guide.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/configuration.md" rel="noopener">
+            <div>
+              <h3>Configuration &amp; Policy</h3>
+              <p>Typed <code>config.toml</code> preferences vs trunk <code>policy.toml</code> governance.</p>
+            </div>
+            <span class="doc-path">docs/configuration.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/context-routing.md" rel="noopener">
+            <div>
+              <h3>Context Routing &amp; Evidence</h3>
+              <p>Static context caps, packets, cache reuse, and receipt lifecycle.</p>
+            </div>
+            <span class="doc-path">docs/context-routing.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/hooks.md" rel="noopener">
+            <div>
+              <h3>Native Guard Event Hooks</h3>
+              <p>Opt-in host and Git hooks backed by deterministic guard modules.</p>
+            </div>
+            <span class="doc-path">docs/hooks.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/evaluation.md" rel="noopener">
+            <div>
+              <h3>Evaluation &amp; Evals</h3>
+              <p>Capability, activation, safety, and convergence contracts.</p>
+            </div>
+            <span class="doc-path">docs/evaluation.md &rarr;</span>
+          </a>
+          <a class="doc-card" href="https://github.com/hptbee/b3_Harness/blob/main/docs/roadmap.md" rel="noopener">
+            <div>
+              <h3>Roadmap &amp; Governance</h3>
+              <p>Post-v2.9.4 milestones toward v3.0 Stable and standing guardrails.</p>
+            </div>
+            <span class="doc-path">docs/roadmap.md &rarr;</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Releases -->
+    <section id="releases" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-label">Releases</p>
+          <h2>Latest verified stable release</h2>
+          <p class="section-lead">
+            Statically pinned to the latest verified GitHub Release without extra sync infrastructure or background polling.
+          </p>
+        </div>
+
+        <article class="release-card">
+          <div>
+            <div class="release-title-row">
+              <h3>B3 Native CLI v2.9.4</h3>
+              <span class="badge badge-verified">Latest Stable</span>
+            </div>
+            <p class="release-meta">Published 2026-12-24 &middot; Commit a6447eb &middot; Rust 1.75 MSRV</p>
+            <ul class="release-list">
+              <li>Consolidates the v2.9.3 reliability line (<code>#108</code>&ndash;<code>#114</code>): reliability test foundation, unified evidence lifecycle and dispatch attempt identity, typed lifecycle transitions, canonical serialization, and parse-once hot paths.</li>
+              <li>Pre-v3.0 integration hardening (<code>#115</code>): first-hop reuse read freshness, wave admission, context resolution, cache reuse, ledger state, and hook installation boundaries.</li>
+              <li>Verified on Windows (<code>x86_64-pc-windows-msvc</code>) with <code>cargo fmt</code>, strict <code>clippy</code>, full test suite, and <code>b3 context measure --strict</code> (<code>13,567 B</code>, <code>0</code> warnings).</li>
+            </ul>
+          </div>
+
+          <div class="release-actions">
+            <a class="btn btn-primary" href="https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4" rel="noopener">View v2.9.4 Release</a>
+            <a class="btn btn-secondary" href="https://github.com/hptbee/b3_Harness/releases" rel="noopener">All GitHub Releases</a>
+            <a class="btn btn-secondary" href="https://github.com/hptbee/b3_Harness/blob/main/CHANGELOG.md" rel="noopener">Read CHANGELOG.md</a>
+            <p>Prebuilt binary attached for Windows x86_64 with <code>SHA256SUMS.txt</code>. Linux and macOS prebuilts are not yet published for v2.9.4; build from source with <code>cargo build --release --locked</code>.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <img class="brand-mark" src="./assets/favicon.svg" alt="B3 Harness emblem" width="26" height="26">
+          <span>B3 Harness</span>
+        </a>
+        <p>
+          Open-source AI coding agent meta-harness for software engineering (MIT License). Independent project hosted at <code>github.com/hptbee/b3_Harness</code> &mdash; unrelated to other B3 or B3IQ projects.
+        </p>
+      </div>
+
+      <ul class="footer-links" aria-label="Footer links">
+        <li><a href="https://github.com/hptbee/b3_Harness" rel="noopener">GitHub</a></li>
+        <li><a href="https://github.com/hptbee/b3_Harness/releases" rel="noopener">Releases</a></li>
+        <li><a href="https://github.com/hptbee/b3_Harness/blob/main/CHANGELOG.md" rel="noopener">Changelog</a></li>
+        <li><a href="https://github.com/hptbee/b3_Harness/issues" rel="noopener">Issues</a></li>
+        <li><a href="https://github.com/hptbee/b3_Harness/blob/main/LICENSE" rel="noopener">MIT License</a></li>
+        <li><a href="./sitemap.xml">Sitemap</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

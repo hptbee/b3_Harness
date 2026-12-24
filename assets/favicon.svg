@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="B3 Harness emblem">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#11161c" stroke="#2c3744" stroke-width="2"/>
+  <rect x="10" y="13" width="6" height="38" rx="2" fill="#e59a24"/>
+  <text x="38" y="42" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" font-size="28" letter-spacing="-1.5" fill="#edf1f5">B3</text>
+</svg>
