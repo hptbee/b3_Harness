@@ -22,4 +22,4 @@ Single-pass read-only review on a defined change (never auto-fix, escalate to lo
    - **P4 Outside-diff:** cite artifact for reimpl/wrong-home/dup; keep guards unless unreachability proven.
    - **P5 Tests & residue:** 5Q test gate (`review-quality.md` §1) + [`references/residue-checklist.md`](references/residue-checklist.md) (**Delete → Simplify → Optimize**; arch→`b3-architecture-reviewer`).
 4. **Follow-up, dedup & render** — on follow-up reviews, revalidate prior items (`RESOLVED|UNRESOLVED|NEW`; widen if systemic). Dedup by invariant/root cause (keep locations) via [`references/review-template.md`](references/review-template.md).
-5. **Evidence & stop** — report exits, behavioral coverage, gaps (`UNKNOWN / INCOMPLETE`), and `SPECULATIVE` separately. Stop after 1 pass.
+5. **Evidence & stop** — report exits, behavioral coverage, gaps (`UNKNOWN / INCOMPLETE`; when `review.bugbot=required` on delivery readiness, standalone review stays read-only and reports `UNKNOWN / INCOMPLETE` without fresh full-target Bugbot evidence), and `SPECULATIVE` separately. Stop after 1 pass.

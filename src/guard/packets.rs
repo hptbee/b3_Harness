@@ -1161,6 +1161,17 @@ fn push_non_empty_paths<'a>(out: &mut Vec<String>, paths: impl IntoIterator<Item
 /// Respects verified same-repo worker roots (isolated worktrees), immutable dispatch write/read
 /// scopes, plan scope/watched/consumed outputs, and discovered `row.read_only_deps`.
 fn resolve_task_context_unified(st: &RunState, task: &PlanTask) -> UnitContext {
+    let plan_ctx = crate::guard::plan::PlanContractContext::new(&st.plan);
+    let mut ctx_cache = crate::context::ContextResolutionCache::default();
+    resolve_task_context_unified_cached(st, task, &plan_ctx, &mut ctx_cache)
+}
+
+fn resolve_task_context_unified_cached(
+    st: &RunState,
+    task: &PlanTask,
+    plan_ctx: &crate::guard::plan::PlanContractContext<'_>,
+    ctx_cache: &mut crate::context::ContextResolutionCache,
+) -> UnitContext {
     let row_opt = st.progress.rows.iter().find(|r| r.id == task.id);
     let active_res = st
         .reservations
@@ -1199,24 +1210,26 @@ fn resolve_task_context_unified(st: &RunState, task: &PlanTask) -> UnitContext {
             .chain(active_res.into_iter().flat_map(|r| r.read_paths.iter()))
             .map(String::as_str),
     );
-    for p in collect_task_consumed_fs_paths(&st.plan, task) {
+    for p in collect_task_consumed_fs_paths_with_context(plan_ctx, task) {
         push_unique_str(&mut read_only, p);
     }
 
-    resolve_context_for_unit(&task.id, eff_root, &writable, &read_only)
+    resolve_context_for_unit_cached(&task.id, eff_root, &writable, &read_only, ctx_cache)
 }
 
-fn resolve_context_for_unit(
+fn resolve_context_for_unit_cached(
     unit_id: &str,
     eff_root: PathBuf,
     writable: &[String],
     read_only: &[String],
+    ctx_cache: &mut crate::context::ContextResolutionCache,
 ) -> UnitContext {
-    match crate::context::resolve_context_paths(
+    match crate::context::resolve_context_paths_cached(
         &eff_root,
         writable,
         read_only,
         crate::context::ContextHost::Auto,
+        ctx_cache,
     ) {
         Ok(res) => {
             let mut errors = Vec::new();
@@ -1299,20 +1312,26 @@ fn collect_resume_local_instructions(st: &RunState) -> (Vec<String>, Vec<String>
         }
     };
 
+    let plan_ctx = crate::guard::plan::PlanContractContext::new(&st.plan);
+    let mut ctx_cache = crate::context::ContextResolutionCache::default();
     for task in &st.plan.tasks {
         if focus_ids.contains(task.id.as_str()) {
             resolved_task_ids.insert(task.id.as_str());
-            record(&task.id, resolve_task_context_unified(st, task));
+            record(
+                &task.id,
+                resolve_task_context_unified_cached(st, task, &plan_ctx, &mut ctx_cache),
+            );
         }
     }
     for res in &st.reservations {
         if res.from_dispatch_file && !resolved_task_ids.contains(res.task_id.as_str()) {
             let ctx = match resolve_effective_worker_root(st, &res.task_id, Some(res), None) {
-                Ok(eff_root) => resolve_context_for_unit(
+                Ok(eff_root) => resolve_context_for_unit_cached(
                     &res.task_id,
                     eff_root,
                     &res.write_paths,
                     &res.read_paths,
+                    &mut ctx_cache,
                 ),
                 Err(e) => UnitContext {
                     errors: vec![e],

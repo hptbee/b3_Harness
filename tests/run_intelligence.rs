@@ -2590,8 +2590,8 @@ fn pr104r8_sibling_proof_lifecycle_matrix() {
         let ts = sl.next().unwrap();
         h.write_progress(&format!(
             "{pre}## Units\n{th}\n{ts}\n\
-             | U001 | completed | G | SHARED_DISJOINT_WRITES | {root} | {base} | {out_f} | integrated | ready | {fp1} | {out_o} | {rcpt} | PASS | rw2 | 1 | {fp1} |\n\
-             | U002 | pending | G | SHARED_DISJOINT_WRITES | {root} | {out_o} | docs/u2.md | pending | draft | {fp2} | none | none | none | none | none | none |\n"
+             | U001 | completed | G | SHARED_DISJOINT_WRITES | {root} | {base} | {out_f} | integrated | ready | {fp1} | {out_o} | {rcpt} | PASS | rw2 | 1 | {fp1} | U001#2 |\n\
+             | U002 | pending | G | SHARED_DISJOINT_WRITES | {root} | {out_o} | docs/u2.md | pending | draft | {fp2} | none | none | none | none | none | none | none |\n"
         ));
         let (_, j, raw) = h.run_check_json(&[]);
         assert!(
@@ -4537,7 +4537,7 @@ fn pr104r6_research_units_retain_reads_reported_only_at_exit() {
     let with_identity = |agent: &str, version: &str, dispatch_fp: &str| {
         format!(
             "{pre}## Units\n{template_header}\n{template_separator}\n\
-             {completed_row} {agent} | {version} | {dispatch_fp} |\n{dependent_row} | | |\n"
+             {completed_row} {agent} | {version} | {dispatch_fp} | |\n{dependent_row} | | | |\n"
         )
     };
     h.write_progress(&with_identity("reader", "1", &fp));

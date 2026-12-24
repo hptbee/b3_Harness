@@ -2873,22 +2873,73 @@ fn stat_file_stamp(rel: String, path: &Path) -> Result<FileStamp, B3Error> {
 }
 
 fn collect_dir_stamps(base: &Path, prefix: &str, out: &mut Vec<FileStamp>) -> Result<(), B3Error> {
+    collect_dir_stamps_depth(base, prefix, 0, out)
+}
+
+fn collect_dir_stamps_depth(
+    base: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<FileStamp>,
+) -> Result<(), B3Error> {
+    const MAX_DIR_STAMP_DEPTH: usize = 3;
+    const MAX_DIR_STAMP_ENTRIES: usize = 4096;
     match fs::symlink_metadata(base) {
         Ok(m) if !is_reparse_or_symlink_meta(&m) && m.is_dir() => {}
         Ok(_) => return Err(fail(format!("STATE_UNSAFE: unsafe dir '{prefix}'"), 2)),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(fail(format!("RUN_CHECK_FAIL: read dir '{prefix}': {e}"), 1)),
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(base)
-        .map_err(|e| fail(format!("RUN_CHECK_FAIL: {e}"), 1))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry_res in fs::read_dir(base).map_err(|e| fail(format!("RUN_CHECK_FAIL: {e}"), 1))? {
+        let entry = entry_res
+            .map_err(|e| fail(format!("RUN_CHECK_FAIL: read entry in '{prefix}': {e}"), 1))?;
+        entries.push(entry.path());
+    }
     entries.sort();
     for p in entries {
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if !name.starts_with('.') && !name.contains(".tmp.") {
-                out.push(stat_file_stamp(format!("{prefix}/{name}"), &p)?);
+        let Some(os_name) = p.file_name() else {
+            continue;
+        };
+        let name = os_name.to_string_lossy();
+        if name.starts_with('.') || name.contains(".tmp.") {
+            continue;
+        }
+        let rel = format!("{prefix}/{name}");
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) if is_reparse_or_symlink_meta(&m) => {
+                return Err(fail(format!("STATE_UNSAFE: symlink artifact '{rel}'"), 2));
             }
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(fail(format!("RUN_CHECK_FAIL: stat '{rel}': {e}"), 1)),
+        };
+        if out.len() >= MAX_DIR_STAMP_ENTRIES {
+            return Err(fail(
+                format!("STATE_UNSAFE: artifact stamp entry limit exceeded at '{rel}'"),
+                2,
+            ));
+        }
+        out.push(FileStamp {
+            rel: rel.clone(),
+            exists: true,
+            len: meta.len(),
+            mtime_nanos: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+        });
+        if meta.is_dir() {
+            if depth + 1 >= MAX_DIR_STAMP_DEPTH {
+                return Err(fail(
+                    format!(
+                        "STATE_UNSAFE: nested artifact directory depth limit exceeded at '{rel}'"
+                    ),
+                    2,
+                ));
+            }
+            collect_dir_stamps_depth(&p, &rel, depth + 1, out)?;
         }
     }
     Ok(())
@@ -8525,6 +8576,89 @@ mod tests {
         assert_ne!(
             r1, r2,
             "snapshot stamp must detect sibling master-plan.md creation in research runs"
+        );
+    }
+
+    #[test]
+    fn ia12_snapshot_stamp_detects_nested_evidence_mutation_and_rejects_nested_symlink() {
+        let (tmp, _state) = init_test_repo("runs-stamp-nested");
+        let run_dir = tmp.join("run");
+        let nested = run_dir.join("evidence").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+
+        let prog = run_dir.join("progress.md");
+        let plan = run_dir.join("master-plan.md");
+        let ev = run_dir.join("evidence-index.md");
+        fs::write(&prog, "# Progress\n- run_id: r1\n").unwrap();
+        fs::write(&plan, "# Plan\n- version: 1\n").unwrap();
+
+        let s0 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
+        let nested_rec = nested.join("T1.verify");
+        fs::write(&nested_rec, "status=PASS\n").unwrap();
+        let s1 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
+        assert_ne!(
+            s0, s1,
+            "snapshot stamp must detect nested evidence file creation"
+        );
+
+        fs::write(&nested_rec, "status=PASS\nreused=1\n").unwrap();
+        let s2 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
+        assert_ne!(
+            s1, s2,
+            "snapshot stamp must detect nested evidence file mutation"
+        );
+
+        fs::remove_file(&nested_rec).unwrap();
+        let s3 = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev).unwrap();
+        assert_ne!(
+            s2, s3,
+            "snapshot stamp must detect nested evidence file deletion"
+        );
+
+        // Symlink/junction inside nested evidence directory must fail closed with STATE_UNSAFE.
+        let outside = tmp.join("outside_ev_target");
+        fs::create_dir_all(&outside).unwrap();
+        let sym = nested.join("sym_dir");
+        let linked = {
+            #[cfg(windows)]
+            {
+                let link_win = sym.to_string_lossy().replace('/', "\\");
+                let target_win = outside.to_string_lossy().replace('/', "\\");
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link_win, &target_win])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &sym).is_ok()
+            }
+        };
+        assert!(linked, "must create junction/symlink inside evidence/sub");
+        let err = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev)
+            .expect_err("nested symlink inside evidence/ must fail closed");
+        assert!(
+            err.message.contains("STATE_UNSAFE"),
+            "expected STATE_UNSAFE, got: {}",
+            err.message
+        );
+
+        // Excessively deep nested directory under evidence/ must fail closed instead of silently truncating.
+        #[cfg(windows)]
+        fs::remove_dir(&sym).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&sym).unwrap();
+        let too_deep = nested.join("d2").join("d3");
+        fs::create_dir_all(&too_deep).unwrap();
+        let err_depth = capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev)
+            .expect_err("nested evidence dir exceeding depth limit must fail closed");
+        assert!(
+            err_depth.message.contains("STATE_UNSAFE") && err_depth.message.contains("depth limit"),
+            "expected STATE_UNSAFE depth limit, got: {}",
+            err_depth.message
         );
     }
 

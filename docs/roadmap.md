@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline:** [`v2.9.2`](../CHANGELOG.md) is released and **v2.9.3 PRs A–D** (#108, #109, #110, #111, #112) are merged on `main`. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
+**Current baseline:** [`v2.9.2`](../CHANGELOG.md) is released and **v2.9.3 PRs A–E** (#108–#112, #114) are merged on `main`. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
 
 ## North star
 
@@ -12,8 +12,7 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ```mermaid
 flowchart TD
-    Done["Merged on main: v2.9.1 (#104) · v2.9.2 (#106, #107) · v2.9.3 PRs A–D (#108–#112)"] --> E["PR E · Core Simplification, Parse-Once & Performance"]
-    E --> IA["Integration Audit"]
+    Done["Merged on main: v2.9.1 (#104) · v2.9.2 (#106, #107) · v2.9.3 PRs A–E (#108–#112, #114)"] --> IA["Integration Audit & Pre-v3.0 Hardening"]
     IA --> RV["Real-World Validation & Targeted Benchmarks"]
     RV --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
@@ -22,30 +21,23 @@ flowchart TD
     Fix --> RV
 ```
 
-### Completed on `main` (v2.9.1 – v2.9.3 PRs A–D)
+### Completed on `main` (v2.9.1 – v2.9.3 PRs A–E)
 
 | Delivered | Scope |
 | --- | --- |
 | **v2.9.1** (#104, `decision-023`) | Read-only `b3-planner`, deterministic `plan-check` traceability/contract/placeholder validation, `run-check` readiness guards, pre-review implementation convergence |
-| **v2.9.2** (#106 `decision-024`, #107 `decision-025`) | Shared `build-method.md`, structured required-case proof (`src/guard/test_proof.rs`), 12-task `A/B/C` pilot fixtures, domain skill effectiveness & activation precision (`-48 B` always-on) |
-| **v2.9.3 PRs A–D** (#108–#112) | **PR A** (#108) reliability test foundation (`tests/reliability/`); **PR B** (#109) unified evidence lifecycle & dispatch attempt identity; **PR B.1** (#110) minimal sufficient change guidance; **PR C** (#111) centralized typed lifecycle transitions; **PR D** (#112) unified canonical contracts & serialization |
+| **v2.9.2** (#106 `decision-024`, #107 `decision-025`) | Shared `build-method.md`, structured required-case proof (`src/guard/test_proof.rs`), paired pilot fixtures (`tests/fixtures/v292/paired-pilot/`), domain skill effectiveness & activation precision (`-48 B` always-on) |
+| **v2.9.3 PRs A–E** (#108–#112, #114) | **PR A** (#108) reliability test foundation (`tests/reliability/`); **PR B** (#109) unified evidence lifecycle & dispatch attempt identity; **PR B.1** (#110) minimal sufficient change guidance; **PR C** (#111) centralized typed lifecycle transitions; **PR D** (#112) unified canonical contracts & serialization; **PR E** (#114) parse-once `PreparedPlanGraph`, `RunVerifyPreload`, and `PlanContractContext` optimizations (broad submodule splits of `runs.rs`/`plan.rs`/`verify.rs` explicitly deferred under `simplest-correct` to avoid unnecessary file churn while preserving the 20-module guard layout) |
 
 ### Active Milestones
 
-#### 1. PR E — Core Simplification, Parse-Once & Performance
+#### 1. Integration Audit & Pre-v3.0 Hardening
 
-Move remaining duplicated parsing and transition plumbing behind existing CLI contracts without breaking behavior:
-- Extract focused modules from `runs.rs`, `plan.rs`, and `verify.rs` backed by the `tests/reliability/` regression suites.
-- Enforce parse-once hot paths over `CanonicalPlan` / `PlanTask` and check representative large plans for repeated parsing or repeated full-plan scans.
-- Retain every optimization only when ownership, coverage, and recovery invariants remain intact.
-
-#### 2. Integration Audit
-
-Verify cross-PR consistency across PRs A–E before field validation:
+Verify and harden cross-PR consistency across PRs A–E before field validation:
 - Confirm all guard, receipt, dispatch, review-ledger, and merge-policy boundaries agree on identity, paths, and failure recovery.
-- Verify documentation, adapter parity, and CI workflows (`ci.yml`, `release.yml`) match actual CLI behavior and test targets.
+- Verify documentation, adapter parity, and CI workflows (`ci.yml`, `release.yml`, Rust 1.75 MSRV) match actual CLI behavior and test targets.
 
-#### 3. Real-World Validation & Targeted Benchmarks
+#### 2. Real-World Validation & Targeted Benchmarks
 
 Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Linux, and macOS, and validate live workflows on representative tasks from multiple product repositories (small fix, UI change, API/data contract, retry/concurrency case) across Cursor, Codex, Claude Code, and Antigravity.
 
@@ -53,7 +45,7 @@ Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Lin
 - **Benchmarking is optional.** No milestone depends on a benchmark campaign, and no benchmark framework/dashboard is planned. Use the [evaluation protocol](evaluation.md#v291-observation-boundary-quality-protocol-a--b--c) (`A / B / C` observation boundaries) only when a targeted paired comparison is needed, matching starting SHAs, host/model settings, budgets, and hidden acceptance checks.
 - **Evaluation hypotheses (pending live measurement, NOT claimed results):** `>= 85%` first-pass acceptance; relative to baseline, `50%` fewer pre-review defects, `70%` fewer high/critical defects, `70%` fewer missed requirements, `60%` fewer missed edge cases, `40%` fewer review/fix tokens, `30%` fewer total tokens, and `< 5%` extra elapsed time on small low-risk tasks. Missing measurements remain `UNKNOWN / NOT_VERIFIED`.
 
-#### 4. v3.0 Release Candidate → v3.0 Stable
+#### 3. v3.0 Release Candidate → v3.0 Stable
 
 Stabilize CLI contracts, configuration precedence, state and receipt formats, host capabilities, and migration/rollback paths from 2.x. Exercise clean installs, upgrades with existing user files, interrupted migration, and rollback against release artifacts.
 

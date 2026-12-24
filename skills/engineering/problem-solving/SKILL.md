@@ -9,9 +9,9 @@ Choose depth per [engineering principles](../../../rules/engineering-principles.
 
 ## Procedure
 
-Before inline build, resolve `b3 config get --route implementation` and apply `dispatch-naming.md`'s model-and-effort fast-path.
+Skip routing lookup when `--inherit` is active; otherwise resolve `b3 config get --route implementation` once and consult `dispatch-naming.md` only when switching model/effort or dispatching workers.
 
-- **XS/S Low-Risk Fast Path:** Clear 1-file `XS`/`S`+`LOW`, any `review.bugbot` `off|auto|required`, no promotion, compatible model/effort. Build inline, run `diff-scope + mechanical-check` before verify (`FULL` on `recommended_verify_scope=full`, unproven closure, manifest/config, contract, CI, or cross-boundary; else `LOCAL`), then one `b3-reviewer`, Bugbot gate, Commit. Skip plan/spec/optional refs; escalate on promotion.
+- **XS/S Low-Risk Fast Path:** Follow `workflows/feature-implementation.md` / `ship.md` (`XS`/`S`+`LOW` 1-file, any `review.bugbot` `off|auto|required`, no promotion, `final_review_required=false`): build inline, `diff-scope + mechanical-check`, `verify-run` (`FULL` on `recommended_verify_scope=full`/contract/CI, else `LOCAL`), 1 `b3-reviewer`, Bugbot gate, Commit; escalate on promotion.
 1. **Scope** - `existing -> stdlib -> native tools -> custom`; reuse current specs, contracts, plans, and discovery. Load `../specification-engineering/SKILL.md` on `>=M`, `>=MEDIUM` risk, or unclear behavior; check ACs, invariants, callers/consumers/siblings, scope, helpers, checks before editing.
 2. **Plan** - Reuse valid plan; else inline (`XS`/`S`+`LOW`) or `../planning/SKILL.md` (adaptive `b3-planner`). `/b3-ship` uses `Scope`+`Gate`.
 3. **Build (incremental)** - `delete/simplify before adding`; follow `dispatch-naming.md` ownership. For consequential builds, apply [`references/build-method.md`](references/build-method.md) (packet/inline reuse, authoritative write point, intent/risk check selection—trimmed hints never drop required checks, failing-case + regression-control loop). Set independent expectations (`../testing-strategy/SKILL.md`; bugfixes RED->GREEN); update consumers+tests together; selectively replan on broken assumptions (never mutate ACs).

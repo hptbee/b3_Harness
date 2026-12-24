@@ -6587,3 +6587,79 @@ fn v292_build_method_sync_and_four_host_parity_no_default_implementer() {
         }
     }
 }
+
+#[test]
+fn ia07_all_five_readonly_agents_declare_claude_and_antigravity_readonly_tools() {
+    let tmp = TempDirGuard::new("ia07-ro-agents");
+    let snap = tmp.path.join("b3");
+    copy_b3_snapshot(&snap, true);
+
+    // 1. Sync Claude host and verify all 5 read-only agents expose `readonly: true` + `tools: Read, Glob, Grep`.
+    let (sc, so, se) = run_b3_env(
+        &[
+            "sync",
+            "--host",
+            "claude",
+            "--repo-root",
+            snap.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(sc, 0, "claude sync failed: {so}\n{se}");
+
+    let readonly_roles = [
+        "b3-planner.md",
+        "b3-reviewer.md",
+        "b3-security-reviewer.md",
+        "b3-architecture-reviewer.md",
+        "b3-performance-reviewer.md",
+    ];
+    for role in readonly_roles {
+        let raw = fs::read_to_string(snap.join(".claude/agents").join(role)).unwrap();
+        assert!(
+            raw.contains("readonly: true"),
+            "{role} missing readonly: true"
+        );
+        assert!(
+            raw.contains("tools: Read, Glob, Grep"),
+            "{role} missing Claude read-only tool allowlist"
+        );
+    }
+    let fixer = fs::read_to_string(snap.join(".claude/agents/b3-fixer.md")).unwrap();
+    assert!(fixer.contains("readonly: false"));
+    assert!(!fixer.contains("tools: Read, Glob, Grep"));
+
+    // 2. Generate Antigravity plugin and verify all 5 read-only agents emit `tools: [read_file]`
+    //    while `b3-fixer.md` retains write tools.
+    let agy_out = tmp.path.join("agy-plugin");
+    let agy_home = tmp.path.join("agy-home");
+    fs::create_dir_all(&agy_home).unwrap();
+    let (ac, ao, ae) = run_b3_env(
+        &[
+            "install",
+            "antigravity",
+            "install",
+            "--b3-home",
+            snap.to_str().unwrap(),
+            "--plugin-root",
+            agy_out.to_str().unwrap(),
+            "--user-home",
+            agy_home.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(ac, 0, "antigravity plugin gen failed: {ao}\n{ae}");
+    for role in readonly_roles {
+        let raw = fs::read_to_string(agy_out.join("agents").join(role)).unwrap();
+        assert!(
+            raw.contains("tools: [read_file]"),
+            "Antigravity {role} must restrict to [read_file]: {raw}"
+        );
+    }
+    let agy_fixer = fs::read_to_string(agy_out.join("agents/b3-fixer.md")).unwrap();
+    assert!(agy_fixer.contains("edit_file") && agy_fixer.contains("write_file"));
+}

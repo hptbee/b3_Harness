@@ -27,6 +27,8 @@ const REQUIRED_CATEGORY_COUNTS = {
   cli_state: 2,
   refactor: 1,
   integration: 1,
+  dynamic_route: 1,
+  retry_recovery: 1,
 };
 
 const EXPECTED_ARMS = ['A', 'B', 'C'];
@@ -144,8 +146,8 @@ function validateManifest(manifest) {
   if (manifest.schema !== 'b3-paired-pilot-v1') {
     errors.push(`unexpected schema: ${manifest.schema}`);
   }
-  if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 12) {
-    errors.push(`expected 12 tasks, got ${manifest.tasks?.length ?? 0}`);
+  if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 14) {
+    errors.push(`expected 14 tasks, got ${manifest.tasks?.length ?? 0}`);
   }
   const counts = Object.create(null);
   const seenIds = new Set();
@@ -658,6 +660,11 @@ function runDeterministicPairedChecks(manifest) {
     });
   }
 
+  const replayFixtureTasks = checks.map((c) => c.task_id);
+  const manifestSpecOnlyTasks = manifest.tasks
+    .map((t) => t.id)
+    .filter((id) => !replayFixtureTasks.includes(id));
+
   return {
     schema: 'b3-paired-pilot-report-v1',
     base_sha: manifest.base_sha,
@@ -665,6 +672,8 @@ function runDeterministicPairedChecks(manifest) {
     platform: process.platform,
     manifest_valid: true,
     total_assigned_tasks: manifest.tasks.length,
+    replay_fixture_tasks: replayFixtureTasks,
+    manifest_spec_only_tasks: manifestSpecOnlyTasks,
     deterministic_checks: checks,
     live_host_trials: {
       status: 'NOT_RUN_OFFLINE',

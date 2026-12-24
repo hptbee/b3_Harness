@@ -938,6 +938,41 @@ fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
                 "api-security",
             ),
             (&["a11y", "accessibility"][..], "accessibility"),
+            (
+                &[
+                    "node", "nodejs", "express", "fastify", "koa", "hono", "streams", "server",
+                ][..],
+                "nodejs-runtime",
+            ),
+            (
+                &[
+                    "lock",
+                    "locks",
+                    "mutex",
+                    "concurrency",
+                    "atomic",
+                    "cas",
+                    "scheduler",
+                    "queue",
+                ][..],
+                "concurrency-safety",
+            ),
+            (
+                &[
+                    "telemetry",
+                    "metrics",
+                    "tracing",
+                    "otel",
+                    "logging",
+                    "logger",
+                    "probes",
+                    "health",
+                    "circuit",
+                    "dlq",
+                    "outbox",
+                ][..],
+                "observability-reliability",
+            ),
         ] {
             if segments.iter().any(|s| keys.contains(s)) {
                 out.insert(skill.to_string());
@@ -1156,7 +1191,7 @@ fn collect_local_instructions_for_rel(
     rel: &str,
     scope: &'static str,
     host: ContextHost,
-    dir_cache: &mut std::collections::HashMap<PathBuf, Option<Vec<&'static str>>>,
+    dir_cache: &mut std::collections::HashMap<PathBuf, (Option<Vec<&'static str>>, Vec<String>)>,
     found: &mut BTreeMap<(usize, String), (String, &'static str)>,
     errors: &mut Vec<String>,
 ) {
@@ -1200,17 +1235,21 @@ fn collect_local_instructions_for_rel(
         }
         prefix.push_str(seg);
 
-        let names = if let Some(cached) = dir_cache.get(&cur_dir) {
+        let names = if let Some((cached, cached_errs)) = dir_cache.get(&cur_dir) {
+            for err in cached_errs {
+                push_unique_error(errors, err.clone());
+            }
             match cached {
                 Some(v) => v.clone(),
                 None => break,
             }
         } else {
+            let mut dir_errors: Vec<String> = Vec::new();
             let valid_dir = match fs::symlink_metadata(&cur_dir) {
                 Ok(dir_meta) => {
                     if is_reparse_or_symlink_meta(&dir_meta) {
                         push_unique_error(
-                            errors,
+                            &mut dir_errors,
                             format!("symlink/reparse directory rejected: {prefix}"),
                         );
                         false
@@ -1220,16 +1259,25 @@ fn collect_local_instructions_for_rel(
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => false,
                 Err(e) => {
-                    push_unique_error(errors, format!("cannot inspect directory {prefix}: {e}"));
+                    push_unique_error(
+                        &mut dir_errors,
+                        format!("cannot inspect directory {prefix}: {e}"),
+                    );
                     false
                 }
             };
             if !valid_dir {
-                dir_cache.insert(cur_dir.clone(), None);
+                for err in &dir_errors {
+                    push_unique_error(errors, err.clone());
+                }
+                dir_cache.insert(cur_dir.clone(), (None, dir_errors));
                 break;
             }
-            let resolved = resolve_dir_instructions(&cur_dir, &prefix, host, errors);
-            dir_cache.insert(cur_dir.clone(), Some(resolved.clone()));
+            let resolved = resolve_dir_instructions(&cur_dir, &prefix, host, &mut dir_errors);
+            for err in &dir_errors {
+                push_unique_error(errors, err.clone());
+            }
+            dir_cache.insert(cur_dir.clone(), (Some(resolved.clone()), dir_errors));
             resolved
         };
 
@@ -1310,6 +1358,30 @@ fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[Strin
         .collect()
 }
 
+#[derive(Default)]
+struct CachedRootContext {
+    canon_root: PathBuf,
+    canon_start: PathBuf,
+    dir_cache: std::collections::HashMap<PathBuf, (Option<Vec<&'static str>>, Vec<String>)>,
+}
+
+/// Invocation-scoped per-root directory cache for `resolve_context_paths_cached`.
+/// Keys strictly by `(repo_root, host)` and never persists across invocations or worktrees.
+#[derive(Default)]
+pub(crate) struct ContextResolutionCache {
+    roots: std::collections::HashMap<(PathBuf, u8), CachedRootContext>,
+}
+
+fn host_cache_key(host: ContextHost) -> u8 {
+    match host {
+        ContextHost::Auto => 0,
+        ContextHost::Cursor => 1,
+        ContextHost::Codex => 2,
+        ContextHost::Claude => 3,
+        ContextHost::Antigravity => 4,
+    }
+}
+
 /// Resolves root vs ancestor-to-descendant directory-local native instructions and
 /// deterministic path-derived advisory skill hints using pure filesystem traversal (`0` Git calls).
 pub fn resolve_context_paths(
@@ -1318,19 +1390,51 @@ pub fn resolve_context_paths(
     read_only_paths: &[String],
     host: ContextHost,
 ) -> Result<ResolvedContext, B3Error> {
-    let (canon_root, canon_start) = resolve_context_repo_root(repo_root)?;
-    let eff_writable = normalize_nested_cli_paths(&canon_root, &canon_start, writable_paths);
-    let eff_read_only = normalize_nested_cli_paths(&canon_root, &canon_start, read_only_paths);
+    let mut local_cache = ContextResolutionCache::default();
+    resolve_context_paths_cached(
+        repo_root,
+        writable_paths,
+        read_only_paths,
+        host,
+        &mut local_cache,
+    )
+}
+
+pub(crate) fn resolve_context_paths_cached(
+    repo_root: &Path,
+    writable_paths: &[String],
+    read_only_paths: &[String],
+    host: ContextHost,
+    cache: &mut ContextResolutionCache,
+) -> Result<ResolvedContext, B3Error> {
+    let key = (repo_root.to_path_buf(), host_cache_key(host));
+    if !cache.roots.contains_key(&key) {
+        let (canon_root, canon_start) = resolve_context_repo_root(repo_root)?;
+        cache.roots.insert(
+            key.clone(),
+            CachedRootContext {
+                canon_root,
+                canon_start,
+                dir_cache: std::collections::HashMap::new(),
+            },
+        );
+    }
+    let entry = cache
+        .roots
+        .get_mut(&key)
+        .expect("root cache entry just inserted");
+    let eff_writable =
+        normalize_nested_cli_paths(&entry.canon_root, &entry.canon_start, writable_paths);
+    let eff_read_only =
+        normalize_nested_cli_paths(&entry.canon_root, &entry.canon_start, read_only_paths);
 
     let mut instruction_errors: Vec<String> = Vec::new();
     let root_instructions: Vec<String> =
-        resolve_dir_instructions(&canon_root, "", host, &mut instruction_errors)
+        resolve_dir_instructions(&entry.canon_root, "", host, &mut instruction_errors)
             .into_iter()
             .map(str::to_string)
             .collect();
 
-    let mut dir_cache: std::collections::HashMap<PathBuf, Option<Vec<&'static str>>> =
-        std::collections::HashMap::new();
     let mut found: BTreeMap<(usize, String), (String, &'static str)> = BTreeMap::new();
     let mut suggested_set: BTreeSet<String> = BTreeSet::new();
     let mut rejected_paths: Vec<String> = Vec::new();
@@ -1341,14 +1445,14 @@ pub fn resolve_context_paths(
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                 continue;
             }
-            match validate_contained_context_path(&canon_root, trimmed) {
+            match validate_contained_context_path(&entry.canon_root, trimmed) {
                 Ok(rel) => {
                     collect_local_instructions_for_rel(
-                        &canon_root,
+                        &entry.canon_root,
                         &rel,
                         scope,
                         host,
-                        &mut dir_cache,
+                        &mut entry.dir_cache,
                         &mut found,
                         &mut instruction_errors,
                     );
@@ -2366,5 +2470,71 @@ mod tests {
         let fp3 = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
             .expect("fp3");
         assert_ne!(fp2, fp3);
+    }
+
+    #[test]
+    fn ia14_suggest_skills_covers_nodejs_concurrency_and_observability() {
+        let mut out = BTreeSet::new();
+        suggest_skills_for_rel_path("src/server/streams.ts", &mut out);
+        assert!(out.contains("nodejs-runtime"), "{out:?}");
+        assert!(out.contains("typescript-contracts"), "{out:?}");
+
+        let mut out2 = BTreeSet::new();
+        suggest_skills_for_rel_path("src/concurrency/lock.rs", &mut out2);
+        assert!(out2.contains("concurrency-safety"), "{out2:?}");
+
+        let mut out3 = BTreeSet::new();
+        suggest_skills_for_rel_path("src/telemetry/otel.ts", &mut out3);
+        assert!(out3.contains("observability-reliability"), "{out3:?}");
+
+        // Non-code docs should not trigger code-only path cues.
+        let mut out4 = BTreeSet::new();
+        suggest_skills_for_rel_path("docs/server/lock.md", &mut out4);
+        assert!(out4.is_empty(), "{out4:?}");
+    }
+
+    #[test]
+    fn phase_l_f01_context_resolution_cache_replays_dir_errors_across_units() {
+        let tmp = TempDir::new("phase-l-f01-cache-errs");
+        fs::create_dir_all(tmp.path.join(".git/objects")).unwrap();
+        write_file(&tmp.path, ".git/HEAD", "ref: refs/heads/main\n");
+        // Make svc/AGENTS.md a directory so probe_instruction_file records a non-regular error.
+        fs::create_dir_all(tmp.path.join("svc/AGENTS.md")).unwrap();
+        write_file(&tmp.path, "svc/a.rs", "pub fn a() {}\n");
+        write_file(&tmp.path, "svc/b.rs", "pub fn b() {}\n");
+
+        let mut cache = ContextResolutionCache::default();
+        let u1 = resolve_context_paths_cached(
+            &tmp.path,
+            &["svc/a.rs".to_string()],
+            &[],
+            ContextHost::Auto,
+            &mut cache,
+        )
+        .expect("u1 resolve");
+        let u2 = resolve_context_paths_cached(
+            &tmp.path,
+            &["svc/b.rs".to_string()],
+            &[],
+            ContextHost::Auto,
+            &mut cache,
+        )
+        .expect("u2 resolve");
+        let uncached =
+            resolve_context_paths(&tmp.path, &["svc/b.rs".to_string()], &[], ContextHost::Auto)
+                .expect("uncached resolve");
+
+        assert!(
+            u1.instruction_errors
+                .iter()
+                .any(|e| e.contains("svc/AGENTS.md")),
+            "u1 must report broken instruction file: {:?}",
+            u1.instruction_errors
+        );
+        assert_eq!(
+            u2.instruction_errors, uncached.instruction_errors,
+            "cache hit on u2 must replay the exact directory instruction_errors"
+        );
+        assert_eq!(u2.instruction_errors, u1.instruction_errors);
     }
 }

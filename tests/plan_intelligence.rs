@@ -3700,6 +3700,47 @@ fn pr104_debug_traceability_uses_workflow_size_and_risk() {
 }
 
 #[test]
+fn ia13_research_ship_strict_traceability_via_size_and_risk() {
+    use b3::guard::plan::{parse_plan_markdown, validate_plan};
+    let rs_plan = |metadata: &str, reqs_line: &str| {
+        parse_plan_markdown(
+            &format!(
+                "# Research Plan: topic\n- plan_id: rs-ia13\n- version: 1\n\
+                 ## Original requirements\n- REQ1: verify primary source\n\
+                 ## Invariants\n- INV1: preserve citations\n{metadata}\n\
+                 ## Units\n### U001\n- question: What is the source contract?\n{reqs_line}\n\
+                 - claims: [C001]\n- required_sources: [S001]\n- depends_on: []\n\
+                 - owned_files: research/out.md\n- acceptance_criteria:\n  - AC1: verified\n\
+                 - verification: echo ok\n- implication: doc\n"
+            ),
+            None,
+        )
+    };
+    // Legacy/low-risk ResearchShip plans without size/risk remain valid.
+    validate_plan(&rs_plan("", ""), "").unwrap();
+    validate_plan(
+        &rs_plan("## Size and split check\n- estimate: S\n- risk: LOW", ""),
+        "",
+    )
+    .unwrap();
+    // >=M or >=MEDIUM ResearchShip plans enforce REQ/INV traceability.
+    for meta in [
+        "## Size and split check\n- estimate: M\n- risk: LOW",
+        "## Size and split check\n- estimate: S\n- risk: MEDIUM",
+    ] {
+        let e1 = validate_plan(&rs_plan(meta, ""), "").unwrap_err();
+        assert!(
+            e1.message.contains("UNMAPPED_REQUIREMENT"),
+            "{}",
+            e1.message
+        );
+        let e2 = validate_plan(&rs_plan(meta, "- requirements: REQ1"), "").unwrap_err();
+        assert!(e2.message.contains("UNMAPPED_INVARIANT"), "{}", e2.message);
+        validate_plan(&rs_plan(meta, "- requirements: REQ1, INV1"), "").unwrap();
+    }
+}
+
+#[test]
 fn pr104_debug_traceability_rejects_duplicate_registry_ids() {
     use b3::guard::plan::{parse_plan_markdown, validate_plan};
     for (id, registry) in [
