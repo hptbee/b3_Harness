@@ -5836,7 +5836,7 @@ fn v292_build_method_required_case_and_paired_pilot_contracts() {
         assert!(ver.contains(tok), "verification/SKILL.md missing '{tok}'");
     }
 
-    // 5. Reproducible 12-task paired pilot manifest + out-of-worker grader validation.
+    // 5. Reproducible 14-task paired pilot manifest + out-of-worker grader validation.
     let manifest_raw = read_lf("tests/fixtures/v292/paired-pilot/manifest.json");
     let manifest_json =
         b3::json::parse_json_strict(&manifest_raw).expect("parse paired pilot manifest");
@@ -5844,7 +5844,7 @@ fn v292_build_method_required_case_and_paired_pilot_contracts() {
         .get("tasks")
         .and_then(b3::json::JsonValue::as_array)
         .expect("tasks array");
-    assert_eq!(tasks.len(), 12, "paired pilot must have exactly 12 tasks");
+    assert_eq!(tasks.len(), 14, "paired pilot must have exactly 14 tasks");
     let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
     for t in tasks {
         let cat = t
@@ -5861,6 +5861,8 @@ fn v292_build_method_required_case_and_paired_pilot_contracts() {
         ("cli_state", 2),
         ("refactor", 1),
         ("integration", 1),
+        ("dynamic_route", 1),
+        ("retry_recovery", 1),
     ] {
         assert_eq!(
             cat_counts.get(cat).copied().unwrap_or(0),

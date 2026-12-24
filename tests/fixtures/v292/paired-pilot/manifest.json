@@ -195,6 +195,28 @@
       "title": "Wire producer contract, worker LOCAL receipt, and Parent shared verification handoff",
       "required_cases": ["file=tests/integration_handoff.test.mjs|suite=handoff|case=validates producer consumer and pending shared checks"],
       "hidden_grading_focus": "end-to-end producer->consumer wiring, packet required_cases propagation, pending_shared_checks respected"
+    },
+    {
+      "id": "P13",
+      "category": "dynamic_route",
+      "size": "M",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["A", "B", "C"],
+      "title": "Preserve Next.js dynamic-route bracket paths across wave conflicts, protected scopes, and receipt round-trips",
+      "required_cases": ["file=tests/dynamic_routes.test.mjs|suite=dynamic-routes|case=preserves [id] and [...slug] without bracket stripping"],
+      "hidden_grading_focus": "[id],[slug] and ./[id] vs [id] list-wrapper parity, protected dynamic-route enforcement, verify-run to verify-check round-trip"
+    },
+    {
+      "id": "P14",
+      "category": "retry_recovery",
+      "size": "L",
+      "risk": "HIGH",
+      "fast_path_eligible": false,
+      "arm_order": ["B", "C", "A"],
+      "title": "Enforce monotonic attempt identity and reused-read freshness across same-second retry and recovery",
+      "required_cases": ["file=tests/retry_recovery.test.mjs|suite=attempt-lifecycle|case=rejects stale attempt and dirty reused read dependency"],
+      "hidden_grading_focus": "same-second retries, wrong-attempt rejection, late exit isolation, dirty/committed reused_read_paths invalidation across verify-check/ledger/merge-policy"
     }
   ]
 }

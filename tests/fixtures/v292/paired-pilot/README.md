@@ -1,4 +1,4 @@
-# B3 Harness v2.9.2 — Reproducible 12-Task Paired Pilot (`A / B / C`)
+# B3 Harness v2.9.2+ — Reproducible 14-Task Paired Pilot (`A / B / C`)
 
 Isolated pilot specification and out-of-worker grader for comparing implementation quality before independent review.
 
@@ -8,7 +8,7 @@ Isolated pilot specification and out-of-worker grader for comparing implementati
 - **Arm B (Candidate Default):** v2.9.2 shared Build method (`skills/engineering/problem-solving/references/build-method.md`) + discriminating test controls + structured required-case proof (`b3 guard verify-run --required-case ...`).
 - **Arm C (Optional Role — Not Added by Default):** Arm B + thin `b3-implementer` role **only** for workers already delegated (dispatch count unchanged). Retained only with measured live incremental benefit over B in correctness, ownership, or total cost.
 
-## Task Corpus (`12` Tasks, Alternating `A / B / C` Order)
+## Task Corpus (`14` Tasks, Alternating `A / B / C` Order)
 
 - `P01..P02`: 2 small edits (`XS`/`S` `LOW` fast path; provisional overhead target `<= 5%` after repeated trials, `0` added always-on context and `0` added dispatches)
 - `P03..P04`: 2 business rules (zero vs absent; threshold equality and precedence)
@@ -17,6 +17,8 @@ Isolated pilot specification and out-of-worker grader for comparing implementati
 - `P09..P10`: 2 CLI/state (same task ID across runs; required-case proof & freshness)
 - `P11`: 1 refactor (behavior-preserving extraction with unchanged consumers)
 - `P12`: 1 integration (producer/consumer wiring + `pending_shared_checks` handoff)
+- `P13`: 1 dynamic route (Next.js `[id]`/`[...slug]`/`[[...slug]]` bracket preservation across wave, protected paths, and receipt round-trips)
+- `P14`: 1 retry/recovery (monotonic attempt identity, wrong-attempt rejection, and reused-read dependency freshness across consumers)
 
 ## Reproducible Commands
 

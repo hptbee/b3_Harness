@@ -27,6 +27,8 @@ const REQUIRED_CATEGORY_COUNTS = {
   cli_state: 2,
   refactor: 1,
   integration: 1,
+  dynamic_route: 1,
+  retry_recovery: 1,
 };
 
 const EXPECTED_ARMS = ['A', 'B', 'C'];
@@ -144,8 +146,8 @@ function validateManifest(manifest) {
   if (manifest.schema !== 'b3-paired-pilot-v1') {
     errors.push(`unexpected schema: ${manifest.schema}`);
   }
-  if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 12) {
-    errors.push(`expected 12 tasks, got ${manifest.tasks?.length ?? 0}`);
+  if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 14) {
+    errors.push(`expected 14 tasks, got ${manifest.tasks?.length ?? 0}`);
   }
   const counts = Object.create(null);
   const seenIds = new Set();
