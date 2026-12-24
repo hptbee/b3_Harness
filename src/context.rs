@@ -1191,7 +1191,7 @@ fn collect_local_instructions_for_rel(
     rel: &str,
     scope: &'static str,
     host: ContextHost,
-    dir_cache: &mut std::collections::HashMap<PathBuf, Option<Vec<&'static str>>>,
+    dir_cache: &mut std::collections::HashMap<PathBuf, (Option<Vec<&'static str>>, Vec<String>)>,
     found: &mut BTreeMap<(usize, String), (String, &'static str)>,
     errors: &mut Vec<String>,
 ) {
@@ -1235,17 +1235,21 @@ fn collect_local_instructions_for_rel(
         }
         prefix.push_str(seg);
 
-        let names = if let Some(cached) = dir_cache.get(&cur_dir) {
+        let names = if let Some((cached, cached_errs)) = dir_cache.get(&cur_dir) {
+            for err in cached_errs {
+                push_unique_error(errors, err.clone());
+            }
             match cached {
                 Some(v) => v.clone(),
                 None => break,
             }
         } else {
+            let mut dir_errors: Vec<String> = Vec::new();
             let valid_dir = match fs::symlink_metadata(&cur_dir) {
                 Ok(dir_meta) => {
                     if is_reparse_or_symlink_meta(&dir_meta) {
                         push_unique_error(
-                            errors,
+                            &mut dir_errors,
                             format!("symlink/reparse directory rejected: {prefix}"),
                         );
                         false
@@ -1255,16 +1259,25 @@ fn collect_local_instructions_for_rel(
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => false,
                 Err(e) => {
-                    push_unique_error(errors, format!("cannot inspect directory {prefix}: {e}"));
+                    push_unique_error(
+                        &mut dir_errors,
+                        format!("cannot inspect directory {prefix}: {e}"),
+                    );
                     false
                 }
             };
             if !valid_dir {
-                dir_cache.insert(cur_dir.clone(), None);
+                for err in &dir_errors {
+                    push_unique_error(errors, err.clone());
+                }
+                dir_cache.insert(cur_dir.clone(), (None, dir_errors));
                 break;
             }
-            let resolved = resolve_dir_instructions(&cur_dir, &prefix, host, errors);
-            dir_cache.insert(cur_dir.clone(), Some(resolved.clone()));
+            let resolved = resolve_dir_instructions(&cur_dir, &prefix, host, &mut dir_errors);
+            for err in &dir_errors {
+                push_unique_error(errors, err.clone());
+            }
+            dir_cache.insert(cur_dir.clone(), (Some(resolved.clone()), dir_errors));
             resolved
         };
 
@@ -1349,7 +1362,7 @@ fn normalize_nested_cli_paths(repo_root: &Path, start_dir: &Path, paths: &[Strin
 struct CachedRootContext {
     canon_root: PathBuf,
     canon_start: PathBuf,
-    dir_cache: std::collections::HashMap<PathBuf, Option<Vec<&'static str>>>,
+    dir_cache: std::collections::HashMap<PathBuf, (Option<Vec<&'static str>>, Vec<String>)>,
 }
 
 /// Invocation-scoped per-root directory cache for `resolve_context_paths_cached`.
@@ -2478,5 +2491,50 @@ mod tests {
         let mut out4 = BTreeSet::new();
         suggest_skills_for_rel_path("docs/server/lock.md", &mut out4);
         assert!(out4.is_empty(), "{out4:?}");
+    }
+
+    #[test]
+    fn phase_l_f01_context_resolution_cache_replays_dir_errors_across_units() {
+        let tmp = TempDir::new("phase-l-f01-cache-errs");
+        fs::create_dir_all(tmp.path.join(".git/objects")).unwrap();
+        write_file(&tmp.path, ".git/HEAD", "ref: refs/heads/main\n");
+        // Make svc/AGENTS.md a directory so probe_instruction_file records a non-regular error.
+        fs::create_dir_all(tmp.path.join("svc/AGENTS.md")).unwrap();
+        write_file(&tmp.path, "svc/a.rs", "pub fn a() {}\n");
+        write_file(&tmp.path, "svc/b.rs", "pub fn b() {}\n");
+
+        let mut cache = ContextResolutionCache::default();
+        let u1 = resolve_context_paths_cached(
+            &tmp.path,
+            &["svc/a.rs".to_string()],
+            &[],
+            ContextHost::Auto,
+            &mut cache,
+        )
+        .expect("u1 resolve");
+        let u2 = resolve_context_paths_cached(
+            &tmp.path,
+            &["svc/b.rs".to_string()],
+            &[],
+            ContextHost::Auto,
+            &mut cache,
+        )
+        .expect("u2 resolve");
+        let uncached =
+            resolve_context_paths(&tmp.path, &["svc/b.rs".to_string()], &[], ContextHost::Auto)
+                .expect("uncached resolve");
+
+        assert!(
+            u1.instruction_errors
+                .iter()
+                .any(|e| e.contains("svc/AGENTS.md")),
+            "u1 must report broken instruction file: {:?}",
+            u1.instruction_errors
+        );
+        assert_eq!(
+            u2.instruction_errors, uncached.instruction_errors,
+            "cache hit on u2 must replay the exact directory instruction_errors"
+        );
+        assert_eq!(u2.instruction_errors, u1.instruction_errors);
     }
 }

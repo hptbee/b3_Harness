@@ -26,15 +26,20 @@
 ```mermaid
 flowchart TD
     subgraph CI["CI (.github/workflows/ci.yml)"]
-        CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo build --bin b3, b3 context measure --strict, cargo test --lib --test eval_contracts"]
-        CITrig --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 15): cargo test (unit + 13 integration suites), ./target/debug/b3 CLI smoke (--version, sync --host antigravity/cursor --dry-run, guard fingerprint)"]
-        FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success and verify == success"]
+        CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo build --locked --bin b3, b3 context measure --strict, cargo test --locked --lib --test eval_contracts"]
+        CITrig --> Msrv["msrv (ubuntu-latest, Rust 1.75.0, timeout-minutes: 15): cargo check --locked --all-targets, cargo test --locked --lib"]
+        CITrig --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 25): platform clippy on macos/windows, cargo test --locked (unit + 13 integration suites), ./target/debug/b3 CLI smoke"]
+        FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success, msrv == success, and verify == success"]
+        Msrv --> CIGate
         Verify --> CIGate
     end
 
     subgraph Release["Release Binaries (.github/workflows/release.yml)"]
         RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> VerVer["verify-version: Cargo.toml == Cargo.lock == tag"]
-        VerVer --> VerRel["verify-release (ubuntu-latest, timeout-minutes: 15): reuse passing CI on exact GITHUB_SHA or run fmt/clippy/context-strict/cargo test --locked"]
+        VerVer --> VerRelChk["verify-release-check (ubuntu-latest, timeout-minutes: 5): check passing push/workflow_dispatch CI run on exact GITHUB_SHA"]
+        VerRelChk -->|"ci_verified != true"| VerRelMat["verify-release-matrix (timeout-minutes: 25): ubuntu full + ubuntu msrv-1.75 + macos full + windows core & security"]
+        VerRelChk --> VerRel["verify-release (ubuntu-latest, timeout-minutes: 5, if: always): fail-closed gate requiring exact-SHA CI or full multi-OS + MSRV matrix"]
+        VerRelMat --> VerRel
         VerVer --> BuildWin["build (windows-latest): x86_64-pc-windows-msvc + --version/fingerprint + bootstrap-b3.ps1 --dry-run smoke"]
         VerVer --> BuildMacArm["build (macos-15): aarch64-apple-darwin + --version/fingerprint smoke"]
         VerVer --> BuildMacInt["build (macos-15-intel): x86_64-apple-darwin + --version/fingerprint smoke"]
@@ -51,8 +56,8 @@ flowchart TD
 ### Controls
 - `concurrency`: cancels superseded PR/branch runs immediately (`ci.yml`); `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
 - `actions/*` & `dtolnay/rust-toolchain`: all GitHub Actions in `ci.yml` and `release.yml` are pinned to verified immutable 40-char commit SHAs (`checkout`, `cache`, `upload-artifact`, `download-artifact`, `rust-toolchain`).
-- `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `verify: 15`, `ci-gate: 5`; `release.yml`: `verify-version: 5`, `verify-release: 15`, `build: 15`, `package: 10`, `publish: 10`).
-- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `verify-release` reuses a verified passing `CI` run on the exact `GITHUB_SHA` (or runs `cargo fmt --all -- --check`, strict `clippy`, `b3 context measure --strict`, and `cargo test --locked` when absent), and `publish` requires `needs: [verify-release, package]` on `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
+- `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `msrv: 15`, `verify: 25`, `ci-gate: 5`; `release.yml`: `verify-version: 5`, `verify-release-check: 5`, `verify-release-matrix: 25`, `verify-release: 5`, `build: 15`, `package: 10`, `publish: 10`).
+- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `verify-release-check` checks for a verified passing `CI` run (`push` or `workflow_dispatch`) on the exact `GITHUB_SHA`, `verify-release-matrix` runs the full multi-OS (`ubuntu-latest`, `macos-latest`, `windows-latest` core+security shards) plus Rust `1.75.0` MSRV fallback when absent, `verify-release` enforces a fail-closed gate requiring one of the two, and `publish` requires `needs: [verify-release, package]` on `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
 - **Artifact provenance evaluation:** `actions/attest-build-provenance` (SLSA/Sigstore OIDC attestations) requires `id-token: write` + `attestations: write` and live GitHub Actions runners; while remote GitHub Actions remain quota-disabled, provenance attestations cannot be live-verified and are deferred to avoid unverified CI infrastructure. `SHA256SUMS.txt` verified by `bootstrap-b3.{ps1,sh}` remains the active artifact integrity mechanism.
 - **Local Preflight & SHA-Bound Release Proof**: Run `.\scripts\ci-preflight.ps1` (Windows) or `bash scripts/ci-preflight.sh` (Unix; Bash 4 or newer) before pushing (`-Fast`/`--fast` runs `--lib --test eval_contracts`). Pass `-ReleaseProof <path>` / `--release-proof <path>` on a clean tree to emit a `b3-release-proof-v1` file bound to exact `HEAD` SHA and crate version, and verify it with `-VerifyReleaseProof <path>` / `--verify-release-proof <path>` (rejects stale/mismatched SHAs or dirty trees).
 - **Verify Receipt Invalidation & CI/Local Parity**: `src/guard/verify.rs` (`is_dependency_or_config_manifest` / `manifest_git_pathspecs`) tracks common project lint, formatter, ignore, workspace, type-checker, and dead-code configs (such as `clippy.toml`, `eslint.config.*`, `.eslintignore`, `biome.json`, `ruff.toml`, `.golangci.yml`, `knip.json`, `tsconfig.*.json`, `pnpm-workspace.yaml`, `Makefile`, `.npmrc`) alongside package manifests as **supplementary protection** (`VERIFY_STALE`). Parent still explicitly passes imported custom configs/scripts in `--relevant-paths` or omits `--relevant-paths` (`ALL`) when full input closure cannot be proven. Project-native static analysis stays `WORKFLOW_ONLY` ([`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md)), keeping CI/local parity clean with `0` new Cargo or heavy CI dependencies.

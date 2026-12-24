@@ -803,6 +803,9 @@ fn prepare_json_host_install(
         (None, JsonValue::Object(Vec::new()))
     };
     let (updated, changed) = apply_json_install(host, &current_val, formatted_bin)?;
+    if changed && existing_bytes.is_some() {
+        assert_regular_file_or_missing(&backup_path_for(&dest), "hook config backup")?;
+    }
     Ok(PreparedJsonHostInstall {
         host,
         scope,
@@ -988,6 +991,7 @@ fn assert_no_reparse_ancestors_within(base: &Path, target: &Path) -> Result<(), 
                 cur.display()
             )));
         }
+        assert_regular_dir_or_missing(&cur, "hooks ancestor path")?;
     }
     Ok(())
 }
@@ -2372,5 +2376,78 @@ mod tests {
         );
 
         let _ = (fs::remove_dir_all(&proj), fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn phase_l_f02_preflight_rejects_dir_backup_and_file_hooks_ancestor() {
+        // 1. Directory at a later JSON host's .b3-backup must fail preflight (and dry-run)
+        //    before mutating earlier JSON hosts on `--host all`.
+        let (proj, home) = (temp_dir("f02_bak_proj"), temp_dir("f02_bak_home"));
+        git_ok(&proj, &["init", "-q"]);
+        let claude_dir = proj.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(claude_dir.join("settings.json"), "{}\n").unwrap();
+        fs::create_dir_all(claude_dir.join("settings.json.b3-backup")).unwrap();
+
+        for dry_run in [true, false] {
+            let err_bak = install_hooks(
+                HookHostTarget::All,
+                HookScope::Project,
+                Some(&proj),
+                Some(&home),
+                Some("b3"),
+                dry_run,
+                false,
+            )
+            .expect_err("directory .b3-backup must fail preflight");
+            assert!(
+                err_bak.message.contains("hook config backup")
+                    || err_bak.message.contains("not a regular file"),
+                "dry_run={dry_run}: {}",
+                err_bak.message
+            );
+            assert!(
+                !proj.join(".cursor/hooks.json").exists(),
+                "cursor config must not be created when claude backup preflight fails"
+            );
+        }
+
+        // 2. Non-directory regular file in local core.hooksPath ancestor must fail preflight
+        //    before mutating any JSON host config on `--host all`.
+        let (proj2, home2) = (temp_dir("f02_anc_proj"), temp_dir("f02_anc_home"));
+        git_ok(&proj2, &["init", "-q"]);
+        fs::write(proj2.join("hooks-blocker"), "not a dir\n").unwrap();
+        git_ok(
+            &proj2,
+            &["config", "--local", "core.hooksPath", "hooks-blocker/sub"],
+        );
+
+        let err_anc = install_hooks(
+            HookHostTarget::All,
+            HookScope::Project,
+            Some(&proj2),
+            Some(&home2),
+            Some("b3"),
+            false,
+            false,
+        )
+        .expect_err("regular file in core.hooksPath ancestor must fail preflight");
+        assert!(
+            err_anc.message.contains("hooks ancestor path")
+                || err_anc.message.contains("not a directory"),
+            "{}",
+            err_anc.message
+        );
+        assert!(
+            !proj2.join(".cursor/hooks.json").exists(),
+            "cursor config must not be created when git hooks ancestor preflight fails"
+        );
+
+        let _ = (
+            fs::remove_dir_all(&proj),
+            fs::remove_dir_all(&home),
+            fs::remove_dir_all(&proj2),
+            fs::remove_dir_all(&home2),
+        );
     }
 }
