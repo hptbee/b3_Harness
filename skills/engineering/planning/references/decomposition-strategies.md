@@ -40,6 +40,8 @@ Each meaningful task establishes: (1) intent, (2) `reqs`/`invs`, (3) owned `file
 - interfaces:
   - Produces: `<symbol/endpoint/schema/file + exact shape or exit contract>`
   - Consumes: `<upstream T00X output + required precondition>`
+- required_cases: # optional; add when specific test cases prove ACs (omit for lint/build probes)
+  - file=<path>|suite=<suite>|case=<test name>
 ```
 
 - **Separate before serializing & honest checks:** workers emit disjoint per-task outputs (`files`, `approach/T00N.md`, `evidence/T00N.verify`); Parent merges ledgers/commits once ready. Flag `type-check-only != behavioral proof` and silent zero-match/cached test commands before accepting checks.

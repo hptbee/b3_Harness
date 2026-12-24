@@ -1,8 +1,6 @@
 # Ship templates
 
-For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-key>/`). Blank!=proof.
-
-- **Ownership:** `master-plan`=intent/contracts (no `status`); `progress`=ledger+`inline`; `dispatches/*.dispatch`=`run-dispatch`; `approach/T00N`=`notes`/`detailed`; `Context Packet`=`run-check --packet` (read-only); `*.verify`/ledger/Git=proof.
+For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run`. Blank!=proof. Owners: `master-plan`=intent; `progress`=ledger+`inline`; `dispatches/*`=`run-dispatch`; `approach/*`=`notes`/`detailed`; `Context Packet`=`--packet`; `*.verify`/ledger/Git=proof.
 
 ## 1. Master plan (`{RUN_DIR}/master-plan.md`)
 
@@ -30,17 +28,17 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 ### T001
 - depends_on: []
 - scope: <paths>
-- reqs: <map all REQ/INV IDs at >=M or >=MEDIUM risk>
+- reqs: <REQ/INV (>=M/>=MEDIUM)>
 - interfaces: <Consumes/Produces>
 - acceptance_criteria:
   - AC1: <behavior>
-  - failure/NFR: <if >=M/>=MEDIUM>
 - verification: <cmd|probe>
+- required_cases: <selectors>
 ## Completion criteria
 ## Plan changes
 ```
 
-**Rules:** `plan_id` fixed; no `T00N` reuse; `depends_on`=verified; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weaken AC/INV→`BLOCKED`).
+**Rules:** `plan_id` fixed; no `T00N` reuse; `depends_on`=verified; 1 commit/task; clarity→`Ruling:`; contract/REQ/INV edit→bump `version`+`Plan changes` (weaken→`BLOCKED`).
 
 ## 2. Progress (`{RUN_DIR}/progress.md`)
 
@@ -56,13 +54,14 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - run_base_sha: <SHA>
 - baseline_status: <PASS|FAIL|NOT_RUN>
 - initial_dirty_paths: <csv|none>
+- invocation_inherit: <optional>
 - active_tasks: none
-- last_wave: <none|PARALLEL agents=<N>|SEQUENTIAL reason=<r>>
+- last_wave: <none|PARALLEL|SEQUENTIAL>
 - run_status: running
 ## Tasks
-| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-|T001|pending||||||||||||
+| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint | attempt_id |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|T001|pending|||||||||||||
 
 ## Approach
 ### T001
@@ -79,13 +78,12 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - files:
 - changes:
 - verification:
-
 ## Blockers
 ## Next action
 ## Limitations
 ```
 
-**Status:** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending`, & verify/review (history!=proof); `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` immutable via `run-dispatch` until exit (≠ `task_spec_fingerprint`). Omit `## Approach` entry for `notes`/`detailed` (`approach/T00N.md`).
+**Status:** `status`∈`pending|in_progress|completed|blocked|incomplete`; `integration`∈`pending|output_ready|integrated`. Invalidated contract revokes `readiness: draft`, `status: pending`, `integration: pending` & evidence; `(impl_agent, dispatch_plan_version, dispatch_fingerprint, attempt_id)` immutable until exit. Omit `## Approach` entry for `notes`/`detailed`.
 
 ## 3. Approach (`{RUN_DIR}/approach/T00N.md`, `notes`/`detailed`)
 
@@ -100,7 +98,6 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 - read_only_deps:
 - reuse:
 - obsoletes:
-
 ## Inspected
 ## Current / desired
 ## Files and functions
@@ -111,19 +108,8 @@ For [`../ship.md`](../ship.md). `{RUN_DIR}`=`resolve-run` (`~/.b3/state/<repo-ke
 ## Verification
 ```
 
-**`detailed`:** +`write_paths:` (`>=2` stores+inv), `io_budget:`, `## Data flow`, `## Failure matrix`, `## Architecture`.
+**`detailed`:** +`write_paths:`, `io_budget:`, `## Data flow`, `## Failure matrix`, `## Arch`.
 
-## 4. Context Packet (`<=25L` read-only)
+## 4. Context Packet (`run-check --packet <T00N>`)
 
-```yaml
-task_id: T00N
-impl_agent: <id>
-dispatch_plan_version: <v>
-task_spec_fingerprint: <sha>
-goal/ACs: <obj + ACs>
-files: <owned>
-read_only_deps: <csv|none>
-contracts: <shared/Produces>
-verify_cmd: <cmd>
-scope/pending: <scope|csv>
-```
+Never invent `attempt_id`/proof. Binding: `impl_agent: <id>`, `dispatch_plan_version: <v>`, `task_spec_fingerprint: <sha>` + `run_id`, `task_id`, `attempt_seq`/`attempt_id`, `contract_fingerprint`, `snapshot_stable`, `ownership_status`, `can_adopt`, `objective`, `invariants`, `acceptance_criteria`, `owned_paths`, `read_only_paths`, `local_instructions`, `suggested_skills`, `verification_cmd`, `required_cases`, `artifact_refs`, `packet_budget`.

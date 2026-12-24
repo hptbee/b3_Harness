@@ -938,6 +938,41 @@ fn suggest_skills_for_rel_path(rel: &str, out: &mut BTreeSet<String>) {
                 "api-security",
             ),
             (&["a11y", "accessibility"][..], "accessibility"),
+            (
+                &[
+                    "node", "nodejs", "express", "fastify", "koa", "hono", "streams", "server",
+                ][..],
+                "nodejs-runtime",
+            ),
+            (
+                &[
+                    "lock",
+                    "locks",
+                    "mutex",
+                    "concurrency",
+                    "atomic",
+                    "cas",
+                    "scheduler",
+                    "queue",
+                ][..],
+                "concurrency-safety",
+            ),
+            (
+                &[
+                    "telemetry",
+                    "metrics",
+                    "tracing",
+                    "otel",
+                    "logging",
+                    "logger",
+                    "probes",
+                    "health",
+                    "circuit",
+                    "dlq",
+                    "outbox",
+                ][..],
+                "observability-reliability",
+            ),
         ] {
             if segments.iter().any(|s| keys.contains(s)) {
                 out.insert(skill.to_string());
@@ -2366,5 +2401,26 @@ mod tests {
         let fp3 = compute_instructions_fingerprint(&tmp.path, &paths, &[], ContextHost::Auto)
             .expect("fp3");
         assert_ne!(fp2, fp3);
+    }
+
+    #[test]
+    fn ia14_suggest_skills_covers_nodejs_concurrency_and_observability() {
+        let mut out = BTreeSet::new();
+        suggest_skills_for_rel_path("src/server/streams.ts", &mut out);
+        assert!(out.contains("nodejs-runtime"), "{out:?}");
+        assert!(out.contains("typescript-contracts"), "{out:?}");
+
+        let mut out2 = BTreeSet::new();
+        suggest_skills_for_rel_path("src/concurrency/lock.rs", &mut out2);
+        assert!(out2.contains("concurrency-safety"), "{out2:?}");
+
+        let mut out3 = BTreeSet::new();
+        suggest_skills_for_rel_path("src/telemetry/otel.ts", &mut out3);
+        assert!(out3.contains("observability-reliability"), "{out3:?}");
+
+        // Non-code docs should not trigger code-only path cues.
+        let mut out4 = BTreeSet::new();
+        suggest_skills_for_rel_path("docs/server/lock.md", &mut out4);
+        assert!(out4.is_empty(), "{out4:?}");
     }
 }
