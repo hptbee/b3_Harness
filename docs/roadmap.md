@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline:** [`v2.9.2`](../CHANGELOG.md) is released and **v2.9.3 PRs A–E** (#108–#112, #114) are merged on `main`. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
+**Current baseline (2026-12-24):** [`v2.9.4`](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4) is released at `a6447eb2f6c89ccb8bc0cdb3ee05df426d6ba64a`, including v2.9.3 PRs A–E and pre-v3.0 integration hardening (#115). The initial [Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) is documented on `main` (#116); full-lifecycle and controlled efficiency evidence remain incomplete. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
 
 ## North star
 
@@ -12,51 +12,62 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ```mermaid
 flowchart TD
-    Done["Merged on main: v2.9.1 (#104) · v2.9.2 (#106, #107) · v2.9.3 PRs A–E (#108–#112, #114)"] --> IA["Integration Audit & Pre-v3.0 Hardening"]
-    IA --> RV["Real-World Validation & Targeted Benchmarks"]
-    RV --> RC["v3.0 Release Candidate"]
+    Done["v2.9.4 released: core reliability + integration hardening"] --> Field["Field validation on frozen baseline"]
+    Field --> Tune["v2.9.5: Adaptive Execution & Context Efficiency"]
+    Tune --> Hosts["v2.9.6: Host Integration & Developer Experience"]
+    Hosts --> Audit["v2.9.7: Full Audit & Real-World Validation"]
+    Audit --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
-    Fix --> RV
+    Fix --> Audit
 ```
 
-### Completed on `main` (v2.9.1 – v2.9.3 PRs A–E)
+### Completed on `main` (v2.9.1 – v2.9.4)
 
 | Delivered | Scope |
 | --- | --- |
 | **v2.9.1** (#104, `decision-023`) | Read-only `b3-planner`, deterministic `plan-check` traceability/contract/placeholder validation, `run-check` readiness guards, pre-review implementation convergence |
 | **v2.9.2** (#106 `decision-024`, #107 `decision-025`) | Shared `build-method.md`, structured required-case proof (`src/guard/test_proof.rs`), paired pilot fixtures (`tests/fixtures/v292/paired-pilot/`), domain skill effectiveness & activation precision (`-48 B` always-on) |
 | **v2.9.3 PRs A–E** (#108–#112, #114) | **PR A** (#108) reliability test foundation (`tests/reliability/`); **PR B** (#109) unified evidence lifecycle & dispatch attempt identity; **PR B.1** (#110) minimal sufficient change guidance; **PR C** (#111) centralized typed lifecycle transitions; **PR D** (#112) unified canonical contracts & serialization; **PR E** (#114) parse-once `PreparedPlanGraph`, `RunVerifyPreload`, and `PlanContractContext` optimizations (broad submodule splits of `runs.rs`/`plan.rs`/`verify.rs` explicitly deferred under `simplest-correct` to avoid unnecessary file churn while preserving the 20-module guard layout) |
+| **v2.9.4** (#113, #115 and release follow-up; includes v2.9.3 work above) | Documentation simplification, cross-layer verification and reuse freshness, wave/ledger recovery, workflow and host-adapter parity, hook-install preflight, CI/release hardening. Windows release checks passed; Linux/macOS release binaries and live host runtime checks were not verified by the release. |
+| **Initial field evidence** (#116, post-release) | Six Antigravity implementation attempts: Native 2/3 vs B3 3/3 hidden-graded task passes on captured candidates. See the [pilot report](../research/validation/v2-9-4-antigravity-pilot-results.md) for limitations; this is not a completed Ship lifecycle or a controlled efficiency comparison. |
 
-### Active Milestones
+### Proposed remaining milestones (owner review)
 
-#### 1. Integration Audit & Pre-v3.0 Hardening
+The version labels `v2.9.5`–`v2.9.7` below are a proposed split of the remaining adaptive execution, stabilization and validation work, not approved release commitments. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
 
-Verify and harden cross-PR consistency across PRs A–E before field validation:
-- Confirm all guard, receipt, dispatch, review-ledger, and merge-policy boundaries agree on identity, paths, and failure recovery.
-- Verify documentation, adapter parity, and CI workflows (`ci.yml`, `release.yml`, Rust 1.75 MSRV) match actual CLI behavior and test targets.
+#### Current focus — Field validation on v2.9.4
 
-#### 2. Real-World Validation & Targeted Benchmarks
+- Keep the released binary and starting repository SHAs fixed for comparisons; use existing small fixtures as smoke checks and representative multi-module product tasks (UI/React/TypeScript, API/data contracts, concurrency and recovery) for field validation.
+- The initial Antigravity pilot found a missed cancellation requirement in one Native candidate. B3 stopped before independent review on all three tasks; two Native pre-review snapshots were unavailable. Actual subagent model/effort, runtime tokens, billed cost and comparable end-to-end duration remain `UNKNOWN`. Do not infer speedup or general quality gains from these counts.
+- For a targeted comparison, match host/model/effort, prompt intent, starter SHA, budgets and independent hidden acceptance checks; isolate workspaces and state roots, repeat pairs, and capture the [A / B / C observation boundaries](evaluation.md#v291-observation-boundary-quality-protocol-a--b--c) plus finalization. Separate active execution, operator waits and overlap; account for Plan, Build, Review, Fix, Verify, integration and human intervention. Report unavailable fields as `UNKNOWN`, never zero.
+- Use the results to distinguish deterministic CLI overhead, host orchestration overhead, repeated context and review/fix work before selecting optimizations. Live workflow validation is expected; **benchmarking remains optional**, with no benchmark framework, dashboard or campaign required.
 
-Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Linux, and macOS, and validate live workflows on representative tasks from multiple product repositories (small fix, UI change, API/data contract, retry/concurrency case) across Cursor, Codex, Claude Code, and Antigravity.
+#### v2.9.5 — Adaptive Execution & Context Efficiency
 
-- Distinguish local results, remote CI, and live host observations; report unsupported or untested capabilities explicitly.
-- **Benchmarking is optional.** No milestone depends on a benchmark campaign, and no benchmark framework/dashboard is planned. Use the [evaluation protocol](evaluation.md#v291-observation-boundary-quality-protocol-a--b--c) (`A / B / C` observation boundaries) only when a targeted paired comparison is needed, matching starting SHAs, host/model settings, budgets, and hidden acceptance checks.
+- Tune existing `L0` (Direct) / `L1` (Guided) / `L2` (Coordinated) / `L3` (Critical) routes to task complexity and risk. Keep authorization, verification and independent review mandatory at every level; escalate when risk or shared state changes. Preserve the small-task fast path.
+- Remove evidenced duplicate context, unnecessary dispatch/handoffs and redundant review/fix work using existing context packets, cache/reuse, freshness and resume mechanisms; distinguish host-owned behavior from B3-controlled decisions.
+- **Acceptance:** relevant routing, freshness, permission and review regressions pass; no weaker evidence or false `PASS`, no speculative abstraction or default-context growth. Substantiate any efficiency claim with matched measurements of verified outcomes and total lifecycle cost; otherwise leave the claim `UNKNOWN`.
+
+#### v2.9.6 — Host Integration & Developer Experience
+
+- Exercise existing thin adapters and native orchestration on Cursor, Codex, Claude Code and Antigravity; verify actual command/skill discovery, dispatch and review isolation, hook support, context handoffs and recovery. Prefer native capabilities over duplicated orchestration; no new external runtime API.
+- Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Linux and macOS, including Rust 1.75 MSRV. Exercise install, sync, upgrade, recovery and hook-conflict paths; document supported capabilities and host-owned or unsupported limitations explicitly.
+- **Acceptance:** supported host/platform paths have reproducible evidence, docs and adapter contracts agree, and unexecuted checks remain `NOT_VERIFIED` rather than inferred from static wiring.
+
+#### v2.9.7 — Full Audit & Real-World Validation
+
+- Re-audit cross-layer identity, paths, evidence ownership/freshness, dispatch, review ledger, merge-policy and failure recovery across the integrated changes since v2.9.1. Rerun full lifecycle regressions on the candidate SHA; remediate confirmed root causes and sibling paths.
+- Complete representative product-repo workflows across the supported hosts; distinguish local results, remote CI and live observations. Use targeted paired comparisons where needed to validate an optimization or quantify a claim, not to mandate a benchmark campaign.
 - **Evaluation hypotheses (pending live measurement, NOT claimed results):** `>= 85%` first-pass acceptance; relative to baseline, `50%` fewer pre-review defects, `70%` fewer high/critical defects, `70%` fewer missed requirements, `60%` fewer missed edge cases, `40%` fewer review/fix tokens, `30%` fewer total tokens, and `< 5%` extra elapsed time on small low-risk tasks. Missing measurements remain `UNKNOWN / NOT_VERIFIED`.
+- **Acceptance:** required regression, platform and live workflow checks pass for the documented support scope; known blockers and false `PASS` outcomes are resolved. Report residual limitations and optional efficiency measurements honestly; a missing optional benchmark alone is not a release blocker.
 
-#### 3. v3.0 Release Candidate → v3.0 Stable
+#### v3.0 Release Candidate → v3.0 Stable
 
-Stabilize CLI contracts, configuration precedence, state and receipt formats, host capabilities, and migration/rollback paths from 2.x. Exercise clean installs, upgrades with existing user files, interrupted migration, and rollback against release artifacts.
+Stabilize CLI contracts, configuration precedence, state and receipt formats, host capabilities, and migration/rollback paths from 2.x. Evaluate configuration/instruction fingerprinting only where needed for contract identity, freshness or migration, reusing existing mechanisms rather than adding a speculative subsystem. Exercise clean installs, upgrades with existing user files, interrupted migration, and rollback against release artifacts.
 
 **Release gate:** ship `v3.0 Stable` only when supported contracts and migration paths are documented and tested, required checks pass on the exact candidate SHA, and zero known false `PASS` results or unresolved release blockers remain. Otherwise stay on `2.x`.
-
-## Consolidation Candidates (Previously v2.9.4 & v2.9.5)
-
-The earlier roadmap listed separate `v2.9.4` and `v2.9.5` minor milestones. Their concrete engineering goals remain relevant, but whether they ship as standalone minor versions or fold into the pre-v3.0 sequence is an **open owner decision**:
-
-- **Adaptive execution tuning (formerly v2.9.4):** Tune `L0` (Direct) / `L1` (Guided) / `L2` (Coordinated) / `L3` (Critical) execution depth over existing commands, keeping authorization, verification, and independent review mandatory at every level and escalating whenever shared state or new risk appears. *Candidate disposition:* consolidate targeted fast-path/handoff tuning into **PR E / Integration Audit** unless a separate release is requested.
-- **Stabilization & field validation (formerly v2.9.5):** Cross-platform CI, 4-host compatibility matrix, install/upgrade/recovery/rollback checks, and representative product-repo validation. *Candidate disposition:* already covered by **Real-World Validation & Targeted Benchmarks** and **v3.0 Release Candidate**.
 
 ## Standing Guardrails
 
@@ -74,4 +85,4 @@ The following remain **DEFERRED** outside the v3.0 release sequence unless suppo
 
 ## Historical Baseline & Decisions
 
-Release history from the `0A`/`0B` baseline and `v2.0` through `v2.9.2` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Release history from the `0A`/`0B` baseline and `v2.0` through `v2.9.4` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
