@@ -68,40 +68,77 @@
     });
   }
 
-  /* 4. Signature Hero Lifecycle Visualizer */
+  /* 4. Signature 3-Layer Canonical Lifecycle Visualizer */
   var lcFrame = document.getElementById("lifecycle-viz");
   if (lcFrame) {
-    var lcNodes = Array.prototype.slice.call(lcFrame.querySelectorAll(".lc-node"));
-    var lcPanels = Array.prototype.slice.call(lcFrame.querySelectorAll(".lc-stage-panel"));
+    var layerTabs = Array.prototype.slice.call(lcFrame.querySelectorAll("[data-layer-tab]"));
+    var layerPanels = Array.prototype.slice.call(lcFrame.querySelectorAll(".lc-layer-panel"));
     var cycleBtn = document.getElementById("lc-cycle-toggle");
-    var stageOrder = lcNodes.map(function (n) { return n.getAttribute("data-stage"); });
-    var activeIdx = 3; /* Start highlighting Verify — deterministic proof signature */
+    var activeLayer = "core";
     var paused = reducedMotion;
     var timer = null;
+    var drawerOpen = false;
+    var layerState = {};
 
-    function renderStage(idx) {
-      activeIdx = (idx + stageOrder.length) % stageOrder.length;
-      var activeKey = stageOrder[activeIdx];
-      lcNodes.forEach(function (node, i) {
-        var isActive = i === activeIdx;
-        var isComplete = i < activeIdx;
+    layerPanels.forEach(function (lp) {
+      var key = lp.getAttribute("data-layer");
+      var nodes = Array.prototype.slice.call(lp.querySelectorAll(".lc-node"));
+      var panels = Array.prototype.slice.call(lp.querySelectorAll(".lc-stage-panel"));
+      var order = nodes.map(function (n) { return n.getAttribute("data-stage"); });
+      var startIdx = key === "core" ? 4 : 0; /* Layer A highlights Verify by default */
+      layerState[key] = {
+        nodes: nodes,
+        panels: panels,
+        order: order,
+        activeIdx: startIdx
+      };
+
+      panels.forEach(function (p) {
+        var det = p.querySelector(".lc-details");
+        if (det) {
+          det.addEventListener("toggle", function () {
+            if (!p.hidden) drawerOpen = det.open;
+          });
+        }
+      });
+    });
+
+    function renderStage(layerKey, idx) {
+      var st = layerState[layerKey];
+      if (!st || !st.order.length) return;
+      st.activeIdx = (idx + st.order.length) % st.order.length;
+      var activeStage = st.order[st.activeIdx];
+
+      st.nodes.forEach(function (node, i) {
+        var isActive = i === st.activeIdx;
+        var isComplete = layerKey === "core" && i < st.activeIdx;
         node.classList.toggle("is-active", isActive);
         node.classList.toggle("is-complete", isComplete);
         node.setAttribute("aria-selected", String(isActive));
         node.setAttribute("tabindex", isActive ? "0" : "-1");
-        var tag = node.querySelector(".lc-node-tag");
-        if (tag) {
-          tag.textContent = isActive ? "ACTIVE" : (isComplete ? "VERIFIED" : "QUEUED");
+        if (layerKey === "core") {
+          var tag = node.querySelector(".lc-node-tag");
+          if (tag) {
+            tag.textContent = isActive ? "ACTIVE" : (isComplete ? "VERIFIED" : "QUEUED");
+          }
         }
       });
-      lcPanels.forEach(function (panel) {
-        panel.hidden = panel.getAttribute("data-stage-panel") !== activeKey;
+
+      st.panels.forEach(function (panel) {
+        var match = panel.getAttribute("data-stage-panel") === activeStage;
+        panel.hidden = !match;
+        if (match) {
+          var det = panel.querySelector(".lc-details");
+          if (det && det.open !== drawerOpen) det.open = drawerOpen;
+        }
       });
     }
 
     function updateCycleBtn() {
-      lcFrame.classList.toggle("is-paused", paused);
+      var isCore = activeLayer === "core";
+      lcFrame.classList.toggle("is-paused", paused || !isCore);
       if (cycleBtn) {
+        cycleBtn.hidden = !isCore;
         cycleBtn.setAttribute("aria-pressed", String(paused));
         cycleBtn.textContent = paused ? "Play cycle" : "Pause cycle";
       }
@@ -112,45 +149,92 @@
     }
     function startTimer() {
       stopTimer();
-      if (!paused) {
-        timer = window.setInterval(function () { renderStage(activeIdx + 1); }, 3400);
+      if (!paused && activeLayer === "core") {
+        timer = window.setInterval(function () {
+          renderStage("core", layerState.core.activeIdx + 1);
+        }, 3800);
       }
     }
 
-    lcNodes.forEach(function (node, idx) {
-      node.addEventListener("click", function () {
+    function selectLayer(layerKey, focusTab) {
+      if (!layerState[layerKey]) return;
+      activeLayer = layerKey;
+      if (layerKey !== "core") {
         paused = true;
         stopTimer();
-        updateCycleBtn();
-        renderStage(idx);
+      }
+      layerTabs.forEach(function (tab) {
+        var sel = tab.getAttribute("data-layer-tab") === layerKey;
+        tab.setAttribute("aria-selected", String(sel));
+        tab.setAttribute("tabindex", sel ? "0" : "-1");
+        if (sel && focusTab) tab.focus();
       });
-      node.addEventListener("keydown", function (ev) {
+      layerPanels.forEach(function (lp) {
+        lp.hidden = lp.getAttribute("data-layer") !== layerKey;
+      });
+      renderStage(layerKey, layerState[layerKey].activeIdx);
+      updateCycleBtn();
+    }
+
+    layerTabs.forEach(function (tab, idx) {
+      tab.addEventListener("click", function () {
+        selectLayer(tab.getAttribute("data-layer-tab"), false);
+      });
+      tab.addEventListener("keydown", function (ev) {
         var next = -1;
-        if (ev.key === "ArrowRight") next = (idx + 1) % lcNodes.length;
-        if (ev.key === "ArrowLeft") next = (idx - 1 + lcNodes.length) % lcNodes.length;
+        if (ev.key === "ArrowRight") next = (idx + 1) % layerTabs.length;
+        if (ev.key === "ArrowLeft") next = (idx - 1 + layerTabs.length) % layerTabs.length;
         if (ev.key === "Home") next = 0;
-        if (ev.key === "End") next = lcNodes.length - 1;
+        if (ev.key === "End") next = layerTabs.length - 1;
         if (next >= 0) {
           ev.preventDefault();
-          paused = true;
-          stopTimer();
-          updateCycleBtn();
-          renderStage(next);
-          lcNodes[next].focus();
+          selectLayer(layerTabs[next].getAttribute("data-layer-tab"), true);
         }
       });
     });
 
+    Object.keys(layerState).forEach(function (layerKey) {
+      var st = layerState[layerKey];
+      st.nodes.forEach(function (node, idx) {
+        node.addEventListener("click", function () {
+          if (layerKey === "core") {
+            paused = true;
+            stopTimer();
+            updateCycleBtn();
+          }
+          renderStage(layerKey, idx);
+        });
+        node.addEventListener("keydown", function (ev) {
+          var next = -1;
+          if (ev.key === "ArrowRight") next = (idx + 1) % st.nodes.length;
+          if (ev.key === "ArrowLeft") next = (idx - 1 + st.nodes.length) % st.nodes.length;
+          if (ev.key === "Home") next = 0;
+          if (ev.key === "End") next = st.nodes.length - 1;
+          if (next >= 0) {
+            ev.preventDefault();
+            if (layerKey === "core") {
+              paused = true;
+              stopTimer();
+              updateCycleBtn();
+            }
+            renderStage(layerKey, next);
+            st.nodes[next].focus();
+          }
+        });
+      });
+      renderStage(layerKey, st.activeIdx);
+    });
+
     if (cycleBtn) {
       cycleBtn.addEventListener("click", function () {
+        if (activeLayer !== "core") return;
         paused = !paused;
         updateCycleBtn();
         if (paused) stopTimer(); else startTimer();
       });
     }
 
-    renderStage(activeIdx);
-    updateCycleBtn();
+    selectLayer("core", false);
     startTimer();
   }
 
