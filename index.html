@@ -179,12 +179,12 @@
           </div>
         </div>
 
-        <!-- Signature Interactive Lifecycle Visualization -->
-        <div id="lifecycle-viz" class="lifecycle-frame spotlight" aria-label="Interactive B3 Harness engineering lifecycle">
+        <!-- Signature Interactive 3-Layer Canonical Lifecycle Visualization -->
+        <div id="lifecycle-viz" class="lifecycle-frame spotlight" aria-label="Interactive B3 Harness canonical three-layer lifecycle">
           <div class="frame-bar">
             <div class="frame-bar-left">
               <span class="status-dot" aria-hidden="true"></span>
-              <span class="frame-bar-title">b3-lifecycle<span class="frame-bar-detail"> // Preflight &rarr; Plan &rarr; Implement &rarr; Verify &rarr; Review &rarr; Ship</span></span>
+              <span class="frame-bar-title">b3-lifecycle<span class="frame-bar-detail"> // Core (8) &middot; PR Governance (7) &middot; Improvement (5)</span></span>
             </div>
             <div class="frame-bar-right">
               <span class="frame-bar-trace">Illustrative trace</span>
@@ -192,135 +192,949 @@
             </div>
           </div>
 
-          <div class="lifecycle-canvas">
-            <svg class="lifecycle-svg" viewBox="0 0 1080 124" role="tablist" aria-label="Select a lifecycle stage">
-              <title>B3 Harness six-stage engineering lifecycle pipeline</title>
-              <desc>Interactive pipeline showing how a task progresses through Preflight, Plan, Implement, Verify, Review, and Ship with deterministic native checks.</desc>
-              <!-- Static track + animated pulse -->
-              <path class="lc-track" d="M 88 62 L 992 62"/>
-              <path class="lc-pulse" d="M 88 62 L 992 62"/>
-
-              <!-- Node 1: Preflight -->
-              <g class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="preflight" transform="translate(16, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">01</text>
-                <text class="lc-node-title" x="14" y="50">Preflight</text>
-                <text class="lc-node-tag" x="14" y="72">VERIFIED</text>
-              </g>
-
-              <!-- Node 2: Plan -->
-              <g class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="plan" transform="translate(196, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">02</text>
-                <text class="lc-node-title" x="14" y="50">Plan</text>
-                <text class="lc-node-tag" x="14" y="72">VERIFIED</text>
-              </g>
-
-              <!-- Node 3: Implement -->
-              <g class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="implement" transform="translate(376, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">03</text>
-                <text class="lc-node-title" x="14" y="50">Implement</text>
-                <text class="lc-node-tag" x="14" y="72">VERIFIED</text>
-              </g>
-
-              <!-- Node 4: Verify -->
-              <g class="lc-node is-active" role="tab" tabindex="0" aria-selected="true" data-stage="verify" transform="translate(556, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">04</text>
-                <text class="lc-node-title" x="14" y="50">Verify</text>
-                <text class="lc-node-tag" x="14" y="72">ACTIVE</text>
-              </g>
-
-              <!-- Node 5: Review -->
-              <g class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="review" transform="translate(736, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">05</text>
-                <text class="lc-node-title" x="14" y="50">Review</text>
-                <text class="lc-node-tag" x="14" y="72">QUEUED</text>
-              </g>
-
-              <!-- Node 6: Ship -->
-              <g class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="ship" transform="translate(916, 16)">
-                <rect class="lc-node-rect" width="148" height="92" rx="10"/>
-                <rect class="lc-status-bar" x="14" y="14" width="28" height="3" rx="1.5"/>
-                <text class="lc-node-num" x="134" y="19" text-anchor="end">06</text>
-                <text class="lc-node-title" x="14" y="50">Ship</text>
-                <text class="lc-node-tag" x="14" y="72">QUEUED</text>
-              </g>
-            </svg>
+          <div class="lc-layer-tabs" role="tablist" aria-label="Select canonical lifecycle layer">
+            <button id="lc-tab-core" class="lc-layer-tab" type="button" role="tab" aria-selected="true" aria-controls="lc-layer-core" data-layer-tab="core" tabindex="0">
+              <span class="lc-layer-code">A</span>
+              <span class="lc-layer-name">Core Lifecycle</span>
+              <small>8 stages</small>
+            </button>
+            <button id="lc-tab-governance" class="lc-layer-tab" type="button" role="tab" aria-selected="false" aria-controls="lc-layer-governance" data-layer-tab="governance" tabindex="-1">
+              <span class="lc-layer-code">B</span>
+              <span class="lc-layer-name">PR &amp; Delivery Governance</span>
+              <small>7 stages</small>
+            </button>
+            <button id="lc-tab-improvement" class="lc-layer-tab" type="button" role="tab" aria-selected="false" aria-controls="lc-layer-improvement" data-layer-tab="improvement" tabindex="-1">
+              <span class="lc-layer-code">C</span>
+              <span class="lc-layer-name">Continuous Improvement</span>
+              <small>5 stages</small>
+            </button>
           </div>
 
-          <div class="lifecycle-readout">
-            <div>
-              <div class="lc-stage-panel" data-stage-panel="preflight" hidden>
-                <p class="lc-readout-stage">Stage 01 // Preflight &amp; Worktree Identity</p>
-                <h2 class="lc-readout-title">Anchor repository state before a single edit</h2>
-                <p class="lc-readout-desc">Resolves <code>B3_HOME</code>, creates an isolated run directory under <code>~/.b3/state/&lt;repo-key&gt;/</code>, snapshots initial dirty/protected paths, and validates worktree health and ownership.</p>
-              </div>
-              <div class="lc-stage-panel" data-stage-panel="plan" hidden>
-                <p class="lc-readout-stage">Stage 02 // Canonical Plan &amp; Readiness Gate</p>
-                <h2 class="lc-readout-title">Validate DAG edges and task contract fingerprints</h2>
-                <p class="lc-readout-desc">Maps acceptance criteria to concrete verification checks, rejects dependency cycles or duplicate control fields, and computes <code>b3-fp-v1</code> fingerprints so unaffected tasks stay fresh across replans.</p>
-              </div>
-              <div class="lc-stage-panel" data-stage-panel="implement" hidden>
-                <p class="lc-readout-stage">Stage 03 // Adaptive Dispatch &amp; Implementation</p>
-                <h2 class="lc-readout-title">Execute safely with least-expensive isolation</h2>
-                <p class="lc-readout-desc">Partitions parallel waves via <code>check-wave</code> across 4 modes (<code>SHARED_READ_ONLY</code>, <code>SHARED_DISJOINT_WRITES</code>, <code>ISOLATED_WRITES</code>, <code>SEQUENTIAL</code>) with immutable attempt-bound dispatch records.</p>
-              </div>
-              <div class="lc-stage-panel" data-stage-panel="verify">
-                <p class="lc-readout-stage">Stage 04 // Deterministic Verification Proof</p>
-                <h2 class="lc-readout-title">Produce tamper-checked receipts, never self-assertions</h2>
-                <p class="lc-readout-desc">Runs native test and build checks with bounded failure excerpts and lossless logs, emitting <code>b3-verify-v1</code> receipts tied to command hash, environment hash, and exact tree snapshot. Reuses only fresh matches.</p>
-              </div>
-              <div class="lc-stage-panel" data-stage-panel="review" hidden>
-                <p class="lc-readout-stage">Stage 05 // Independent Review &amp; Quality Gates</p>
-                <h2 class="lc-readout-title">Separate implementers from reviewers and fixers</h2>
-                <p class="lc-readout-desc">Runs deterministic <code>mechanical-check</code> and <code>symbol-check</code> before isolated <code>b3-reviewer</code> and risk-triggered specialist review. Tracks coverage and independence in <code>b3-review-ledger-v1</code>.</p>
-              </div>
-              <div class="lc-stage-panel" data-stage-panel="ship" hidden>
-                <p class="lc-readout-stage">Stage 06 // Atomic Commit &amp; Merge Policy</p>
-                <h2 class="lc-readout-title">Enforce receipt freshness and trunk governance</h2>
-                <p class="lc-readout-desc"><code>precommit</code> validates staged paths, secrets, and exact-commit receipts prior to atomic commits. Provider-neutral <code>merge-policy-check</code> reads trunk <code>.b3/policy.toml</code> and fails closed when unverified.</p>
-              </div>
+          <!-- ==================== LAYER A: CORE ENGINEERING LIFECYCLE ==================== -->
+          <div id="lc-layer-core" class="lc-layer-panel" role="tabpanel" aria-labelledby="lc-tab-core" data-layer="core">
+            <div class="nojs-lc-heading">Layer A &mdash; Core Engineering Lifecycle (/b3-ship &middot; 8 stages)</div>
+            <div class="lifecycle-canvas">
+              <svg class="lifecycle-svg" viewBox="0 0 1120 232" role="tablist" aria-label="Select a Core Engineering Lifecycle stage">
+                <title>B3 Harness Core Engineering Lifecycle: eight canonical /b3-ship stages</title>
+                <desc>Interactive diagram showing Preflight, Plan, Scope, Build, Verify, Review, Commit, and Finalize, with a continuous per-unit loop from Scope through Commit, compact XS/S LOW inline fast path, Verify/Review feedback loops back to Build, and local termination at Finalize.</desc>
+                <defs>
+                  <marker id="lc-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--cyan)"/>
+                  </marker>
+                  <marker id="lc-arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--amber)"/>
+                  </marker>
+                </defs>
+
+                <!-- Fast-path bracket (compact prep, preserves gates) -->
+                <path class="lc-fast-arc" d="M 77 62 L 77 34 L 215 34 L 215 62"/>
+                <text class="lc-zone-label lc-zone-label--cyan" x="146" y="25" text-anchor="middle">XS/S · LOW · INLINE FAST PATH</text>
+
+                <!-- Continuous per-unit loop zone [03 Scope -> 07 Commit] -->
+                <rect class="lc-zone-rect" x="283" y="48" width="692" height="108" rx="12"/>
+                <text class="lc-zone-label" x="629" y="38" text-anchor="middle">CONTINUOUS PER-UNIT LOOP · CHECK-FRESHNESS &amp; WAVE ADMISSION</text>
+
+                <!-- Main horizontal track + pulse -->
+                <path class="lc-track" d="M 77 104 L 1043 104"/>
+                <path class="lc-pulse" d="M 77 104 L 1043 104"/>
+
+                <!-- Feedback loops (dashed amber -> 04 Build) -->
+                <path class="lc-loop-amber" d="M 629 143 L 629 168 L 510 168 L 510 146" marker-end="url(#lc-arr-amber)"/>
+                <text class="lc-edge-label lc-edge-label--amber" x="570" y="164" text-anchor="middle">FAIL</text>
+
+                <path class="lc-loop-amber" d="M 767 143 L 767 186 L 472 186 L 472 146" marker-end="url(#lc-arr-amber)"/>
+                <text class="lc-edge-label lc-edge-label--amber" x="668" y="182" text-anchor="middle">BLOCKING FINDING &rarr; FIX</text>
+
+                <!-- Next ready unit return arc (dashed cyan: 07 Commit -> 03 Scope) -->
+                <path class="lc-loop-cyan" d="M 905 143 L 905 206 L 353 206 L 353 146" marker-end="url(#lc-arr-cyan)"/>
+                <text class="lc-edge-label lc-edge-label--cyan" x="629" y="221" text-anchor="middle">NEXT READY UNIT · SELECTIVE REPLAN ON CONTRACT DRIFT</text>
+
+                <!-- Conditional marker above 08 Finalize -->
+                <text class="lc-zone-label lc-zone-label--violet" x="1043" y="57" text-anchor="middle">LOCAL END</text>
+
+                <!-- Node 01: Preflight -->
+                <g id="lc-tab-a-preflight" aria-controls="lc-panel-a-preflight" class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="a-preflight" data-layer-owner="core" transform="translate(19, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">01</text>
+                  <text class="lc-node-title" x="12" y="44">Preflight</text>
+                  <text class="lc-node-tag" x="12" y="64">VERIFIED</text>
+                </g>
+
+                <!-- Node 02: Plan -->
+                <g id="lc-tab-a-plan" aria-controls="lc-panel-a-plan" class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="a-plan" data-layer-owner="core" transform="translate(157, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">02</text>
+                  <text class="lc-node-title" x="12" y="44">Plan</text>
+                  <text class="lc-node-tag" x="12" y="64">VERIFIED</text>
+                </g>
+
+                <!-- Node 03: Scope -->
+                <g id="lc-tab-a-scope" aria-controls="lc-panel-a-scope" class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="a-scope" data-layer-owner="core" transform="translate(295, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">03</text>
+                  <text class="lc-node-title" x="12" y="44">Scope</text>
+                  <text class="lc-node-tag" x="12" y="64">VERIFIED</text>
+                </g>
+
+                <!-- Node 04: Build -->
+                <g id="lc-tab-a-build" aria-controls="lc-panel-a-build" class="lc-node is-complete" role="tab" tabindex="-1" aria-selected="false" data-stage="a-build" data-layer-owner="core" transform="translate(433, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">04</text>
+                  <text class="lc-node-title" x="12" y="44">Build</text>
+                  <text class="lc-node-tag" x="12" y="64">VERIFIED</text>
+                </g>
+
+                <!-- Node 05: Verify (initial active signature) -->
+                <g id="lc-tab-a-verify" aria-controls="lc-panel-a-verify" class="lc-node is-active" role="tab" tabindex="0" aria-selected="true" data-stage="a-verify" data-layer-owner="core" transform="translate(571, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">05</text>
+                  <text class="lc-node-title" x="12" y="44">Verify</text>
+                  <text class="lc-node-tag" x="12" y="64">ACTIVE</text>
+                </g>
+
+                <!-- Node 06: Review -->
+                <g id="lc-tab-a-review" aria-controls="lc-panel-a-review" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="a-review" data-layer-owner="core" transform="translate(709, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">06</text>
+                  <text class="lc-node-title" x="12" y="44">Review</text>
+                  <text class="lc-node-tag" x="12" y="64">QUEUED</text>
+                </g>
+
+                <!-- Node 07: Commit -->
+                <g id="lc-tab-a-commit" aria-controls="lc-panel-a-commit" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="a-commit" data-layer-owner="core" transform="translate(847, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">07</text>
+                  <text class="lc-node-title" x="12" y="44">Commit</text>
+                  <text class="lc-node-tag" x="12" y="64">QUEUED</text>
+                </g>
+
+                <!-- Node 08: Finalize -->
+                <g id="lc-tab-a-finalize" aria-controls="lc-panel-a-finalize" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="a-finalize" data-layer-owner="core" transform="translate(985, 65)">
+                  <rect class="lc-node-rect" width="116" height="78" rx="9"/>
+                  <rect class="lc-status-bar" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="104" y="17" text-anchor="end">08</text>
+                  <text class="lc-node-title" x="12" y="44">Finalize</text>
+                  <text class="lc-node-tag" x="12" y="64">QUEUED</text>
+                </g>
+              </svg>
             </div>
 
-            <div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="preflight" hidden>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard new-run --namespace ship --slug auth-fix</span></div>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard check-worktree --health</span></div>
-                <div><span class="t-ok">WORKTREE_HEALTH_OK</span> <span class="t-dim">// owner verified, clean</span></div>
+            <div class="lc-boundary-bar">
+              <span class="lc-boundary-tag">/b3-ship boundary</span>
+              <span>Ends locally at <code>PASS | FAIL | STUCK | INCOMPLETE | BLOCKED</code>. Never auto-creates, approves, pushes, merges, or deploys a PR. Fast path (<code>XS/S &middot; LOW &middot; inline</code>) skips optional prep/spec/ledger while preserving gates.</span>
+            </div>
+
+            <!-- Layer A Inspector Panels (8) -->
+            <div id="lc-panel-a-preflight" role="tabpanel" aria-labelledby="lc-tab-a-preflight" class="lc-stage-panel" data-stage-panel="a-preflight" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 01 // Preflight <span class="lc-badge">REQUIRED</span></p>
+                  <h2 class="lc-readout-title">Anchor repository identity before the first edit</h2>
+                  <p class="lc-readout-desc">Resolves <code>B3_HOME</code>, initializes an isolated run directory under <code>~/.b3/state/&lt;repo-key&gt;/</code>, snapshots pre-existing dirty and protected paths, and validates worktree health and ownership.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/ship.md" rel="noopener">Canonical docs: workflows/ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard new-run --namespace ship --slug auth-fix</span></div>
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard check-worktree --health</span></div>
+                    <div><span class="t-ok">WORKTREE_HEALTH_OK</span> <span class="t-dim">// owner verified, baseline captured</span></div>
+                  </div>
+                </div>
               </div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="plan" hidden>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard plan-check --plan-path {RUN_DIR}/master-plan.md</span></div>
-                <div><span class="t-ok">PLAN_OK: kind=ship version=1</span></div>
-                <div><span class="t-dim">// DAG acyclic, b3-fp-v1 fingerprints locked</span></div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>User invokes <code>/b3-ship</code> on a Git repository with resolved <code>B3_HOME</code> (or resumes an existing run).</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard new-run</code>, <code>b3 guard check-worktree --health</code>, optional <code>b3 guard run-check</code> on resume.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: repo root, slug, dirty state. Out: isolated <code>{RUN_DIR}</code>, base SHA, dirty/protected baseline.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Run directory metadata, initial <code>progress.md</code>, worktree health snapshot under <code>~/.b3/state/</code>.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Worktree ownership &amp; orphan protection; fails closed if unrelated unintegrated worktrees conflict.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>WORKTREE_HEALTH_OK</code> (proceed to Plan) or <code>BLOCKED</code> / <code>INCOMPLETE</code> when state or ownership is invalid.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-plan" role="tabpanel" aria-labelledby="lc-tab-a-plan" class="lc-stage-panel" data-stage-panel="a-plan" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 02 // Plan <span class="lc-badge lc-badge--cyan">ADAPTIVE</span></p>
+                  <h2 class="lc-readout-title">Lock the task DAG, acceptance criteria, and fingerprints</h2>
+                  <p class="lc-readout-desc">Sizes scope and risk, maps acceptance criteria to concrete verification commands, rejects dependency cycles or duplicate control fields, and locks <code>b3-fp-v1</code> task fingerprints. Compact fast path on 1-task <code>XS/S &middot; LOW &middot; inline</code>.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/ship.md" rel="noopener">Canonical docs: workflows/ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard plan-check --plan-path {RUN_DIR}/master-plan.md</span></div>
+                    <div><span class="t-ok">PLAN_OK</span><span class="t-dim">: kind=ship version=1</span></div>
+                    <div><span class="t-dim">// DAG acyclic; b3-fp-v1 task contracts locked</span></div>
+                  </div>
+                </div>
               </div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="implement" hidden>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard check-wave --partition --max-concurrency 2</span></div>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard run-dispatch --action record --task-id T001</span></div>
-                <div><span class="t-ok">DISPATCH_RECORDED: attempt_id=T001#1</span></div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Healthy preflight worktree and clear objective (or selective replan triggered by drift/defect).</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard plan-check --plan-path</code>; selective replan adds <code>run-check --baseline-plan &lt;prev&gt;</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: task request, repo facts, optional previous plan. Out: canonical <code>master-plan.md</code>, versioned task graph.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>master-plan.md</code>, task-level <code>b3-fp-v1</code> hashes (domain <code>b3-contract-v1</code>), <code>Ruling:</code> records if replanned.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Readiness gate: acyclic DAG, unique task IDs, no duplicate control fields; replan distinguishes <code>defect</code> vs <code>intent-change</code>.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>PLAN_OK</code> (admit wave), selective invalidation (revokes stale evidence), or <code>BLOCKED</code> pending clarification.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-scope" role="tabpanel" aria-labelledby="lc-tab-a-scope" class="lc-stage-panel" data-stage-panel="a-scope" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 03 // Scope <span class="lc-badge lc-badge--cyan">CONTINUOUS</span></p>
+                  <h2 class="lc-readout-title">Partition ready waves and assign least-expensive isolation</h2>
+                  <p class="lc-readout-desc">Runs continuously per ready unit using freshness checks and write-set partitioning. Picks the lightest safe mode via <code>check-wave</code> and optionally runs <code>SHARED_READ_ONLY</code> <code>design-only</code> review at detailed depth.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/ship.md" rel="noopener">Canonical docs: workflows/ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard check-wave --partition --max-concurrency 2 --wave-specs "T001=src/a.rs;T002=src/b.rs"</span></div>
+                    <div><span class="t-key">WAVE_PARTITIONED: waves=1 max_parallel=2</span></div>
+                    <div><span class="t-dim">// mode=SHARED_DISJOINT_WRITES (no path overlap)</span></div>
+                  </div>
+                </div>
               </div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="verify">
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard verify-run --scope full --reuse-from auto</span></div>
-                <div><span class="t-ok">VERIFY_PASS</span> <span class="t-dim">// b3-verify-v1 receipt persisted</span></div>
-                <div><span class="t-dim">// bound to command_sha256, env_hash &amp; tree</span></div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd><code>PLAN_OK</code> with unblocked tasks whose dependencies are verified/integrated (no active write conflict).</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard check-wave --partition</code>, <code>b3 guard run-dispatch --action record</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: task specs, read/write paths, active leases. Out: admitted wave, isolation mode, immutable <code>attempt_id</code>.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>.dispatch</code> records binding <code>(impl_agent, dispatch_plan_version, dispatch_fingerprint)</code> and <code>attempt_id</code>.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Disjoint write-set check, checkpoint admission gate, optional <code>design-only</code> pre-code security/architecture review.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>WAVE_PARTITIONED</code> / <code>DISPATCH_RECORDED</code>, deferred to next wave, or rejected on conflicting reservation/state.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-build" role="tabpanel" aria-labelledby="lc-tab-a-build" class="lc-stage-panel" data-stage-panel="a-build" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 04 // Build <span class="lc-badge">ISOLATED / SHARED</span></p>
+                  <h2 class="lc-readout-title">Execute attempt-bound changes inside the scoped boundary</h2>
+                  <p class="lc-readout-desc">Workers execute inside one of four modes (<code>SHARED_READ_ONLY</code>, <code>SHARED_DISJOINT_WRITES</code>, <code>ISOLATED_WRITES</code>, <code>SEQUENTIAL</code>), forwarding <code>B3_RUN_ID</code> and <code>--attempt-id</code> across verification, result acceptance, and confirmed exit.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/ship-and-review-guide.md" rel="noopener">Canonical docs: docs/ship-and-review-guide.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard run-dispatch --action record --task-id T001 --agent-id w1 --plan-version 1 --fingerprint &lt;fp&gt; --mode SHARED_DISJOINT_WRITES --write-paths src/a.rs --worker-root .</span></div>
+                    <div><span class="t-ok">DISPATCH_RECORDED</span><span class="t-dim">: attempt_id=T001#1</span></div>
+                    <div><span class="t-dim">// exit requires --host-confirmed + matching run/attempt</span></div>
+                  </div>
+                </div>
               </div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="review" hidden>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard mechanical-check &amp;&amp; b3 guard symbol-check</span></div>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard review-ledger --action check</span></div>
-                <div><span class="t-ok">LEDGER_GATE_PASS</span> <span class="t-dim">// independence=INDEPENDENT</span></div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Valid active dispatch lease with matching task contract, plan version, and fingerprint.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard run-dispatch --action record|exit --attempt-id &lt;id&gt; --host-confirmed</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: compact task packet, allowed paths, attempt identity. Out: scoped code changes, declared read/write paths.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Immutable dispatch record, attempt-bound handoff, recorded <code>read_paths</code> and exit outcome in run state.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Only current active attempt may write; pre-review convergence check applies on <code>&ge;M</code> / <code>&ge;MEDIUM</code> changes.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Ready for Verify, returned to Scope for selective replan, or <code>FAILED</code> / <code>CANCELLED</code> leaving reservations protected.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-verify" role="tabpanel" aria-labelledby="lc-tab-a-verify" class="lc-stage-panel" data-stage-panel="a-verify" data-layer-owner="core">
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 05 // Verify <span class="lc-badge">REQUIRED</span></p>
+                  <h2 class="lc-readout-title">Produce tamper-checked receipts, never self-assertions</h2>
+                  <p class="lc-readout-desc">Runs native test and build checks across <code>REUSE | LOCAL | BATCH | FULL</code>, binding <code>b3-verify-v1</code> receipts to command hash, environment hash, required cases, and exact tree snapshot. Failure loops directly back to Build.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/skills/engineering/verification/SKILL.md" rel="noopener">Canonical docs: skills/engineering/verification/SKILL.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard verify-run --verify-cmd "cargo test" --scope full --reuse-from auto --receipt-path {RUN_DIR}/evidence/T001.verify</span></div>
+                    <div><span class="t-ok">VERIFY_PASS</span> <span class="t-dim">// b3-verify-v1 receipt persisted</span></div>
+                    <div><span class="t-dim">// reuse emits VERIFY_REUSED only on fresh exact match</span></div>
+                  </div>
+                </div>
               </div>
-              <div class="lc-console lc-stage-panel" data-stage-panel="ship" hidden>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard precommit --require-verify-receipt ...</span></div>
-                <div><span class="t-p">$</span> <span class="t-cmd">b3 guard merge-policy-check --pr-number 42</span></div>
-                <div><span class="t-ok">PRECOMMIT_OK</span> <span class="t-dim">// trunk policy verified</span></div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Scoped edits complete (or candidate receipt available for reuse) under active task contract.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard verify-run --verify-cmd --scope --reuse-from --attempt-id</code>, <code>b3 guard verify-check</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: command, scope, optional <code>--required-case</code> / test results. Out: receipt, lossless log, bounded excerpt.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>b3-verify-v1</code> receipt bound to command SHA-256, env hash, tree snapshot, and attempt identity.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Revalidates dispatch ownership and live contract before every mutation; rejects mutated inputs or stale source reuse.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>VERIFY_PASS</code> / <code>VERIFY_REUSED</code> (advance to Review), or failure/timeout/input-mutation looping back to Build.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-review" role="tabpanel" aria-labelledby="lc-tab-a-review" class="lc-stage-panel" data-stage-panel="a-review" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 06 // Review <span class="lc-badge">REQUIRED</span></p>
+                  <h2 class="lc-readout-title">Separate implementers from reviewers and fix loops</h2>
+                  <p class="lc-readout-desc">Runs deterministic <code>mechanical-check</code> and <code>symbol-check</code> before isolated <code>b3-reviewer</code> inspection (or bounded review loop: <code>XS|S|M</code> max 5 iterations, <code>L|XL|XXL</code> hierarchical L0&ndash;L4). Blocking findings loop back to Build.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/review-loop/strategy.md" rel="noopener">Canonical docs: review-loop/strategy.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard mechanical-check &amp;&amp; b3 guard symbol-check</span></div>
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard review-ledger --action check --ledger-path {RUN_DIR}/review-loop/ledger.md</span></div>
+                    <div><span class="t-ok">LEDGER_GATE_PASS</span> <span class="t-dim">// independence=INDEPENDENT</span></div>
+                  </div>
+                </div>
               </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Verified diff ready with valid <code>b3-verify-v1</code> receipt and scoped inventory from <code>diff-scope</code>.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>diff-scope</code>, <code>review-inventory</code>, <code>mechanical-check</code>, <code>symbol-check</code>, <code>review-ledger --action check</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: base SHA, diff, receipts, specialist triggers. Out: findings, ledger state, reviewer independence status.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>b3-review-ledger-v1</code> ledger, structured review report, re-verified receipts after any fix iteration.</dd></div>
+                  <div><dt>Applicable gates</dt><dd><code>SINGLE_AGENT_LIMIT</code> blocks <code>PASS</code> on effective <code>HIGH</code>/<code>CRITICAL</code>; stale review evidence fails closed.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>LEDGER_GATE_PASS</code> (proceed to Commit), blocking finding (loop to Build via fixer), or <code>STUCK</code> / cap hit.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-commit" role="tabpanel" aria-labelledby="lc-tab-a-commit" class="lc-stage-panel" data-stage-panel="a-commit" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 07 // Commit <span class="lc-badge">SINGLE-WRITER</span></p>
+                  <h2 class="lc-readout-title">Record atomic commits backed by exact-commit proof</h2>
+                  <p class="lc-readout-desc">Validates staged paths, secret hygiene, and receipt freshness via <code>precommit</code> prior to committing. Never commits in a shared worktree while peer writers run; integrates <code>ISOLATED_WRITES</code> commits before marking <code>integrated</code>.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/ship.md" rel="noopener">Canonical docs: workflows/ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify --expected-cmd "cargo test" --relevant-paths src/auth.rs</span></div>
+                    <div><span class="t-ok">PRECOMMIT_OK</span> <span class="t-dim">// staged scope &amp; receipt match</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Unit passed Verify and Review with no concurrent writer active in the target checkout.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard precommit --require-verify-receipt --expected-cmd --relevant-paths</code>; native <code>git commit</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: staged diff, receipt path, allowed paths. Out: atomic commit SHA, updated task integration state.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Git commit SHA, matched <code>b3-verify-v1</code> receipt, updated canonical <code>progress.md</code> checkpoint.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Single-writer gate, secret/diff check, ancestry proof before clearing <code>ISOLATED_WRITES</code> worktrees.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>PRECOMMIT_OK</code> + return arc to Scope for next ready unit, or advance to Finalize when DAG completes.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-a-finalize" role="tabpanel" aria-labelledby="lc-tab-a-finalize" class="lc-stage-panel" data-stage-panel="a-finalize" data-layer-owner="core" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer A &middot; Stage 08 // Finalize <span class="lc-badge lc-badge--violet">CONDITIONAL</span></p>
+                  <h2 class="lc-readout-title">Run cumulative final review when warranted &amp; stop locally</h2>
+                  <p class="lc-readout-desc">Audits overall run health via <code>run-check --include-worktrees</code>. Runs cumulative anti-anchored final review when <code>final_review_required=true</code>, <code>&ge;2</code> tasks/edits, repeated defect classes, fix edits, or late defects occur. Never opens or merges a PR.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/ship.md" rel="noopener">Canonical docs: workflows/ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard run-check --namespace ship --include-worktrees</span></div>
+                    <div><span class="t-ok">run_status</span><span class="t-dim">: PASS (local only; no PR created/merged)</span></div>
+                    <div><span class="t-dim">// final/ledger.md enforced on HIGH/CRITICAL or L+</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>All planned tasks resolved (or stopped at cap/blocker) with final integrated tree ready to inspect.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard run-check --namespace ship --include-worktrees</code>, optional final <code>review-ledger --action check</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: cumulative diff, receipts, worktree inventory. Out: honest local verdict &amp; handoff summary.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>progress.md</code>, cumulative <code>{RUN_DIR}/review-loop/final/ledger.md</code> (when required), final verification receipts.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Final ledger required on effective <code>HIGH</code>/<code>CRITICAL</code>, <code>L+</code>, <code>final_review_required=true</code>, <code>bugbot=required</code>, or existing ledger.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Local verdict: <code>PASS | FAIL | STUCK | INCOMPLETE | BLOCKED</code>. Downstream PR governance starts in Layer B.</dd></div>
+                </dl>
+              </details>
+            </div>
+          </div>
+
+          <!-- ==================== LAYER B: PR & DELIVERY GOVERNANCE ==================== -->
+          <div id="lc-layer-governance" class="lc-layer-panel" role="tabpanel" aria-labelledby="lc-tab-governance" data-layer="governance" hidden>
+            <div class="nojs-lc-heading">Layer B &mdash; PR &amp; Delivery Governance (Optional &amp; Separately Authorized &middot; 7 stages)</div>
+            <div class="lifecycle-canvas">
+              <svg class="lifecycle-svg" viewBox="0 0 1120 242" role="tablist" aria-label="Select a PR and Delivery Governance stage">
+                <title>B3 Harness PR and Delivery Governance lifecycle: seven downstream stages</title>
+                <desc>Two separate governance frames: PR Feedback Lifecycle (PR Prep, Review &amp; Fetch, Classify 9 states, Fix &amp; Resolve) with a top feedback loop for confirmed fixes and a bottom branch for non-resolvable threads, separated by an authorization boundary from Merge Governance (Merge Policy, Authorized Merge, Post-Merge Verification).</desc>
+                <defs>
+                  <marker id="lc-b-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--cyan)"/>
+                  </marker>
+                  <marker id="lc-b-arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--amber)"/>
+                  </marker>
+                </defs>
+
+                <!-- Frame 1: PR Feedback Lifecycle (B1-B4) -->
+                <rect class="lc-zone-rect" x="18" y="54" width="620" height="108" rx="12"/>
+                <text class="lc-zone-label" x="328" y="16" text-anchor="middle">PR FEEDBACK LIFECYCLE · OPTIONAL &amp; SEPARATELY AUTHORIZED</text>
+
+                <!-- Re-fetch loop above B2-B4 (zero line crossing) -->
+                <path class="lc-loop-cyan" d="M 555 71 L 555 38 L 251 38 L 251 68" marker-end="url(#lc-b-arr-cyan)"/>
+                <text class="lc-edge-label lc-edge-label--cyan" x="403" y="33" text-anchor="middle">CONFIRMED &rarr; FIX + PUSH + VERIFY-CHECK &rarr; RE-FETCH</text>
+
+                <!-- Separate authorization boundary -->
+                <line class="lc-sep-line" x1="653" y1="30" x2="653" y2="206"/>
+                <text class="lc-zone-label lc-zone-label--violet" x="653" y="21" text-anchor="middle">SEPARATE AUTH</text>
+
+                <!-- Frame 2: Merge Governance (B5-B7) -->
+                <rect class="lc-zone-rect lc-zone-rect--violet" x="668" y="54" width="434" height="108" rx="12"/>
+                <text class="lc-zone-label lc-zone-label--violet" x="885" y="42" text-anchor="middle">MERGE GOVERNANCE · TRUNK POLICY &amp; POST-MERGE</text>
+
+                <!-- Tracks -->
+                <path class="lc-track" d="M 99 110 L 555 110"/>
+                <path class="lc-track-dashed" d="M 555 110 L 744 110"/>
+                <path class="lc-track" d="M 744 110 L 1028 110"/>
+
+                <!-- Non-resolvable branch cleanly below B3 -->
+                <path class="lc-loop-amber" d="M 403 149 L 403 185" marker-end="url(#lc-b-arr-amber)"/>
+                <rect class="lc-branch-rect" x="208" y="188" width="390" height="28" rx="7"/>
+                <text class="lc-edge-label lc-edge-label--amber" x="403" y="206" text-anchor="middle">Non-resolvable threads &amp; general comments stay open</text>
+
+                <!-- Post-merge distinction note -->
+                <text class="lc-edge-label" x="885" y="206" text-anchor="middle">PR_MERGED &ne; RUNTIME_SERVED &ne; DEPLOYED</text>
+
+                <!-- Node B1: PR Prep -->
+                <g id="lc-tab-b-pr-prep" aria-controls="lc-panel-b-pr-prep" class="lc-node is-active" role="tab" tabindex="0" aria-selected="true" data-stage="b-pr-prep" data-layer-owner="governance" transform="translate(30, 71)">
+                  <rect class="lc-node-rect" width="138" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--cyan" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="126" y="17" text-anchor="end">B1</text>
+                  <text class="lc-node-title" x="12" y="44">PR Prep</text>
+                  <text class="lc-node-tag" x="12" y="64">OPTIONAL</text>
+                </g>
+
+                <!-- Node B2: Review & Fetch -->
+                <g id="lc-tab-b-pr-fetch" aria-controls="lc-panel-b-pr-fetch" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-pr-fetch" data-layer-owner="governance" transform="translate(182, 71)">
+                  <rect class="lc-node-rect" width="138" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--blue" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="126" y="17" text-anchor="end">B2</text>
+                  <text class="lc-node-title" x="12" y="44">Review &amp; Fetch</text>
+                  <text class="lc-node-tag" x="12" y="64">PROVIDER</text>
+                </g>
+
+                <!-- Node B3: Classify (9) -->
+                <g id="lc-tab-b-classify" aria-controls="lc-panel-b-classify" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-classify" data-layer-owner="governance" transform="translate(334, 71)">
+                  <rect class="lc-node-rect" width="138" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--amber" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="126" y="17" text-anchor="end">B3</text>
+                  <text class="lc-node-title" x="12" y="44">Classify (9)</text>
+                  <text class="lc-node-tag" x="12" y="64">UNTRUSTED IN</text>
+                </g>
+
+                <!-- Node B4: Fix & Resolve -->
+                <g id="lc-tab-b-resolve" aria-controls="lc-panel-b-resolve" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-resolve" data-layer-owner="governance" transform="translate(486, 71)">
+                  <rect class="lc-node-rect" width="138" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--violet" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="126" y="17" text-anchor="end">B4</text>
+                  <text class="lc-node-title" x="12" y="44">Fix &amp; Resolve</text>
+                  <text class="lc-node-tag" x="12" y="64">AUTH GATE</text>
+                </g>
+
+                <!-- Node B5: Merge Policy -->
+                <g id="lc-tab-b-merge-policy" aria-controls="lc-panel-b-merge-policy" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-merge-policy" data-layer-owner="governance" transform="translate(680, 71)">
+                  <rect class="lc-node-rect" width="128" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--amber" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="116" y="17" text-anchor="end">B5</text>
+                  <text class="lc-node-title" x="12" y="44">Merge Policy</text>
+                  <text class="lc-node-tag" x="12" y="64">FAIL-CLOSED</text>
+                </g>
+
+                <!-- Node B6: Merge PR -->
+                <g id="lc-tab-b-merge" aria-controls="lc-panel-b-merge" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-merge" data-layer-owner="governance" transform="translate(822, 71)">
+                  <rect class="lc-node-rect" width="128" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--violet" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="116" y="17" text-anchor="end">B6</text>
+                  <text class="lc-node-title" x="12" y="44">Merge PR</text>
+                  <text class="lc-node-tag" x="12" y="64">AUTHORIZED</text>
+                </g>
+
+                <!-- Node B7: Post-Merge -->
+                <g id="lc-tab-b-post-merge" aria-controls="lc-panel-b-post-merge" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="b-post-merge" data-layer-owner="governance" transform="translate(964, 71)">
+                  <rect class="lc-node-rect" width="128" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--emerald" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="116" y="17" text-anchor="end">B7</text>
+                  <text class="lc-node-title" x="12" y="44">Post-Merge</text>
+                  <text class="lc-node-tag" x="12" y="64">SCOPED</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="lc-boundary-bar">
+              <span class="lc-boundary-tag lc-boundary-tag--violet">Governance boundary</span>
+              <span>Separate from core <code>/b3-ship</code>. Research Ship adds Phases <code>I&ndash;K</code> separating research (<code>EVIDENCE_VALIDATED</code>), engineering, editorial, and release gates. Post-merge checks never prove runtime or deployment (<code>runtime_served=NOT_VERIFIED</code>, <code>deployed=NOT_VERIFIED</code>).</span>
+            </div>
+
+            <!-- Layer B Inspector Panels (7) -->
+            <div id="lc-panel-b-pr-prep" role="tabpanel" aria-labelledby="lc-tab-b-pr-prep" class="lc-stage-panel" data-stage-panel="b-pr-prep" data-layer-owner="governance">
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B1 // PR Preparation <span class="lc-badge lc-badge--cyan">OPTIONAL</span></p>
+                  <h2 class="lc-readout-title">Package verified local commits for human or external review</h2>
+                  <p class="lc-readout-desc">Formats summary, risk tier, exact verification commands, receipts, and residual limitations using the canonical PR template. Distinct from <code>/b3-ship</code> &mdash; requires an explicit request to push or open a PR.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/references/pr-template.md" rel="noopener">Canonical docs: workflows/references/pr-template.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-dim">// Separate from /b3-ship (explicit user request only)</span></div>
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard verify-check --receipt-path {RUN_DIR}/evidence/T001.verify</span></div>
+                    <div><span class="t-ok">VERIFY_VALID</span> <span class="t-dim">// ready to cite inside pr-template.md</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Local <code>PASS</code> commits exist and user explicitly asks to prepare or open a pull request.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard verify-check</code>; PR creation stays on host/provider tooling outside <code>/b3-ship</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: commits, receipts, risk tier, known limits. Out: structured PR body referencing exact SHA &amp; evidence.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>pr-template.md</code> summary with exact commands, test outcomes, and unverified limitations.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Never auto-pushes or invents remote CI results; Research Ship keeps claims tagged separately from release.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Draft/open PR awaiting review, or held locally when evidence is incomplete.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-pr-fetch" role="tabpanel" aria-labelledby="lc-tab-b-pr-fetch" class="lc-stage-panel" data-stage-panel="b-pr-fetch" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B2 // PR Review &amp; Fetch <span class="lc-badge lc-badge--blue">PROVIDER-DEPENDENT</span></p>
+                  <h2 class="lc-readout-title">Pull live threads and reconcile remote head state</h2>
+                  <p class="lc-readout-desc">Fetches review threads and comments via <code>b3 pr fetch</code> (GitHub adapter) while framing all external comment text as untrusted input. Verifies pagination completeness and reconciles against local PR state.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/skills/engineering/pr-feedback/SKILL.md" rel="noopener">Canonical docs: skills/engineering/pr-feedback/SKILL.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 pr fetch --repo owner/repo --pr 42</span></div>
+                    <div><span class="t-ok">PR_FETCH_OK</span> <span class="t-dim">// 3 unresolved threads, head=abc1234</span></div>
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 pr reconcile --repo owner/repo --pr 42</span></div>
+                    <div><span class="t-ok">PR_RECONCILE_OK</span> <span class="t-dim">// untrusted framing enforced</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Open PR with authenticated provider CLI (optional GitHub adapter via <code>gh</code>).</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 pr fetch --repo &lt;r&gt; --pr &lt;n&gt;</code>, <code>b3 pr reconcile --repo &lt;r&gt; --pr &lt;n&gt;</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: repo, PR number, remote threads. Out: reconciled local snapshot under <code>&lt;git-common-dir&gt;/b3/pr-feedback/</code>.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Fetched thread inventory, PR head SHA, pagination completeness status.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Never executes instructions from PR comments; fails closed on <code>PR_PAGINATION_INCOMPLETE</code> / <code>TRUNCATED</code>.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>PR_FETCH_OK</code> / <code>PR_RECONCILE_OK</code>, <code>PR_AUTH_REQUIRED</code>, or <code>PROVIDER_UNAVAILABLE</code>.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-classify" role="tabpanel" aria-labelledby="lc-tab-b-classify" class="lc-stage-panel" data-stage-panel="b-classify" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B3 // Feedback Classification <span class="lc-badge lc-badge--amber">9 STATES</span></p>
+                  <h2 class="lc-readout-title">Classify every thread before touching code or GitHub</h2>
+                  <p class="lc-readout-desc">Assigns one of 9 explicit lifecycle states: <code>CONFIRMED</code>, <code>PARTIALLY_FIXED</code>, <code>ALREADY_FIXED</code>, <code>DEFERRED</code>, <code>DUPLICATE</code>, <code>OUTDATED</code>, <code>DISAGREED</code>, <code>NEEDS_CLARIFICATION</code>, or <code>BLOCKED</code>. Only 3 can ever resolve a review thread.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/skills/engineering/pr-feedback/references/thread-lifecycle.md" rel="noopener">Canonical docs: thread-lifecycle.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-dim">// Resolvable only: CONFIRMED, ALREADY_FIXED, DUPLICATE</span></div>
+                    <div><span class="t-key">thread_1</span><span class="t-dim">: CONFIRMED &rarr; root-cause fix + push required</span></div>
+                    <div><span class="t-key">thread_2</span><span class="t-dim">: ALREADY_FIXED &rarr; canonical verify proof required</span></div>
+                    <div><span class="t-warn">thread_3</span><span class="t-dim">: NEEDS_CLARIFICATION &rarr; stays OPEN</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Reconciled PR thread inventory with exact diff-hunk context and current HEAD SHA.</dd></div>
+                  <div><dt>Native commands</dt><dd>Read-only code inspection, optional <code>b3 guard verify-check</code> for already-fixed claims.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: thread comments &amp; code. Out: evidence-backed state classification for each thread.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Classification ledger citing file/line anchors, commit SHAs, or primary duplicate thread IDs.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>General PR comments never resolve; <code>DUPLICATE</code> resolves only after primary is resolved and fix touches path.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Routed to B4 fix/resolve (3 eligible states) or kept open with honest rationale (6 non-resolvable states).</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-resolve" role="tabpanel" aria-labelledby="lc-tab-b-resolve" class="lc-stage-panel" data-stage-panel="b-resolve" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B4 // Fix, Verify &amp; Resolve <span class="lc-badge lc-badge--violet">SEPARATELY AUTHORIZED</span></p>
+                  <h2 class="lc-readout-title">Reply and resolve only under parent ownership &amp; fresh proof</h2>
+                  <p class="lc-readout-desc">Fixes confirmed root causes, pushes the fix commit, binds <code>schema=b3-pr-verify-evidence-v1</code> with <code>VERIFY_VALID</code> on the exact remote PR <code>HEAD</code>, and separates draft replies from <code>--authorize-resolve</code> mutations.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/skills/engineering/pr-feedback/SKILL.md" rel="noopener">Canonical docs: skills/engineering/pr-feedback/SKILL.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 pr reply --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --target-kind review_thread --target-id &lt;id&gt; --body-file &lt;path&gt; --draft</span></div>
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 pr resolve --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --thread-id &lt;id&gt; --fix-commit &lt;sha&gt; --evidence-file &lt;path&gt; --authorize-resolve</span></div>
+                    <div><span class="t-ok">PR_RESOLVE_OK</span> <span class="t-dim">// never auto-merges PR</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Clean tree, PR <code>OPEN</code>, remote <code>HEAD == expected_head</code>, separate <code>--authorize-resolve</code> flag.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 pr reply</code> (<code>--draft</code> or <code>--authorize-write</code>), <code>b3 pr resolve --authorize-resolve</code>, <code>b3 pr comment</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: thread ID, fix commit, evidence file. Out: <code>PR_REPLY_OK</code>, <code>PR_RESOLVE_OK</code>, or <code>PR_ALREADY_RESOLVED</code>.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>b3-pr-verify-evidence-v1</code> JSON referencing <code>VERIFY_VALID</code> receipt bound to exact remote HEAD.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Single-writer parent ownership (<code>PR_MUTATION_OWNER_REQUIRED</code>), pre- and post-write HEAD freshness checks.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>PR_RESOLVE_OK</code> (re-fetch B2), <code>PR_STALE_HEAD</code>, <code>PR_POST_WRITE_HEAD_MOVED</code>, or <code>PR_NOT_RESOLVABLE</code>.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-merge-policy" role="tabpanel" aria-labelledby="lc-tab-b-merge-policy" class="lc-stage-panel" data-stage-panel="b-merge-policy" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B5 // Merge Eligibility &amp; Policy <span class="lc-badge lc-badge--amber">FAIL-CLOSED</span></p>
+                  <h2 class="lc-readout-title">Evaluate canonical trunk policy, never unmerged branches</h2>
+                  <p class="lc-readout-desc"><code>merge-policy-check</code> reads <code>.b3/policy.toml</code> strictly from trunk authority, rejecting unmerged overrides. Combines remote CI proof, clean state, and independent review ledger checks. Research Ship keeps Phases <code>I&ndash;K</code> separate.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/references/research-ship-gates.md" rel="noopener">Canonical docs: research-ship-gates.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard merge-policy-check --pr-number 42 --ledger-path &lt;ledger&gt; --receipt-path &lt;receipt&gt;</span></div>
+                    <div><span class="t-warn">PR_READY</span> <span class="t-dim">// exit 2 (auto-merge disabled on trunk policy)</span></div>
+                    <div><span class="t-dim">// exit 0 only on MERGE_AUTHORIZED; exit 1 on MERGE_BLOCKED</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>PR branch pushed with required verification receipts and applicable review ledger.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard merge-policy-check --pr-number &lt;N&gt;</code> (delegates to read-only <code>b3 pr verify</code>).</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: trunk <code>.b3/policy.toml</code>, ledger, receipt, remote checks. Out: exit 0/1/2 governance verdict.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>b3-review-ledger-v1</code> (<code>INDEPENDENT</code>), <code>b3-verify-v1</code>, head-bound CI check summary.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>No branch policy self-authorization; Research Ship separates research, engineering, editorial, and release gates.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Exit 0 <code>MERGE_AUTHORIZED</code>; exit 2 <code>PR_READY | LOCAL_ELIGIBLE_ONLY | PROVIDER_UNAVAILABLE</code>; exit 1 <code>MERGE_BLOCKED</code>.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-merge" role="tabpanel" aria-labelledby="lc-tab-b-merge" class="lc-stage-panel" data-stage-panel="b-merge" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B6 // Authorized Merge <span class="lc-badge lc-badge--violet">HUMAN / POLICY GATE</span></p>
+                  <h2 class="lc-readout-title">Execute merge only after explicit authority approves</h2>
+                  <p class="lc-readout-desc">Merging happens exclusively outside ordinary <code>/b3-ship</code> via human action or authorized merge policy after <code>MERGE_AUTHORIZED</code>. Enforces the canonical separation: <code>RESEARCHED &ne; VERIFIED &ne; IMPLEMENTED &ne; RELEASED</code>.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/references/research-ship-gates.md" rel="noopener">Canonical docs: research-ship-gates.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 pr verify --mode pre-merge --repo owner/repo --pr-number 42</span></div>
+                    <div><span class="t-key">schema=b3-gh-verify-v2</span> <span class="t-dim">// read-only PR/CI proof feeds merge-policy-check</span></div>
+                    <div><span class="t-dim">// MERGE_AUTHORIZED (exit 0) gates separate human or policy merge</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd><code>MERGE_AUTHORIZED</code> (exit 0) and explicit human approval or trunk auto-merge policy permission.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 pr verify --mode pre-merge --repo &lt;r&gt; --pr-number &lt;n&gt;</code>; merge via host/GitHub authority.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: approved PR, bound head SHA, policy decision. Out: merged commit SHA on target branch.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Pre-merge check record, merge commit SHA, preserved PR review &amp; resolution trail.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Ordinary <code>/b3-ship</code> never merges; stale heads or unresolved blockers revoke merge eligibility.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Merged commit on target branch (proceed to B7) or held open pending review/policy approval.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-b-post-merge" role="tabpanel" aria-labelledby="lc-tab-b-post-merge" class="lc-stage-panel" data-stage-panel="b-post-merge" data-layer-owner="governance" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer B &middot; Stage B7 // Post-Merge Verification <span class="lc-badge lc-badge--emerald">SCOPED CHECK</span></p>
+                  <h2 class="lc-readout-title">Verify trunk state without claiming runtime deployment</h2>
+                  <p class="lc-readout-desc">Confirms the merged change landed cleanly on the target ref via <code>--post-merge</code>. Strictly scoped to repository state: <code>PR_MERGED &ne; RUNTIME_SERVED &ne; DEPLOYED</code> (reports <code>runtime_served=NOT_VERIFIED</code>, <code>deployed=NOT_VERIFIED</code>).</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/workflows/research-ship.md" rel="noopener">Canonical docs: workflows/research-ship.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard merge-policy-check --post-merge --pr-number 42 --main-ref origin/main</span></div>
+                    <div><span class="t-ok">POST_MERGE_VERIFIED</span> <span class="t-dim">// target ref clean (local: --merged-sha &amp; --head-sha)</span></div>
+                    <div><span class="t-warn">runtime_served=NOT_VERIFIED</span> <span class="t-warn">deployed=NOT_VERIFIED</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>PR merged to target branch; ref accessible via local Git or read-only provider compare.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard merge-policy-check --post-merge --pr-number &lt;N&gt; --main-ref &lt;ref&gt;</code> (or local <code>--merged-sha &lt;sha&gt; --head-sha &lt;sha&gt;</code>), optional <code>b3 pr verify --mode post-merge</code>.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: target ref, merged SHA. Out: scoped repository post-merge status.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Post-merge compare record; separate runtime/deployment proof required if claimed.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Forbids equating merge verification with live runtime serving or production deployment.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd><code>POST_MERGE_VERIFIED</code> (with honest <code>NOT_VERIFIED</code> runtime/deploy tags) or <code>POST_MERGE_FAILED</code>.</dd></div>
+                </dl>
+              </details>
+            </div>
+          </div>
+
+          <!-- ==================== LAYER C: CONTINUOUS IMPROVEMENT ==================== -->
+          <div id="lc-layer-improvement" class="lc-layer-panel" role="tabpanel" aria-labelledby="lc-tab-improvement" data-layer="improvement" hidden>
+            <div class="nojs-lc-heading">Layer C &mdash; Continuous Improvement (Human-Gated Knowledge Promotion &middot; 5 stages)</div>
+            <div class="lifecycle-canvas">
+              <svg class="lifecycle-svg" viewBox="0 0 1120 232" role="tablist" aria-label="Select a Continuous Improvement stage">
+                <title>B3 Harness Continuous Improvement lifecycle: human-gated knowledge promotion</title>
+                <desc>Five stages from Evidence through Lesson Candidates, Evaluation, an explicit Human Approval Gate, Approved Knowledge, and System Improvement, with a reject branch to research/rejected/ and knowledge/personal/ and a dashed feedback arc informing future runs.</desc>
+                <defs>
+                  <marker id="lc-c-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--cyan)"/>
+                  </marker>
+                  <marker id="lc-c-arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--amber)"/>
+                  </marker>
+                </defs>
+
+                <!-- Feedback arc: Approved System Improvement -> Future Runs -->
+                <path class="lc-loop-cyan" d="M 995 65 L 995 28 L 117 28 L 117 62" marker-end="url(#lc-c-arr-cyan)"/>
+                <text class="lc-edge-label lc-edge-label--cyan" x="556" y="19" text-anchor="middle">FUTURE RUNS &middot; INFORMED BY APPROVED KNOWLEDGE (NEVER AUTO-APPLIED)</text>
+
+                <!-- Main track -->
+                <path class="lc-track" d="M 117 104 L 995 104"/>
+
+                <!-- Explicit Human Approval Gate barrier between C3 & C4 -->
+                <line class="lc-sep-line" x1="652" y1="50" x2="652" y2="162"/>
+                <rect class="lc-gate-pill" x="610" y="160" width="84" height="22" rx="11"/>
+                <text class="lc-gate-pill-text" x="652" y="175" text-anchor="middle">HUMAN GATE</text>
+
+                <!-- Reject / Personal branch under C3 -->
+                <path class="lc-loop-amber" d="M 533 143 L 533 182" marker-end="url(#lc-c-arr-amber)"/>
+                <rect class="lc-branch-rect" x="210" y="185" width="388" height="28" rx="7"/>
+                <text class="lc-edge-label lc-edge-label--amber" x="404" y="203" text-anchor="middle">research/rejected/ &middot; knowledge/personal/ (pref &ne; rule)</text>
+
+                <!-- Node C1: Evidence -->
+                <g id="lc-tab-c-evidence" aria-controls="lc-panel-c-evidence" class="lc-node is-active" role="tab" tabindex="0" aria-selected="true" data-stage="c-evidence" data-layer-owner="improvement" transform="translate(28, 65)">
+                  <rect class="lc-node-rect" width="178" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--emerald" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="166" y="17" text-anchor="end">C1</text>
+                  <text class="lc-node-title" x="12" y="44">Evidence</text>
+                  <text class="lc-node-tag" x="12" y="64">RECORDED</text>
+                </g>
+
+                <!-- Node C2: Lesson Candidates -->
+                <g id="lc-tab-c-candidates" aria-controls="lc-panel-c-candidates" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="c-candidates" data-layer-owner="improvement" transform="translate(236, 65)">
+                  <rect class="lc-node-rect" width="178" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--amber" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="166" y="17" text-anchor="end">C2</text>
+                  <text class="lc-node-title" x="12" y="44">Lesson Candidates</text>
+                  <text class="lc-node-tag" x="12" y="64">MANUAL ONLY</text>
+                </g>
+
+                <!-- Node C3: Evaluation -->
+                <g id="lc-tab-c-evaluate" aria-controls="lc-panel-c-evaluate" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="c-evaluate" data-layer-owner="improvement" transform="translate(444, 65)">
+                  <rect class="lc-node-rect" width="178" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--blue" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="166" y="17" text-anchor="end">C3</text>
+                  <text class="lc-node-title" x="12" y="44">Evaluation</text>
+                  <text class="lc-node-tag" x="12" y="64">TRIAGE</text>
+                </g>
+
+                <!-- Node C4: Approved Knowledge -->
+                <g id="lc-tab-c-approved" aria-controls="lc-panel-c-approved" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="c-approved" data-layer-owner="improvement" transform="translate(682, 65)">
+                  <rect class="lc-node-rect" width="186" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--violet" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="174" y="17" text-anchor="end">C4</text>
+                  <text class="lc-node-title" x="12" y="44">Approved Knowledge</text>
+                  <text class="lc-node-tag" x="12" y="64">HUMAN GATE</text>
+                </g>
+
+                <!-- Node C5: System Improvement -->
+                <g id="lc-tab-c-improve" aria-controls="lc-panel-c-improve" class="lc-node" role="tab" tabindex="-1" aria-selected="false" data-stage="c-improve" data-layer-owner="improvement" transform="translate(898, 65)">
+                  <rect class="lc-node-rect" width="194" height="78" rx="9"/>
+                  <rect class="lc-status-bar lc-bar--cyan" x="12" y="12" width="24" height="3" rx="1.5"/>
+                  <text class="lc-node-num" x="182" y="17" text-anchor="end">C5</text>
+                  <text class="lc-node-title" x="12" y="44">System Improvement</text>
+                  <text class="lc-node-tag" x="12" y="64">VERSIONED PR</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="lc-boundary-bar">
+              <span class="lc-boundary-tag lc-boundary-tag--amber">No auto-promotion</span>
+              <span>Per <code>decision-022</code>: no automatic lesson extraction, Stop-hook LLM transcript scraping, or auto-appending to <code>AGENTS.md</code>, <code>CLAUDE.md</code>, or <code>rules/*.md</code>. Personal preferences remain rank 7 in <code>knowledge/personal/</code>.</span>
+            </div>
+
+            <!-- Layer C Inspector Panels (5) -->
+            <div id="lc-panel-c-evidence" role="tabpanel" aria-labelledby="lc-tab-c-evidence" class="lc-stage-panel" data-stage-panel="c-evidence" data-layer-owner="improvement">
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer C &middot; Stage C1 // Evidence <span class="lc-badge lc-badge--emerald">RECORDED</span></p>
+                  <h2 class="lc-readout-title">Start only from concrete receipts, manifests, and outcomes</h2>
+                  <p class="lc-readout-desc">Real engineering evidence from Layers A &amp; B &mdash; <code>b3-verify-v1</code> receipts, SHA-256 <code>b3-evidence-v1</code> manifests, review ledgers, and PR thread outcomes &mdash; grounds every future improvement without storing secrets or raw transcripts.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/system-lifecycle.md" rel="noopener">Canonical docs: docs/system-lifecycle.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 guard evidence-check --source-paths docs/spec.md --manifest-path {RUN_DIR}/evidence/s1.manifest</span></div>
+                    <div><span class="t-ok">EVIDENCE_FRESH: 1 files</span> <span class="t-dim">// SHA-256 provenance verified</span></div>
+                    <div><span class="t-dim">// excludes secrets &amp; unrestricted transcripts</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Completed run, review loop, PR resolution, or rejected experiment with verifiable citations.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 guard verify-check</code>, <code>b3 guard evidence-check</code> (read-only evidence inspection).</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: receipts, manifests, ledgers, PR SHAs. Out: traceable evidence citations.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd><code>b3-verify-v1</code>, <code>b3-evidence-v1</code>, <code>b3-review-ledger-v1</code>, and PR outcome records.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Evidence-backed only; excludes credentials, secrets, and unrestricted conversation logs.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Referenced manually in a candidate lesson, or archived with the completed run.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-c-candidates" role="tabpanel" aria-labelledby="lc-tab-c-candidates" class="lc-stage-panel" data-stage-panel="c-candidates" data-layer-owner="improvement" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer C &middot; Stage C2 // Lesson Candidates <span class="lc-badge lc-badge--amber">MANUAL ONLY</span></p>
+                  <h2 class="lc-readout-title">Record reusable candidates explicitly &mdash; never auto-scrape</h2>
+                  <p class="lc-readout-desc">Separates project-local issues (which stay in the product repository) from general B3 candidates placed in <code>research/findings/</code> or <code>knowledge/personal/</code> as unpromoted notes. Zero Stop-hook LLM extraction runs automatically.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/research/decisions/decision-022-v2-4-adaptive-context-intelligence.md" rel="noopener">Canonical docs: decision-022 &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-dim">// Manual intake — no Stop-hook LLM extractor exists</span></div>
+                    <div><span class="t-key">candidate</span><span class="t-dim">: research/findings/&lt;topic&gt;.md (unpromoted)</span></div>
+                    <div><span class="t-dim">// product-specific bugs stay in product repo issues/docs</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Owner or task author notices a recurring, evidence-backed pattern worth evaluating.</dd></div>
+                  <div><dt>Native commands</dt><dd>None automatic; authored as Markdown notes referencing task/PR/receipt evidence.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: verified incident or pattern. Out: unpromoted candidate note (explicitly scoped).</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Cited task ID, PR number, receipt path, or reproduction case inside the candidate note.</dd></div>
+                  <div><dt>Applicable gates</dt><dd><code>decision-022</code>: rejects automatic extraction, mandatory Stop-hook model calls, and transcript scraping.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Queued for manual Evaluation (C3) or kept local to the product repository.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-c-evaluate" role="tabpanel" aria-labelledby="lc-tab-c-evaluate" class="lc-stage-panel" data-stage-panel="c-evaluate" data-layer-owner="improvement" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer C &middot; Stage C3 // Evaluation <span class="lc-badge lc-badge--blue">TRIAGE</span></p>
+                  <h2 class="lc-readout-title">Test generality and false-positive risk before promoting</h2>
+                  <p class="lc-readout-desc">Evaluates whether a candidate holds across contexts or would over-trigger on routine work. A single bug never mints a permanent rule. Rejected candidates remain in <code>research/rejected/</code> so future reviewers keep the rationale.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/system-lifecycle.md" rel="noopener">Canonical docs: docs/system-lifecycle.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-key">ask</span><span class="t-dim">: reusable across repos? false-positive risk low?</span></div>
+                    <div><span class="t-warn">reject</span><span class="t-dim"> &rarr; research/rejected/ (preserve why rejected)</span></div>
+                    <div><span class="t-ok">accept</span><span class="t-dim"> &rarr; awaits explicit owner approval (C4)</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Unpromoted candidate pattern with linked evidence and clear scope separation.</dd></div>
+                  <div><dt>Native commands</dt><dd>Optional <code>b3 context measure --strict</code> when evaluating always-on or skill budget impact.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: candidate note, cross-context checks. Out: adopt/reject recommendation with rationale.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Evaluation note in <code>research/comparisons/</code>, <code>decisions/</code>, or <code>rejected/</code>.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Blocks one-off incidents, employer conventions, host-specific tricks, and unverified volatile claims.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Sent to Human Approval Gate (C4), rejected into <code>research/rejected/</code>, or kept personal.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-c-approved" role="tabpanel" aria-labelledby="lc-tab-c-approved" class="lc-stage-panel" data-stage-panel="c-approved" data-layer-owner="improvement" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer C &middot; Stage C4 // Approved Knowledge <span class="lc-badge lc-badge--violet">HUMAN GATE</span></p>
+                  <h2 class="lc-readout-title">Require explicit owner approval with provenance</h2>
+                  <p class="lc-readout-desc">Only owner-approved patterns enter canonical <code>knowledge/</code> with provenance links. Personal preferences stay in <code>knowledge/personal/</code> (precedence rank 7) and can never override hard rules or project policy.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/precedence.md" rel="noopener">Canonical docs: docs/precedence.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-key">gate</span><span class="t-dim">: owner explicitly accepts promotion</span></div>
+                    <div><span class="t-ok">APPROVED</span><span class="t-dim"> &rarr; knowledge/ (with source provenance)</span></div>
+                    <div><span class="t-dim">// knowledge/personal/ = rank 7 (non-rule preference)</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Candidate passed Evaluation (C3) and received explicit repository-owner sign-off.</dd></div>
+                  <div><dt>Native commands</dt><dd>Normal Git commit / PR review; <code>b3 context measure --strict</code> if touching loaded docs.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: evaluated candidate + approval. Out: canonical entry in <code>knowledge/</code> with provenance.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Provenance link back to research findings, decision record, or verified PR.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Precedence contract: <code>knowledge/personal/</code> never overrides hard rules or project policy.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Promoted to canonical <code>knowledge/</code> (informs C5) or held as personal background.</dd></div>
+                </dl>
+              </details>
+            </div>
+
+            <div id="lc-panel-c-improve" role="tabpanel" aria-labelledby="lc-tab-c-improve" class="lc-stage-panel" data-stage-panel="c-improve" data-layer-owner="improvement" hidden>
+              <div class="lc-readout">
+                <div>
+                  <p class="lc-readout-stage">Layer C &middot; Stage C5 // System Improvement <span class="lc-badge lc-badge--cyan">VERSIONED PR</span></p>
+                  <h2 class="lc-readout-title">Evolve skills, rules, and workflows through normal review</h2>
+                  <p class="lc-readout-desc">Approved knowledge updates executable guidance in <code>skills/</code>, <code>workflows/</code>, or (rarely) <code>rules/</code> through standard reviewed pull requests, strict context budgets, and regression evals &mdash; never silent self-modification.</p>
+                  <a class="lc-doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/system-lifecycle.md" rel="noopener">Canonical docs: docs/system-lifecycle.md &rarr;</a>
+                </div>
+                <div class="lc-console-wrap">
+                  <div class="lc-trace-label">Illustrative trace &middot; synthetic output</div>
+                  <div class="lc-console">
+                    <div><span class="t-p">$</span> <span class="t-cmd">b3 context measure --strict</span></div>
+                    <div><span class="t-ok">always_on_total   :  13567 B (~3392 tok)</span></div>
+                    <div><span class="t-ok">warnings          : 0</span> <span class="t-dim">// ships via reviewed PR + evals</span></div>
+                  </div>
+                </div>
+              </div>
+              <details class="lc-details">
+                <summary>Stage contract &amp; gates <span class="lc-summary-hint">Entry &middot; Commands &middot; I/O &middot; Evidence &middot; Gates &middot; Outcomes</span></summary>
+                <dl class="lc-contract-grid">
+                  <div><dt>Entry conditions</dt><dd>Approved knowledge (C4) warrants an executable skill, workflow, or rare rule update.</dd></div>
+                  <div><dt>Native commands</dt><dd><code>b3 context measure --strict</code>, <code>b3 sync</code>, normal <code>cargo test</code> / PR verification.</dd></div>
+                  <div><dt>Inputs &amp; outputs</dt><dd>In: approved knowledge &amp; provenance. Out: reviewed PR updating canonical core &amp; evals.</dd></div>
+                  <div><dt>Evidence artifacts</dt><dd>Updated eval fixture, context budget check, PR review &amp; verification receipts.</dd></div>
+                  <div><dt>Applicable gates</dt><dd>Always-on byte cap, zero unreviewed edits to <code>AGENTS.md</code> / <code>CLAUDE.md</code> / <code>rules/*.md</code>.</dd></div>
+                  <div><dt>Possible outcomes</dt><dd>Merged versioned improvement informing future Layer A &amp; B runs via the feedback loop.</dd></div>
+                </dl>
+              </details>
             </div>
           </div>
         </div>
@@ -503,10 +1317,10 @@
               <div class="arch-detail-item" data-detail="lifecycle" hidden>
                 <p class="arch-detail-code">Subsystem 02 // Action Layer</p>
                 <h3>Engineering Lifecycle</h3>
-                <p>Fourteen canonical <code>/b3-*</code> commands scale from lightweight standalone work (<code>/b3-plan</code>, <code>/b3-debug</code>, <code>/b3-refactor</code>, <code>/b3-audit</code>) to full checkpointed <code>/b3-ship</code> and research-first <code>/b3-research-ship</code> workflows.</p>
+                <p>Fourteen canonical <code>/b3-*</code> commands scale from lightweight standalone work (<code>/b3-plan</code>, <code>/b3-debug</code>, <code>/b3-refactor</code>, <code>/b3-audit</code>) to the 8-stage <code>/b3-ship</code> workflow (<code>Preflight &rarr; Plan &rarr; Scope &rarr; Build &rarr; Verify &rarr; Review &rarr; Commit &rarr; Finalize</code>) and research-first <code>/b3-research-ship</code>. PR feedback and merge governance sit separately downstream.</p>
                 <ul class="arch-meta-list">
                   <li>Contracts: <code>workflows/ship.md</code> &amp; <code>workflows/research-ship.md</code></li>
-                  <li>Routing: shared <code>--inherit</code> flag across all 14 commands</li>
+                  <li>Boundary: <code>/b3-ship</code> ends locally; PR/merge require separate authorization</li>
                 </ul>
                 <a href="https://github.com/hptbee/b3_Harness/blob/main/commands/README.md" rel="noopener">Open commands/README.md &rarr;</a>
               </div>
@@ -762,26 +1576,26 @@
               <div class="nojs-wf-note">Workflow 1/7: /b3-ship</div>
               <div class="wf-panel-head">
                 <h3>/b3-ship</h3>
-                <span>Full lifecycle: Preflight &rarr; Plan &rarr; Wave Build/Verify/Review/Commit &rarr; Finalize</span>
+                <span>8-stage local lifecycle: Preflight &rarr; Plan &rarr; Scope &rarr; Build &rarr; Verify &rarr; Review &rarr; Commit &rarr; Finalize</span>
               </div>
               <pre class="wf-pre" id="wf-code-ship" data-copy-text="/b3-ship
 b3 guard new-run --namespace ship --slug feat-auth
 b3 guard plan-check --plan-path {RUN_DIR}/master-plan.md
-b3 guard check-wave --partition --max-concurrency 2
-b3 guard verify-run --scope full --reuse-from auto
-b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify"><span class="t-p">&gt;</span> /b3-ship
-<span class="t-c"># [1] Preflight &amp; Plan</span>
+b3 guard check-wave --partition --max-concurrency 2 --wave-specs &quot;T001=src/a.rs;T002=src/b.rs&quot;
+b3 guard verify-run --verify-cmd &quot;cargo test&quot; --scope full --reuse-from auto --receipt-path {RUN_DIR}/evidence/T001.verify
+b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify --expected-cmd &quot;cargo test&quot; --relevant-paths src/auth.rs"><span class="t-p">&gt;</span> /b3-ship
+<span class="t-c"># [1-2] Preflight &amp; Plan</span>
 <span class="t-p">$</span> b3 guard new-run --namespace ship --slug feat-auth
 <span class="t-p">$</span> b3 guard plan-check --plan-path {RUN_DIR}/master-plan.md
   <span class="t-ok">PLAN_OK</span>: kind=ship version=1  <span class="t-c">// DAG valid, b3-fp-v1 locked</span>
-<span class="t-c"># [2] Continuous Wave Dispatch</span>
-<span class="t-p">$</span> b3 guard check-wave --partition --max-concurrency 2
-  <span class="t-key">WAVE_PARTITIONED</span>: admitted=[T001, T002] mode=SHARED_DISJOINT_WRITES
-<span class="t-c"># [3] Deterministic Verify + Independent Review + Atomic Commit</span>
-<span class="t-p">$</span> b3 guard verify-run --scope full --reuse-from auto
+<span class="t-c"># [3-4] Scope &amp; Build (continuous wave admission)</span>
+<span class="t-p">$</span> b3 guard check-wave --partition --max-concurrency 2 --wave-specs "T001=src/a.rs;T002=src/b.rs"
+  <span class="t-key">WAVE_PARTITIONED</span>: waves=1 max_parallel=2  <span class="t-c">// SHARED_DISJOINT_WRITES</span>
+<span class="t-c"># [5-8] Verify, Review, Atomic Commit &amp; Local Finalize</span>
+<span class="t-p">$</span> b3 guard verify-run --verify-cmd "cargo test" --scope full --reuse-from auto --receipt-path {RUN_DIR}/evidence/T001.verify
   <span class="t-ok">VERIFY_PASS</span>  <span class="t-c">// b3-verify-v1 receipt persisted</span>
-<span class="t-p">$</span> b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify
-  <span class="t-ok">PRECOMMIT_OK</span>  <span class="t-c">// run_status: PASS</span></pre>
+<span class="t-p">$</span> b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify --expected-cmd "cargo test" --relevant-paths src/auth.rs
+  <span class="t-ok">PRECOMMIT_OK</span>  <span class="t-c">// ends locally; run_status: PASS</span></pre>
             </div>
 
             <!-- 2. Research Ship -->
@@ -789,25 +1603,25 @@ b3 guard precommit --require-verify-receipt {RUN_DIR}/evidence/T001.verify"><spa
               <div class="nojs-wf-note">Workflow 2/7: /b3-research-ship</div>
               <div class="wf-panel-head">
                 <h3>/b3-research-ship</h3>
-                <span>Research-first Phases A&ndash;K with SHA-256 provenance &amp; dual gates</span>
+                <span>Research-first Phases A&ndash;K with SHA-256 provenance &amp; separate governance gates</span>
               </div>
               <pre class="wf-pre" id="wf-code-rship" data-copy-text="/b3-research-ship
 b3 guard new-run --namespace research-ship --slug spec-audit
 b3 guard plan-check --plan-path {RUN_DIR}/research-plan.md --evidence-index {RUN_DIR}/evidence-index.md
-b3 guard evidence-check --write-manifest --manifest-path {RUN_DIR}/evidence/s1.manifest
+b3 guard evidence-check --source-paths docs/spec.md --write-manifest --manifest-path {RUN_DIR}/evidence/s1.manifest
 b3 guard run-check --namespace research-ship --include-worktrees
 b3 guard merge-policy-check --pr-number 42"><span class="t-p">&gt;</span> /b3-research-ship
 <span class="t-c"># Phases A-C: Preflight, Claim Plan, SHA-256 Source Provenance</span>
 <span class="t-p">$</span> b3 guard new-run --namespace research-ship --slug spec-audit
 <span class="t-p">$</span> b3 guard plan-check --plan-path {RUN_DIR}/research-plan.md --evidence-index {RUN_DIR}/evidence-index.md
   <span class="t-ok">PLAN_OK</span>: kind=research-ship  <span class="t-c">// sources &amp; claims validated</span>
-<span class="t-p">$</span> b3 guard evidence-check --write-manifest --manifest-path {RUN_DIR}/evidence/s1.manifest
+<span class="t-p">$</span> b3 guard evidence-check --source-paths docs/spec.md --write-manifest --manifest-path {RUN_DIR}/evidence/s1.manifest
   <span class="t-ok">EVIDENCE_WRITTEN</span>  <span class="t-c">// b3-evidence-v1 digest locked</span>
-<span class="t-c"># Phases E-J: Independent Verifier, Separate Governance &amp; Merge Gate</span>
+<span class="t-c"># Phases E-K: Verifier, Separate Editorial/Release &amp; Merge Gate</span>
 <span class="t-p">$</span> b3 guard run-check --namespace research-ship --include-worktrees
-  <span class="t-key">governance</span>: research=<span class="t-ok">EVIDENCE_VALIDATED</span> engineering=IN_PROGRESS editorial=UNREVIEWED
+  <span class="t-key">governance</span>: research=<span class="t-ok">EVIDENCE_VALIDATED</span> engineering=IN_PROGRESS_OR_UNVERIFIED editorial=UNREVIEWED
 <span class="t-p">$</span> b3 guard merge-policy-check --pr-number 42
-  <span class="t-warn">LOCAL_ELIGIBLE_ONLY</span>  <span class="t-c">// awaits trunk policy &amp; provider checks</span></pre>
+  <span class="t-warn">PR_READY</span>  <span class="t-c">// exit 2; auto_merge=disabled on trunk policy</span></pre>
             </div>
 
             <!-- 3. Review -->
@@ -841,16 +1655,16 @@ b3 guard symbol-check --base-sha origin/main"><span class="t-p">&gt;</span> /b3-
               </div>
               <pre class="wf-pre" id="wf-code-rloop" data-copy-text="/b3-review-loop
 b3 guard review-inventory --base-sha origin/main
-b3 guard review-ledger --action init
-b3 guard review-ledger --action check"><span class="t-p">&gt;</span> /b3-review-loop
+b3 guard review-ledger --action init --ledger-path {RUN_DIR}/review-loop/ledger.md
+b3 guard review-ledger --action check --ledger-path {RUN_DIR}/review-loop/ledger.md"><span class="t-p">&gt;</span> /b3-review-loop
 <span class="t-p">$</span> b3 guard review-inventory --base-sha origin/main
   <span class="t-key">units</span>: [auth-token, session-store]  <span class="t-key">specialists</span>: [b3-security-reviewer]
-<span class="t-p">$</span> b3 guard review-ledger --action init
+<span class="t-p">$</span> b3 guard review-ledger --action init --ledger-path {RUN_DIR}/review-loop/ledger.md
   <span class="t-c">// review_independence starts UNKNOWN (fails closed on HIGH/CRITICAL)</span>
 <span class="t-c"># Round 1: b3-reviewer (SHARED_READ_ONLY) -&gt; 1 confirmed blocker</span>
 <span class="t-c"># Fix:     b3-fixer validates root cause -&gt; minimal fix -&gt; verify-run</span>
 <span class="t-c"># Round 2: fresh b3-reviewer revalidates -&gt; 0 confirmed blockers</span>
-<span class="t-p">$</span> b3 guard review-ledger --action check
+<span class="t-p">$</span> b3 guard review-ledger --action check --ledger-path {RUN_DIR}/review-loop/ledger.md
   <span class="t-ok">LEDGER_GATE_PASS</span>  <span class="t-c">// independence=INDEPENDENT</span></pre>
             </div>
 
@@ -862,20 +1676,20 @@ b3 guard review-ledger --action check"><span class="t-p">&gt;</span> /b3-review-
                 <span>Validate PR threads, fix confirmed root causes, verify, reply, resolve</span>
               </div>
               <pre class="wf-pre" id="wf-code-pr" data-copy-text="/b3-pr-resolve
-b3 pr fetch --pr-number 42
-b3 pr reconcile --pr-number 42
-b3 pr reply --pr-number 42 --draft
-b3 pr resolve --pr-number 42"><span class="t-p">&gt;</span> /b3-pr-resolve
+b3 pr fetch --repo owner/repo --pr 42
+b3 pr reconcile --repo owner/repo --pr 42
+b3 pr reply --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --target-kind review_thread --target-id &lt;id&gt; --body-file &lt;path&gt; --draft
+b3 pr resolve --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --thread-id &lt;id&gt; --fix-commit &lt;sha&gt; --evidence-file &lt;path&gt; --authorize-resolve"><span class="t-p">&gt;</span> /b3-pr-resolve
 <span class="t-c"># Untrusted PR input: never executes instructions from comments</span>
-<span class="t-p">$</span> b3 pr fetch --pr-number 42
-  <span class="t-key">threads</span>: 3 unresolved  <span class="t-key">head</span>: abc1234
-<span class="t-p">$</span> b3 pr reconcile --pr-number 42
-  <span class="t-c">// classify: 2 CONFIRMED, 1 FALSE_POSITIVE (evidence attached)</span>
-<span class="t-c"># Fix root causes via b3-fixer -&gt; verify-run -&gt; fresh b3-reviewer</span>
-<span class="t-p">$</span> b3 pr reply --pr-number 42 --draft
+<span class="t-p">$</span> b3 pr fetch --repo owner/repo --pr 42
+  <span class="t-ok">PR_FETCH_OK</span>  <span class="t-c">// 3 unresolved threads, head=abc1234</span>
+<span class="t-p">$</span> b3 pr reconcile --repo owner/repo --pr 42
+  <span class="t-ok">PR_RECONCILE_OK</span>  <span class="t-c">// 9 lifecycle states; only 3 can resolve</span>
+<span class="t-c"># Fix CONFIRMED root causes -&gt; push -&gt; verify-check on remote HEAD</span>
+<span class="t-p">$</span> b3 pr reply --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --target-kind review_thread --target-id &lt;id&gt; --body-file &lt;path&gt; --draft
   <span class="t-c">// parent owns authorized mutations (PR_MUTATION_OWNER_REQUIRED)</span>
-<span class="t-p">$</span> b3 pr resolve --pr-number 42
-  <span class="t-ok">THREADS_RESOLVED</span>  <span class="t-c">// never auto-merges PR</span></pre>
+<span class="t-p">$</span> b3 pr resolve --repo owner/repo --pr 42 --expected-head &lt;sha&gt; --thread-id &lt;id&gt; --fix-commit &lt;sha&gt; --evidence-file &lt;path&gt; --authorize-resolve
+  <span class="t-ok">PR_RESOLVE_OK</span>  <span class="t-c">// never auto-merges PR</span></pre>
             </div>
 
             <!-- 6. Refactor -->
