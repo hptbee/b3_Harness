@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="B3 Harness emblem">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#11161c" stroke="#2c3744" stroke-width="2"/>
-  <rect x="10" y="13" width="6" height="38" rx="2" fill="#e59a24"/>
-  <text x="38" y="42" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" font-size="28" letter-spacing="-1.5" fill="#edf1f5">B3</text>
+  <defs>
+    <linearGradient id="b3-rail" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#070a10" stroke="#223047" stroke-width="2"/>
+  <rect x="11" y="13" width="5.5" height="38" rx="2.75" fill="url(#b3-rail)"/>
+  <text x="38.5" y="42.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" font-size="27.5" letter-spacing="-1.6" fill="#f1f5f9">B3</text>
 </svg>
