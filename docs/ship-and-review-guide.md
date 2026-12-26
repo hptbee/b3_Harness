@@ -11,6 +11,8 @@ Visual architecture, execution flow, and context-optimization reference for adap
 
 **Task Size** and **Risk Level** are independent dimensions ([`../workflows/references/dispatch-naming.md`](../workflows/references/dispatch-naming.md), [`../review-loop/strategy.md`](../review-loop/strategy.md)): size and dependencies govern execution strategy and partitioning, while risk independently governs verification and specialist review depth.
 
+L0 Direct, L1 Guided, L2 Coordinated, L3 Critical describe compositions of existing execution gates (guidance depth, model/effort, risk, ownership and isolation), not new runtime enums or hierarchical review L0-L4. A small risky edit can require deeper gates; the labels grant no permission or waiver.
+
 ```mermaid
 flowchart TD
     Intake["Task Intake (Scope / Unit Readiness)"] --> SizeAxis["Independent Dimension 1: Task Size (XS | S | M | L | XL | XXL)"]
