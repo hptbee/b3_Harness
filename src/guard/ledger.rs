@@ -747,6 +747,21 @@ fn is_valid_bugbot_scope(s: &str) -> bool {
     )
 }
 
+// One lazy digest for a captured snapshot and fixed inputs; evidence keys remain independent.
+fn lazy_full_scope_hash(
+    mut compute: impl FnMut() -> Result<String, B3Error>,
+) -> impl FnMut() -> Result<String, B3Error> {
+    let mut digest: Option<String> = None;
+    move || {
+        if let Some(value) = &digest {
+            return Ok(value.clone());
+        }
+        let value = compute()?;
+        digest = Some(value.clone());
+        Ok(value)
+    }
+}
+
 fn cross_unit_scope_paths(tracked_paths: &[String]) -> &[String] {
     // Always hash all tracked reviewed + risk-bearing noise files (not contract_files alone)
     // so post-L3 edits to any non-contract unit or risky noise file invalidate cross_unit_status.
@@ -2509,11 +2524,8 @@ fn assert_no_bugbot_mode_downgrade(
 }
 
 fn validate_ledger_specialist_hashes(
-    root: &Path,
     ledger: &ReviewLedger,
-    tree_snap: &RepoTreeSnapshot<'_>,
-    tracked_paths: &[String],
-    ign_paths: &[String],
+    full_scope_hash: &mut impl FnMut() -> Result<String, B3Error>,
 ) -> Result<(), B3Error> {
     let ledger_rev_sp = ledger
         .meta
@@ -2526,7 +2538,7 @@ fn validate_ledger_specialist_hashes(
         .map(String::as_str)
         .filter(|s| !s.is_empty() && *s != "none");
     if ledger_rev_sp.is_some() || ledger_sp_rat.is_some() {
-        let cur_sp_hash = tree_snap.scope_paths_tree_hash(root, tracked_paths, ign_paths)?;
+        let cur_sp_hash = full_scope_hash()?;
         if ledger_rev_sp.is_some() {
             let recorded_sp_hash = ledger
                 .meta
@@ -3247,7 +3259,10 @@ fn invoke_review_ledger_check_inner(
         }
     }
 
-    validate_ledger_specialist_hashes(root, &ledger, &tree_snap, &tracked_paths, ign_paths)?;
+    let mut full_scope_hash = lazy_full_scope_hash(|| {
+        tree_snap.scope_paths_tree_hash(root, cross_unit_scope_paths(&tracked_paths), ign_paths)
+    });
+    validate_ledger_specialist_hashes(&ledger, &mut full_scope_hash)?;
     // Enforce specialists contributed by noise files (files outside any unit)
     // consistently whether ordinary review units exist (`unit_count > 0`) or not (`unit_count == 0`).
     validate_noise_specialists(&live_scope, &ledger)?;
@@ -3263,8 +3278,7 @@ fn invoke_review_ledger_check_inner(
             ));
         }
         "REVIEWED" => {
-            let cu_paths = cross_unit_scope_paths(&tracked_paths);
-            let cur_cu_hash = tree_snap.scope_paths_tree_hash(root, cu_paths, ign_paths)?;
+            let cur_cu_hash = full_scope_hash()?;
             if cur_cu_hash != ledger.meta["cross_unit_tree_hash"] {
                 return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
             }
@@ -3324,8 +3338,7 @@ fn invoke_review_ledger_check_inner(
                     .get("final_review_tree_hash")
                     .map(String::as_str)
                     .unwrap_or("none");
-                let cur_fr_hash =
-                    tree_snap.scope_paths_tree_hash(root, &tracked_paths, ign_paths)?;
+                let cur_fr_hash = full_scope_hash()?;
                 if cur_fr_hash != recorded_fr_hash {
                     return Err(fail("LEDGER_STALE: final_review invalidated", 2));
                 }
@@ -3902,6 +3915,12 @@ pub(crate) fn check_ledger_effective_run_gates(
         None
     };
 
+    let mut full_scope_hash = lazy_full_scope_hash(|| {
+        tree_snap
+            .as_ref()
+            .expect("tree_snap built for required review")
+            .scope_paths_tree_hash(repo_root, tracked_paths, &eff_ign)
+    });
     match cu_st {
         "BLOCKED" => return Err(fail("LEDGER_BLOCKED: cross_unit blocked", 2)),
         "STALE" => return Err(fail("LEDGER_STALE: cross_unit stale", 2)),
@@ -3911,10 +3930,7 @@ pub(crate) fn check_ledger_effective_run_gates(
                 .get("cross_unit_tree_hash")
                 .map(String::as_str)
                 .unwrap_or("none");
-            let cur_cu_hash = tree_snap
-                .as_ref()
-                .expect("tree_snap built for cu_st == REVIEWED")
-                .scope_paths_tree_hash(repo_root, tracked_paths, &eff_ign)?;
+            let cur_cu_hash = full_scope_hash()?;
             if cur_cu_hash != recorded_cu_hash {
                 return Err(fail("LEDGER_STALE: cross_unit invalidated", 2));
             }
@@ -3956,10 +3972,7 @@ pub(crate) fn check_ledger_effective_run_gates(
                     .get("final_review_tree_hash")
                     .map(String::as_str)
                     .unwrap_or("none");
-                let cur_fr_hash = tree_snap
-                    .as_ref()
-                    .expect("tree_snap built for final_review_required")
-                    .scope_paths_tree_hash(repo_root, tracked_paths, &eff_ign)?;
+                let cur_fr_hash = full_scope_hash()?;
                 if cur_fr_hash != recorded_fr_hash {
                     return Err(fail("LEDGER_STALE: final_review invalidated", 2));
                 }
@@ -5224,6 +5237,14 @@ pub fn run(
             }
         }
 
+        let mut full_scope_hash = lazy_full_scope_hash(|| {
+            let ls = live_scope_upd.as_ref().expect("live_scope_upd populated");
+            let tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(ls);
+            upd_tree_snap
+                .as_ref()
+                .expect("upd_tree_snap populated")
+                .scope_paths_tree_hash(&repo_root, cross_unit_scope_paths(&tracked), &ignored)
+        });
         if !cu_val.is_empty() {
             if !matches!(
                 cu_val.as_str(),
@@ -5238,15 +5259,7 @@ pub fn run(
                 .meta
                 .insert("cross_unit_status".to_string(), cu_val.clone());
             if cu_val == "REVIEWED" {
-                let ls = live_scope_upd
-                    .as_ref()
-                    .expect("live_scope_upd populated when cu_val == REVIEWED");
-                let cu_tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(ls);
-                let cu_paths = cross_unit_scope_paths(&cu_tracked);
-                let cu_hash = upd_tree_snap
-                    .as_ref()
-                    .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, cu_paths, &ignored)?;
+                let cu_hash = full_scope_hash()?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {
@@ -5267,14 +5280,7 @@ pub fn run(
                 .meta
                 .insert("final_review_status".to_string(), fr_val.clone());
             if fr_val == "REVIEWED" {
-                let ls = live_scope_upd
-                    .as_ref()
-                    .expect("live_scope_upd populated when fr_val == REVIEWED");
-                let fr_tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(ls);
-                let fr_hash = upd_tree_snap
-                    .as_ref()
-                    .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &fr_tracked, &ignored)?;
+                let fr_hash = full_scope_hash()?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {
@@ -5291,12 +5297,8 @@ pub fn run(
             }
         }
         if target_u.is_empty() && (need_sp_hash || need_rat_hash) {
-            if let Some(ls) = live_scope_upd.as_ref() {
-                let sp_tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(ls);
-                let sp_hash = upd_tree_snap
-                    .as_ref()
-                    .expect("upd_tree_snap populated")
-                    .scope_paths_tree_hash(&repo_root, &sp_tracked, &ignored)?;
+            if live_scope_upd.is_some() {
+                let sp_hash = full_scope_hash()?;
                 let head_now = if !target_commit_sha.is_empty() {
                     target_commit_sha.clone()
                 } else {
@@ -6302,13 +6304,17 @@ pub fn run(
                     let uh = sync_tree.scope_paths_tree_hash(&repo_root, &paths, &ignored)?;
                     unit_hashes.insert(u.unit_id.clone(), uh);
                 }
-                let cu_hash_live = sync_tree.scope_paths_tree_hash(
-                    &repo_root,
-                    cross_unit_scope_paths(&sync_tracked),
-                    &ignored,
-                )?;
-                let fr_hash_live =
-                    sync_tree.scope_paths_tree_hash(&repo_root, &sync_tracked, &ignored)?;
+                let cu_hash_live = if upd_tree_snap.is_some() && live_scope_upd.is_some() {
+                    // Both synchronization inputs borrow the same update snapshot and scope.
+                    full_scope_hash()?
+                } else {
+                    sync_tree.scope_paths_tree_hash(
+                        &repo_root,
+                        cross_unit_scope_paths(&sync_tracked),
+                        &ignored,
+                    )?
+                };
+                let fr_hash_live = cu_hash_live.clone();
                 let sync_overall = eval_scope_overall_risk(sync_ls);
                 let sync_size = get_tshirt_size_with_thresholds(
                     sync_ls.review_files.len(),
@@ -6482,6 +6488,47 @@ mod tests {
     use crate::guard::test_support::{git_ok, init_test_repo};
     use crate::guard::verify::verify_run;
     use std::fs;
+
+    #[test]
+    fn v295_same_snapshot_full_scope_hash_computed_once() {
+        use super::{lazy_full_scope_hash, RepoTreeSnapshot};
+        use std::cell::Cell;
+        use std::path::Path;
+
+        let (repo, _state) = init_test_repo("v295-ledger-hash");
+        write_atomic_lf(&repo.join("a.txt"), "a\n").unwrap();
+        git_ok(&repo, &["add", "a.txt"]);
+        git_ok(&repo, &["commit", "-m", "a"]);
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let repo_str = repo.as_str();
+        let root = Path::new(&repo_str);
+        let paths = vec!["a.txt".to_string()];
+        let ignores = vec!["a.txt".to_string()];
+        let wt = RepoTreeSnapshot::build(root, "", &[], None).unwrap();
+        let RepoTreeSnapshot::WorkingTree(ref maps) = wt else {
+            panic!("expected owned working tree");
+        };
+        let wt_ref = RepoTreeSnapshot::WorkingTreeRef(maps);
+        let commit = RepoTreeSnapshot::build(root, &head, &[], None).unwrap();
+        for snap in [&wt, &wt_ref, &commit] {
+            for ignore in [&[][..], ignores.as_slice()] {
+                let expected = snap.scope_paths_tree_hash(root, &paths, ignore).unwrap();
+                let count = Cell::new(0);
+                let mut digest = lazy_full_scope_hash(|| {
+                    count.set(count.get() + 1);
+                    snap.scope_paths_tree_hash(root, &paths, ignore)
+                });
+                assert_eq!(count.get(), 0, "skipped branches must not hash");
+                for _ in 0..3 {
+                    assert_eq!(digest().unwrap(), expected);
+                }
+                assert_eq!(count.get(), 1);
+                if !ignore.is_empty() {
+                    assert_eq!(expected, "none");
+                }
+            }
+        }
+    }
 
     #[test]
     fn working_tree_commit_bound_ledger_caches_exact_commit_receipt_and_excludes_ancestor_only() {
