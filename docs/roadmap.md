@@ -47,9 +47,9 @@ The version labels `v2.9.5`–`v2.9.7` below are a proposed split of the remaini
 
 #### v2.9.5 — Adaptive Execution & Context Efficiency
 
-- Tune existing `L0` (Direct) / `L1` (Guided) / `L2` (Coordinated) / `L3` (Critical) routes to task complexity and risk. Keep authorization, verification and independent review mandatory at every level; escalate when risk or shared state changes. Preserve the small-task fast path.
-- Remove evidenced duplicate context, unnecessary dispatch/handoffs and redundant review/fix work using existing context packets, cache/reuse, freshness and resume mechanisms; distinguish host-owned behavior from B3-controlled decisions.
-- **Acceptance:** relevant routing, freshness, permission and review regressions pass; no weaker evidence or false `PASS`, no speculative abstraction or default-context growth. Substantiate any efficiency claim with matched measurements of verified outcomes and total lifecycle cost; otherwise leave the claim `UNKNOWN`.
+- **Implementation scope complete on `main` (pending release validation; NOT published or released):** integrated **T001** ([#123](https://github.com/hptbee/b3_Harness/pull/123) `bf31a9c`, same immutable snapshot ledger hash reuse), **T002** ([#124](https://github.com/hptbee/b3_Harness/pull/124) `6321ddc`, route ownership, adaptive execution, brief reuse/freshness and authorization preservation), and **T014** ([#125](https://github.com/hptbee/b3_Harness/pull/125) `b099771`, review charge accounting, manual capacity advisory and exact-cap/exhaustion guidance).
+- **Research closure and deferred optimizations:** see [decision-028](../research/decisions/decision-028-v2-9-5-research-closure-and-deferred-optimizations.md) for canonical Windows synthetic experiment dispositions — **T004** (deferred from production as a conditional v2.9.6+ candidate), **T005** (high-priority conditional v2.9.6 optimization candidate gated on observation/freshness contract clarity), and other deferred and closed research items (`T003`, `T006`–`T012`, and T014 native budget advisory deferred; `T013` closed as intentional compatibility and layered enforcement).
+- **Acceptance:** relevant routing, freshness, permission and review regressions pass; no weaker evidence or false `PASS`, no speculative abstraction or default-context growth. Live host efficiency and lifecycle-wide speedups remain `UNKNOWN / NOT_VERIFIED` until substantiated with matched measurements of verified outcomes and total lifecycle cost.
 
 #### v2.9.6 — Host Integration & Developer Experience
 
