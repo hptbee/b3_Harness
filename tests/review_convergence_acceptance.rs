@@ -15002,3 +15002,64 @@ fn pr103_r5_filtered_unit_cannot_rebind_skip_rationale() {
         "Skip b3-architecture-reviewer for src/api/bundle.min.js because vendored build output",
     );
 }
+
+#[test]
+fn v295_ledger_full_scope_hash_parity_and_stale_controls() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v295-full-scope", "off", "");
+    git_in(&repo, &["checkout", "-b", "feat/v295-full-scope"]);
+    write_lf(&repo.join("src/api/bundle.min.js"), "var a=1;\n");
+    git_in(&repo, &["add", "src/api/bundle.min.js"]);
+    git_in(&repo, &["commit", "-m", "API bundle"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "20");
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--behavioral-coverage",
+            &cov,
+            "--specialists",
+            "b3-architecture-reviewer",
+            "--rationale",
+            "Skip b3-architecture-reviewer for src/api/bundle.min.js because vendored build output",
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let hash = ledger_kv_value(&path, "cross_unit_tree_hash");
+    assert_ne!(hash, "none");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "{msg}");
+    for (key, diagnostic) in [
+        ("specialist_tree_hash", "specialist evidence invalidated"),
+        (
+            "specialist_rationale_tree_hash",
+            "specialist rationale invalidated",
+        ),
+        ("cross_unit_tree_hash", "cross_unit invalidated"),
+        ("final_review_tree_hash", "final_review invalidated"),
+    ] {
+        assert_eq!(ledger_kv_value(&path, key), hash, "{key}");
+        let stale = if hash == "0".repeat(hash.len()) {
+            "1".repeat(hash.len())
+        } else {
+            "0".repeat(hash.len())
+        };
+        let changed = raw.replace(&format!("{key}={hash}\n"), &format!("{key}={stale}\n"));
+        assert_ne!(changed, raw, "{key}");
+        write_lf(Path::new(&path), &changed);
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 2, "{key}: {msg}");
+        assert!(msg.contains(diagnostic), "{key}: {msg}");
+        write_lf(Path::new(&path), &raw);
+    }
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "{msg}");
+}
