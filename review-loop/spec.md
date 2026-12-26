@@ -186,15 +186,18 @@ Any of these → stop, escalate, or mark **INCOMPLETE** — not success.
 
 ### Iteration & resource limits
 
-Default **`MAX_ITERATIONS = 5`** for a full-PR (`XS`/`S`/`M`) scope. `L`/`XL`/`XXL` PRs use bounded per-unit/cross-cutting iteration limits, monotonic tamper-evident `passes_used` / `max_passes` budgets (configurable via positive integer on `XXL`), and a mandatory fail-closed coverage ledger (see [`sizing.md`](sizing.md) and [`hierarchical.md`](hierarchical.md)). Resource/cost budgets are stopping/escalation controls — never permission to skip required units, risk checks, or verification.
+Default **`MAX_ITERATIONS = 5`** for a full-PR (`XS`/`S`/`M`) scope. `L`/`XL`/`XXL` PRs use bounded per-unit/cross-cutting iteration limits and a mandatory fail-closed coverage ledger (see [`sizing.md`](sizing.md) and [`hierarchical.md`](hierarchical.md)). Iteration limits govern convergence; resource and charge budgets govern bounded work, not permission to waive required units, risk checks, or verification.
 
-When a budget or iteration maximum is reached:
+#### Ledger charge accounting
 
-```text
-INCOMPLETE
-```
+The ledger has a separate charge budget for mandatory coverage and other recorded work. A review **unit** is an inventory-defined scope; an **iteration** bounds one review/fix/verify/fresh-review round. Reviewer invocations and review records provide evidence for coverage; they are not interchangeable with iterations, pass-log entries, or consumed charges. The initial `max_passes` is an explicit positive cap or the resolved [configuration default](../docs/configuration.md#21-advisory-preferences-configtoml). Supported updates may retain or lower it to a positive value, never raise it. `passes_used` is monotonic under updates: explicit counts cannot reduce or bypass consumed charges. A nonpositive cap or reduced/undercharged update returns `LEDGER_FAIL`; raising the cap or a stored count below the pass-log total returns `LEDGER_CORRUPT`. Use supported CLI updates, not direct ledger edits, tampering, deletion or reinitialization to erase usage or blockers.
 
-not PASS.
+- One qualifying terminal unit update (`REVIEWED`/`INCOMPLETE`/`BLOCKED`) or newly recorded/refreshed qualifying unit specialist evidence costs one charge; terminal cross-unit and final-review updates each cost one. Genuinely bundled unit specialist evidence is not charged again; a qualifying ledger-level specialist refresh without a unit/cross-unit/final charge costs one.
+- A single update can consume several charges; a pass-log entry records their combined delta, not one agent call or round. A STALE/PENDING status alone does not consume a charge; repeated terminal review costs another charge even after evidence becomes stale; recording incomplete/blocked work consumes capacity but does not satisfy coverage. Applicable Bugbot accounting includes abandoned-dispatch charges and non-reused terminal outcomes when no other non-Bugbot charge applies; compatible reuse is not a new dispatch charge; where mandatory, shared Bugbot capacity is a separate constraint (see [`convergence.md`](convergence.md)).
+- Fresh minimum `R = U + C + F`: required unit-review charges (`U` from actual inventory), cross-unit charge (`C=1` on multi-unit `L/XL/XXL`, else 0), required final-review charge (`F=1` when effective triggers require it, else 0). Final triggers include HIGH/CRITICAL, contract/instruction changes, broad size, three or more code-module groups, and dynamic workflow triggers; use actual guidance, not unit count as a substitute. A genuine HIGH/CRITICAL zero-unit noise-only scope still requires independent final review, behavioral coverage and applicable specialists.
+- This is only a lower bound for a fresh ledger: no prior spend, remediation, stale evidence or additional unbundled charges; specialist obligations genuinely satisfied; optional Bugbot excluded unless included. Include other known required charges for planning; verify actual required coverage. For resume, `remaining_capacity = max_passes - passes_used`; `minimum_remaining_obligations = missing/stale unit charges + outstanding mandatory cross-unit charges + outstanding mandatory final-review charges + other known required charges` (no double-counting bundles); `planning_slack = remaining_capacity - minimum_remaining_obligations`. Reuse only current applicable evidence and recalculate on scope, risk, freshness or effective-trigger changes; if inputs (including mandatory shared Bugbot capacity) are unresolved, report UNKNOWN. See [manual capacity planning](hierarchical.md#manual-capacity-planning) for examples.
+
+Exact-cap completion is valid when all required evidence and gates pass and the ledger is not marked exhausted. A count above `max_passes` or explicit `EXHAUSTED` fails closed; lowering the cap below consumed charges exhausts it, and `EXHAUSTED` cannot be reset to `OK`. Zero remaining charge capacity is not authorization for further charged work (including shared Bugbot dispatch), nor automatic failure of otherwise complete evidence. When required work is unfinished and its budget/iteration limit prevents completion, stop INCOMPLETE, not PASS.
 
 If confirmed issues still remain, the overall outcome may be FAIL **and** incomplete — never PASS because the budget ran out.
 
@@ -236,4 +239,4 @@ Stop when:
 - no in-scope blocking CONFIRMED findings remain (`critical`/`high`/`medium` = 0) **and** required verification is PASS, or
 - a termination condition fires (iteration limit, stagnation, escalation, human stop)
 
-Record the stop reason. Do not imply completeness when the stop was a limit. Exhausting the iteration limit is **INCOMPLETE**, not PASS.
+Record the stop reason. Do not imply completeness when a limit prevents satisfying required evidence. An unfinished scope at the iteration limit is **INCOMPLETE**, not PASS.
