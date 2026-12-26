@@ -24,6 +24,14 @@ The planned v2.9.5 implementation scope is complete on `main` across three merge
 | **T002** | [#124](https://github.com/hptbee/b3_Harness/pull/124) (`6321ddc`) | Clarifies route ownership (`L0`–`L3`), adaptive execution guidance, brief reuse and freshness, and authorization/capability preservation across workflows. Actual live host efficiency remains `UNKNOWN / NOT_VERIFIED`. |
 | **T014** | [#125](https://github.com/hptbee/b3_Harness/pull/125) (`b099771`) | Clarifies review charge accounting, manual capacity advisory, fresh and resumed ledger guidance, and exact-cap/exhaustion semantics in review docs. No runtime budget redesign was introduced. |
 
+## Canonical statistics methodology
+
+All T004 and T005 summary figures below are derived deterministically from the unmodified Wave 3 raw paired CSV datasets under canonical F08 conventions (excluding the predetermined 5 warmup pairs per scenario before calculation):
+
+- **P95 percentile convention:** Uses `R-7` inclusive linear interpolation (Hyndman & Fan Type 7, `h = (n - 1) * p`) rather than Wave 3's nearest-rank index. Reported P95 figures therefore align with the canonical F08 output without any change to raw measurements (for example, `first-hit-5` `404.44 ms -> 424.71 ms` vs nearest-rank `409.66 ms -> 426.87 ms`; `all-invalid-5` `300.04 ms -> 314.11 ms` vs nearest-rank `301.94 ms -> 315.82 ms`).
+- **Marginal median difference:** Reported absolute and relative median changes use the difference of marginal medians (`median(A) - median(B)` and `((median(A) - median(B)) / median(A)) * 100`).
+- **Paired-difference bootstrap 95% CIs:** Computed for the median of paired differences (`d_i = A_i - B_i`) using `B = 10,000` paired resamples per scenario with a deterministic per-scenario SHA-256-seeded Mulberry32 PRNG and `R-7` `[2.5%, 97.5%]` quantiles.
+
 ## T004 research decision — DEFER PRODUCTION IMPLEMENTATION (conditional v2.9.6+ candidate)
 
 **Disposition:** **DEFER** production implementation; retain as a conditional v2.9.6+ candidate.
@@ -68,7 +76,7 @@ The planned v2.9.5 implementation scope is complete on `main` across three merge
 
 Do not commit to production implementation until all six correctness requirements are satisfied and backed by regression coverage.
 
-## Other deferred scope
+## Other deferred and closed research items
 
 The remaining items from the v2.9.5 research wave stay deferred or closed as recorded below (see also [decision-026](decision-026-capability-assessment-validation-and-deferred-work.md) and [decision-027](decision-027-core-maintainability-structural-simplification.md) for broader validation and maintainability tracks):
 
@@ -82,8 +90,8 @@ The remaining items from the v2.9.5 research wave stay deferred or closed as rec
 | **T010** | DEFER (low-impact allocation) | Low-impact allocation optimization; defer unless profiling demonstrates a material hotspot. |
 | **T011** | DEFER (conditional hardening) | Conditional synthetic review hardening; revisit if review-loop evidence exposes a concrete gap. |
 | **T012** | DEFER (benchmark interpretation) | Keep benchmark interpretation disciplined and optional; no standalone benchmark campaign required. |
-| **T013** | CLOSED (intentional compatibility) | Observed behavior is intentional compatibility; no change planned. |
-| **T014 (native budget advisory)** | DEFER (future consideration) | Documentation clarity shipped in #125; any native CLI budget advisory remains a future consideration only if operational friction is demonstrated. |
+| **T013** | CLOSED (intentional compatibility) | Observed behavior is intentional compatibility and layered enforcement; no change planned. |
+| **T014 (native budget advisory)** | DEFER (future consideration) | Documentation clarification merged in #125; any native CLI budget advisory remains a future consideration only if operational friction is demonstrated. |
 
 ## Limitations and consequences
 
