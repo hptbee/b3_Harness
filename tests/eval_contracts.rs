@@ -2458,6 +2458,50 @@ fn incremental_verified_commits_principle_and_workflow_contracts() {
 }
 
 #[test]
+fn v295_route_owner_and_freshness_contract() {
+    let root = repo_root();
+    let read = |path: &str| normalize_lf(&fs::read_to_string(root.join(path)).unwrap());
+    let dispatch = read("workflows/references/dispatch-naming.md");
+    for token in [
+        "Standalone resolves once; Parent resolves per dispatch, including inline",
+        "identical role/complexity/risk/host/preferences/authorization/requested model-effort/capability/trigger/escalation/inheritance inputs",
+        "incl. resume",
+        "Dispatched worker consumes assigned route",
+        "report drift/missing/ambiguous route to Parent for reevaluation",
+        "no silent reroute or assumed inheritance",
+        "requested_reasoning_effort` is unset or confirmed active",
+        "Else dispatch",
+        "Requested/inherited != actual confirmed by host metadata; unconfirmed actual UNKNOWN",
+        "--inherit",
+        "No bypass of authorization, risk, actual capability, independent review or verification",
+        "Unresolved mandatory HIGH/CRITICAL model/effort/review capability is `INCOMPLETE`",
+    ] {
+        assert!(dispatch.contains(token), "route contract missing {token}");
+    }
+    let solving = read("skills/engineering/problem-solving/SKILL.md");
+    assert!(solving.contains("Standalone resolves route once"));
+    assert!(solving
+        .contains("dispatched worker consumes assigned route, reports drift/missing to Parent"));
+    assert!(solving.contains("capability gates even on `--inherit`"));
+    assert!(!solving.contains("Skip routing lookup"));
+    let planning = read("skills/engineering/planning/SKILL.md");
+    assert!(planning.contains("Standalone/Parent owns route"));
+    assert!(planning
+        .contains("dispatched planner reuses assigned route, reports drift/missing to Parent"));
+    let ship = read("workflows/ship.md");
+    assert!(ship.contains("Parent routes"));
+    assert!(ship.contains("workers reuse brief, report drift"));
+    assert!(ship.contains("shared fast-path for model and effort"));
+    assert!(ship.contains("promote even `XS`/`S`+`LOW` to `detailed`"));
+    assert!(ship.contains("SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`"));
+    let guide = read("docs/ship-and-review-guide.md");
+    assert!(
+        guide.contains("L0 Direct, L1 Guided, L2 Coordinated, L3 Critical describe compositions")
+    );
+    assert!(guide.contains("not new runtime enums or hierarchical review L0-L4"));
+}
+
+#[test]
 fn context_optimization_roadmap_end_to_end_contracts() {
     let root = repo_root();
     let read_lf = |rel: &str| -> String {

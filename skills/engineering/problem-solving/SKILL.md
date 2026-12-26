@@ -9,7 +9,7 @@ Choose depth per [engineering principles](../../../rules/engineering-principles.
 
 ## Procedure
 
-Skip routing lookup when `--inherit` is active; otherwise resolve `b3 config get --route implementation` once and consult `dispatch-naming.md` only when switching model/effort or dispatching workers.
+Standalone resolves route once; dispatched worker consumes assigned route, reports drift/missing to Parent. Apply `dispatch-naming.md` route ownership, freshness and capability gates even on `--inherit`.
 
 - **XS/S Low-Risk Fast Path:** Follow `workflows/feature-implementation.md` / `ship.md` (`XS`/`S`+`LOW` 1-file, any `review.bugbot` `off|auto|required`, no promotion, `final_review_required=false`): build inline, `diff-scope + mechanical-check`, `verify-run` (`FULL` on `recommended_verify_scope=full`/contract/CI, else `LOCAL`), 1 `b3-reviewer`, Bugbot gate, Commit; escalate on promotion.
 1. **Scope** - `existing -> stdlib -> native tools -> custom`; reuse current specs, contracts, plans, and discovery. Load `../specification-engineering/SKILL.md` on `>=M`, `>=MEDIUM` risk, or unclear behavior; check ACs, invariants, callers/consumers/siblings, scope, helpers, checks before editing.
