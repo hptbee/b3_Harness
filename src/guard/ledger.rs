@@ -5296,42 +5296,40 @@ pub fn run(
                     .insert("final_review_tree_hash".to_string(), "none".to_string());
             }
         }
-        if target_u.is_empty() && (need_sp_hash || need_rat_hash) {
-            if live_scope_upd.is_some() {
-                let sp_hash = full_scope_hash()?;
-                let head_now = if !target_commit_sha.is_empty() {
-                    target_commit_sha.clone()
-                } else {
-                    assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
-                };
-                ledger.meta.insert("head_sha".to_string(), head_now);
-                // R4-F3 / SEC-04: Preserve legacy `specialist_tree_hash` onto
-                // `specialist_rationale_tree_hash` before overwriting `specialist_tree_hash`
-                // so pre-R4 ledgers cannot silently revalidate a stale skip rationale.
-                if need_sp_hash
-                    && !need_rat_hash
-                    && ledger
-                        .meta
-                        .get("specialist_rationale")
-                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
-                    && !ledger.meta.contains_key("specialist_rationale_tree_hash")
-                {
-                    if let Some(prev_sp_h) = ledger.meta.get("specialist_tree_hash").cloned() {
-                        ledger
-                            .meta
-                            .insert("specialist_rationale_tree_hash".to_string(), prev_sp_h);
-                    }
-                }
-                if need_sp_hash {
+        if target_u.is_empty() && (need_sp_hash || need_rat_hash) && live_scope_upd.is_some() {
+            let sp_hash = full_scope_hash()?;
+            let head_now = if !target_commit_sha.is_empty() {
+                target_commit_sha.clone()
+            } else {
+                assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+            };
+            ledger.meta.insert("head_sha".to_string(), head_now);
+            // R4-F3 / SEC-04: Preserve legacy `specialist_tree_hash` onto
+            // `specialist_rationale_tree_hash` before overwriting `specialist_tree_hash`
+            // so pre-R4 ledgers cannot silently revalidate a stale skip rationale.
+            if need_sp_hash
+                && !need_rat_hash
+                && ledger
+                    .meta
+                    .get("specialist_rationale")
+                    .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
+                && !ledger.meta.contains_key("specialist_rationale_tree_hash")
+            {
+                if let Some(prev_sp_h) = ledger.meta.get("specialist_tree_hash").cloned() {
                     ledger
                         .meta
-                        .insert("specialist_tree_hash".to_string(), sp_hash.clone());
+                        .insert("specialist_rationale_tree_hash".to_string(), prev_sp_h);
                 }
-                if need_rat_hash {
-                    ledger
-                        .meta
-                        .insert("specialist_rationale_tree_hash".to_string(), sp_hash);
-                }
+            }
+            if need_sp_hash {
+                ledger
+                    .meta
+                    .insert("specialist_tree_hash".to_string(), sp_hash.clone());
+            }
+            if need_rat_hash {
+                ledger
+                    .meta
+                    .insert("specialist_rationale_tree_hash".to_string(), sp_hash);
             }
         }
 
