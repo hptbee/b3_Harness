@@ -3,6 +3,27 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [2.9.5] — Adaptive Execution, Ledger Hash Reuse & Review Capacity Guidance (Unreleased)
+
+Prepares `v2.9.5` for release validation (not yet published or released) across `#116`–`#119` and `#122`–`#127`, adding snapshot-local full-scope hash reuse in the review ledger, a `clippy::collapsible-if` maintenance cleanup, clarified adaptive route-ownership guidance, explicit review-budget accounting documentation, and `v2.9.5` research closure records, with zero new Cargo dependencies, roles, CLI commands/flags, or schema changes (`always_on_total: 13,567 B`, `0 B` vs `2.9.4`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+
+- **Runtime behavior (`#123`, `T001`; `src/guard/ledger.rs`, `tests/review_convergence_acceptance.rs`):**
+  - Added `lazy_full_scope_hash` to reuse identical full-scope tree hashes within the same immutable `RepoTreeSnapshot` across repeated specialist/rationale checks in `validate_ledger_specialist_hashes`, `invoke_review_ledger_check_inner`, `check_ledger_effective_run_gates`, and `run`, preserving independent evidence hashes, stale/drift detection, cross-unit checks, and final-review checks.
+  - Added unit and acceptance regression coverage (`v295_same_snapshot_full_scope_hash_computed_once`, `v295_ledger_full_scope_hash_parity_and_stale_controls`). No lifecycle-wide speedup percentage is claimed.
+- **Internal maintenance (`#127`, `F11`; `src/guard/ledger.rs`):**
+  - Collapsed a nested `if` conditional at `src/guard/ledger.rs:5299` (semantics-preserving) to satisfy pinned Rust `1.100.0` `clippy::collapsible-if` under `-D warnings` without lint suppression.
+- **Workflow guidance (`#124`, `T002`; `workflows/ship.md`, `workflows/references/dispatch-naming.md`, `skills/engineering/{planning,problem-solving}/SKILL.md`, `docs/ship-and-review-guide.md`, `tests/eval_contracts.rs`):**
+  - Clarified Parent/Standalone route ownership, authorized brief reuse, route freshness across resume/drift, and `--inherit` capability boundaries without expanding always-on context. Live third-party host model/effort behavior remains host-dependent and `NOT_VERIFIED`.
+- **Documentation improvements (`#125`, `T014`; `docs/configuration.md`, `review-loop/{spec,hierarchical}.md`):**
+  - Clarified review-budget charge accounting vs rounds/records, monotonic consumed charges, exact-cap/exhaustion semantics, and manual capacity planning (`R = U + C + F` fresh lower bound and resumed slack). Strictly documentation-only; no runtime budget redesign.
+- **Documentation & deferred research records (`#116`, `#117`, `#118`, `#119`, `#122`, `#126`):**
+  - `#116`: Added the `v2.9.4` descriptive Antigravity smoke-pilot report (`research/validation/v2-9-4-antigravity-pilot-results.md`, `research/validation/README.md`, `README.md`, `docs/evaluation.md`), explicitly documenting limitations (`runtime_tokens=UNKNOWN`, incomplete lifecycle).
+  - `#118`, `#119`: Improved `README.md` project discoverability and added the official website link (`hptbee.github.io/b3_Harness`).
+  - `#117`, `#122`: Refined the post-`v2.9.4` / `v3.0` validation roadmap and core maintainability track (`docs/roadmap.md`, `research/decisions/README.md`, `decision-026`, `decision-027`).
+  - `#126`: Closed `v2.9.5` research decisions (`docs/roadmap.md`, `research/decisions/README.md`, `decision-028`): **none** of the experimental `T004`/`T005` patches are shipped in `v2.9.5` (both remain conditional/deferred outside `v2.9.5`); `T013` is closed as intentional compatibility and layered enforcement; `T003`, `T006`–`T012`, and optional native `T014` runtime advisory remain deferred.
+- **Compatibility & migration:**
+  - Fully backward-compatible with `v2.9.4` CLI contracts, TOML config/policy, `b3-*-v1` state/receipts/ledgers, Rust `1.75` MSRV, and all 4 host adapters; zero migration steps required.
+
 ## [2.9.4] — Pre-v3.0 Integration Hardening (`2026-12-24`)
 
 Applies pre-v3.0 integration hardening across core guards, workflows, host adapters, CI, and context efficiency in `#115` and aligns the `R3-2` inline cross-run reuse regression test with `#115`'s first-hop reuse freshness guard, without adding Cargo dependencies, new runtime roles, or always-on context bytes (`always_on_total: 13,567 B`, `0 B` vs `2.9.3`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
