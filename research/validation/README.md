@@ -32,7 +32,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-6-wave0-audit.md](v2-9-6-wave0-audit.md) | Independent frozen-baseline audit and finding register |
 | [v2-9-6-quality-evaluation.md](v2-9-6-quality-evaluation.md) | Historical taxonomy, pilot method and metric contract |
 | [v2-9-6-maintainability-hosts.md](v2-9-6-maintainability-hosts.md) | Hotspot, context and host evidence inventory |
-| [v2-9-6-master-plan.md](v2-9-6-master-plan.md) | Proposed native-checkable tasks, conditional work, dependencies |
+| [v2-9-6-master-plan.md](v2-9-6-master-plan.md) | Campaign tasks, evidence gates, dependencies and release preparation |
 | [v2-9-6-wave0-validation.md](v2-9-6-wave0-validation.md) | Independent cross-review and verification record |
 
 ## What was not done
