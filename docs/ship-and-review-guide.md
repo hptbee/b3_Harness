@@ -268,7 +268,7 @@ flowchart TD
     Fix --> LoopBack["Loop to diff-scope --prev-sha prev_sha"]
     LoopBack --> Scope
 
-    Scope -->|"L / XL / XXL"| L0["L0: review-inventory and review-ledger init (default charge limits 12 for L/XL and 24 for XXL)"]
+    Scope -->|"L / XL / XXL"| L0["L0: review-inventory and review-ledger init (resolved initial default charge limits 12 for L/XL and scaled for XXL (see Review capacity below))"]
     L0 -->|"PARTITION_INCOMPLETE (exit 2)"| LBlocked["INCOMPLETE / BLOCKED"]
     L0 -->|"Cohesive units partitioned"| L1{"L1: l1_specialists != none?"}
     L1 -->|"Yes"| L1Run["L1: SHARED_READ_ONLY contracts/arch/security/perf review"]
@@ -281,6 +281,8 @@ flowchart TD
     L4 -->|"Red check"| FailHier["FAIL"]
     L4 -->|"Stale evidence, tamper, open blockers, invalid waiver or exhausted budget"| LBlocked
 ```
+
+**Review capacity:** The resolved initial default for XXL is `max(24, ceil(2.5 * max(unit_count, 1)) + 2)` (1 unit = 24, 9 units = 25). L/XL defaults to 12; an explicit positive cap at initialization may override the default. See [Review capacity](configuration.md) for accounting and configuration semantics.
 
 ---
 
