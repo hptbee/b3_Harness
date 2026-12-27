@@ -8366,15 +8366,53 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
     write_meta_prog(&[&pr_line, &cm_line, &old_home_line, pid_line, br_line]);
     assert_blocked("b3_home_mismatch", &[("B3_HOME", alt_home_s.as_str())], &[]);
 
+    // Isolate the known fallback from executable location and the real user home.
+    let fallback_user_home = h.tmp.path.join("fallback-user-home");
+    write_lf(
+        &fallback_user_home.join(".cursor/b3-home"),
+        &format!("{bh}\n"),
+    );
+    let fallback_user_home_s = fallback_user_home.to_string_lossy().into_owned();
+    let fallback_env = [
+        ("HOME", fallback_user_home_s.as_str()),
+        ("USERPROFILE", fallback_user_home_s.as_str()),
+    ];
+
     // Relative `..` in `.b3/home` is ignored cleanly (must not resolve outside repo).
     write_lf(&h.repo.join(".b3").join("home"), "../alt-b3-home\n");
+    write_meta_prog(&[&pr_line, &cm_line, &bh_line, pid_line, br_line]);
+    let (c_fallback, o_fallback, e_fallback) = h.b3_with_env(
+        &[
+            "guard",
+            "run-check",
+            "--repo-root",
+            &wr,
+            "--namespace",
+            "ship",
+            "--format",
+            "json",
+        ],
+        &fallback_env,
+        &["B3_HOME"],
+    );
+    assert_eq!(
+        c_fallback, 0,
+        "relative pointer must fall back: {o_fallback}\n{e_fallback}"
+    );
+    let j_fallback = parse_json(&o_fallback).unwrap();
+    assert_eq!(
+        json_bool(&j_fallback, "can_adopt"),
+        Some(true),
+        "{o_fallback}"
+    );
+
     let alt_line = format!("- b3_home: {alt_home_s}");
     write_meta_prog(&[&pr_line, &cm_line, &alt_line, pid_line, br_line]);
-    assert_blocked("b3_home_mismatch", &[], &["B3_HOME"]);
+    assert_blocked("b3_home_mismatch", &fallback_env, &["B3_HOME"]);
 
     write_lf(&h.repo.join(".b3").join("home"), &format!("{alt_home_s}\n"));
     write_meta_prog(&[&pr_line, &cm_line, &old_home_line, pid_line, br_line]);
-    assert_blocked("b3_home_mismatch", &[], &["B3_HOME"]);
+    assert_blocked("b3_home_mismatch", &fallback_env, &["B3_HOME"]);
     write_meta_prog(&[&pr_line, &cm_line, &alt_line, pid_line, br_line]);
     let (c_ptr, o_ptr, e_ptr) = h.b3_with_env(
         &[
@@ -8387,7 +8425,7 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
             "--format",
             "json",
         ],
-        &[],
+        &fallback_env,
         &["B3_HOME"],
     );
     assert_eq!(
