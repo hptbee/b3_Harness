@@ -208,6 +208,8 @@ sequenceDiagram
     end
 ```
 
+Before an authorized merge, retain the head SHA, base SHA, target and authority ref/SHA. Recheck for drift and bind the merge to the authorized head. After merging, pass that same `--head-sha` to `b3 guard merge-policy-check --post-merge` and require `POST_MERGE_VERIFIED`. See the [provider and local verification steps](../scripts/README.md#merge-authorization-trust-boundary--migration).
+
 ---
 
 ## 3. `/b3-review-loop` Convergence & 2-Tier Circuit Breaker
@@ -216,6 +218,12 @@ sequenceDiagram
 
 ### Diagram E — Review Loop & Hierarchical Review
 
+A ledger is required for L or larger, effective `HIGH` or `CRITICAL` risk, `final_review_required=true`, `bugbot=required` or an existing ledger. These triggers apply even to `NOISE_ONLY`.
+
+- [Check capacity](../review-loop/hierarchical.md#manual-capacity-planning) before creating or resuming a required ledger. Record applicable coverage, specialist evidence and any required independent final review.
+- With zero units, record evidence at ledger level and omit `--unit-id`. Benign low-risk noise that requires a ledger solely for Bugbot or continuity adds no extra coverage obligations.
+- A complete ledger exactly at its charge limit can pass. An exhausted ledger or one above its limit blocks completion.
+
 ```mermaid
 flowchart TD
     Start["/b3-review-loop or /b3-ship Review"] --> Scope["Guard (0-Token CLI): diff-scope + mechanical-check + symbol-check (refactors)"]
@@ -223,11 +231,13 @@ flowchart TD
     Scope -->|"Exit 2: safety_hits"| BlockedGuard["BLOCKED (terminal stop)"]
     Scope -->|"Exit 2: MECHANICAL_FINDINGS / SYMBOL_FINDINGS (dangling_refs)"| FixMech["Fix scope_creep, leftovers, obsoletes, or confirmed dangling_refs"]
     FixMech --> Scope
-    Scope -->|"NOISE_ONLY or CLEAN_AFTER_FIX"| FastVerify["Verify: b3 guard verify-run / verify-check (CLEAN_AFTER_FIX -> delta_files check)"]
-    FastVerify -->|"Green"| PassFast["PASS (0 LLM review tokens)"]
+    Scope -->|"NOISE_ONLY without a ledger trigger"| FastVerify["Verify with verify-run or verify-check"]
+    FastVerify -->|"Green"| PassFast["PASS (skip LLM review)"]
     FastVerify -->|"Red"| FailFast["FAIL"]
+    FastVerify -->|"Missing or stale evidence"| Incomplete
 
-    Scope -->|"XS / S / M (max 5 iter, incl. Exit 0 advisory signals)"| RiskRoute{"Decoupled risk_level specialist routing"}
+    Scope -->|"XS / S / M, triggered NOISE_ONLY, or CLEAN_AFTER_FIX delta"| Prep["Initialize or resume the ledger when required"]
+    Prep --> RiskRoute{"Route reviewers by risk_level"}
     RiskRoute -->|"LOW"| RevLow["Fresh b3-reviewer (0-tok checks + 1 reviewer)"]
     RiskRoute -->|"MEDIUM"| RevMed["b3-reviewer + triggered specialist"]
     RiskRoute -->|"HIGH"| RevHigh["b3-reviewer + specialists + contract/dep review"]
@@ -238,16 +248,19 @@ flowchart TD
     RevHigh --> Merge
     RevCrit --> Merge
 
-    Merge --> Gate{"Gate: OPEN == 0 AND VERIFY_VALID AND risk evidence met?"}
+    Merge --> Gate{"OPEN == 0, VERIFY_VALID and required risk, coverage and Bugbot evidence present?"}
     Gate -->|"HIGH/CRITICAL + SINGLE_AGENT_LIMIT"| SingleLimit["UNKNOWN / INCOMPLETE (blocks PASS & auto_merge)"]
     Gate -->|"Red verify-check / failed check"| FailGate["FAIL"]
-    Gate -->|"Missing/stale receipt or tool fail"| Incomplete
-    Gate -->|"Yes"| PassLoop["PASS"]
+    Gate -->|"Missing or stale evidence, or tool failure"| Incomplete
+    Gate -->|"Yes, ledger optional and absent"| PassLoop["PASS"]
+    Gate -->|"Yes, ledger required"| CheckLedger["Update evidence and run review-ledger --action check"]
+    CheckLedger -->|"LEDGER_GATE_PASS"| PassLoop
+    CheckLedger -->|"Missing, invalid or stale evidence"| Incomplete
     Gate -->|"No (blocking OPEN > 0)"| Breaker{"2-Tier Circuit Breaker?"}
 
     Breaker -->|"Tier 1: same finding survives 2 rounds"| ResetSubagent["Tier 1: rewrite brief or spawn fresh b3-fixer (drop impl_agent)"]
     Breaker -->|"Tier 2: same bug_class 2 rounds"| Redesign["Tier 2: design flaw -> stop patching, return to Scope / Design"]
-    Breaker -->|"Flat/rising blockers, stagnation, or max 5 cap"| Stuck["STUCK / INCOMPLETE (or FAIL if blockers remain)"]
+    Breaker -->|"Stagnation or review.max_iterations reached (default 5)"| Stuck["STUCK / INCOMPLETE (or FAIL if blockers remain)"]
     Breaker -->|"Converging"| Snap["b3 guard snapshot (prev_sha) + update state.md"]
 
     ResetSubagent --> Snap
@@ -255,7 +268,7 @@ flowchart TD
     Fix --> LoopBack["Loop to diff-scope --prev-sha prev_sha"]
     LoopBack --> Scope
 
-    Scope -->|"L / XL / XXL"| L0["L0: b3 guard review-inventory + review-ledger --action init (L/XL<=12, XXL<=24 passes)"]
+    Scope -->|"L / XL / XXL"| L0["L0: review-inventory and review-ledger init (default charge limits 12 for L/XL and 24 for XXL)"]
     L0 -->|"PARTITION_INCOMPLETE (exit 2)"| LBlocked["INCOMPLETE / BLOCKED"]
     L0 -->|"Cohesive units partitioned"| L1{"L1: l1_specialists != none?"}
     L1 -->|"Yes"| L1Run["L1: SHARED_READ_ONLY contracts/arch/security/perf review"]
@@ -266,7 +279,7 @@ flowchart TD
     L4 -->|"LEDGER_GATE_PASS + green checks + valid independence"| PassHier["PASS"]
     L4 -->|"HIGH/CRITICAL + SINGLE_AGENT_LIMIT"| SingleLimit
     L4 -->|"Red check"| FailHier["FAIL"]
-    L4 -->|"Stale/missing/tamper/unresolved findings/bad CRITICAL waiver/cap"| LBlocked
+    L4 -->|"Stale evidence, tamper, open blockers, invalid waiver or exhausted budget"| LBlocked
 ```
 
 ---

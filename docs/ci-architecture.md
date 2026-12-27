@@ -21,6 +21,8 @@
 
 ## 2. Current Dependency-Aware CI & Release Pipeline
 
+This diagram describes the [configured workflow](../.github/workflows/release.yml). Check [release availability](../adapters/README.md#release-availability) for actual downloads. For v2.9.6 the published binary covers Windows x64 only. The [release record](../CHANGELOG.md) marks hosted Actions as `DEFERRED_BY_OWNER`.
+
 ### Diagram G — CI, Verification & Release Pipeline
 
 ```mermaid
@@ -35,7 +37,7 @@ flowchart TD
     end
 
     subgraph Release["Release Binaries (.github/workflows/release.yml)"]
-        RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> VerVer["verify-version: Cargo.toml == Cargo.lock == tag"]
+        RelTrig["Triggers: push tags v*.*.*, workflow_dispatch"] --> VerVer["verify-version: Cargo.toml == Cargo.lock, plus tag match on tag refs"]
         VerVer --> VerRelChk["verify-release-check (ubuntu-latest, timeout-minutes: 5): check passing push/workflow_dispatch CI run on exact GITHUB_SHA"]
         VerRelChk -->|"ci_verified != true"| VerRelMat["verify-release-matrix (timeout-minutes: 25): ubuntu full + ubuntu msrv-1.75 + macos full + windows core & security"]
         VerRelChk --> VerRel["verify-release (ubuntu-latest, timeout-minutes: 5, if: always): fail-closed gate requiring exact-SHA CI or full multi-OS + MSRV matrix"]
@@ -48,8 +50,8 @@ flowchart TD
         BuildMacArm --> Package
         BuildMacInt --> Package
         BuildLin --> Package
-        VerRel -->|"refs/tags/v* only"| Publish["publish (ubuntu-latest, timeout-minutes: 10): gh release create (dist/b3-*, dist/SHA256SUMS.txt)"]
-        Package -->|"refs/tags/v* only"| Publish
+    VerRel -->|"tag push only"| Publish["publish (ubuntu-latest, timeout-minutes: 10): gh release create (dist/b3-*, dist/SHA256SUMS.txt)"]
+    Package -->|"tag push only"| Publish
     end
 ```
 
@@ -57,7 +59,7 @@ flowchart TD
 - `concurrency`: cancels superseded PR/branch runs immediately (`ci.yml`); `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
 - `actions/*` & `dtolnay/rust-toolchain`: all GitHub Actions in `ci.yml` and `release.yml` are pinned to verified immutable 40-char commit SHAs (`checkout`, `cache`, `upload-artifact`, `download-artifact`, `rust-toolchain`).
 - `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `msrv: 15`, `verify: 25`, `ci-gate: 5`; `release.yml`: `verify-version: 5`, `verify-release-check: 5`, `verify-release-matrix: 25`, `verify-release: 5`, `build: 15`, `package: 10`, `publish: 10`).
-- `release.yml`: runs on `push` tags `v*.*.*` and `workflow_dispatch`; `verify-release-check` checks for a verified passing `CI` run (`push` or `workflow_dispatch`) on the exact `GITHUB_SHA`, `verify-release-matrix` runs the full multi-OS (`ubuntu-latest`, `macos-latest`, `windows-latest` core+security shards) plus Rust `1.75.0` MSRV fallback when absent, `verify-release` enforces a fail-closed gate requiring one of the two, and `publish` requires `needs: [verify-release, package]` on `refs/tags/v*` (publishes the 4 prebuilt targets: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`; `arm64` Linux builds from source via `cargo build --release` unless explicitly justified).
-- **Artifact provenance evaluation:** `actions/attest-build-provenance` (SLSA/Sigstore OIDC attestations) requires `id-token: write` + `attestations: write` and live GitHub Actions runners; while remote GitHub Actions remain quota-disabled, provenance attestations cannot be live-verified and are deferred to avoid unverified CI infrastructure. `SHA256SUMS.txt` verified by `bootstrap-b3.{ps1,sh}` remains the active artifact integrity mechanism.
+- `release.yml` runs on pushes of `v*.*.*` tags and on `workflow_dispatch`. The `verify-release` job requires either a passing push or manual CI run on the exact `GITHUB_SHA`, or a successful fallback matrix across Linux, macOS, Windows and the Rust 1.75.0 MSRV. Only a tag push can publish, after both `verify-release` and `package` succeed. A manual dispatch can verify and package artifacts without publishing a release.
+- **Artifact integrity** — the installers verify `SHA256SUMS.txt`. Build provenance attestations (`actions/attest-build-provenance`) remain deferred. They would need `id-token: write`, `attestations: write` and live runner verification.
 - **Local Preflight & SHA-Bound Release Proof**: Run `.\scripts\ci-preflight.ps1` (Windows) or `bash scripts/ci-preflight.sh` (Unix; Bash 4 or newer) before pushing (`-Fast`/`--fast` runs `--lib --test eval_contracts`). Pass `-ReleaseProof <path>` / `--release-proof <path>` on a clean tree to emit a `b3-release-proof-v1` file bound to exact `HEAD` SHA and crate version, and verify it with `-VerifyReleaseProof <path>` / `--verify-release-proof <path>` (rejects stale/mismatched SHAs or dirty trees).
 - **Verify Receipt Invalidation & CI/Local Parity**: `src/guard/verify.rs` (`is_dependency_or_config_manifest` / `manifest_git_pathspecs`) tracks common project lint, formatter, ignore, workspace, type-checker, and dead-code configs (such as `clippy.toml`, `eslint.config.*`, `.eslintignore`, `biome.json`, `ruff.toml`, `.golangci.yml`, `knip.json`, `tsconfig.*.json`, `pnpm-workspace.yaml`, `Makefile`, `.npmrc`) alongside package manifests as **supplementary protection** (`VERIFY_STALE`). Parent still explicitly passes imported custom configs/scripts in `--relevant-paths` or omits `--relevant-paths` (`ALL`) when full input closure cannot be proven. Project-native static analysis stays `WORKFLOW_ONLY` ([`../workflows/references/static-analysis.md`](../workflows/references/static-analysis.md)), keeping CI/local parity clean with `0` new Cargo or heavy CI dependencies.
