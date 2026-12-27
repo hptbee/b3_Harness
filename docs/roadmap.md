@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-24):** [`v2.9.4`](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4) is released at `a6447eb2f6c89ccb8bc0cdb3ee05df426d6ba64a`, including v2.9.3 PRs A–E and pre-v3.0 integration hardening (#115). The initial [Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) is documented on `main` (#116); full-lifecycle and controlled efficiency evidence remain incomplete. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
+**Current baseline (2026-12-27):** [`v2.9.5`](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) is published at `4d7d16e40e8de52fbcbfa4e5e7caa78927af77b5`; Windows x64 prebuilt plus checksum, Linux/macOS source build. v2.9.4 included v2.9.3 PRs A-E and pre-v3.0 integration hardening (#115). The initial [Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) is documented on `main` (#116); full-lifecycle and controlled efficiency evidence remain incomplete. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
 
 ## North star
 
@@ -13,8 +13,8 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 ```mermaid
 flowchart TD
     Done["v2.9.4 released: core reliability + integration hardening"] --> Field["Field validation on frozen baseline"]
-    Field --> Tune["v2.9.5: Adaptive Execution & Context Efficiency"]
-    Tune --> Hosts["v2.9.6: Host Integration & Developer Experience"]
+    Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
+    Tune --> Hosts["v2.9.6: Quality, Review Effectiveness & Host Integration"]
     Hosts --> Audit["v2.9.7: Full Audit & Real-World Validation"]
     Audit --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
@@ -35,9 +35,9 @@ flowchart TD
 
 ### Proposed remaining milestones (owner review)
 
-The version labels `v2.9.5`–`v2.9.7` below are a proposed split of the remaining adaptive execution, stabilization and validation work, not approved release commitments. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
+The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of the remaining adaptive execution, stabilization and validation work, not approved release commitments. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
 
-#### Current focus — Field validation on v2.9.4
+#### Field validation — historical v2.9.4 pilot and current v2.9.5 baseline
 
 - Keep the released binary and starting repository SHAs fixed for comparisons; use existing small fixtures as smoke checks and representative multi-module product tasks (UI/React/TypeScript, API/data contracts, concurrency and recovery) for field validation.
 - The initial Antigravity pilot found a missed cancellation requirement in one Native candidate. B3 stopped before independent review on all three tasks; two Native pre-review snapshots were unavailable. Actual subagent model/effort, runtime tokens, billed cost and comparable end-to-end duration remain `UNKNOWN`. Do not infer speedup or general quality gains from these counts.
@@ -47,23 +47,19 @@ The version labels `v2.9.5`–`v2.9.7` below are a proposed split of the remaini
 
 #### v2.9.5 — Adaptive Execution & Context Efficiency
 
-- **Implementation scope complete on `main` (pending release validation; NOT published or released):** integrated **T001** ([#123](https://github.com/hptbee/b3_Harness/pull/123) `bf31a9c`, same immutable snapshot ledger hash reuse), **T002** ([#124](https://github.com/hptbee/b3_Harness/pull/124) `6321ddc`, route ownership, adaptive execution, brief reuse/freshness and authorization preservation), and **T014** ([#125](https://github.com/hptbee/b3_Harness/pull/125) `b099771`, review charge accounting, manual capacity advisory and exact-cap/exhaustion guidance).
-- **Research closure and deferred optimizations:** see [decision-028](../research/decisions/decision-028-v2-9-5-research-closure-and-deferred-optimizations.md) for canonical Windows synthetic experiment dispositions — **T004** (deferred from production as a conditional v2.9.6+ candidate), **T005** (high-priority conditional v2.9.6 optimization candidate gated on observation/freshness contract clarity), and other deferred and closed research items (`T003`, `T006`–`T012`, and T014 native budget advisory deferred; `T013` closed as intentional compatibility and layered enforcement).
+- **[Published on 2026-12-27](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5), Windows x64 prebuilt only; Linux/macOS build from source:** integrated historical v2.9.5 **T001** ([#123](https://github.com/hptbee/b3_Harness/pull/123) `bf31a9c`, same immutable snapshot ledger hash reuse), **T002** ([#124](https://github.com/hptbee/b3_Harness/pull/124) `6321ddc`, route ownership, adaptive execution, brief reuse/freshness and authorization preservation), and **T014** ([#125](https://github.com/hptbee/b3_Harness/pull/125) `b099771`, review charge accounting, manual capacity advisory and exact-cap/exhaustion guidance).
+- **Research closure and deferred optimizations:** see [decision-028](../research/decisions/decision-028-v2-9-5-research-closure-and-deferred-optimizations.md) for canonical Windows synthetic experiment dispositions (historical v2.9.5 task IDs) — **T004** (deferred from production as a conditional v2.9.6+ candidate), **T005** (high-priority conditional v2.9.6 optimization candidate gated on observation/freshness contract clarity), and other deferred and closed research items (`T003`, `T006`–`T012`, and T014 native budget advisory deferred; `T013` closed as intentional compatibility and layered enforcement).
 - **Acceptance:** relevant routing, freshness, permission and review regressions pass; no weaker evidence or false `PASS`, no speculative abstraction or default-context growth. Live host efficiency and lifecycle-wide speedups remain `UNKNOWN / NOT_VERIFIED` until substantiated with matched measurements of verified outcomes and total lifecycle cost.
 
-#### v2.9.6 — Host Integration & Developer Experience
+#### v2.9.6 — Quality, Review Effectiveness & Host Integration
 
-- Exercise existing thin adapters and native orchestration on Cursor, Codex, Claude Code and Antigravity; verify actual command/skill discovery, dispatch and review isolation, hook support, context handoffs and recovery. Prefer native capabilities over duplicated orchestration; no new external runtime API.
-- Confirm remote [CI](ci-architecture.md) on the candidate SHA across Windows, Linux and macOS, including Rust 1.75 MSRV. Exercise install, sync, upgrade, recovery and hook-conflict paths; document supported capabilities and host-owned or unsupported limitations explicitly.
-- **Acceptance:** supported host/platform paths have reproducible evidence, docs and adapter contracts agree, and unexecuted checks remain `NOT_VERIFIED` rather than inferred from static wiring.
+**Wave 0 proposal; owner approval required before implementation.** First-pass implementation quality, fewer confirmed escaped defects and fewer unnecessary corrective review rounds are the P0 priorities. Preserve effective existing mechanisms; measure outcomes before claiming improvements. Targeted test effectiveness, maintainability and host/approval integrity are secondary; performance conditional.
 
-##### Core Maintainability & Structural Simplification
-
-Before the v2.9.7 audit, revisit the structural complexity of the ledger, verification, run, plan and configuration modules and responsibility-heavy integration tests. Respect the v2.9.3 PR E deferral of broad splitting; file size alone is not evidence to refactor. Audit control flow, parameter cohesion, ownership, duplicated rules, coupling, repeated I/O or parsing, error/transitions, test discoverability, change locality and review/context cost. See [decision-027](../research/decisions/decision-027-core-maintainability-structural-simplification.md) for pinned observations and rationale.
-
-- Indicative work packages (consolidate, reorder or skip based on findings): A. Complexity/coverage and responsibility audit; B. Review ledger/lifecycle; C. Verification receipt validation, execution, freshness, fingerprints and reuse; D. Run admission, dispatch, recovery, reconciliation and ownership; E. Planning/configuration; F. Test organization and genuinely duplicate fixtures/coverage; G. Integrated regression and maintainability review.
-- Prefer focused functions/modules and cohesive typed inputs only where justified, single-authority invariant logic, better change locality and test discoverability, preserving existing performance. Each change is independently reviewable, behavior-preserving, reversible and separated from unrelated features. No arbitrary LOC/module targets, mechanical splitting, speculative layers, new dependencies/subsystems or default context growth; retain modules that have no justified improvement.
-- **Maintenance acceptance:** before/after behavioral evidence preserves CLI/exit/output contracts, persisted schemas, verification identities/freshness, ledger and independent review, permissions/governance/merge policy, ownership/concurrency/worktree isolation, recovery/retry/rollback/resume, cross-platform support, dependency-free Rust and host-neutral architecture. Assess actual complexity, duplication, locality, dependencies, tests, runtime overhead and representative task context where relevant; do not weaken or remove unique regression coverage or claim unmeasured gains.
+- See the [independent audit](../research/validation/v2-9-6-wave0-audit.md), [quality evaluation and metric contract](../research/validation/v2-9-6-quality-evaluation.md), [maintainability/host inventory](../research/validation/v2-9-6-maintainability-hosts.md), [Decision029](../research/decisions/decision-029-v2-9-6-quality-measurement-and-maintainability.md) and [detailed master plan](../research/validation/v2-9-6-master-plan.md).
+- **Minimum:** calibrate existing A/B/C evaluation, prepare a small blind pilot and targeted witness map; correct three concrete review-guidance inconsistencies in bounded slices. No new review roles, mandatory checklists, blanket budget changes or default context growth. Live pilot requires separately authorized budget/host and validated controls.
+- **Recommended / conditional:** validate actual host integration (Cursor, Codex, Claude Code, Antigravity) and native install/upgrade/recovery, targeted command parity tests, and a low-coupling maintainability pilot if characterization proves benefit. Preserve Decision027 and the v2.9.3 broad-split deferral; Historical v2.9.5-T005 conditional only, v2.9.5-T004 deferred. Deeper structural and integrated real-world audit moves to v2.9.7, same-home migration to v3.0 RC.
+- **Development:** small independent PRs target `release/v2.9.6`; only one cumulative version-to-main release PR, after current integrated candidate review and separate owner approval. This strategy is B3 repository-specific. Keep canonical policy authority and mandatory gates.
+- **Acceptance:** no weaker evidence or known false PASS, no default context growth, actual matched quality outcomes and uncertainty reported without unsupported numerical claims, native platforms/host behavior explicitly verified or UNKNOWN/NOT_VERIFIED. GitHub Actions is owner-deferred, not passed; preserve existing v3.0 Stable gate.
 
 #### v2.9.7 — Full Audit & Real-World Validation
 
