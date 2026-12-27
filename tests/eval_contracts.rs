@@ -3328,6 +3328,13 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         "local_instructions",
         "suggested_skills",
         "not** security permissions",
+        "path:line",
+        "symbol identity",
+        "re-exports",
+        "callers/tests",
+        "reject unrelated namesakes",
+        "unresolved matches",
+        "Unavailable tool != zero refs",
     ] {
         assert!(cr.contains(tok), "context-routing.md missing '{tok}'");
     }
