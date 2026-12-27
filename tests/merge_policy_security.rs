@@ -1769,6 +1769,14 @@ fn post_merge_integrity_github_and_local() {
     write_lf(&r9.join("docs/mc.md"), "mc\n");
     git_in(&r9, &["add", "."]);
     git_in(&r9, &["commit", "-qm", "mc work"]);
+    let mc_h1 = git_in(&r9, &["rev-parse", "HEAD"]);
+    git_in(&r9, &["checkout", "-qb", "mc-h1-target", &r9_main0]);
+    git_in(&r9, &["merge", "--no-ff", "-qm", "Merge H1", &mc_h1]);
+    let mc_h1_merge = git_in(&r9, &["rev-parse", "HEAD"]);
+    git_in(&r9, &["checkout", "-q", "feat/mc"]);
+    write_lf(&r9.join("docs/mc.md"), "mc v2\n");
+    git_in(&r9, &["add", "."]);
+    git_in(&r9, &["commit", "-qm", "mc H2"]);
     let mc_head = git_in(&r9, &["rev-parse", "HEAD"]);
     git_in(&r9, &["checkout", "-q", "main"]);
     git_in(&r9, &["merge", "--no-ff", "-qm", "Merge PR #91", "feat/mc"]);
@@ -1811,6 +1819,14 @@ fn post_merge_integrity_github_and_local() {
     let r9_str = r9.to_str().unwrap();
 
     for (id, pr_n, br, h_sha, m_sha, kind) in [
+        (
+            "mc-h1",
+            "90",
+            "mc-h1-target",
+            mc_h1.as_str(),
+            mc_h1_merge.as_str(),
+            "merge_commit",
+        ),
         (
             "mc",
             "91",
@@ -1875,6 +1891,63 @@ fn post_merge_integrity_github_and_local() {
         );
         assert_eq!(c, 0, "pm-{id}: {out}\n{err}");
         assert!(out.contains(&format!("merge_kind={kind}")), "{out}");
+
+        // Unpinned query reports incorporation only. Carry the approved HEAD
+        // through verification; harmless metadata changes do not alter identity.
+        if id == "mc" || id == "mc-h1" {
+            let verify_expected_head = |expected: &str| {
+                run_b3_env(
+                    &[
+                        "guard",
+                        "merge-policy-check",
+                        "--repo-root",
+                        r9_str,
+                        "--post-merge",
+                        "--pr-number",
+                        pr_n,
+                        "--main-ref",
+                        br,
+                        "--merged-sha",
+                        m_sha,
+                        "--head-sha",
+                        expected,
+                    ],
+                    None,
+                    &[
+                        ("PATH", &mock_path),
+                        ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+                    ],
+                    &["B3_GH_BIN"],
+                )
+            };
+            let (c, out, err) = verify_expected_head(h_sha);
+            assert_eq!(c, 0, "pinned {id}: {out}\n{err}");
+            assert!(out.contains("POST_MERGE_VERIFIED"), "{out}");
+
+            if id == "mc" {
+                let pr_file = fx.join(format!(
+                    "repos__{}__pulls__{pr_n}.json",
+                    slug.replace('/', "__")
+                ));
+                let original = fs::read_to_string(&pr_file).unwrap();
+                let metadata_changed =
+                    original.replace("2026-11-24T15:00:00Z", "2026-11-24T15:01:00Z");
+                assert_ne!(original, metadata_changed);
+                write_lf(&pr_file, &metadata_changed);
+                let (c, out, err) = verify_expected_head(h_sha);
+                assert_eq!(c, 0, "metadata-only: {out}\n{err}");
+                assert!(out.contains("POST_MERGE_VERIFIED"), "{out}");
+
+                let (c, _, err) = verify_expected_head(&mc_h1);
+                assert_eq!(c, 1, "{err}");
+                assert!(
+                    err.contains(&format!(
+                        "POST_MERGE_FAILED: head_sha_mismatch(expected={mc_head},got={mc_h1})"
+                    )),
+                    "{err}"
+                );
+            }
+        }
     }
 
     // Forged MERGED on open PR, missing merge_commit_sha, diverged remote, B3_TEST_FORCE_POST_MERGE_ELIGIBLE=1
