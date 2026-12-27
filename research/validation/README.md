@@ -50,6 +50,10 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-7-t006-diagnostics.md](v2-9-7-t006-diagnostics.md) | T006 verification diagnostics and receipt freshness |
 | [v2-9-7-vitest-evidence.md](v2-9-7-vitest-evidence.md) | T007 optional Vitest adapter experiment |
 | [v2-9-7-packet-portability.md](v2-9-7-packet-portability.md) | T008 Windows resume-packet fixture portability |
+| [v2-9-7-regression-replay.md](v2-9-7-regression-replay.md) | T009 regression replay and root/sibling disposition |
+| [v2-9-7-integrated-audit.md](v2-9-7-integrated-audit.md) | T010 integrated cross-layer audit and public controls |
+| [v2-9-7-field-results.md](v2-9-7-field-results.md) | T011 field controls, host/platform evidence and limitations |
+| [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | T013 prevalidation and pending final release-readiness checklist |
 | [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |
 
 ## What was not done
