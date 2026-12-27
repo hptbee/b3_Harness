@@ -34,6 +34,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-6-maintainability-hosts.md](v2-9-6-maintainability-hosts.md) | Hotspot, context and host evidence inventory |
 | [v2-9-6-master-plan.md](v2-9-6-master-plan.md) | Campaign tasks, evidence gates, dependencies and release preparation |
 | [v2-9-6-wave0-validation.md](v2-9-6-wave0-validation.md) | Independent cross-review and verification record |
+| [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |
 
 ## What was not done
 

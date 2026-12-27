@@ -42,7 +42,7 @@ For each version, intermediate PRs target its release branch. One cumulative rel
 
 ### Quality and field validation through v2.9.7
 
-The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of the remaining adaptive execution, stabilization and validation work, not approved release commitments. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
+The completed v2.9.6 campaign is recorded below; v2.9.7 remains a proposed continuation of stabilization and validation work, not an approved release commitment. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
 
 #### Field validation — historical v2.9.4 pilot and current v2.9.5 baseline
 
@@ -59,6 +59,8 @@ The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of t
 - **Acceptance:** relevant routing, freshness, permission and review regressions pass; no weaker evidence or false `PASS`, no speculative abstraction or default-context growth. Live host efficiency and lifecycle-wide speedups remain `UNKNOWN / NOT_VERIFIED` until substantiated with matched measurements of verified outcomes and total lifecycle cost.
 
 #### v2.9.6 — Quality, Review Effectiveness & Host Integration
+
+- **[Published on 2026-12-27](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6)** at `ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78`; campaign Master Plan v4 14/14, cumulative #148 and release metadata #154. Windows x64 assets and actual isolated published installation/upgrade/rollback verified; Linux/macOS source-build guidance only. Blind comparison remains BLOCKED/UNKNOWN; no quantitative quality/review-round or efficiency gain claimed.
 
 **Campaign scope after Wave 0.** First-pass implementation quality, fewer confirmed escaped defects and fewer unnecessary corrective review rounds are the P0 priorities. Preserve effective existing mechanisms; measure outcomes before claiming improvements. Targeted test effectiveness, maintainability and host/approval integrity are secondary; performance conditional.
 
@@ -108,6 +110,8 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 - Compare current and simplified variants on the same held-out tasks in isolated workspaces. Keep mandatory checks active in both variants. Include intended triggers, near misses and valid alternatives. Have an independent reviewer assess results blind to the variant where possible.
 - Recommend `KEEP`, `SIMPLIFY`, `MERGE`, `REMOVE`, `AUTOMATE` or `INVESTIGATE` for each item reviewed. Cite the supporting cases, unique behavior at risk, proposed change and how to reverse it. Sparse usage alone cannot justify removal.
 - Keep recommendations separate from changes. Require human approval before promoting lessons into shared instructions. Recheck adopted changes on fresh cases for recurrence, missed defects, false positives and cost.
+
+- **Future evaluation investigations (LOW):** [OBS-01 experimental-order distribution balance and OBS-02 narrow selector precision](../research/validation/v2-9-9-review-observations.md), identified in independent review of PR #148 and accepted by the owner as non-blocking. Preserve historical v1 replay compatibility; neither is a current production runtime defect or unconditional implementation commitment.
 
 Deliver a read-only report with evidence gaps and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
 
