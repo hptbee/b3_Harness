@@ -10,18 +10,25 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
+The active [v2.9.6 quality and reliability plan](https://github.com/hptbee/b3_Harness/blob/d6faa6ff428cb006b0d0f78a7163216d91173150/research/validation/v2-9-6-master-plan.md) prioritizes first-pass correctness, fewer escaped defects and fewer unnecessary review rounds. That plan sets the scope for this release. Carry any outstanding host, CI and maintenance checks forward to the integrated audit. Deferred checks remain unverified.
+
 ```mermaid
 flowchart TD
     Done["v2.9.4 released: core reliability + integration hardening"] --> Field["Field validation on frozen baseline"]
     Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
     Tune --> Hosts["v2.9.6: Quality, Review Effectiveness & Host Integration"]
     Hosts --> Audit["v2.9.7: Full Audit & Real-World Validation"]
-    Audit --> RC["v3.0 Release Candidate"]
+    Audit --> Prevent["Fix root causes and test for recurrence"]
+    Prevent --> Cost["v2.9.8: Execution efficiency"]
+    Cost --> Evaluate["v2.9.9: Harness self-evaluation"]
+    Evaluate --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
     Fix --> Audit
 ```
+
+For each version, intermediate PRs target its release branch. One cumulative release PR targets `main`. The owner retains the final merge, tag and publication decisions.
 
 ### Completed on `main` (v2.9.1 – v2.9.4)
 
@@ -33,7 +40,7 @@ flowchart TD
 | **v2.9.4** (#113, #115 and release follow-up; includes v2.9.3 work above) | Documentation simplification, cross-layer verification and reuse freshness, wave/ledger recovery, workflow and host-adapter parity, hook-install preflight, CI/release hardening. Windows release checks passed; Linux/macOS release binaries and live host runtime checks were not verified by the release. |
 | **Initial field evidence** (#116, post-release) | Six Antigravity implementation attempts: Native 2/3 vs B3 3/3 hidden-graded task passes on captured candidates. See the [pilot report](../research/validation/v2-9-4-antigravity-pilot-results.md) for limitations; this is not a completed Ship lifecycle or a controlled efficiency comparison. |
 
-### Proposed remaining milestones (owner review)
+### Quality and field validation through v2.9.7
 
 The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of the remaining adaptive execution, stabilization and validation work, not approved release commitments. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
 
@@ -61,7 +68,18 @@ The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of t
 - **Waves 8–9.** Require matched evaluation or an explicit evidence gap, remediation and confirmation, version bump, changelog, packaging and fresh integrated review. Follow the master plan for delegated intermediate PRs into `release/v2.9.6`. Open one cumulative PR into `main`. Owner retains final merge, tag and publication.
 - **Acceptance:** no weaker evidence or known false PASS, no default context growth, actual matched quality outcomes and uncertainty reported without unsupported numerical claims, native platforms/host behavior explicitly verified or UNKNOWN/NOT_VERIFIED. GitHub Actions is owner-deferred, not passed; preserve existing v3.0 Stable gate.
 
-#### v2.9.7 — Full Audit & Real-World Validation
+#### v2.9.7 — Root Cause & Recurrence Prevention
+
+Use the full audit to find out why a defect returned and which change would prevent it across all affected paths.
+
+1. Compare findings across tasks and PRs using the [review convergence criteria](../review-loop/convergence.md). Match the violated invariant, trigger conditions and root cause. Group duplicate reports of one incident. Distinguish an incomplete fix from a regression after a verified fix.
+2. Investigate related entry points on the second independent occurrence, or immediately for a severe defect. Fix confirmed defects as they arise. Keep product-specific fixes in the product repository and follow the [lesson review process](system-lifecycle.md) for reusable changes.
+3. Prefer one authoritative implementation that rules out the invalid state. Where that is impractical, make the failure observable with a type, lint rule or existing guard. Add regression coverage and reserve written guidance for decisions that still need judgment.
+4. Reproduce the original failure, replay the same case after the fix and check a valid alternative. For example, if a review requirement disappears from one entry point, the check should catch that omission while still accepting a genuinely low-risk change.
+
+For each fix, link the failing and passing cases to the revisions tested and identify any untested paths. Report recurrences per comparable opportunity after a verified fix. When the number of opportunities is unknown, give counts only.
+
+##### Full audit and real-world validation
 
 - Audit any completed v2.9.6 maintenance work for behavioral equivalence, cross-module integration, state-transition parity, evidence ownership/freshness, serialization/compatibility, concurrent execution and recovery, authorization/review gates, regression coverage, unnecessary new abstractions and relevant performance regressions. Release readiness depends on correctness and resolved blockers, not arbitrary refactoring targets.
 - Re-audit cross-layer identity, paths, evidence ownership/freshness, dispatch, review ledger, merge-policy and failure recovery across the integrated changes since v2.9.1. Rerun full lifecycle regressions on the candidate SHA; remediate confirmed root causes and sibling paths.
@@ -71,7 +89,31 @@ The remaining version labels `v2.9.6`–`v2.9.7` below are a proposed split of t
 - **Evaluation hypotheses (pending live measurement, NOT claimed results):** `>= 85%` first-pass acceptance; relative to baseline, `50%` fewer pre-review defects, `70%` fewer high/critical defects, `70%` fewer missed requirements, `60%` fewer missed edge cases, `40%` fewer review/fix tokens, `30%` fewer total tokens, and `< 5%` extra elapsed time on small low-risk tasks. Missing measurements remain `UNKNOWN / NOT_VERIFIED`.
 - **Acceptance:** required regression, platform and live workflow checks pass for the documented support scope; known blockers and false `PASS` outcomes are resolved. Report residual limitations and optional efficiency measurements honestly; a missing optional benchmark alone is not a release blocker.
 
-#### v3.0 Release Candidate → v3.0 Stable
+### Proposed follow-up milestones
+
+#### v2.9.8 — Execution Efficiency
+
+Start with the largest measured source of repeated work. Divide the cost of all attempts, including retries and failures, by the number of independently verified results. If none pass, report the total cost and zero completions. Leave the ratio undefined.
+
+- Compare matched tasks using the [evaluation protocol](evaluation.md). Separate active work, human intervention and wait time. Count redundant dispatches, repeated context reads, verification reruns and valid evidence reuse. Report billed tokens and cost only when observed.
+- Remove unnecessary work first. Move repeatable checks into existing CLI paths where measurements justify the change. Use filtered events where the host supports them and compact handoffs for fresh reviewers.
+- Test both reuse and invalidation. An unchanged scope with valid evidence can avoid duplicate checks. A changed contract, stale revision or affected dependency must trigger the required reassessment.
+
+Retain a change only when matched runs show a benefit and preserve defect detection, coverage, evidence freshness, authorization and independent review. In [the v2.9.6 cache experiment](https://github.com/hptbee/b3_Harness/pull/137), the prototype ran faster on stable inputs but accepted stale results under simulated faults. The historical v2.9.5 T004 and T005 optimizations remain deferred.
+
+#### v2.9.9 — Harness Self-Evaluation
+
+Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, commands, roles and workflows. Start with repeated failures, overlapping responsibilities or unusually costly steps in existing evidence.
+
+- Compare current and simplified variants on the same held-out tasks in isolated workspaces. Keep mandatory checks active in both variants. Include intended triggers, near misses and valid alternatives. Have an independent reviewer assess results blind to the variant where possible.
+- Recommend `KEEP`, `SIMPLIFY`, `MERGE`, `REMOVE`, `AUTOMATE` or `INVESTIGATE` for each item reviewed. Cite the supporting cases, unique behavior at risk, proposed change and how to reverse it. Sparse usage alone cannot justify removal.
+- Keep recommendations separate from changes. Require human approval before promoting lessons into shared instructions. Recheck adopted changes on fresh cases for recurrence, missed defects, false positives and cost.
+
+Deliver a read-only report with evidence gaps and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
+
+### v3.0 Release Candidate → v3.0 Stable
+
+Review the integrated candidate against the original failing cases, representative host workflows and any adopted simplifications. Distinguish structural checks from observed behavior. Carry forward unresolved limitations and label missing measurements `UNKNOWN`.
 
 Stabilize CLI contracts, configuration precedence, state and receipt formats, host capabilities, and migration/rollback paths from 2.x. Evaluate configuration/instruction fingerprinting only where needed for contract identity, freshness or migration, reusing existing mechanisms rather than adding a speculative subsystem. Exercise clean installs, upgrades with existing user files, interrupted migration, and rollback against release artifacts.
 
@@ -101,4 +143,4 @@ See [`decision-026`](../research/decisions/decision-026-capability-assessment-va
 
 ## Historical Baseline & Decisions
 
-Release history from the `0A`/`0B` baseline and `v2.0` through `v2.9.4` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Release history from the `0A`/`0B` baseline and `v2.0` through `v2.9.5` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
