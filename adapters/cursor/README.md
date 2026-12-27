@@ -2,7 +2,7 @@
 
 B3 keeps canonical rules, skills, commands, and agents in host-neutral root directories (`rules/`, `skills/`, `commands/`, `agents/`). Cursor can consume that single source of truth **globally (once per machine under `~/.cursor/`)** without touching unrelated repos, **per-repo via `b3 install product`**, or inside this B3 checkout via `b3 sync`.
 
-> **Native binary:** Obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or `cargo build --release`.
+> **Native binary:** If the pinned release has a matching asset or verified offline bundle, obtain `b3` via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper); otherwise build from the pinned tag with `cargo build --release --locked`. See [release availability](../README.md).
 
 ## 1. Global installation (recommended, one-time per machine)
 
