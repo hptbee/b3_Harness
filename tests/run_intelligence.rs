@@ -15266,7 +15266,7 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     let r2 = h.receipt_path("T002");
     let log2 = h.run_dir.join("logs/T002.verify.log");
     let log2_s = log2.to_string_lossy().replace('\\', "/");
-    let (v2_c, _v2_o, _v2_e) = h.b3(&[
+    let (v2_c, v2_o, v2_e) = h.b3(&[
         "guard",
         "verify-run",
         "--repo-root",
@@ -15276,7 +15276,7 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--scope",
         "scoped",
         "--verify-cmd",
-        "echo FAIL_MARKER_V27 && exit 1",
+        "echo FAIL_MARKER_V27; exit 1",
         "--receipt-path",
         &r2,
         "--log-path",
@@ -15284,7 +15284,16 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--relevant-paths",
         "src/t2.rs",
     ]);
-    assert_ne!(v2_c, 0, "expected failing verify-run for T002");
+    assert_eq!(v2_c, 1, "{v2_o}\n{v2_e}");
+    assert!(
+        v2_o.contains("VERIFY_FAIL: exit=1") || v2_e.contains("VERIFY_FAIL: exit=1"),
+        "expected intentional failing verify-run for T002: {v2_o}\n{v2_e}"
+    );
+    let raw_log = fs::read_to_string(&log2).unwrap();
+    assert!(
+        raw_log.lines().any(|line| line == "FAIL_MARKER_V27"),
+        "expected executed marker line, not parser diagnostic: {raw_log}"
+    );
     let hdr_fail = h.progress_header(&base_sha, "1");
     let t2_fail_row = done_row("T002", &wr, &base_sha, "src/t2.rs", "none", &r2, &fp2, "a2")
         .replacen("| completed |", "| failed |", 1)
@@ -15306,15 +15315,71 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     ));
     let (rl_c, j_rl, raw_rl) = h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
     assert_eq!(rl_c, 2, "{raw_rl}");
+    assert_eq!(json_str(&j_rl, "status"), "RESUME_ATTENTION", "{raw_rl}");
+    let rl_budget = j_rl.get("packet_budget").unwrap();
+    assert_eq!(json_str(rl_budget, "mode"), "adaptive", "{raw_rl}");
+    assert_eq!(
+        json_i64(rl_budget, "max_bytes"),
+        Some(b3::config::DEFAULT_PACKET_MAX_BYTES as i64),
+        "{raw_rl}"
+    );
     let excerpts = j_rl
         .get("log_excerpts")
         .expect("log_excerpts must be present when --include-logs is requested");
+    if let Some(excerpt) = excerpts.get("T002").and_then(JsonValue::as_str) {
+        assert!(
+            excerpt.lines().any(|line| line == "FAIL_MARKER_V27"),
+            "expected executed T002 failure excerpt: {raw_rl}"
+        );
+    } else {
+        // Optional excerpts may legitimately be trimmed at longer absolute paths.
+        assert_eq!(
+            json_str(excerpts, "_omitted"),
+            "(+1 omitted; see logs_dir)",
+            "{raw_rl}"
+        );
+        assert!(
+            matches!(
+                json_str(rl_budget, "status").as_str(),
+                "trimmed_optional" | "expanded_required"
+            ) && json_i64(rl_budget, "omitted_optional").is_some_and(|n| n >= 1),
+            "omission requires explicit budget metadata: {raw_rl}"
+        );
+    }
+    let rl_blockers = json_str_array(j_rl.get("blockers").unwrap(), "unproven_work");
     assert!(
-        excerpts
-            .get("T002")
+        rl_blockers
+            .iter()
+            .any(|s| s.starts_with("T002:") && s.contains("VERIFY_FAILED_RECEIPT"))
+            && rl_blockers.iter().any(|s| s.starts_with("T003:")),
+        "required failed and unproven task blockers must survive: {raw_rl}"
+    );
+    assert_eq!(
+        json_str(j_rl.get("artifact_refs").unwrap(), "logs_dir"),
+        h.run_dir.join("logs").to_string_lossy().replace('\\', "/"),
+        "omission must point to the actual raw logs_dir: {raw_rl}"
+    );
+
+    // Explicit native mode proves collection independently of adaptive trimming.
+    // Keep the default adaptive budget unchanged and restore the fixture config.
+    let packet_config = h.repo.join(".b3/config.toml");
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (rn_c, j_rn, raw_rn) = h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    fs::remove_file(&packet_config).unwrap();
+    assert_eq!(rn_c, 2, "{raw_rn}");
+    let rn_budget = j_rn.get("packet_budget").unwrap();
+    assert_eq!(
+        json_str(rn_budget, "status"),
+        "native_unbounded",
+        "{raw_rn}"
+    );
+    assert_eq!(json_i64(rn_budget, "omitted_optional"), Some(0), "{raw_rn}");
+    assert!(
+        j_rn.get("log_excerpts")
+            .and_then(|m| m.get("T002"))
             .and_then(JsonValue::as_str)
-            .is_some_and(|s| s.contains("FAIL_MARKER_V27")),
-        "expected T002 failure excerpt in --resume-packet --include-logs: {raw_rl}"
+            .is_some_and(|s| s.lines().any(|line| line == "FAIL_MARKER_V27")),
+        "native mode must collect actual emitted T002 marker: {raw_rn}"
     );
 
     // 7. Short-task negative control: b3 context resolve creates zero .b3 state/summary/cache artifacts.
@@ -15532,7 +15597,9 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     //     recovery fields (requirements, invariants, decisions, open_findings) are never crowded out.
     let big_log = h.run_dir.join("logs/T002_big.log");
     let big_log_s = big_log.to_string_lossy().replace('\\', "/");
-    let (vf_c, _, _) = h.b3(&[
+    let big_marker = "BIG_LOG_EXCERPT_PADDING_0123456789_0123456789_0123456789";
+    let big_cmd = format!("echo {big_marker}; echo {}; exit 1", "x".repeat(620));
+    let (vf_c, vf_o, vf_e) = h.b3(&[
         "guard",
         "verify-run",
         "--repo-root",
@@ -15542,7 +15609,7 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--scope",
         "scoped",
         "--verify-cmd",
-        "echo BIG_LOG_EXCERPT_PADDING_0123456789_0123456789_0123456789 && exit 1",
+        &big_cmd,
         "--receipt-path",
         &r2_ok,
         "--log-path",
@@ -15550,7 +15617,16 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "--relevant-paths",
         "src/t2.rs",
     ]);
-    assert_ne!(vf_c, 0);
+    assert_eq!(vf_c, 1, "{vf_o}\n{vf_e}");
+    assert!(
+        vf_o.contains("VERIFY_FAIL: exit=1") || vf_e.contains("VERIFY_FAIL: exit=1"),
+        "expected intentional big-log verification failure: {vf_o}\n{vf_e}"
+    );
+    let raw_big_log = fs::read_to_string(&big_log).unwrap();
+    assert!(
+        raw_big_log.lines().any(|line| line == big_marker),
+        "expected executed big-log marker line: {raw_big_log}"
+    );
     let t2_fail_again = done_row(
         "T002",
         &wr,
@@ -15569,20 +15645,53 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         t2_fail_again,
         done_row("T003", &wr, &base_sha, "src/t3.rs", &c3, &r3_ok, &fp3, "a3"),
     ));
-    let (_, j_with_logs, raw_wl) =
+    // Measure the full excerpt before calculating a tighter adaptive cap. Do not
+    // derive it from a packet which may already have omitted the excerpt.
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (wl_rc, j_with_logs, raw_wl) =
         h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
-    let wl_bytes = j_with_logs
-        .get("packet_budget")
-        .and_then(|b| b.get("bytes"))
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(3200);
-    let tight_logs_budget = (wl_bytes - 40).max(2048);
+    fs::remove_file(&packet_config).unwrap();
+    assert_eq!(wl_rc, 2, "{raw_wl}");
+    let wl_budget = j_with_logs.get("packet_budget").unwrap();
+    assert_eq!(
+        json_str(wl_budget, "status"),
+        "native_unbounded",
+        "{raw_wl}"
+    );
+    assert!(
+        j_with_logs
+            .get("log_excerpts")
+            .and_then(|m| m.get("T002"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.lines().any(|line| line == big_marker)),
+        "native mode must collect actual big-log marker before trimming: {raw_wl}"
+    );
+    let wl_bytes = json_i64(wl_budget, "bytes").expect("native packet byte count");
+    let tight_logs_budget =
+        (wl_bytes - 40).clamp(2048, b3::config::DEFAULT_PACKET_MAX_BYTES as i64);
     write_lf(
         &h.repo.join(".b3/config.toml"),
         &format!("[context]\npacket_max_bytes = {tight_logs_budget}\n"),
     );
-    let (_, j_trimmed_logs, raw_tl) =
+    let (tl_rc, j_trimmed_logs, raw_tl) =
         h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert_eq!(tl_rc, 2, "{raw_tl}");
+    let tl_budget = j_trimmed_logs.get("packet_budget").unwrap();
+    assert_eq!(json_str(tl_budget, "mode"), "adaptive", "{raw_tl}");
+    assert_eq!(
+        json_str(tl_budget, "status"),
+        "trimmed_optional",
+        "{raw_tl}"
+    );
+    assert_eq!(
+        json_i64(tl_budget, "max_bytes"),
+        Some(tight_logs_budget),
+        "{raw_tl}"
+    );
+    assert!(
+        json_i64(tl_budget, "bytes").is_some_and(|n| n <= tight_logs_budget),
+        "{raw_tl}"
+    );
     assert!(
         j_trimmed_logs
             .get("log_excerpts")
@@ -15597,6 +15706,62 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "open_findings must survive when optional log_excerpts are trimmed: {raw_tl}"
     );
     let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
+
+    // Security checks below still inspect the default adaptive packet for leaks.
+    // If an excerpt was omitted, require an explicit omission and the raw-log
+    // pointer and failure blocker; native mode separately proves redaction of
+    // the actual collected excerpt, so omission cannot mask a redaction defect.
+    let assert_adaptive_excerpt = |packet: &JsonValue, raw: &str, marker: &str| {
+        let budget = packet.get("packet_budget").unwrap();
+        assert_eq!(json_str(budget, "mode"), "adaptive", "{raw}");
+        let excerpts = packet.get("log_excerpts").unwrap();
+        if let Some(excerpt) = excerpts.get("T002").and_then(JsonValue::as_str) {
+            assert!(excerpt.contains(marker), "expected diagnostic: {raw}");
+        } else {
+            assert_eq!(
+                json_str(excerpts, "_omitted"),
+                "(+1 omitted; see logs_dir)",
+                "{raw}"
+            );
+            assert!(
+                matches!(
+                    json_str(budget, "status").as_str(),
+                    "trimmed_optional" | "expanded_required"
+                ) && json_i64(budget, "omitted_optional").is_some_and(|n| n >= 1),
+                "omission requires explicit budget metadata: {raw}"
+            );
+        }
+        assert!(
+            json_str_array(packet.get("blockers").unwrap(), "unproven_work")
+                .iter()
+                .any(|s| s.starts_with("T002:") && s.contains("VERIFY_FAILED_RECEIPT")),
+            "failed verification blocker must survive: {raw}"
+        );
+        assert_eq!(
+            json_str(packet.get("artifact_refs").unwrap(), "logs_dir"),
+            h.run_dir.join("logs").to_string_lossy().replace('\\', "/"),
+            "{raw}"
+        );
+    };
+    let assert_adaptive_compact_excerpt = |raw: &str, marker: &str| {
+        assert!(raw.contains("packet_budget=mode:adaptive|"), "{raw}");
+        if raw.contains("log_excerpt|T002|") {
+            assert!(raw.contains(marker), "expected diagnostic: {raw}");
+        } else {
+            assert!(
+                raw.contains("log_excerpt|_omitted|(+1 omitted; see logs_dir)")
+                    && (raw.contains("status:trimmed_optional")
+                        || raw.contains("status:expanded_required")),
+                "omission requires explicit budget metadata: {raw}"
+            );
+        }
+        assert!(
+            raw.contains("T002:")
+                && raw.contains("VERIFY_FAILED_RECEIPT")
+                && raw.contains("logs_dir:"),
+            "failed verification blocker and log source must survive: {raw}"
+        );
+    };
 
     // 11. F01 end-to-end resume-packet guarantee: sensitive PEM body from an oversized (>2 MiB)
     //     failed verify log with tail_start strictly inside the unterminated PEM body
@@ -15639,25 +15804,43 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         !raw_pem_res.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
         "sensitive PEM body must never reach JSON resume packet: {raw_pem_res}"
     );
-    let pem_exc_j = j_pem_res
+    assert_adaptive_excerpt(&j_pem_res, &raw_pem_res, "[REDACTED_PEM_BLOCK]");
+    let (pem_ac, pem_ao, pem_ae) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    assert_eq!(pem_ac, 2, "{pem_ao}\n{pem_ae}");
+    assert!(
+        !pem_ao.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
+        "sensitive PEM body must never reach adaptive compact resume packet: {pem_ao}"
+    );
+    assert_adaptive_compact_excerpt(&pem_ao, "[REDACTED_PEM_BLOCK]");
+
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (pem_nrc, pem_native, raw_pem_native) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    let (pem_cc, pem_co, pem_ce) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    fs::remove_file(&packet_config).unwrap();
+    assert_eq!(pem_nrc, 2, "{raw_pem_native}");
+    assert_eq!(
+        json_str(pem_native.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_pem_native}"
+    );
+    assert!(
+        !raw_pem_native.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
+        "sensitive PEM body must never reach native JSON resume packet: {raw_pem_native}"
+    );
+    let pem_exc_j = pem_native
         .get("log_excerpts")
         .and_then(|m| m.get("T002"))
         .and_then(JsonValue::as_str)
-        .expect("expected log_excerpts.T002 in JSON resume packet");
+        .expect("expected log_excerpts.T002 in native JSON resume packet");
     assert!(
         pem_exc_j.contains("[REDACTED_PEM_BLOCK]"),
         "expected [REDACTED_PEM_BLOCK] in JSON log_excerpts.T002: {pem_exc_j}"
     );
-    let (pem_cc, pem_co, pem_ce) = h.b3(&[
-        "guard",
-        "run-check",
-        "--repo-root",
-        &wr,
-        "--resume-packet",
-        "--include-logs",
-        "--format",
-        "compact",
-    ]);
+    assert!(
+        pem_co.contains("status:native_unbounded"),
+        "expected untrimmed compact packet: {pem_co}"
+    );
     assert_eq!(pem_cc, 2, "{pem_co}\n{pem_ce}");
     assert!(
         !pem_co.contains("RESUME_PACKET_PEM_SECRET_DO_NOT_LEAK_XYZ"),
@@ -15707,25 +15890,43 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         !raw_f05_res.contains("F05_RESUME_URL_SECRET_") && !raw_f05_res.contains("svc_acct:"),
         "F05 URL credential must never reach JSON resume packet: {raw_f05_res}"
     );
-    let f05_exc_j = j_f05_res
+    assert_adaptive_excerpt(&j_f05_res, &raw_f05_res, "F05_RESUME_TAIL_DIAG");
+    let (f05_ac, f05_ao, f05_ae) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    assert_eq!(f05_ac, 2, "{f05_ao}\n{f05_ae}");
+    assert!(
+        !f05_ao.contains("F05_RESUME_URL_SECRET_") && !f05_ao.contains("svc_acct:"),
+        "F05 URL credential must never reach adaptive compact resume packet: {f05_ao}"
+    );
+    assert_adaptive_compact_excerpt(&f05_ao, "F05_RESUME_TAIL_DIAG");
+
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (f05_nrc, f05_native, raw_f05_native) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    let (f05_cc, f05_co, f05_ce) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    fs::remove_file(&packet_config).unwrap();
+    assert_eq!(f05_nrc, 2, "{raw_f05_native}");
+    assert_eq!(
+        json_str(f05_native.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_f05_native}"
+    );
+    assert!(
+        !raw_f05_native.contains("F05_RESUME_URL_SECRET_") && !raw_f05_native.contains("svc_acct:"),
+        "F05 URL credential must never reach native JSON resume packet: {raw_f05_native}"
+    );
+    let f05_exc_j = f05_native
         .get("log_excerpts")
         .and_then(|m| m.get("T002"))
         .and_then(JsonValue::as_str)
-        .expect("expected log_excerpts.T002 for F05");
+        .expect("expected native log_excerpts.T002 for F05");
     assert!(
         f05_exc_j.contains("F05_RESUME_TAIL_DIAG"),
         "expected tail diagnostic in F05 JSON excerpt: {f05_exc_j}"
     );
-    let (f05_cc, f05_co, f05_ce) = h.b3(&[
-        "guard",
-        "run-check",
-        "--repo-root",
-        &wr,
-        "--resume-packet",
-        "--include-logs",
-        "--format",
-        "compact",
-    ]);
+    assert!(
+        f05_co.contains("status:native_unbounded"),
+        "expected untrimmed compact packet: {f05_co}"
+    );
     assert_eq!(f05_cc, 2, "{f05_co}\n{f05_ce}");
     assert!(
         !f05_co.contains("F05_RESUME_URL_SECRET_") && !f05_co.contains("svc_acct:"),
