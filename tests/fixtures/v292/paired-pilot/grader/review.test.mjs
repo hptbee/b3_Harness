@@ -626,3 +626,280 @@ test('v296_t001 missing fixture cannot count as executed', t => {
   rmSync(join(dir, 'ui-selector-race/selector.test.mjs'));
   assertReplayNotObserved(run(), null);
 });
+
+// Final v2.9.6 hardening: declared experiment integrity, not live trial evidence.
+test('v296_final F01 rejects missing or incompatible experiment arm definitions', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const raw = readFileSync(file, 'utf8');
+  for (const change of [
+    m => { delete m.arms; }, m => { m.arms = null; }, m => { m.arms = []; },
+    m => { delete m.arms.B; }, m => { m.arms.C = 'optional'; },
+    m => { delete m.arms.A.label; }, m => { m.arms.B.description = false; },
+    m => { m.arms.A.dispatch_delta = '0'; }, m => { m.arms.B.always_on_bytes_delta = 1; },
+    m => { m.arms.C.default_decision = 'ADDED'; },
+    m => { [m.arms.A, m.arms.B] = [m.arms.B, m.arms.A]; },
+    m => { m.arms.C.label = m.arms.B.label; }, m => { m.arms.D = m.arms.C; },
+  ]) assertInvalidManifest(run, file, raw, change, 'arms');
+});
+
+test('v296_final F02 requires position variation consistent with alternating order', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const raw = readFileSync(file, 'utf8');
+  for (const order of [ ['A', 'B', 'C'], ['C', 'B', 'A'] ]) {
+    assertInvalidManifest(run, file, raw, m => {
+      m.tasks.forEach(task => { task.arm_order = order; });
+    }, 'alternating_order');
+  }
+  assertInvalidManifest(run, file, raw, m => {
+    m.tasks.forEach((task, i) => { task.arm_order = i % 2 ? ['A', 'B', 'C'] : ['A', 'C', 'B']; });
+  }, 'alternating_order');
+  for (const order of [['A', 'B'], ['A', 'B', 'D'], ['A','A','C'], 'ABC']) {
+    assertInvalidManifest(run, file, raw, m => { m.tasks[0].arm_order = order; }, 'arm_order');
+  }
+});
+
+test('v296_final arm prose and alternate rotating designs remain compatible', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const m = JSON.parse(readFileSync(file, 'utf8'));
+  m.arms = { C: m.arms.C, A: m.arms.A, B: m.arms.B };
+  for (const arm of Object.values(m.arms)) arm.description = 'Clarified historical description';
+  const alternate = [['C','B','A'], ['A','C','B'], ['B','A','C']];
+  m.tasks.forEach((task, i) => { task.arm_order = alternate[i % alternate.length]; });
+  writeFileSync(file, JSON.stringify(m));
+  const res = run();
+  assert.equal(res.status, 0, res.stderr);
+  assertReplayEvidence(JSON.parse(res.stdout), sqliteAvailable(env));
+});
+
+test('v296_final F04 rejects duplicate parsed required case identities', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const raw = readFileSync(file, 'utf8');
+  for (const change of [
+    m => { const c = m.tasks[0].required_cases; c.push(c[0]); },
+    m => { const c = m.tasks[4].required_cases; c.push(c[0]); },
+    m => { const c = m.tasks[4].required_cases; c.push(c[1]); },
+    m => { const c = m.tasks[4].required_cases; c.push(JSON.stringify({ file: 'ui/selector.test.mjs', suite: ['ui selector A->B->A race'], case: 'ignores late error from B after switching back to A' })); },
+    m => { const c = m.tasks[0].required_cases; c.push('case= formats default timeout |suite= formatter |file= tests/small_label.test.mjs '); },
+    m => { const c = m.tasks[4].required_cases; const extra = 'file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=valid control updates state for normal selection'; c.push(extra, extra); },
+    m => { const c = m.tasks[0].required_cases; c.push('file=tests/a.mjs|suite=x::y|case=z|params=P|shard=S|attempt=1', JSON.stringify({ file: 'tests/a.mjs', suite: ['x','y'], case:'z', params:'P', shard:'S', attempt:1 })); },
+  ]) assertInvalidManifest(run, file, raw, change, 'duplicate required_case');
+});
+
+test('v296_final distinct file, suite, and qualifier declarations stay distinct', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const m = JSON.parse(readFileSync(file, 'utf8'));
+  m.tasks[0].required_cases.push(
+    'file=tests/small_label.test.mjs|suite=other|case=formats default timeout',
+    'file=tests/other.test.mjs|suite=formatter|case=formats default timeout',
+    'file=tests/small_label.test.mjs|suite=formatter|case=formats default timeout|attempt=1',
+    'file=tests/small_label.test.mjs|suite=formatter|case=formats default timeout|attempt=2',
+  );
+  writeFileSync(file, JSON.stringify(m));
+  const res = run();
+  assert.equal(res.status, 0, res.stderr);
+  assertReplayEvidence(JSON.parse(res.stdout), sqliteAvailable(env));
+});
+
+test('v296_final manifest rejects incompatible structural sibling metadata', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const raw = readFileSync(file, 'utf8');
+  for (const [change, diagnostic] of [
+    [m => { m.tasks[0].required_cases[0] = [m.tasks[0].required_cases[0]]; }, 'malformed required_case'],
+    [m => { m.tasks[0].required_cases[0] = { toString: null }; }, 'malformed required_case'],
+    [m => { delete m.controls.grader_path; }, 'grader_path'],
+    [m => { m.controls.grader_path = 'inside-worker-context.mjs'; }, 'grader_path'],
+    [m => { m.controls.provisional_small_task_overhead_target_pct = -1; }, 'provisional_small_task_overhead_target_pct'],
+    [m => { delete m.tasks[0].size; }, 'size'],
+    [m => { m.tasks[0].risk = 'HIGH'; }, 'risk'],
+    [m => { m.tasks[0].fast_path_eligible = false; }, 'fast_path_eligible'],
+    [m => { m.tasks[4].fast_path_eligible = true; }, 'fast_path_eligible'],
+    [m => { delete m.tasks[0].title; }, 'title'],
+    [m => { m.tasks[4].replay_fixture = 'tests/fixtures/v292/sqlite-order-tx'; }, 'replay_fixture'],
+    [m => { delete m.tasks[7].replay_fixture; }, 'replay_fixture'],
+    [m => { m.tasks[0].replay_fixture = m.tasks[4].replay_fixture; }, 'replay_fixture'],
+  ]) assertInvalidManifest(run, file, raw, change, diagnostic);
+});
+
+// Mutations leave the original assertion independently observable; a clean matrix must
+// nevertheless fail when any unrelated leaf/suite failure contaminates an invocation.
+for (const [label, id, mutation] of [
+  ['extra assertion in stage0', 'P05', `it('unrelated assertion', () => { if (STAGE === 'stage0') assert.equal(1, 2); });`],
+  ['extra error in stage1', 'P05', `it('unrelated error', () => { if (STAGE === 'stage1') throw Error('unrelated failure'); });`],
+  ['extra error in both red stages', 'P05', `it('unexpected setup failure', () => { if (STAGE !== 'stage2') throw Error('unrelated setup failure'); });`],
+  ['extra narrow match in stage0', 'P05', `it('ignores late error from B after switching back to A - unrelated', () => { if (STAGE === 'stage0') throw Error('unrelated narrow failure'); });`],
+  ['extra cancellation in stage0', 'P05', `it('unrelated cancellation', {timeout: 10}, async () => { if (STAGE === 'stage0') await new Promise(() => {}); });`],
+  ['extra failure in stage2', 'P05', `it('unrelated final failure', () => { if (STAGE === 'stage2') throw Error('unrelated final failure'); });`],
+  ['extra SQLite regression-stage error', 'P08', `it('unrelated SQLite error', () => { if (STAGE === 'stage1') throw Error('unrelated SQLite failure'); });`],
+]) {
+  test('v296_final F03 rejects ' + label, t => {
+    if (id === 'P08' && !sqliteAvailable(env)) { t.skip('SQLite unavailable'); return; }
+    const { dir, run } = setup(t);
+    const path = join(dir, id === 'P05' ? 'ui-selector-race/selector.test.mjs' : 'sqlite-order-tx/inventory.test.mjs');
+    writeFileSync(path, readFileSync(path, 'utf8') + '\n' + mutation + '\n');
+    const res = run();
+    assert.equal(res.status, 1, 'unexpected failure was accepted: ' + label);
+    const row = JSON.parse(res.stdout).deterministic_checks.find(r => r.task_id === id);
+    assert.equal(row.valid, false);
+    assert.equal(row.stage0_red_reason_matched, true, 'original product assertion evidence retained');
+    assert.equal(row.stage1_red_reason_matched, true, 'original regression assertion evidence retained');
+    if (label.includes('stage1') || label.includes('both red') || id === 'P08') {
+      assert.equal(row.preservation_control_catches_stage1, false, 'contaminated full stage cannot prove preservation');
+    }
+  });
+}
+
+test('v296_final additional passing control does not contaminate replay', t => {
+  const { dir, run } = setup(t);
+  for (const rel of ['ui-selector-race/selector.test.mjs', 'sqlite-order-tx/inventory.test.mjs']) {
+    const path = join(dir, rel);
+    writeFileSync(path, readFileSync(path, 'utf8') + '\nit("extra passing case", () => assert.equal(1, 1));\n');
+  }
+  const res = run();
+  assert.equal(res.status, 0, res.stderr);
+  assertReplayEvidence(JSON.parse(res.stdout), sqliteAvailable(env));
+});
+
+test('v296_final F03 distinguishes suite hook failure from parent aggregation', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'ui-selector-race/selector.test.mjs');
+  const raw = readFileSync(file, 'utf8');
+  const anchor = "describe('ui selector A->B->A race', () => {";
+  assert.ok(raw.includes(anchor));
+  writeFileSync(file, raw.replace(anchor, anchor + '\n  after(() => { if (STAGE === "stage0") throw Error("unrelated suite teardown"); });')
+    .replace("import { describe, it }", "import { describe, it, after }"));
+  const res = run();
+  assert.equal(res.status, 1);
+  const row = JSON.parse(res.stdout).deterministic_checks[0];
+  assert.equal(row.valid, false);
+  assert.equal(row.stage0_red_reason_matched, true);
+  assert.equal(row.stage0_red, false, 'hook failure is not expected parent aggregation');
+});
+
+test('v296_final F03 requires clean narrow evidence independently of full replay', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'ui-selector-race/selector.test.mjs');
+  const raw = readFileSync(file, 'utf8');
+  const extra = `\nit('ignores late error from B after switching back to A extra', () => {
+    if (STAGE === 'stage1' && process.execArgv.some(arg => arg.startsWith('--test-name-pattern'))) throw Error('unrelated narrow-only failure');
+  });\n`;
+  writeFileSync(file, raw + extra);
+  let res = run();
+  assert.equal(res.status, 1);
+  let row = JSON.parse(res.stdout).deterministic_checks[0];
+  assert.equal(row.valid, false);
+  assert.equal(row.narrow_rerun_catches_stage1, null, 'failed narrow run does not prove detection');
+  assert.equal(row.preservation_control_catches_stage1, true, 'independent full stage remains clean');
+  // Force the original assertion to remain red during stage1 too; the unrelated
+  // selected failure must not turn the corrupted narrow rerun into a valid detector.
+  writeFileSync(file, "if (process.env.REPLAY_STAGE === 'stage1') process.env.REPLAY_STAGE = 'stage0';\n" + raw + extra.replace("STAGE === 'stage1'", "STAGE === 'stage0'"));
+  res = run();
+  assert.equal(res.status, 1);
+  row = JSON.parse(res.stdout).deterministic_checks[0];
+  assert.equal(row.narrow_rerun_catches_stage1, null);
+});
+
+test('v296_final metadata summary counts only valid PASS receipts and unique real task rows', t => {
+  const { dir } = setup(t);
+  const base = join(dir, 'metadata');
+  mkdirSync(join(base, 'evidence'), { recursive: true });
+  mkdirSync(join(base, 'review-loop'), { recursive: true });
+  const receipt = join(base, 'evidence/T001.verify');
+  const progress = join(base, 'progress.md');
+  writeFileSync(join(base, 'review-loop/ledger.md'), 'cross_unit_status=REVIEWED\nfinal_review_status=REVIEWED\nreview_independence=INDEPENDENT\n');
+  const table = '## Tasks\n| id | status |\n|---|---|\n|T001|completed|\n';
+  const header = '- run_status: PASS\n';
+  const good = 'schema=b3-verify-v1\nstatus=PASS\nexit_code=0\n';
+  const summarize = (rows, evidence) => {
+    writeFileSync(progress, header + rows);
+    writeFileSync(receipt, evidence);
+    const res = spawnSync(process.execPath, [join(dir, 'paired-pilot/grader/grade.mjs'), '--run-dir', base], { env, encoding: 'utf8', timeout: 10000 });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  let summary = summarize(table, good);
+  assert.equal(summary.run_level_evidence.passing_receipts, 1);
+  assert.equal(summary.snapshots.C_final_independent_grading.verified_completion, true);
+  for (const bad of [good.replace('b3-verify-v1','other-v0'), good.replace('exit_code=0','exit_code=1'), good.replace('exit_code=0','')]) {
+    summary = summarize(table, bad);
+    assert.equal(summary.run_level_evidence.passing_receipts, 0);
+    assert.notEqual(summary.snapshots.C_final_independent_grading.verified_completion, true);
+  }
+  for (const [rows, count] of [['```md\n' + table + '```\n', 0], ['~~~md\n' + table + '~~~\n', 0], ['````md\n```\n' + table + '````\n', 0], ['## Tasks\n|T001|completed|\n', 0], [table + '|T001|completed|\n', 1]]) {
+    summary = summarize(rows, good);
+    assert.equal(summary.task_counts.total, count);
+    assert.equal(summary.snapshots.C_final_independent_grading.verified_completion, 'UNKNOWN');
+  }
+  summary = summarize('~~~md\n- run_status: FAIL\n~~~\n' + table, good);
+  assert.equal(summary.run_status, 'PASS');
+  assert.equal(summary.snapshots.C_final_independent_grading.verified_completion, true);
+  writeFileSync(join(base, 'evidence/T002.verify'), good + 'duration_ms=9007199254740990\n');
+  summary = summarize(table, good + 'duration_ms=9007199254740991\n');
+  assert.equal(summary.run_level_evidence.total_verify_duration_ms, 'UNKNOWN');
+});
+
+test('v296_final F03 does not credit incomplete or process-inconsistent event streams', t => {
+  const { dir, run } = setup(t);
+  const grader = join(dir, 'paired-pilot/grader/grade.mjs');
+  const raw = readFileSync(grader, 'utf8');
+  const originalReporter = /data:text\/javascript;base64,[A-Za-z0-9+/=]+/;
+  assert.match(raw, originalReporter);
+  for (const mutation of ['missing terminal', 'wrong exit', 'wrong per-file totals', 'duplicate terminal']) {
+    const source = `export default async function*(events) {
+      if (process.env.REPLAY_STAGE === 'stage0' && ${JSON.stringify(mutation)} === 'wrong exit') {
+        process.on('exit', () => { process.exitCode = 2; });
+      }
+      for await (const e of events) {
+        if (!['test:start','test:pass','test:fail','test:summary'].includes(e.type)) continue;
+        if (process.env.REPLAY_STAGE === 'stage0' && ${JSON.stringify(mutation)} === 'missing terminal' &&
+            e.type === 'test:summary' && !e.data.file && !e.data.entryFile) continue;
+        if (process.env.REPLAY_STAGE === 'stage0' && ${JSON.stringify(mutation)} === 'wrong per-file totals' &&
+            e.type === 'test:summary' && (e.data.file || e.data.entryFile)) {
+          e.data.counts.passed += e.data.counts.failed;
+          e.data.counts.failed = 0;
+          e.data.success = true;
+        }
+        if (process.env.REPLAY_STAGE === 'stage0' && ${JSON.stringify(mutation)} === 'duplicate terminal' &&
+            e.type === 'test:summary' && !e.data.file && !e.data.entryFile) {
+          const bad = structuredClone(e); bad.data.counts.tests += 7;
+          yield JSON.stringify(bad) + '\\n';
+        }
+        yield JSON.stringify(e) + '\\n';
+      }
+    }`;
+    // Only the selected reporter boundary is mutated; fixture assertions stay intact.
+    writeFileSync(grader, raw.replace(originalReporter, 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')));
+    const res = run();
+    assert.equal(res.status, 1, mutation);
+    const row = JSON.parse(res.stdout).deterministic_checks[0];
+    assert.equal(row.valid, false, mutation);
+    assert.equal(row.streams_valid, false, mutation);
+    assert.equal(row.execution_observed, false, mutation);
+    assert.equal(row.stage0_red_reason_matched, false, mutation);
+    assert.equal(row.stage1_red_reason_matched, true, mutation);
+    assert.equal(row.narrow_rerun_catches_stage1, false, mutation);
+    assert.equal(row.preservation_control_catches_stage1, true, mutation);
+  }
+});
+
+test('v296_final replay requires the declared source file, not a matching basename', t => {
+  const { dir, run } = setup(t);
+  const fixture = join(dir, 'ui-selector-race');
+  const source = join(fixture, 'selector.test.mjs');
+  const original = readFileSync(source, 'utf8');
+  mkdirSync(join(fixture, 'other'));
+  writeFileSync(join(fixture, 'other/selector.test.mjs'), original.replace("'./selector.mjs'", "'../selector.mjs'"));
+  writeFileSync(source, "import './other/selector.test.mjs';\n");
+  const res = run();
+  assert.equal(res.status, 1, 'different source path must not prove declared cases');
+  const row = JSON.parse(res.stdout).deterministic_checks[0];
+  assert.equal(row.required_cases_present, false);
+  assert.equal(row.execution_observed, false);
+  assert.equal(row.valid, false);
+});
