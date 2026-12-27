@@ -1,6 +1,6 @@
 # v2.9.7 master plan — Root Cause & Recurrence Prevention
 - plan_id: v297-daily-workflows
-- version: 1
+- version: 2
 - source: [Roadmap #155](https://github.com/hptbee/b3_Harness/pull/155) at `ba01640f920a6105a583ca28a331fd591fb74796`
 
 ## Scope
@@ -24,11 +24,12 @@ The first field check asks whether a fix that looks correct in the edited module
 - REQ4: P0 Delta Review. Identify what a fix invalidates while retaining mandatory review.
 - REQ5: P0 Verification Diagnostics. Explain prior evidence, runner failures and required reruns.
 - REQ6: P1 Regression Replay. Reproduce, fix and retest confirmed causes across related entry points.
-- REQ7: Complete the [integrated audit](../../docs/roadmap.md#full-audit-and-real-world-validation) and prepare a revision-bound candidate.
+- REQ7: Complete the [integrated audit](../../docs/roadmap.md#full-audit-and-real-world-validation) and prepare a revision-bound candidate, including maintenance equivalence and cross-component integration.
+- REQ8: Exercise authorization freshness for material changes, exact operation/revision and governance/editorial boundaries while preserving harmless-change reuse.
 
 ## Exclusions
 
-Keep the 14 existing slash commands, existing roles, thin adapters, zero new Cargo dependencies and current default context budget. Avoid automatic cleanup, mandatory external installations, persistent telemetry and a separate finding database. Leave readiness aggregation and profiling to v2.9.8, [OBS-01/02](v2-9-9-review-observations.md) and instruction audits to v2.9.9, and migration qualification to v3.0. Preserve the historical replay contract. No merge to main, release, tag or publication follows from this plan.
+Keep the 14 existing slash commands, existing roles, thin adapters, zero new Cargo dependencies and current default context budget. Avoid automatic cleanup, mandatory external installations, persistent telemetry and a separate finding database. Leave readiness aggregation and profiling to v2.9.8, [OBS-01/02](v2-9-9-review-observations.md) and instruction audits to v2.9.9, and migration qualification to v3.0. Preserve the historical replay contract. GitHub Actions remain DEFERRED_BY_OWNER; do not install or invoke prohibited host CLIs. No merge to main, release, tag or publication follows from this plan.
 
 ## Invariants
 - INV1: Keep ownership, permissions, worktree isolation, exact-head checks, review independence, evidence freshness and existing verification requirements intact.
@@ -38,7 +39,7 @@ Keep the 14 existing slash commands, existing roles, thin adapters, zero new Car
 ## Technical context
 - canonical_checks: b3 context measure --strict
 
-Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` on the integrated revision before dispatch and after each plan revision. Validate dependency eligibility against the actual run state. The first task on a fresh run is T001. Each primary command below is one check. The behavioral cases in the acceptance criteria also require evidence. For Rust filters, require nonzero selection of the intended test. Run `git diff --check` and the applicable native guards at each integration.
+Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` on the integrated revision before dispatch and after each plan revision. Validate eligibility against actual integrated task and verified-output evidence; use baseline-plan contract comparison and targeted invalidation on revisions. Use the exact released v2.9.6 binary while source is unchanged, then candidate-built binaries. Pin Rust 1.100.0 and locked offline checks; MSRV 1.75 for its gates. The first task on a fresh run is T001. Each primary command below is one check. The behavioral cases in the acceptance criteria also require evidence. For Rust filters, require nonzero selection of the intended test. Run `git diff --check`, native strict context and applicable guards at each integration; independently require always_on_total <= 13,567 B and zero warnings, not just the wider strict threshold.
 
 ## Size and split check
 - estimate: L
@@ -53,43 +54,43 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 - read_only_deps: docs/roadmap.md, research/validation/v2-9-7-master-plan.md, research/validation/v2-9-6-pilot-results.md, scripts/README.md
 - reqs: REQ1, REQ2, REQ3, REQ4, REQ5, REQ6, REQ7, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Freeze the comparison. Record the clean base, tools, host capabilities, context bytes, existing guard output and independently specified expectations for each P0 case. Run the four variants below and preserve actual selected cases and exit codes.
+  - AC1: Freeze the comparison. Record the clean base, tools, host capabilities, context bytes, existing guard output and independently specified expectations for each P0 case. Run the four variants below and preserve actual selected cases and exit codes. Before implementation freeze P0 control matrices for navigation, hygiene (legitimate/incidental/pre-existing dirty/API/generated/lock/line-ending), delta (initial/fix/sibling/base/unrelated), and diagnostics (matched failure, environmental drift, unknown); expected selection, guard code/reason and valid alternatives. Separate observed baseline from independent expectations and record unavailable tools.
   - AC2: Record the baseline test selection before exposing the expected set to the selector. Add an unrelated same-name function and a dynamic import as separate controls. Measure missed consumers and unnecessary checks separately. Keep public cases outside any blind evaluation.
 - verification: b3 context measure --strict
 
 ### T002
 - depends_on: [T001@integrated]
-- scope: docs/context-routing.md, tests/eval_contracts.rs
-- read_only_deps: src/guard/symbol.rs, scripts/README.md
+- scope: workflows/references/context-routing.md, docs/context-routing.md, tests/eval_contracts.rs, research/validation/v2-9-7-t002-navigation.md
+- read_only_deps: src/guard/symbol.rs, scripts/README.md, skills/engineering/planning/SKILL.md, skills/engineering/context-engineering/SKILL.md
 - reqs: REQ1, INV2, INV3
 - acceptance_criteria:
   - AC1: Code Navigation. Use host definition and reference search when available. Trace the shared formatter through the re-export to both consumers and tests. Reject the unrelated namesake using file and symbol identity.
-  - AC2: Repeat with only text search. Return compact path and line references, mark unconfirmed matches and distinguish tool unavailability from zero references. Extend only the routing path that misses the case.
+  - AC2: Repeat with only text search. Return compact path and line references, mark unconfirmed matches and distinguish tool unavailability from zero references. Exercise canonical on-demand routing (<=3000 LF bytes); preserve direct-known short circuit, no repeated absent-tool probes or duplicated tables. Extend only a demonstrated routing gap.
 - verification: cargo test --locked --test eval_contracts v2_4_adaptive_context_intelligence_contracts -- --exact
 
 ### T003
 - depends_on: [T002@integrated, T004@integrated]
-- scope: src/guard/scope.rs, src/guard/symbol.rs, src/guard/inventory.rs, workflows/references/static-analysis.md
-- read_only_deps: src/guard/test_proof.rs, docs/context-routing.md
+- scope: src/guard/scope.rs, src/guard/symbol.rs, src/guard/inventory.rs, workflows/references/static-analysis.md, research/validation/v2-9-7-t003-impact.md
+- read_only_deps: src/guard/test_proof.rs, docs/context-routing.md, workflows/references/context-routing.md
 - reqs: REQ1, REQ2, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Change Impact & Test Selection. Use the project runner and registry to check the selection proposed by diff-scope and symbol-check, extending them only for proven gaps. Show why the unchanged print path and invoice test belong in the selection and the unrelated namesake does not. Run the broken and both valid variants.
-  - AC2: Exercise shared contracts, dynamic paths and a config edit. Widen uncertain selections or report incomplete coverage. Keep inventory and diff-scope consistent. Never narrow mandatory full verification or treat a recommendation as execution.
+  - AC1: Change Impact & Test Selection. Observe actual diff-scope scope/reason, symbol-check dangling/orphan signals and inventory changed-path outputs; these are not semantic selectors. Use host/project runner and registry for selection; record commands/files/cases, uncertainty and actual native signals. Extend only a demonstrated existing-mechanism gap; no general language graph or runner. Show why the unchanged print path and invoice test belong in the selection and the unrelated namesake does not. Run the broken and both valid variants. Also use a matched parseable parenthesized arrow/function declaration positive control: current symbol heuristics may not recognize the frozen unparenthesized arrow; distinguish declaration recognition from dependency coverage.
+  - AC2: Exercise shared contracts, dynamic paths and a config edit. Widen uncertain selections or report incomplete coverage; distinguish missing advisory recommendations from false PASS. Keep inventory and diff-scope consistent. Never narrow mandatory full verification or treat a recommendation as execution.
 - verification: cargo test --locked --lib guard::inventory::tests::f11_inventory_and_diff_scope_verify_scope_parity_matrix -- --exact
 
 ### T004
 - depends_on: [T001@integrated]
-- scope: src/guard/mechanical.rs, skills/engineering/code-review/references/review-quality.md
+- scope: src/guard/mechanical.rs, skills/engineering/code-review/references/review-quality.md, research/validation/v2-9-7-t004-hygiene.md
 - read_only_deps: src/guard/scope.rs, workflows/references/static-analysis.md
 - reqs: REQ3, INV1, INV3
 - acceptance_criteria:
   - AC1: Diff Hygiene. In disposable copies compare an intentional edit with mixed formatting, LF/CRLF drift, generated output, unexpected API edits and lockfile churn. Identify affected paths and the reason for each warning.
-  - AC2: Include legitimate lockfile and generated changes and pre-existing dirty work. Compare index and worktree before and after inspection. Preserve user bytes and existing blocking checks. A heuristic alone cannot authorize a revert.
+  - AC2: Include legitimate lockfile and generated changes and pre-existing dirty work. Compare index and worktree before and after inspection. Preserve user bytes and existing blocking checks. A heuristic alone cannot authorize a revert or new blocker. Git whitespace comparisons are diagnostic, not semantic proof; preserve MECHANICAL_OK/ADVISORY/FINDINGS and allowed/protected-path intent.
 - verification: cargo test --locked --lib guard::mechanical::tests::batch_matches_git_pathspec_for_case_rename_dir_transition_and_submodule -- --exact
 
 ### T005
 - depends_on: [T003@integrated]
-- scope: src/guard/ledger.rs, tests/review_convergence_acceptance.rs, review-loop/convergence.md
+- scope: src/guard/ledger.rs, tests/review_convergence_acceptance.rs, review-loop/convergence.md, research/validation/v2-9-7-t005-delta.md
 - read_only_deps: src/guard/inventory.rs, src/guard/scope.rs, review-loop/strategy.md
 - reqs: REQ2, REQ4, INV1, INV2
 - acceptance_criteria:
@@ -99,12 +100,12 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 
 ### T006
 - depends_on: [T001@integrated]
-- scope: src/guard/verify.rs, skills/engineering/verification/SKILL.md
+- scope: src/guard/verify.rs, skills/engineering/verification/SKILL.md, research/validation/v2-9-7-t006-diagnostics.md
 - read_only_deps: src/guard/test_proof.rs, src/guard/runs.rs
 - reqs: REQ5, INV1, INV2, INV3
 - acceptance_criteria:
   - AC1: Verification Diagnostics. Compare base and candidate with the same command, scope and environment. Distinguish new failures, existing failures, environment differences and unresolved causes. Reproduce each classification and retain raw evidence outside the tree.
-  - AC2: Change one input at a time across command, source, manifest and environment. Explain reuse rejection and the affected rerun. Check an unchanged valid receipt. Keep sensitive values out of summaries and preserve exit and receipt contracts.
+  - AC2: Change one input at a time across command, source, manifest and environment. Explain reuse rejection and the affected rerun. Check an unchanged valid receipt. Keep sensitive values out of summaries and preserve exit and receipt contracts. Use structured native reasons first; no automated cause classifier without a proven gap.
 - verification: cargo test --locked --lib guard::verify::tests::ia11_reused_read_paths_freshness_enforced_across_consumers -- --exact
 
 ### T007
@@ -120,31 +121,33 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 ### T008
 - depends_on: [T006@integrated]
 - scope: research/validation/v2-9-7-packet-portability.md
-- read_only_deps: src/guard/packets.rs, src/guard/runs.rs
+- read_only_deps: src/guard/packets.rs, src/guard/runs.rs, tests/run_intelligence.rs
 - reqs: REQ5, REQ6, INV1, INV2
 - acceptance_criteria:
-  - AC1: Locate the exact failing Windows resume-packet assertion from PR #148 by test identity and diagnostic. The helper test below checks trimming only. It cannot prove reproduction. Run it at short, ordinary and long temporary roots on the frozen baseline and current candidate. Record actual path lengths, packet bytes, trimming order and exit codes.
+  - AC1: Locate the exact failing Windows resume-packet assertion from PR #148 by test identity and diagnostic. Run the exact s41 integration selector below at short, ordinary and long temporary roots on frozen baseline/current candidate. Supplement with exact lib helper `guard::runs::tests::packet_helpers_dedup_trim_and_measure_fixed_point`; helper alone cannot prove reproduction. Use process-local TEMP/TMP for unique roots and record canonical actual path lengths (not assumed input lengths), packet bytes, trimming order and exit codes.
   - AC2: Separate expected optional excerpt trimming from lost required fields. Do not raise the budget, hide the failure with a shorter root or assume a fixture fix changes runtime behavior. Scope any confirmed fix and rerun at both extremes before closure.
-- verification: cargo test --locked --lib guard::runs::tests::packet_helpers_dedup_trim_and_measure_fixed_point -- --exact
+- verification: cargo test --locked --test run_intelligence s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_parity -- --exact
 
 ### T009
 - depends_on: [T005@integrated, T007@integrated, T008@integrated]
 - scope: skills/engineering/debugging/SKILL.md, research/validation/v2-9-7-regression-replay.md
-- read_only_deps: review-loop/convergence.md, research/validation/v2-9-7-packet-portability.md, research/validation/v2-9-7-vitest-evidence.md
+- read_only_deps: review-loop/convergence.md, research/validation/v2-9-7-packet-portability.md, research/validation/v2-9-7-vitest-evidence.md, docs/system-lifecycle.md
 - reqs: REQ4, REQ5, REQ6, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Regression Replay. Match confirmed findings by violated invariant, trigger and cause. Distinguish duplicate reports, incomplete fixes and regressions after a verified fix. Check sibling paths immediately for severe defects or at the second independent occurrence.
+  - AC1: Regression Replay. Match confirmed findings by violated invariant, trigger and cause. Distinguish duplicate reports, incomplete fixes and regressions after a verified fix. Check sibling paths immediately for severe defects or at the second independent occurrence. Prefer an authoritative implementation or observable existing guard; product fixes stay scoped and generalized lesson promotion requires owner approval under the existing lifecycle.
   - AC2: Link the original failing revision, repaired revision and valid alternative to actual results. Reject a failure from the wrong assertion. Report counts only when comparable opportunities are unknown. Use scoped mutation probes only for disputed test sensitivity.
 - verification: node --test tests/fixtures/v292/paired-pilot/grader/review.test.mjs
 
 ### T010
 - depends_on: [T009@integrated]
 - scope: research/validation/v2-9-7-integrated-audit.md
-- read_only_deps: src/guard, review-loop, workflows/references, tests/reliability, docs/roadmap.md
-- reqs: REQ2, REQ4, REQ5, REQ6, REQ7, INV1, INV2, INV3
+- read_only_deps: src/guard, src/config.rs, review-loop, workflows/references, tests/reliability, tests/run_intelligence.rs, tests/merge_policy_security.rs, tests/eval_contracts.rs, docs/roadmap.md, research/validation/v2-9-6-maintenance-evidence.md, research/validation/v2-9-6-cache-evidence.md, research/validation/v2-9-6-release-readiness.md
+- reqs: REQ2, REQ4, REQ5, REQ6, REQ7, REQ8, INV1, INV2, INV3
 - acceptance_criteria:
   - AC1: Audit the integrated changes since v2.9.1. Cover parsing and serialization, state transitions, stale identities, ledger recovery, retry and concurrency, worktree ownership, partial failures, changed PR head and merge policy. Exercise an interrupted resume and a harmless metadata change.
-  - AC2: Trace an API change through wire data, unchanged consumer, error handling and rollback. Include conflicting contract versions and missing shared checks. Compare actual outcomes across affected layers. Resolve release blockers and rerun affected checks on the integrated head.
+  - AC2: Exercise a bounded matrix across APIs, FE/BE, services, shared libraries, events and data: serialization/nullability/DTO, error/status drift, misleading mocks, missing wiring, unchanged consumers, incompatible concurrent contract revisions, stale/incomplete shared evidence and rollback. Include valid alternatives, trace actual outcomes and reuse Build convergence and cross-unit review.
+  - AC3: Inventory actual completed v2.9.6 maintenance; compare relevant behavioral equivalence, cross-module integration, state/serialization, concurrency/recovery, evidence freshness, authorization/review and regression/performance risk. Preserve C06/C07 KEEP/DEFER and rejected cache prototypes; no refactor quota or reruns of rejected prototypes.
+  - AC4: Authorization freshness: exercise material replan/scope expansion, newly destructive actions, wrong operation/revision, changed PR head, interrupted governance, revised research/editorial content in disposable provider-free fixtures. Distinguish user authorization, human approval, independent review, verification evidence, PR mutation, merge and editorial authority; reject stale decisions and preserve harmless-change reuse. Reuse native run/merge/research gates; no new subsystem without reproduction. Resolve release blockers and rerun affected checks on integrated head.
 - verification: cargo test --locked --test merge_policy_security post_merge_integrity_github_and_local -- --exact
 
 ### T011
@@ -153,8 +156,8 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 - read_only_deps: docs/evaluation.md, docs/roadmap.md, research/validation/v2-9-7-baseline.md, research/validation/v2-9-7-integrated-audit.md
 - reqs: REQ1, REQ2, REQ3, REQ4, REQ5, REQ6, REQ7, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Repeat the frozen controls and exercise representative multi-module UI, API and recovery work. Compare selections, missed consumers, escaped defects, corrective reviews and redundant checks. Record host and platform coverage separately for Cursor, Codex, Claude Code and Antigravity.
-  - AC2: Distinguish live execution, local replay and adapter checks. For a blind comparison first prove isolation across all worker tools. Leave unavailable data unknown and exclude public controls from blind estimates. Record which changes to keep or revert and why.
+  - AC1: Repeat the frozen controls and exercise representative multi-module UI, API and recovery work. Compare selections, missed consumers, escaped defects, corrective reviews and redundant checks. Record host/platform coverage separately for Cursor, Codex, Claude Code and Antigravity, including required/optional/unavailable for documented support scope and actual version. No private repository or unauthorized CLI.
+  - AC2: Distinguish live execution, local replay and adapter checks. For a blind comparison first prove isolation across all worker tools. Leave unavailable data UNKNOWN/NOT_VERIFIED; exclude public controls from blind estimates. Missing required live/platform evidence for documented support blocks readiness; final PR draft, not PASS. Optional roadmap hypotheses (first-pass >=85%; pre-review defects -50%, high/critical -70%, missed requirements -70%, missed edges -60%, review/fix tokens -40%, total tokens -30%, small LOW elapsed overhead <5%) are not gates or results: report paired denominators and uncertainty/UNKNOWN per docs/evaluation.md. Record KEEP/revert decisions.
 - verification: cargo test --locked --test eval_contracts commands_and_command_skills_canonical_contracts -- --exact
 
 ### T012
@@ -181,9 +184,9 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 
 Target intermediate PRs at `release/v2.9.7`. Only the cumulative candidate targets `main`. Keep concurrent work isolated, with one writer per path. T004 reads the scope and static analysis rules, so integrate it before T003 edits those inputs. Recheck read dependencies at integration. Keep production examples and private data out of the repository.
 
-For each capability record a reproducible gap, a valid control and a disposition in the task evidence. If the existing mechanism passes, retain it and attach the evidence. For a confirmed gap, add a failing regression, make the smallest correction within the declared scope and check both controls again. If a fix needs other files, first revise the plan, name the exact paths and regression test, and make the affected downstream task depend on the fix. Revalidate the graph and invalidate stale work. Never close a safety requirement with an investigation alone.
+For each capability record a reproducible gap (or passing existing behavior), valid control and KEEP/FIX/DEFER/UNKNOWN disposition in its scoped task report, with baseline/candidate revision, commands, selected counts, exit codes and external immutable log hashes. If the existing mechanism passes, retain it and attach the evidence. For a confirmed gap, add a failing regression, make the smallest correction within the declared scope and check both controls again. If a fix needs other files, first revise the plan, name the exact paths and regression test, and make the affected downstream task depend on the fix. Revalidate the graph and invalidate stale work. Never close a safety requirement with an investigation alone.
 
-Before candidate handoff, run pinned formatting, lint, locked build and full tests, MSRV checks, strict context, applicable native gates, isolated install, upgrade and rollback, and fresh independent review of the cumulative diff. Compare the exact candidate with current main, including any unresolved checks and platform gaps. Follow repository release policy and the [v3.0 gate](../../docs/roadmap.md#v30-release-candidate--v30-stable). Preserve the owner's hosted CI decision and report deferred checks separately.
+Before candidate handoff, run frozen-revision pinned formatting, lint (deny warnings), locked offline metadata/build/full tests with nonzero counts and no unintended skips, MSRV 1.75 check/lib tests, existing Node fixture suites/runner controls, strict context (13,567 B, no growth/warnings), applicable native verification/ledger/mechanical/symbol/merge-preview gates, isolated fresh package checksum/version/install/upgrade/rollback and rejection controls, and fresh independent cumulative review. Retain immutable receipt/log hashes outside tested tree; do not infer remote CI or live host PASS. Compare the exact candidate with current main, including any unresolved checks and platform gaps. Follow repository release policy and the [v3.0 gate](../../docs/roadmap.md#v30-release-candidate--v30-stable). Preserve the owner's hosted CI decision and report deferred checks separately.
 
 ## Public control for unchanged consumers
 
