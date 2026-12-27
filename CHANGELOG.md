@@ -3,9 +3,9 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [2.9.5] — Adaptive Execution, Ledger Hash Reuse & Review Capacity Guidance (Unreleased)
+## [2.9.5] — Adaptive Execution, Ledger Hash Reuse & Review Capacity Guidance (`2026-12-27`)
 
-Prepares `v2.9.5` for release validation (not yet published or released) across `#116`–`#119` and `#122`–`#127`, adding snapshot-local full-scope hash reuse in the review ledger, a `clippy::collapsible-if` maintenance cleanup, clarified adaptive route-ownership guidance, explicit review-budget accounting documentation, and `v2.9.5` research closure records, with zero new Cargo dependencies, roles, CLI commands/flags, or schema changes (`always_on_total: 13,567 B`, `0 B` vs `2.9.4`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
+Adds snapshot-local full-scope hash reuse in the review ledger, a `clippy::collapsible-if` maintenance cleanup, clarified adaptive route-ownership guidance, explicit review-budget accounting documentation, and `v2.9.5` research closure records across `#116`–`#119` and `#122`–`#127`, without adding Cargo dependencies, new runtime roles, CLI commands/flags, or schema changes (`always_on_total: 13,567 B`, `0 B` vs `2.9.4`, `0` warnings; static file bytes only, `runtime_tokens=UNKNOWN`, live host runs `NOT_VERIFIED`).
 
 - **Runtime behavior (`#123`, `T001`; `src/guard/ledger.rs`, `tests/review_convergence_acceptance.rs`):**
   - Added `lazy_full_scope_hash` to reuse identical full-scope tree hashes within the same immutable `RepoTreeSnapshot` across repeated specialist/rationale checks in `validate_ledger_specialist_hashes`, `invoke_review_ledger_check_inner`, `check_ledger_effective_run_gates`, and `run`, preserving independent evidence hashes, stale/drift detection, cross-unit checks, and final-review checks.
@@ -23,7 +23,7 @@ Prepares `v2.9.5` for release validation (not yet published or released) across 
   - `#126`: Closed `v2.9.5` research decisions (`docs/roadmap.md`, `research/decisions/README.md`, `decision-028`): **none** of the experimental `T004`/`T005` patches are shipped in `v2.9.5` (both remain conditional/deferred outside `v2.9.5`); `T013` is closed as intentional compatibility and layered enforcement; `T003`, `T006`–`T012`, and optional native `T014` runtime advisory remain deferred.
 - **Compatibility & migration:**
   - No intentional breaking changes to `v2.9.4` CLI contracts, TOML configuration/policy, `b3-*-v1` state/receipts/ledgers, or host adapter contracts; Rust `1.75` MSRV is retained and no migration steps are expected.
-  - Verified via deterministic native CLI/contract suites, local Windows validation (pinned Rust `1.100.0` and Windows MSRV `1.75.0`), and 4-host adapter dry-runs (`Cursor`, `Codex`, `Claude Code`, `Antigravity`); live host runtime behavior across all 4 hosts and Linux/macOS runtime execution for this candidate remain `NOT_VERIFIED`, and remote CI is `DEFERRED_BY_OWNER` (GitHub Actions intentionally disabled due to quota exhaustion).
+  - Verified via deterministic native CLI/contract suites, local Windows validation (pinned Rust `1.100.0` and Windows MSRV `1.75.0`), and 4-host adapter dry-runs (`Cursor`, `Codex`, `Claude Code`, `Antigravity`); live host runtime behavior across all 4 hosts and Linux/macOS runtime execution remain `NOT_VERIFIED`, and remote CI is `DEFERRED_BY_OWNER` (GitHub Actions intentionally disabled).
 
 ## [2.9.4] — Pre-v3.0 Integration Hardening (`2026-12-24`)
 
