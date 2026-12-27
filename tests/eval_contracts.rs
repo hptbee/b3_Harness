@@ -4626,7 +4626,7 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         "review-ledger --action update",
         "unit status/receipt/specialists",
         "required coverage",
-        "0-unit ledger-level cov/final/specialists/rationale (`review-quality.md`), no `--unit-id`",
+        "0-unit risk-bearing noise: applicable ledger cov/final/specialists|valid rationale (`review-quality.md`), no `--unit-id`; benign LOW Bugbot/ledger-only: no extras",
         "fresh anti-anchored",
         "--final-review-status REVIEWED",
         "INDEPENDENT",

@@ -2,18 +2,18 @@
 
 **Trigger:** `commands/b3-review-loop.md`/`/b3-ship` Review. **Guard->Review->Fix->Verify->fresh Review** to gate/`STUCK`/cap.
 
-**Orchestrator:** merge findings; **alone** emit result; no review+fix same pass. `hierarchical.md` (L+) & `convergence.md` (S0/trajectories/Bugbot) on demand; skip `spec`/`sizing`/`models.md` normally.
+**Orchestrator:** merge findings; alone emit result; no review+fix same pass. `hierarchical.md` (L+) & `convergence.md` (S0/trajectories/Bugbot) on demand; defer `spec`/`sizing`/`models.md`.
 
 ## Dispatch (`b3-*` only)
 
-- **Slim loads:** `workflows/references/dispatch-naming.md` 1x/loop; `workflows/references/context-routing.md` <=1x/loop (`tools=native cache=none` skips); 1L `context_hint:`; no nesting.
+- Loads: `dispatch-naming.md` 1x/loop; `references/context-routing.md` <=1x/loop (`tools=native cache=none` skips); 1L `context_hint:`; no nesting.
 - **Reviewer:** fresh `b3-reviewer`+specialists (`agents/b3-reviewer.md`; `review-quality.md` MEDIUM+/final/multi-view/follow-up); `SHARED_READ_ONLY`; risk!=size:
   - `LOW`: 0-tok checks+`b3-reviewer` (+parent `bugbot` if on).
   - `MEDIUM`: `b3-reviewer`+triggered `b3-{security,architecture,performance}-reviewer`.
   - `HIGH`: `b3-reviewer`+specialists+contract/dep.
   - `CRITICAL`: deep review+mandatory specialists (0 waiver)+cross-boundary `FULL` `verify-run`.
 - **Fixer:** reuse `impl_agent` until Tier-1->`agents/b3-fixer.md`; standalone `b3-fixer`; `verification/SKILL.md` on demand; parallel disjoint fixes (`check-wave --partition`+`mechanical-check`); same-agent review+fix->`SINGLE_AGENT_LIMIT`.
-- **State:** `resolve-run`/`new-run`->{RUN_DIR}; `review-loop/<slug>/`,`evidence/`,`logs/`; Rev<=25L/Fix<=20L; `--behavioral-coverage`/`--final-review-status`.
+- Run: `resolve-run`/`new-run`->{RUN_DIR}; `review-loop/<slug>/`,`evidence/`,`logs/`; Rev<=25L/Fix<=20L; `--behavioral-coverage`/`--final-review-status`.
 
 ## 0. Guard/size/risk/status
 
@@ -24,7 +24,7 @@
 ## 1. XS / S / M - full-PR
 
 1. **Reviewer:** Required ledger: [capacity preflight](hierarchical.md#manual-capacity-planning); `review-ledger --action init` or resume. Fresh reviewer: target/OPEN/invariants, `recommended_perspectives`, `required_behavioral_dims`, evidence, `context_hint:`. `S0` full, then `delta_files`/pre/post behavior/affected callers/contracts/new defects. Reuse unchanged verified; MCP fail->native.
-2. **Gate:** Required ledger: `review-ledger --action update` unit status/receipt/specialists, required coverage; 0-unit ledger-level cov/final/specialists/rationale (`review-quality.md`), no `--unit-id`; fresh anti-anchored `--final-review-status REVIEWED`+`INDEPENDENT` if final req; exact-cap complete OK; no auto-raise/reset. pre-PASS incl reuse `review-ledger --action check`=`LEDGER_GATE_PASS`. `verify-run` 0/no edits skips `verify-check` else `verify-check` (`--expected-scope` CRITICAL/full) or `verify-run --reuse-from auto|<csv>`. `OPEN`=0+`VERIFY_VALID`+risk/coverage/Bugbot full-PR evidence->`PASS`. Red->`FAIL`; bad/stale receipt/tool fail/`SINGLE_AGENT_LIMIT`->`INCOMPLETE`. `SINGLE_AGENT_LIMIT` cannot emit `PASS` on `HIGH`/`CRITICAL`->blocks `auto_merge`.
+2. **Gate:** If required: `review-ledger --action update` unit status/receipt/specialists, required coverage; 0-unit risk-bearing noise: applicable ledger cov/final/specialists|valid rationale (`review-quality.md`), no `--unit-id`; benign LOW Bugbot/ledger-only: no extras; fresh anti-anchored `--final-review-status REVIEWED`+`INDEPENDENT` if final req; exact-cap complete OK; no auto-raise/reset. pre-PASS incl reuse `review-ledger --action check`=`LEDGER_GATE_PASS`. `verify-run` 0/no edits skips `verify-check` else `verify-check` (`--expected-scope` CRITICAL/full) or `verify-run --reuse-from auto|<csv>`. `OPEN`=0+`VERIFY_VALID`+risk/coverage/Bugbot full-PR evidence->`PASS`. Red->`FAIL`; bad/stale receipt/tool fail->`INCOMPLETE`; `SINGLE_AGENT_LIMIT`->`INCOMPLETE`, cannot emit `PASS` on `HIGH`/`CRITICAL`->blocks `auto_merge`.
 3. **Breaker (`convergence.md`):** 2x same finding->rewrite/fresh `b3-fixer`; 2x class/late `S0`->root cause/design; loop/cap/oscillation->`STUCK`/`INCOMPLETE` (`FAIL` if blockers).
 4. **Fix+Verify:** pre-Fix `snapshot`; sweep `OPEN` root cause/9 siblings (`check-wave --partition`; Delete->Simplify->Optimize); `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint); loop §0.1 (`--prev-sha`)+fresh review.
 
