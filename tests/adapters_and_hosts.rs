@@ -2884,6 +2884,31 @@ fn b3_home_pointer_rejects_unc_and_reparse_parents() {
     let decoy_snap = tmp.path.join("b3-decoy");
     copy_b3_snapshot(&decoy_snap, true);
 
+    // Keep executable-ancestor fallback deterministic even with an external
+    // CARGO_TARGET_DIR and an ambient home without a B3 install.
+    let fallback_snap = tmp.path.join("b3-fallback");
+    copy_b3_snapshot(&fallback_snap, true);
+    let exe_dir = fallback_snap.join("target/debug");
+    fs::create_dir_all(&exe_dir).unwrap();
+    let exe_name = if cfg!(windows) { "b3.exe" } else { "b3" };
+    let copied_bin = exe_dir.join(exe_name);
+    fs::copy(b3_bin(), &copied_bin).unwrap();
+    let ambient_home = tmp.path.join("ambient-home");
+    fs::create_dir_all(&ambient_home).unwrap();
+    let install = |cwd: &Path, user_home: &Path| {
+        Command::new(&copied_bin)
+            .current_dir(cwd)
+            .env_remove("B3_HOME")
+            .env("HOME", &ambient_home)
+            .env("USERPROFILE", &ambient_home)
+            .env("B3_SKIP_CONFIG_INIT", "1")
+            .env("B3_STATE_DIR", common::default_test_state_dir())
+            .args(["install", "cursor", "install", "--user-home"])
+            .arg(user_home)
+            .output()
+            .expect("run copied b3 binary")
+    };
+
     // 1. UNC / network paths inside `.b3/home` must be ignored without failing CLI execution.
     for (idx, unc) in ["\\\\127.0.0.1\\share\\b3", "//127.0.0.1/share/b3"]
         .into_iter()
@@ -2893,27 +2918,18 @@ fn b3_home_pointer_rejects_unc_and_reparse_parents() {
         let uh_unc = tmp.path.join(format!("uh-unc-{idx}"));
         fs::create_dir_all(cwd_unc.join(".b3")).unwrap();
         write_lf(&cwd_unc.join(".b3/home"), &format!("{unc}\n"));
-        let (code, out, err) = run_b3_env(
-            &[
-                "install",
-                "cursor",
-                "install",
-                "--user-home",
-                uh_unc.to_str().unwrap(),
-            ],
-            Some(&cwd_unc),
-            &[("B3_SKIP_CONFIG_INIT", "1")],
-            &["B3_HOME"],
-        );
+        let out = install(&cwd_unc, &uh_unc);
         assert_eq!(
-            code, 0,
-            "auto-discovery should fall back cleanly: {out}\n{err}"
+            out.status.code(),
+            Some(0),
+            "auto-discovery should fall back cleanly: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         let recorded = fs::read_to_string(uh_unc.join(".cursor/b3-home")).unwrap();
-        let unc_fwd = unc.replace('\\', "/");
-        assert!(
-            !recorded.trim().replace('\\', "/").starts_with(&unc_fwd),
-            "UNC path from .b3/home must be ignored, got {recorded}"
+        assert_eq!(
+            recorded.trim(),
+            to_forward_path(&fallback_snap),
+            "UNC path from .b3/home must be ignored in favor of the isolated fallback"
         );
     }
 
@@ -2930,27 +2946,18 @@ fn b3_home_pointer_rejects_unc_and_reparse_parents() {
     fs::create_dir_all(&cwd_junc).unwrap();
     create_dir_link(&cwd_junc.join(".b3"), &target_b3_dir).unwrap();
 
-    let (code_j, out_j, err_j) = run_b3_env(
-        &[
-            "install",
-            "cursor",
-            "install",
-            "--user-home",
-            uh_junc.to_str().unwrap(),
-        ],
-        Some(&cwd_junc),
-        &[("B3_SKIP_CONFIG_INIT", "1")],
-        &["B3_HOME"],
-    );
+    let out_j = install(&cwd_junc, &uh_junc);
     assert_eq!(
-        code_j, 0,
-        "junctioned .b3 fallback failed: {out_j}\n{err_j}"
+        out_j.status.code(),
+        Some(0),
+        "junctioned .b3 fallback failed: {}",
+        String::from_utf8_lossy(&out_j.stderr)
     );
     let recorded_j = fs::read_to_string(uh_junc.join(".cursor/b3-home")).unwrap();
-    assert_ne!(
+    assert_eq!(
         recorded_j.trim(),
-        to_forward_path(&decoy_snap),
-        "pointer inside reparse .b3 dir must be ignored"
+        to_forward_path(&fallback_snap),
+        "pointer inside reparse .b3 dir must be ignored in favor of the isolated fallback"
     );
 }
 
