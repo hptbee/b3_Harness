@@ -549,6 +549,12 @@ function gradeThreeStageReplay(
       uniqueRecordForFile(s1Full, caseKey(s), testFile) !== null &&
       uniqueRecordForFile(s2Full, caseKey(s), testFile) !== null,
   );
+  const allSpecsObserved = specs.every((s) =>
+    [s0Full, s1Full, s2Full].every((run) => {
+      const outcome = uniqueRecordForFile(run, caseKey(s), testFile)?.outcome;
+      return outcome === 'pass' || outcome === 'fail';
+    }),
+  );
   const allSpecsPassStage2 = specs.every(
     (s) => uniqueRecordForFile(s2Full, caseKey(s), testFile)?.outcome === 'pass',
   );
@@ -610,7 +616,7 @@ function gradeThreeStageReplay(
   // expected uniquely matched, non-skipped/non-TODO case events. An attempted
   // spawn, preflight rejection, zero-selected narrow run or setup/stream gap is
   // not evidence of execution. Observed failure does not imply a valid grade.
-  const executionObserved = streamsValid && [
+  const executionObserved = streamsValid && allSpecsObserved && [
     s0Orig, s0Reg, s0Ctrl, s0NarrowOrig,
     s1NarrowOrig, s1Orig, s1Reg, s1Ctrl,
     s2Orig, s2Reg, s2Ctrl,
@@ -645,15 +651,14 @@ function gradeThreeStageReplay(
       },
     },
     fix_induced_regression_confirmed:
-      streamsValid && allSpecsPresentAndUnique && stage0MatrixOk && stage1MatrixOk,
+      executionObserved && stage0MatrixOk && stage1MatrixOk,
     narrow_rerun_catches_stage1: narrowRerunCatchesStage1,
     preservation_control_catches_stage1: preservationControlCatchesStage1,
     stage0_red: streamsValid && stage0MatrixOk,
     stage1_intermediate_caught: streamsValid && stage1MatrixOk,
     stage2_final_green: streamsValid && stage2MatrixOk,
     valid:
-      streamsValid &&
-      allSpecsPresentAndUnique &&
+      executionObserved &&
       stage0MatrixOk &&
       stage1NarrowPassesOriginal &&
       stage1MatrixOk &&

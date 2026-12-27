@@ -158,7 +158,49 @@ for (const [what, change] of [
     writeFileSync(file, JSON.stringify(manifest));
     const result = run();
     assert.notEqual(result.status, 0, 'grader accepted ' + what);
-    if (what !== 'third mandatory case that never executed') assertReplayNotObserved(result);
+    assertReplayNotObserved(result);
+  });
+}
+
+// A fourth fixture case is distinct from the hardcoded preservation control.
+const additionalCase = 'additional required case updates selector state';
+for (const directive of [null, 'skip', 'todo']) {
+  test('v296 additional required case ' + (directive ?? 'fully observed'), t => {
+    const { dir, run } = setup(t);
+    const manifestFile = join(dir, 'paired-pilot/manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    manifest.tasks.find(task => task.id === 'P05').required_cases.push(
+      'file=ui/selector.test.mjs|suite=ui selector A->B->A race|case=' + additionalCase,
+    );
+    writeFileSync(manifestFile, JSON.stringify(manifest));
+    const fixture = join(dir, 'ui-selector-race/selector.test.mjs');
+    const source = readFileSync(fixture, 'utf8');
+    const anchor = "  it('valid control updates state for normal selection', async () => {";
+    assert.ok(source.includes(anchor));
+    const directiveStage = directive === 'todo' ? 'stage1' : 'stage0';
+    const directiveLine = directive
+      ? "if (STAGE === '" + directiveStage + "') { t." + directive + "(''); return; }"
+      : '';
+    const extra = `  it('${additionalCase}', async t => {
+    ${directiveLine}
+    const ctrl = createSelectorController(async id => ({ id, version: 'v1' }), STAGE);
+    await ctrl.select('B');
+    assert.equal(ctrl.getState().status, 'ready');
+    assert.deepEqual(ctrl.getState().data, { id: 'B', version: 'v1' });
+  });\n\n`;
+    writeFileSync(fixture, source.replace(anchor, extra + anchor));
+    const result = run();
+    if (directive) {
+      assertReplayNotObserved(result);
+      const row = JSON.parse(result.stdout).deterministic_checks.find(r => r.task_id === 'P05');
+      assert.equal(row.required_cases_present, true, 'directive is present, not executed');
+      assert.equal(row.streams_valid, true);
+      assert.equal(row.stage0_red_reason_matched, true);
+      assert.equal(row.stage1_red_reason_matched, true);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assertReplayEvidence(JSON.parse(result.stdout), sqliteAvailable(env));
+    }
   });
 }
 
