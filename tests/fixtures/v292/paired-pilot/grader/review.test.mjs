@@ -40,6 +40,21 @@ for (const [label, edit] of [
     "if (process.env.REPLAY_STAGE === 'stage1') process.env.REPLAY_STAGE = 'stage0';\n" + file],
   ['a setup error before the first two stages', file =>
     "if (process.env.REPLAY_STAGE !== 'stage2') throw Error('fixture could not load');\n" + file],
+  ['a stage 1 original with test-local setup failure', file => {
+    const anchor = "it('ignores late error from B after switching back to A', async () => {";
+    assert.ok(file.includes(anchor));
+    return file.replace(anchor, anchor +
+      "\n    if (STAGE === 'stage1') throw Error('fixture setup failed');");
+  }],
+  ...['skip', 'todo'].map(directive => [
+    'a stage 1 original marked ' + directive,
+    file => {
+      const anchor = "it('ignores late error from B after switching back to A', async () => {";
+      assert.ok(file.includes(anchor));
+      return file.replace(anchor, anchor.replace('async ()', 'async t') +
+        "\n    if (STAGE === 'stage1') { t." + directive + "(''); return; }");
+    },
+  ]),
 ]) {
   test('v292_r1 grader rejects ' + label, t => {
     const { dir, run } = setup(t);
@@ -52,9 +67,17 @@ for (const [label, edit] of [
       const row = report.deterministic_checks.find(r => r.task_id === 'P05');
       assert.equal(row.valid, false);
       assert.equal(row.execution_observed, true, 'observed failed grade is still executed');
+      assert.equal(row.narrow_rerun_catches_stage1, true, 'observed original failure detects stage 1');
       assert.ok(report.executed_replay_tasks.includes('P05'));
+    } else if (label === 'a stage 1 original with test-local setup failure') {
+      const report = JSON.parse(result.stdout);
+      const row = report.deterministic_checks.find(r => r.task_id === 'P05');
+      assert.equal(row.execution_observed, true);
+      assert.equal(row.valid, false);
+      assert.equal(row.narrow_rerun_catches_stage1, null, 'wrong failure reason is not detection');
+      assert.equal(row.preservation_control_catches_stage1, false);
     } else {
-      assertReplayNotObserved(result);
+      assertReplayNotObserved(result, null);
     }
   });
 }
@@ -71,7 +94,7 @@ for (const [label, change] of [
     writeFileSync(file, JSON.stringify(manifest));
     const result = run();
     assert.notEqual(result.status, 0, 'grader accepted ' + label);
-    if (label === 'an absent case') assertReplayNotObserved(result);
+    if (label === 'an absent case') assertReplayNotObserved(result, null);
   });
 }
 
@@ -450,6 +473,8 @@ function assertReplayEvidence(report, hasSqlite) {
     assert.equal(row.valid, true);
     assert.equal(row.stage0_red_reason_matched, true);
     assert.equal(row.stage1_red_reason_matched, true);
+    assert.equal(row.narrow_rerun_catches_stage1, false);
+    assert.equal(row.preservation_control_catches_stage1, true);
     assert.deepEqual(row.per_case_matrix, {
       stage0: { original: 'fail', regression_target: 'pass', valid_control: 'pass' },
       stage1: { original: 'pass', regression_target: 'fail', valid_control: 'pass' },
@@ -577,13 +602,14 @@ for (const [label, diagnostic, change] of [
   });
 }
 
-function assertReplayNotObserved(result) {
+function assertReplayNotObserved(result, narrowMetric) {
   assert.equal(result.status, 1, 'invalid replay must exit 1');
   const report = JSON.parse(result.stdout);
   const row = report.deterministic_checks.find(r => r.task_id === 'P05');
   assert.equal(row.valid, false);
   assert.ok(!report.executed_replay_tasks.includes('P05'), 'unobserved P05 must not appear as executed');
   assert.equal(row.execution_observed, false);
+  if (narrowMetric !== undefined) assert.equal(row.narrow_rerun_catches_stage1, narrowMetric);
 }
 
 test('v296_t001 fewer than two required cases cannot count as executed', t => {
@@ -598,5 +624,5 @@ test('v296_t001 fewer than two required cases cannot count as executed', t => {
 test('v296_t001 missing fixture cannot count as executed', t => {
   const { dir, run } = setup(t);
   rmSync(join(dir, 'ui-selector-race/selector.test.mjs'));
-  assertReplayNotObserved(run());
+  assertReplayNotObserved(run(), null);
 });

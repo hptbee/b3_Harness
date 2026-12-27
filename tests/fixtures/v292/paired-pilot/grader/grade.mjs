@@ -622,8 +622,24 @@ function gradeThreeStageReplay(
     s2Orig, s2Reg, s2Ctrl,
   ].every((record) => record?.outcome === 'pass' || record?.outcome === 'fail');
 
-  const narrowRerunCatchesStage1 = !stage1NarrowPassesOriginal;
-  const preservationControlCatchesStage1 = stage1MatrixOk;
+  // A failed or missing invocation does not establish that the narrow case
+  // caught anything. Attribute detection only to its own consistent stream
+  // and uniquely observed terminal outcome with the expected failure reason,
+  // independently of the full grades.
+  const stage1NarrowStreamValid =
+    !s1Narrow.malformed && s1Narrow.terminalSummary !== null && s1Narrow.summaryConsistent;
+  const stage1NarrowFailsOriginal =
+    s1Narrow.exitCode === 1 &&
+    s1Narrow.terminalSummary?.success === false &&
+    s1NarrowOrig?.outcome === 'fail' &&
+    expectedFailures.stage0(s1NarrowOrig.error);
+  const narrowRerunCatchesStage1 = !stage1NarrowStreamValid
+    ? null
+    : stage1NarrowPassesOriginal
+      ? false
+      : stage1NarrowFailsOriginal ? true : null;
+  const preservationControlCatchesStage1 =
+    !s1Full.malformed && s1Full.summaryConsistent && s1Full.exitCode === 1 && stage1MatrixOk;
 
   return {
     task_id: manifestTask.id,
