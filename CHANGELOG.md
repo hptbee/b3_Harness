@@ -3,6 +3,16 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [Unreleased] - Root Cause & Recurrence Prevention
+
+Audits daily development workflows using existing capabilities first. No new production runtime behavior, slash commands, Cargo dependencies, or MSRV change (Rust 1.75 retained). Static always-on context remains 13,567 B, zero warnings; runtime tokens UNKNOWN.
+
+- **Change impact and code navigation:** Clarified on-demand path/symbol identity, caller and re-export tracing, unavailable-tool versus zero-result distinction, and conservative test widening for unresolved dynamic references (#164). Public formatter controls repeated direct, unchanged, dynamic and unrelated namesake consumers; existing scope/impact selection, diff hygiene and narrow/full verification mechanisms retained after targeted audits (#158, #160, #165).
+- **Review, regression and verification:** Characterized delta review, ledger freshness, diagnostic failure classes, optional Vitest proof compatibility and root/sibling regression replay (#159, #162, #166, #168, #169). Existing receipt, convergence, independent review and freshness gates retained; unsupported proof paths and unsubstantiated changes deferred. No new generalized tracker, parser, automatic test selector or recurrence mechanism.
+- **Portable test fixture:** Corrected the S41 resume/recovery regression fixture's optional-excerpt assumptions and portable shell/actual marker checks (#161, #163). Production renderer, trimming policy, required evidence and redaction gates unchanged.
+- **Field validation and documentation:** Updated installation, adapter, review-gate and evaluation documentation for the existing published release (#167). Repeated public known-answer field controls; baseline and integrated manual selections tied. Windows native adapter mapping validated, and pre-version Linux source build/smoke plus four targeted native checks observed (#170). These are not live IDE workflows or final-version platform readiness. Live host workflow activation and macOS runtime remain NOT_VERIFIED; final candidate Linux verification remains pending; GitHub Actions DEFERRED_BY_OWNER. No measured reduction in review rounds, defect recurrence, escapes, tokens, latency or cost; lifecycle effectiveness UNKNOWN. OBS-01/02 remain reserved for v2.9.9.
+
+
 ## [2.9.6] - Quality, Review Effectiveness & Host Integration (`2026-12-27`)
 
 Strengthens quality-evaluation evidence, focused workflow guidance and contract tests. No new production runtime behavior, CLI roles/commands/flags, schema, Cargo dependencies or MSRV change (Rust 1.75 retained). Static always-on context remains 13,567 B, zero warnings; runtime tokens UNKNOWN.
