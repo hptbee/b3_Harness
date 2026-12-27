@@ -1,6 +1,6 @@
 # v2.9.7 master plan — Root Cause & Recurrence Prevention
 - plan_id: v297-daily-workflows
-- version: 3
+- version: 4
 - source: [Roadmap #155](https://github.com/hptbee/b3_Harness/pull/155) at `ba01640f920a6105a583ca28a331fd591fb74796`
 
 ## Scope
@@ -172,11 +172,11 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 
 ### T013
 - depends_on: [T012@integrated]
-- scope: research/validation/v2-9-7-release-readiness.md
-- read_only_deps: Cargo.toml, Cargo.lock, CHANGELOG.md, scripts/README.md, docs/roadmap.md
+- scope: research/validation/v2-9-7-release-readiness.md, docs/ship-and-review-guide.md, research/validation/v2-9-7-integrated-audit.md, research/validation/README.md
+- read_only_deps: Cargo.toml, Cargo.lock, CHANGELOG.md, scripts/README.md, docs/roadmap.md, src/guard/ledger.rs, docs/configuration.md, research/validation/v2-9-7-field-results.md
 - reqs: REQ7, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Integrate a pending checklist first. Freeze the actual candidate SHA and tree, current main and clean merge preview. Execute the final gates below. Keep results outside the tested tree and summarize them in the single cumulative PR.
+  - AC1: Integrate a pending checklist first, together with three source-backed documentation-only corrections. In the ship-and-review diagram clarify the XXL default is the resolved scaled initial cap (max(24, ceil(2.5 * max(unit_count, 1)) + 2)); verify against the ledger source and configuration reference, with capacity examples. Correct T010 AC2 to distinguish 30 observed test-case outcomes across three actual Node/SQLite invocations (broken 3P/7F, correct 10P, alternate 10P); reconcile retained TAP logs and manifest. Add validation index links for T009-T011 and T013 and verify all four targets resolve. Preserve original evidence identities and outcomes; no change to T001-T012 task definitions, runtime, fixtures or review policy. Record exact corrections and verification in the checklist. Freeze the actual candidate SHA and tree, current main and clean merge preview. Execute the final gates below. Keep results outside the tested tree and summarize them in the single cumulative PR.
   - AC2: Obtain fresh independent cumulative review and resolve verified blockers. Repeat affected gates if either revision moves. Keep the PR draft for missing mandatory evidence. Leave merge, tag and publication to the owner.
 - verification: cargo test --locked
 
