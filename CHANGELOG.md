@@ -22,7 +22,8 @@ Prepares `v2.9.5` for release validation (not yet published or released) across 
   - `#117`, `#122`: Refined the post-`v2.9.4` / `v3.0` validation roadmap and core maintainability track (`docs/roadmap.md`, `research/decisions/README.md`, `decision-026`, `decision-027`).
   - `#126`: Closed `v2.9.5` research decisions (`docs/roadmap.md`, `research/decisions/README.md`, `decision-028`): **none** of the experimental `T004`/`T005` patches are shipped in `v2.9.5` (both remain conditional/deferred outside `v2.9.5`); `T013` is closed as intentional compatibility and layered enforcement; `T003`, `T006`–`T012`, and optional native `T014` runtime advisory remain deferred.
 - **Compatibility & migration:**
-  - Fully backward-compatible with `v2.9.4` CLI contracts, TOML config/policy, `b3-*-v1` state/receipts/ledgers, Rust `1.75` MSRV, and all 4 host adapters; zero migration steps required.
+  - No intentional breaking changes to `v2.9.4` CLI contracts, TOML configuration/policy, `b3-*-v1` state/receipts/ledgers, or host adapter contracts; Rust `1.75` MSRV is retained and no migration steps are expected.
+  - Verified via deterministic native CLI/contract suites, local Windows validation (pinned Rust `1.100.0` and Windows MSRV `1.75.0`), and 4-host adapter dry-runs (`Cursor`, `Codex`, `Claude Code`, `Antigravity`); live host runtime behavior across all 4 hosts and Linux/macOS runtime execution for this candidate remain `NOT_VERIFIED`, and remote CI is `DEFERRED_BY_OWNER` (GitHub Actions intentionally disabled due to quota exhaustion).
 
 ## [2.9.4] — Pre-v3.0 Integration Hardening (`2026-12-24`)
 
