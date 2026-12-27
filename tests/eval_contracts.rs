@@ -946,13 +946,21 @@ fn commands_and_command_skills_canonical_contracts() {
     };
 
     // Entry points share one method contract across hosts. Their discovery metadata stays separate.
+    // Ship and review-loop intentionally differ in host entrypoint wording; retain their
+    // specific contract checks below rather than requiring exact body equality.
     for name in [
-        "b3-plan",
-        "b3-implement",
+        "b3-audit",
         "b3-debug",
+        "b3-implement",
+        "b3-plan",
+        "b3-pr-comment",
+        "b3-pr-reply",
+        "b3-pr-resolve",
         "b3-refactor",
-        "b3-verify",
+        "b3-research",
+        "b3-research-ship",
         "b3-review",
+        "b3-verify",
     ] {
         let (command, skill) = read_pair(name);
         let (_, command_body) = command.split_once("\n# ").expect("command body");
