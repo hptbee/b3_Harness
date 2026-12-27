@@ -1,6 +1,6 @@
 # v2.9.7 master plan — Root Cause & Recurrence Prevention
 - plan_id: v297-daily-workflows
-- version: 2
+- version: 3
 - source: [Roadmap #155](https://github.com/hptbee/b3_Harness/pull/155) at `ba01640f920a6105a583ca28a331fd591fb74796`
 
 ## Scope
@@ -120,12 +120,12 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 
 ### T008
 - depends_on: [T006@integrated]
-- scope: research/validation/v2-9-7-packet-portability.md
-- read_only_deps: src/guard/packets.rs, src/guard/runs.rs, tests/run_intelligence.rs
+- scope: research/validation/v2-9-7-packet-portability.md, tests/run_intelligence.rs
+- read_only_deps: src/guard/packets.rs, src/guard/runs.rs
 - reqs: REQ5, REQ6, INV1, INV2
 - acceptance_criteria:
   - AC1: Locate the exact failing Windows resume-packet assertion from PR #148 by test identity and diagnostic. Run the exact s41 integration selector below at short, ordinary and long temporary roots on frozen baseline/current candidate. Supplement with exact lib helper `guard::runs::tests::packet_helpers_dedup_trim_and_measure_fixed_point`; helper alone cannot prove reproduction. Use process-local TEMP/TMP for unique roots and record canonical actual path lengths (not assumed input lengths), packet bytes, trimming order and exit codes.
-  - AC2: Separate expected optional excerpt trimming from lost required fields. Do not raise the budget, hide the failure with a shorter root or assume a fixture fix changes runtime behavior. Scope any confirmed fix and rerun at both extremes before closure.
+  - AC2: Separate expected optional excerpt trimming from lost required fields. Do not raise the budget, hide the failure with a shorter root or assume a fixture fix changes runtime behavior. The exact historical fixture assertion was reproduced at ordinary and long Windows roots after a short-root pass: the adaptive packet explicitly trimmed the optional T002 log excerpt while retaining required failed/unproven evidence. A separate raw-log witness confirmed the original shell command uses `&&`, rejected by Windows PowerShell 5 before executing the intended marker. Authorize only the s41 fixture correction in tests/run_intelligence.rs: make both s41 marker/padding failure commands portable and require the exact emitted marker line (not its presence in a parser error), a deterministic bounded optional-log trimming witness, actual marker in untrimmed collection, and adaptive marker or explicit omission metadata bound to retained source-log and required failure evidence; preserve budget, order, all earlier assertions and native runtime bytes. Rerun exact original failing case and short/ordinary/long valid controls before closure. Any runtime gap requires separate reproduced evidence and plan scope review.
 - verification: cargo test --locked --test run_intelligence s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_parity -- --exact
 
 ### T009
