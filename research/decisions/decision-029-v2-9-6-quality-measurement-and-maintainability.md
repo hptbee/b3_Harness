@@ -1,6 +1,6 @@
 # Decision 029 — Quality measurement before mechanism expansion
 
-**Status:** proposed for owner review (Wave 0, 2026-12-27); frozen B3 v2.9.5 source `4d7d16e40e8de52fbcbfa4e5e7caa78927af77b5`. No production/adoption claim. Scope is B3 only.
+**Status:** v2.9.6 campaign decision (2026-12-27); frozen B3 v2.9.5 source `4d7d16e40e8de52fbcbfa4e5e7caa78927af77b5`. No production/adoption claim. Scope is B3 only.
 
 ## Decision
 
@@ -22,6 +22,10 @@ Primary publisher/author sources retrieved 2026-12-27; empirical transfer to B3 
 | [OpenAI, SWE-bench Verified assessment 2026-02-23](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/) | Audited selected difficult tasks: flawed tests/specs and contamination; alternative valid solutions and bad/good controls. | ADAPT fresh holdouts, independent oracle; subset not representative, no B3 performance prediction; cost independent grading. |
 | [Anthropic, Building effective agents 2024-12-19](https://www.anthropic.com/research/building-effective-agents) | Simple composable workflows, parallel complementary tasks only if benefit worth latency/cost. | Practitioner guidance not controlled proof. KEEP existing route ownership/Decision024, REJECT mandatory extra debate/runtime. |
 
+## Execution after Wave 0
+
+Master plan v3 makes baseline design, first-pass diagnosis, command parity tests, maintenance and host characterization, historical cache correctness review and matched evaluation mandatory work. Keep changes proportional to demonstrated gaps. Preserve negative results and unavailable environments. Fewer cycles with more escaped defects or weaker coverage fails acceptance. A measured first-pass improvement can stand on its own when safety and detection hold. Wave 0 validation describes the earlier proposal only.
+
 ## Alternatives and scope
 
-A. Existing guidance only: keep core, do not pretend declarations establish effectiveness. B. Existing research/decision record (chosen): optional manual local lesson and sanitized aggregate, no new store. C/D. lightweight/structured local artifact only if repeated friction/recurrence evidenced, optional and local; no new schema now. E. No new mechanism reasonable; no auto-rule promotion. Reject blanket new reviewer roles, rounds/checklists, context expansion, model/host specialization, universal mutation, broad module rewrites, hosted telemetry/new workflow snapshot, and automatic budget resets. Conditional tasks cannot become eligible merely by plan parse. Small PRs target version branch; one cumulative release PR main, only when approved; this repository policy is not general B3 behavior. Maintain original Stable gate and no new claimed performance/quality percentages.
+A. Existing guidance only: keep core, do not pretend declarations establish effectiveness. B. Existing research/decision record (chosen): optional manual local lesson and sanitized aggregate, no new store. C/D. lightweight/structured local artifact only if repeated friction/recurrence evidenced, optional and local; no new schema now. E. No new mechanism reasonable; no auto-rule promotion. Reject blanket new reviewer roles, rounds/checklists, context expansion, model/host specialization, universal mutation, broad module rewrites, hosted telemetry/new workflow snapshot, and automatic budget resets. Conditional tasks cannot become eligible merely by plan parse. Small PRs target version branch; one cumulative PR to main is prepared for owner review; this repository policy is not general B3 behavior. Maintain original Stable gate and no new claimed performance/quality percentages.
