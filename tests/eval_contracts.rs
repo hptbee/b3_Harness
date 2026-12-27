@@ -4640,6 +4640,58 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         "small PASS requires current ledger even on reuse"
     );
 
+    // T005: bounded unit handoff and Parent reconciliation belong to their
+    // respective levels, not merely the canonical global quality reference.
+    let hierarchical = read_lf("review-loop/hierarchical.md");
+    let (_, after_l2) = hierarchical
+        .split_once("### Level 2 ")
+        .expect("hierarchical L2 procedure");
+    let (l2, after_l3) = after_l2
+        .split_once("### Level 3 ")
+        .expect("hierarchical L3 procedure");
+    let (l3, _) = after_l3
+        .split_once("### Level 4 ")
+        .expect("hierarchical L4 procedure");
+    let packet = l2
+        .lines()
+        .find(|line| line.starts_with("1. **Isolated context packet:**"))
+        .expect("L2 isolated context packet");
+    for token in [
+        "applicable existing ACs",
+        "`recommended_perspectives`",
+        "assigned `required_behavioral_dims` with a coverage owner",
+        "`<= 25L` Reviewer",
+        "`<= 20L` Fixer",
+        "never broadcast full PR or duplicate shared invariants",
+    ] {
+        assert!(packet.contains(token), "L2 packet missing: {token}");
+    }
+    assert!(
+        l2.contains("Return assigned-dimension evidence to Parent"),
+        "L2 must hand assigned coverage evidence back to Parent"
+    );
+    let reconciliation = l3
+        .find("Parent reconciles every live inventory `required_behavioral_dims` against unit and cross-unit evidence.")
+        .expect("L3 Parent must reconcile the live required dimensions");
+    let record = l3
+        .find("Record `--action update --cross-unit-status REVIEWED`")
+        .expect("L3 ledger update");
+    assert!(
+        reconciliation < record,
+        "coverage must precede L3 ledger update"
+    );
+    let coverage_gate = &l3[reconciliation..record];
+    for token in [
+        "Block missing or `UNVERIFIED` coverage",
+        "only permitted `N_A(<reason>)` per `review-quality.md`",
+        "never for `HIGH`/`CRITICAL` security/trust/integrity dimensions",
+    ] {
+        assert!(
+            coverage_gate.contains(token),
+            "L3 coverage gate missing: {token}"
+        );
+    }
+
     // 4. All 5 review commands connect to unified quality standards while keeping distinct contracts.
     for (rel, req) in [
         ("commands/b3-review.md", "review-quality.md"),
