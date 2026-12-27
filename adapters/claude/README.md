@@ -2,7 +2,7 @@
 
 **Status:** implemented adapter (committed `CLAUDE.md` bridge + `b3 sync --host claude` + `b3 install product --host claude`). Live runtime discovery and subagent isolation in a fresh Claude Code session remain `UNKNOWN / INCOMPLETE` until independently observed and recorded.
 
-> **Native binary:** If the pinned release has a matching asset or verified offline bundle, obtain `b3` via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper); otherwise build from the pinned tag with `cargo build --release --locked`. See [release availability](../README.md).
+> **Native binary:** If the pinned release has a matching asset or verified offline bundle, obtain `b3` via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper); otherwise build from a fresh isolated checkout of the pinned tag with `cargo build --release --locked`. See [release availability](../README.md).
 
 ## This repo → Claude Code
 

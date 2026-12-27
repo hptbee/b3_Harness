@@ -510,8 +510,10 @@ function parseNodeEventStream(rawStdout) {
         suiteFailures.some(s => s.summaryFile === file);
       return countsMatch(summary, records) && summary.success === !failed;
     });
+    const observedFailure = observed.some(r => r.outcome === 'fail' || r.outcome === 'cancelled') ||
+      suiteFailures.length > 0;
     summaryConsistent = countsMatch(terminalSummary, observed) && perFileMatch &&
-      (!terminalSummary.success || !suiteFailed);
+      terminalSummary.success === !observedFailure;
   }
 
   return { cases, observed, suiteFailures, terminalSummary, suiteFailed, malformed, summaryConsistent };

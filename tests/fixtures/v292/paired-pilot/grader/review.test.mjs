@@ -903,3 +903,44 @@ test('v296_final replay requires the declared source file, not a matching basena
   assert.equal(row.execution_observed, false);
   assert.equal(row.valid, false);
 });
+
+test('v296_closure terminal failure requires observed failing leaf or suite', () => {
+  const events = [
+    { type: 'test:start', data: { name: 'case', nesting: 0, file: '/repo/a.test.mjs' } },
+    { type: 'test:pass', data: { name: 'case', nesting: 0, file: '/repo/a.test.mjs', details: { type: 'test' } } },
+    { type: 'test:summary', data: { success: false, counts: { tests: 1, passed: 1, failed: 0, cancelled: 0 } } },
+  ];
+  const parse = () => parseNodeEventStream(events.map(e => JSON.stringify(e)).join('\n'));
+  assert.equal(parse().summaryConsistent, false, 'terminal failure with no observed failure is inconsistent');
+  events[2].data.success = true;
+  assert.equal(parse().summaryConsistent, true, 'clean positive terminal status remains accepted');
+});
+
+test('v296_closure impossible narrow terminal cannot count as executed replay', t => {
+  const { dir, run } = setup(t);
+  const grader = join(dir, 'paired-pilot/grader/grade.mjs');
+  const raw = readFileSync(grader, 'utf8');
+  const originalReporter = /data:text\/javascript;base64,[A-Za-z0-9+/=]+/;
+  assert.match(raw, originalReporter);
+  const source = `export default async function*(events) {
+    const mutation = process.env.REPLAY_STAGE === 'stage1' && process.execArgv.some(a => a.startsWith('--test-name-pattern'));
+    if (mutation) process.on('exit', () => { process.exitCode = 1; });
+    for await (const e of events) {
+      if (!['test:start','test:pass','test:fail','test:summary'].includes(e.type)) continue;
+      if (mutation && e.type === 'test:summary' && !e.data.file && !e.data.entryFile) e.data.success = false;
+      yield JSON.stringify(e) + '\\n';
+    }
+  }`;
+  writeFileSync(grader, raw.replace(originalReporter, 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')));
+  const res = run();
+  assert.equal(res.status, 1);
+  const report = JSON.parse(res.stdout);
+  assert.deepEqual(report.executed_replay_tasks, []);
+  for (const row of report.deterministic_checks.filter(r => r.kind !== 'environment_gap')) {
+    assert.equal(row.streams_valid, false);
+    assert.equal(row.execution_observed, false);
+    assert.equal(row.valid, false);
+    assert.equal(row.narrow_rerun_catches_stage1, null);
+    assert.equal(row.preservation_control_catches_stage1, true, 'independent full stage remains valid');
+  }
+});
