@@ -2,7 +2,7 @@
 
 **Status:** implemented adapter; targeted in-workspace `/b3-ship` and subagent dispatch were observed in [`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md), while cross-project global plugin loading, `actual_model`, live IDE hooks, and billed token telemetry remain `UNKNOWN / INCOMPLETE`.
 
-> **Native binary:** Obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or `cargo build --release`.
+> **Native binary:** When the release publishes the matching asset or a verified offline bundle is available, obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or build from a fresh isolated checkout of the pinned tag with `cargo build --release --locked`. [v2.9.5](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) has no Linux/macOS prebuilt; on Unix replace the download step below with the source build and install the resulting native binary to the chosen user-writable bin directory before checking `b3 --version`.
 
 ## This repo → Antigravity
 
@@ -125,7 +125,15 @@ else
   git "${git_auth_args[@]}" clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
 fi
 [ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
+# Choose this bootstrap only when the pinned release includes your native target.
 "$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
+# Otherwise REPLACE the preceding command (not a retry/fallback) with a pinned source build.
+# For that path, choose a fresh dedicated checkout for B3_HOME before running this setup;
+# do not build from a reused dirty checkout or inherited local build configuration.
+# source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
+# [ -z "$source_status" ]
+# (cd "$B3_HOME" && cargo build --release --locked)
+# mkdir -p "$HOME/.local/bin" && install -m 755 "$B3_HOME/target/release/b3" "$HOME/.local/bin/b3"
 
 # Option B — Offline/uploaded bundle (pre-staged canonical B3_HOME at B3_VERSION + release dir under /home/antigravity/upload/...):
 # export B3_HOME="/home/antigravity/upload/b3_Harness"

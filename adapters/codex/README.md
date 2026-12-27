@@ -2,7 +2,7 @@
 
 **Status:** implemented adapter; live runtime skill discovery in a fresh Codex session remains `UNKNOWN / INCOMPLETE` until observed and recorded (`research/validation/codex-host-v1.md`).
 
-> **Native binary:** Obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or `cargo build --release`.
+> **Native binary:** When the release publishes the matching asset or a verified offline bundle is available, obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or build from a fresh isolated checkout of the pinned tag with `cargo build --release --locked`. [v2.9.5](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) has no Linux/macOS prebuilt; on Unix replace the download step below with the source build and install the resulting native binary to the chosen user-writable bin directory before checking `b3 --version`.
 
 ## This repo → Codex
 
@@ -75,7 +75,15 @@ fi
 [ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
 
 # Download & SHA-256 verify b3 (`bootstrap-b3.sh` uses GH_TOKEN/GITHUB_TOKEN if set, or --release-dir offline)
+# Choose this bootstrap only when the pinned release includes your native target.
 "$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
+# Otherwise REPLACE the preceding command (not a retry/fallback) with a pinned source build.
+# For that path, choose a fresh dedicated checkout for B3_HOME before running this setup;
+# do not build from a reused dirty checkout or inherited local build configuration.
+# source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
+# [ -z "$source_status" ]
+# (cd "$B3_HOME" && cargo build --release --locked)
+# mkdir -p "$HOME/.local/bin" && install -m 755 "$B3_HOME/target/release/b3" "$HOME/.local/bin/b3"
 export PATH="$HOME/.local/bin:$PATH"
 [ "$(b3 --version)" = "b3 ${B3_VERSION#v}" ]
 

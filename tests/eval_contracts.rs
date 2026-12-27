@@ -946,13 +946,21 @@ fn commands_and_command_skills_canonical_contracts() {
     };
 
     // Entry points share one method contract across hosts. Their discovery metadata stays separate.
+    // Ship and review-loop intentionally differ in host entrypoint wording; retain their
+    // specific contract checks below rather than requiring exact body equality.
     for name in [
-        "b3-plan",
-        "b3-implement",
+        "b3-audit",
         "b3-debug",
+        "b3-implement",
+        "b3-plan",
+        "b3-pr-comment",
+        "b3-pr-reply",
+        "b3-pr-resolve",
         "b3-refactor",
-        "b3-verify",
+        "b3-research",
+        "b3-research-ship",
         "b3-review",
+        "b3-verify",
     ] {
         let (command, skill) = read_pair(name);
         let (_, command_body) = command.split_once("\n# ").expect("command body");
@@ -2088,11 +2096,29 @@ fn adaptive_implementation_and_debugging_contracts() {
     assert!(debugging.contains("reproduction, diagnostics, and ruled-out hypotheses"));
     assert!(debugging.contains("stop redundant work"));
     assert!(debugging.contains("checks are safe to run concurrently"));
+    let risk_gate = concat!(
+        "require `mechanical-check` and one fresh independent `b3-reviewer` ",
+        "(plus triggered specialists; report `SINGLE_AGENT_LIMIT` and `INCOMPLETE` ",
+        "if unavailable) before declaring `PASS`"
+    );
+    assert!(
+        debugging.contains(&format!(
+            "On `HIGH`/`CRITICAL` diffs (`b3 guard diff-scope`), also {risk_gate}"
+        )),
+        "direct debugging skill missing HIGH/CRITICAL independent review and triggered specialist gate"
+    );
     for path in [
         "commands/b3-debug.md",
         "adapters/command-skills/b3-debug/SKILL.md",
     ] {
-        assert!(read(path).contains("debugging/SKILL.md"), "{path}");
+        let command = read(path);
+        assert!(command.contains("debugging/SKILL.md"), "{path}");
+        assert!(
+            command.contains(&format!(
+                "For `HIGH`/`CRITICAL` fixes (`b3 guard diff-scope`), {risk_gate}"
+            )),
+            "{path}: missing HIGH/CRITICAL independent review and triggered specialist gate"
+        );
     }
 }
 
@@ -4544,6 +4570,133 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         assert!(
             rq_s7.contains(&format!("`{trig}`")),
             "review-quality.md §7 missing trigger `{trig}` emitted by derive_review_guidance"
+        );
+    }
+
+    // T003: required small-scope ledger parity must be in the small procedure,
+    // not merely in the large-scope procedure or in global prose.
+    let strategy = read_lf("review-loop/strategy.md");
+    let (common, rest) = strategy
+        .split_once("## 1. XS / S / M")
+        .expect("small review path");
+    let (small, _) = rest
+        .split_once("## 2. L / XL / XXL")
+        .expect("large review path");
+    let sizing = common
+        .lines()
+        .find(|line| line.starts_with("2. **Sizing:**"))
+        .unwrap();
+    for token in [
+        "effective `HIGH`/`CRITICAL`",
+        "`final_review_required=true`",
+        "`bugbot=required`",
+        "existing ledger",
+        "else optional",
+        "`NOISE_ONLY` no ledger trigger->green else §1",
+    ] {
+        assert!(
+            sizing.contains(token),
+            "small mandatory ledger trigger missing: {token}"
+        );
+    }
+    let orchestrator = common
+        .lines()
+        .find(|line| line.starts_with("**Orchestrator:**"))
+        .unwrap();
+    assert!(
+        orchestrator.contains("`convergence.md` (S0/trajectories/Bugbot) on demand"),
+        "convergence load must retain S0, trajectories and Bugbot triggers"
+    );
+    let reviewer = small
+        .lines()
+        .find(|line| line.starts_with("1. **Reviewer:**"))
+        .unwrap();
+    assert!(
+        reviewer.contains("Required ledger:")
+            && reviewer.contains("hierarchical.md#manual-capacity-planning")
+            && reviewer.contains("review-ledger --action init")
+            && reviewer.contains("or resume"),
+        "small required ledger must preflight and init/resume"
+    );
+    let gate = small
+        .lines()
+        .find(|line| line.starts_with("2. **Gate:**"))
+        .unwrap();
+    for token in [
+        "review-ledger --action update",
+        "unit status/receipt/specialists",
+        "required coverage",
+        "0-unit risk-bearing noise: applicable ledger cov/final/specialists|valid rationale (`review-quality.md`), no `--unit-id`; benign LOW Bugbot/ledger-only: no extras",
+        "fresh anti-anchored",
+        "--final-review-status REVIEWED",
+        "INDEPENDENT",
+        "exact-cap complete",
+        "no auto-raise/reset",
+        "Bugbot full-PR evidence",
+    ] {
+        assert!(
+            gate.contains(token),
+            "small required ledger evidence missing: {token}"
+        );
+    }
+    let ledger_check = gate
+        .find("`review-ledger --action check`=`LEDGER_GATE_PASS`")
+        .expect("small required ledger check before PASS");
+    let pass = gate.find("->`PASS`").expect("small PASS gate");
+    assert!(
+        ledger_check < pass && gate.contains("incl reuse"),
+        "small PASS requires current ledger even on reuse"
+    );
+
+    // T005: bounded unit handoff and Parent reconciliation belong to their
+    // respective levels, not merely the canonical global quality reference.
+    let hierarchical = read_lf("review-loop/hierarchical.md");
+    let (_, after_l2) = hierarchical
+        .split_once("### Level 2 ")
+        .expect("hierarchical L2 procedure");
+    let (l2, after_l3) = after_l2
+        .split_once("### Level 3 ")
+        .expect("hierarchical L3 procedure");
+    let (l3, _) = after_l3
+        .split_once("### Level 4 ")
+        .expect("hierarchical L4 procedure");
+    let packet = l2
+        .lines()
+        .find(|line| line.starts_with("1. **Isolated context packet:**"))
+        .expect("L2 isolated context packet");
+    for token in [
+        "applicable existing ACs",
+        "`recommended_perspectives`",
+        "assigned `required_behavioral_dims` with a coverage owner",
+        "`<= 25L` Reviewer",
+        "`<= 20L` Fixer",
+        "never broadcast full PR or duplicate shared invariants",
+    ] {
+        assert!(packet.contains(token), "L2 packet missing: {token}");
+    }
+    assert!(
+        l2.contains("Return assigned-dimension evidence to Parent"),
+        "L2 must hand assigned coverage evidence back to Parent"
+    );
+    let reconciliation = l3
+        .find("Parent reconciles every live inventory `required_behavioral_dims` against unit and cross-unit evidence.")
+        .expect("L3 Parent must reconcile the live required dimensions");
+    let record = l3
+        .find("Record `--action update --cross-unit-status REVIEWED`")
+        .expect("L3 ledger update");
+    assert!(
+        reconciliation < record,
+        "coverage must precede L3 ledger update"
+    );
+    let coverage_gate = &l3[reconciliation..record];
+    for token in [
+        "Block missing or `UNVERIFIED` coverage",
+        "only permitted `N_A(<reason>)` per `review-quality.md`",
+        "never for `HIGH`/`CRITICAL` security/trust/integrity dimensions",
+    ] {
+        assert!(
+            coverage_gate.contains(token),
+            "L3 coverage gate missing: {token}"
         );
     }
 
