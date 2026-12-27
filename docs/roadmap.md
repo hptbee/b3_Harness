@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-27):** [`v2.9.5`](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) is published at `4d7d16e40e8de52fbcbfa4e5e7caa78927af77b5`; Windows x64 prebuilt plus checksum, Linux/macOS source build. v2.9.4 included v2.9.3 PRs A-E and pre-v3.0 integration hardening (#115). The initial [Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) is documented on `main` (#116); full-lifecycle and controlled efficiency evidence remain incomplete. Use [`CHANGELOG.md`](../CHANGELOG.md) for shipped release history and [`system-lifecycle.md`](system-lifecycle.md) for current component maturity.
+**Current baseline (2026-12-27).** [v2.9.6](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) includes [#148](https://github.com/hptbee/b3_Harness/pull/148) and [#154](https://github.com/hptbee/b3_Harness/pull/154). See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -10,7 +10,7 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-The active [v2.9.6 quality and reliability plan](https://github.com/hptbee/b3_Harness/blob/d6faa6ff428cb006b0d0f78a7163216d91173150/research/validation/v2-9-6-master-plan.md) prioritizes first-pass correctness, fewer escaped defects and fewer unnecessary review rounds. That plan sets the scope for this release. Carry any outstanding host, CI and maintenance checks forward to the integrated audit. Deferred checks remain unverified.
+The next priority is to help developers find affected code, choose tests and review fixes in everyday work. Use the v2.9.7 audit to identify where existing tools fall short. Measure repeated work in v2.9.8 and evaluate which guidance to keep in v2.9.9.
 
 ```mermaid
 flowchart TD
@@ -18,7 +18,7 @@ flowchart TD
     Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
     Tune --> Hosts["v2.9.6: Quality, Review Effectiveness & Host Integration"]
     Hosts --> Audit["v2.9.7: Full Audit & Real-World Validation"]
-    Audit --> Prevent["Fix root causes and test for recurrence"]
+    Audit --> Prevent["Prevent recurring defects in everyday changes"]
     Prevent --> Cost["v2.9.8: Execution efficiency"]
     Cost --> Evaluate["v2.9.9: Harness self-evaluation"]
     Evaluate --> RC["v3.0 Release Candidate"]
@@ -42,9 +42,9 @@ For each version, intermediate PRs target its release branch. One cumulative rel
 
 ### Quality and field validation through v2.9.7
 
-The completed v2.9.6 campaign is recorded below; v2.9.7 remains a proposed continuation of stabilization and validation work, not an approved release commitment. The owner may consolidate them or skip a separate minor release if its work is already complete. Field validation starts now and continues throughout; only confirmed gaps justify implementation changes. No new subsystem is required to fill a version.
+The v2.9.6 campaign is complete. The owner retains the decision to release v2.9.7. Use existing capabilities first. Extend them only for demonstrated gaps and defer changes that lack evidence.
 
-#### Field validation — historical v2.9.4 pilot and current v2.9.5 baseline
+#### Field validation — historical v2.9.4 pilot and v2.9.5 comparison baseline
 
 - Keep the released binary and starting repository SHAs fixed for comparisons; use existing small fixtures as smoke checks and representative multi-module product tasks (UI/React/TypeScript, API/data contracts, concurrency and recovery) for field validation.
 - The initial Antigravity pilot found a missed cancellation requirement in one Native candidate. B3 stopped before independent review on all three tasks; two Native pre-review snapshots were unavailable. Actual subagent model/effort, runtime tokens, billed cost and comparable end-to-end duration remain `UNKNOWN`. Do not infer speedup or general quality gains from these counts.
@@ -62,17 +62,31 @@ The completed v2.9.6 campaign is recorded below; v2.9.7 remains a proposed conti
 
 - **[Published on 2026-12-27](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6)** at `ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78`; campaign Master Plan v4 14/14, cumulative #148 and release metadata #154. Windows x64 assets and actual isolated published installation/upgrade/rollback verified; Linux/macOS source-build guidance only. Blind comparison remains BLOCKED/UNKNOWN; no quantitative quality/review-round or efficiency gain claimed.
 
-**Campaign scope after Wave 0.** First-pass implementation quality, fewer confirmed escaped defects and fewer unnecessary corrective review rounds are the P0 priorities. Preserve effective existing mechanisms; measure outcomes before claiming improvements. Targeted test effectiveness, maintainability and host/approval integrity are secondary; performance conditional.
+The [master plan](../research/validation/v2-9-6-master-plan.md) covered evaluation integrity, review guidance, handoffs and release preparation. The [audit](../research/validation/v2-9-6-wave0-audit.md), [metric definitions](../research/validation/v2-9-6-quality-evaluation.md), [host inventory](../research/validation/v2-9-6-maintainability-hosts.md) and [Decision029](../research/decisions/decision-029-v2-9-6-quality-measurement-and-maintainability.md) record the scope and trade-offs.
 
-- See the [independent audit](../research/validation/v2-9-6-wave0-audit.md), [quality evaluation and metric contract](../research/validation/v2-9-6-quality-evaluation.md), [maintainability/host inventory](../research/validation/v2-9-6-maintainability-hosts.md), [Decision029](../research/decisions/decision-029-v2-9-6-quality-measurement-and-maintainability.md) and [detailed master plan](../research/validation/v2-9-6-master-plan.md).
-- **Waves 1–4.** Calibrate the grader and freeze the pilot protocol. Diagnose first-attempt implementation errors, fix demonstrated gaps, correct standalone review, debugging and hierarchical handoff guidance, and test command parity. Preserve existing coverage and context limits.
-- **Waves 5–7.** Characterize config and ledger locality, risk classification, revision-bound approvals, host behavior and all six historical v2.9.5-T005 correctness obligations. Prioritize config if proven. Gate implementation on independent evidence. Keep v2.9.5-T004 deferred, deeper structural audits in v2.9.7 and same-home migration in v3.0 RC.
-- **Waves 8–9.** Require matched evaluation or an explicit evidence gap, remediation and confirmation, version bump, changelog, packaging and fresh integrated review. Follow the master plan for delegated intermediate PRs into `release/v2.9.6`. Open one cumulative PR into `main`. Owner retains final merge, tag and publication.
-- **Acceptance:** no weaker evidence or known false PASS, no default context growth, actual matched quality outcomes and uncertainty reported without unsupported numerical claims, native platforms/host behavior explicitly verified or UNKNOWN/NOT_VERIFIED. GitHub Actions is owner-deferred, not passed; preserve existing v3.0 Stable gate.
+The [T011 pilot](../research/validation/v2-9-6-pilot-results.md) used v2.9.5 as its comparison baseline. All six public reviewer-only pairs tied on the seeded cases. The blind trial could not start because grader isolation was unverified. GitHub Actions was deferred by the owner. Carry outstanding host, CI and maintenance checks into the integrated audit.
 
 #### v2.9.7 — Root Cause & Recurrence Prevention
 
-Use the full audit to find out why a defect returned and which change would prevent it across all affected paths.
+##### Everyday development priorities
+
+Build on the existing 14 slash commands and [native checks](../scripts/README.md). Keep the Rust core dependency-free and the default context budget unchanged. Use optional host and project tools on demand, without adding slash commands, roles or background services.
+
+| Priority and capability | Where it helps | What to demonstrate |
+| --- | --- | --- |
+| P0 · Code Navigation | `/b3-plan`, `/b3-implement` | Use the host language server to locate definitions, callers, re-exports and tests. Distinguish namesakes across modules. Fall back to text search and mark uncertain matches. |
+| P0 · Change Impact & Test Selection | `/b3-implement`, `/b3-refactor`, `/b3-verify` | Use `diff-scope`, `symbol-check` and project test tooling to connect edits to unchanged consumers and shared contracts. Explain test choices. Widen coverage for unresolved dynamic imports and preserve all required checks. |
+| P0 · Diff Hygiene | `/b3-review`, precommit | Use Git and `mechanical-check` to flag incidental formatting, line endings, generated files, lockfile drift and public API changes outside scope. Check intentional edits as controls. Never auto-revert user changes. |
+| P0 · Delta Review | `/b3-review-loop` | After full initial review, use `diff-scope --prev-sha` and `review-ledger` to show affected callers, unresolved findings and stale reviews. Exercise a base change. Preserve independent, cross-unit and final review requirements. |
+| P0 · Verification Diagnostics | `/b3-debug`, `/b3-verify` | Explain why `verify-check` rejected evidence and what must run again. Compare base and candidate under matched conditions. Separate new regressions, existing failures, environment issues and unknown causes. |
+
+**First field check.** Change a shared helper used by two components. Leave one consumer unchanged and give its test a different name. Verify that the selection includes that test, that it catches a fix which breaks the unchanged consumer and that the next review covers both paths. Compare missed consumers, missed defects and unnecessary checks against the current workflow on the same revisions.
+
+**Test evidence.** Evaluate an optional Vitest JSON adapter for the existing [`b3-test-results-v1` format](../src/guard/test_proof.rs). Match file, suite and case against the current run. Distinguish identical names across suites. Ambiguous results, skipped or missing required cases, stale reports and zero selections cannot prove success. Preserve Node test support. Reserve mutation testing for specific gaps in defect detection.
+
+##### P1 · Regression Replay and root-cause analysis
+
+Use `/b3-debug`, `/b3-refactor` and the review loop to reproduce confirmed defects and check related paths. Reuse finding history without introducing a separate tracker.
 
 1. Compare findings across tasks and PRs using the [review convergence criteria](../review-loop/convergence.md). Match the violated invariant, trigger conditions and root cause. Group duplicate reports of one incident. Distinguish an incomplete fix from a regression after a verified fix.
 2. Investigate related entry points on the second independent occurrence, or immediately for a severe defect. Fix confirmed defects as they arise. Keep product-specific fixes in the product repository and follow the [lesson review process](system-lifecycle.md) for reusable changes.
@@ -82,6 +96,9 @@ Use the full audit to find out why a defect returned and which change would prev
 For each fix, link the failing and passing cases to the revisions tested and identify any untested paths. Report recurrences per comparable opportunity after a verified fix. When the number of opportunities is unknown, give counts only.
 
 ##### Full audit and real-world validation
+
+- Reproduce the [`s41` resume-packet fixture failure](https://github.com/hptbee/b3_Harness/pull/148) with short and long Windows temporary paths. Check log trimming under the same budget. Keep the fixture portability issue separate from runtime behavior.
+- Before a blind comparison, demonstrate that the worker cannot access the grader or answer key through any available tool. Otherwise record the missing evidence. Keep the evaluation setup outside routine development.
 
 - Audit any completed v2.9.6 maintenance work for behavioral equivalence, cross-module integration, state-transition parity, evidence ownership/freshness, serialization/compatibility, concurrent execution and recovery, authorization/review gates, regression coverage, unnecessary new abstractions and relevant performance regressions. Release readiness depends on correctness and resolved blockers, not arbitrary refactoring targets.
 - Re-audit cross-layer identity, paths, evidence ownership/freshness, dispatch, review ledger, merge-policy and failure recovery across the integrated changes since v2.9.1. Rerun full lifecycle regressions on the candidate SHA; remediate confirmed root causes and sibling paths.
@@ -95,6 +112,9 @@ For each fix, link the failing and passing cases to the revisions tested and ide
 
 #### v2.9.8 — Execution Efficiency
 
+- **P1 · PR Readiness Summary.** In `/b3-ship`, combine existing scope, verification, review, branch and provider checks for the exact base and head. Show unresolved findings, deferred CI and missing evidence separately. Recheck after either revision moves. Readiness grants no permission to merge, tag or publish.
+- **P2 · Execution & Context Profiling.** Use opt-in local summaries to identify repeated reads, dispatches and checks. Leave missing usage data `UNKNOWN`. Keep summaries ephemeral.
+
 Start with the largest measured source of repeated work. Divide the cost of all attempts, including retries and failures, by the number of independently verified results. If none pass, report the total cost and zero completions. Leave the ratio undefined.
 
 - Compare matched tasks using the [evaluation protocol](evaluation.md). Separate active work, human intervention and wait time. Count redundant dispatches, repeated context reads, verification reruns and valid evidence reuse. Report billed tokens and cost only when observed.
@@ -105,13 +125,15 @@ Retain a change only when matched runs show a benefit and preserve defect detect
 
 #### v2.9.9 — Harness Self-Evaluation
 
-Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, commands, roles and workflows. Start with repeated failures, overlapping responsibilities or unusually costly steps in existing evidence.
+**P2 · Harness Self-Evaluation.** Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, commands, roles and workflows. Trace conflicting instructions to their canonical sources and check precedence before proposing consolidation.
+
+- **Future evaluation investigations (LOW):** [OBS-01 experimental-order distribution balance and OBS-02 narrow selector precision](../research/validation/v2-9-9-review-observations.md), identified in independent review of PR #148 and accepted by the owner as non-blocking. Preserve historical v1 replay compatibility; neither is a current production runtime defect or unconditional implementation commitment.
+
+##### Comparing proposed simplifications
 
 - Compare current and simplified variants on the same held-out tasks in isolated workspaces. Keep mandatory checks active in both variants. Include intended triggers, near misses and valid alternatives. Have an independent reviewer assess results blind to the variant where possible.
 - Recommend `KEEP`, `SIMPLIFY`, `MERGE`, `REMOVE`, `AUTOMATE` or `INVESTIGATE` for each item reviewed. Cite the supporting cases, unique behavior at risk, proposed change and how to reverse it. Sparse usage alone cannot justify removal.
 - Keep recommendations separate from changes. Require human approval before promoting lessons into shared instructions. Recheck adopted changes on fresh cases for recurrence, missed defects, false positives and cost.
-
-- **Future evaluation investigations (LOW):** [OBS-01 experimental-order distribution balance and OBS-02 narrow selector precision](../research/validation/v2-9-9-review-observations.md), identified in independent review of PR #148 and accepted by the owner as non-blocking. Preserve historical v1 replay compatibility; neither is a current production runtime defect or unconditional implementation commitment.
 
 Deliver a read-only report with evidence gaps and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
 
@@ -147,4 +169,4 @@ See [`decision-026`](../research/decisions/decision-026-capability-assessment-va
 
 ## Historical Baseline & Decisions
 
-Release history from the `0A`/`0B` baseline and `v2.0` through `v2.9.5` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.6` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
