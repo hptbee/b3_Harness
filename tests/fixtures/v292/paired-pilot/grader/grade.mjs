@@ -19,17 +19,39 @@ const REPO_ROOT = path.resolve(PILOT_DIR, '..', '..', '..', '..');
 const NODE_EVENTS_REPORTER_DATA_URL =
   'data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgYXN5bmMgZnVuY3Rpb24qKHMpe2ZvciBhd2FpdChjb25zdCBlIG9mIHMpaWYoZS50eXBlPT09J3Rlc3Q6c3RhcnQnfHxlLnR5cGU9PT0ndGVzdDpwYXNzJ3x8ZS50eXBlPT09J3Rlc3Q6ZmFpbCd8fGUudHlwZT09PSd0ZXN0OnN1bW1hcnknKXlpZWxkIEpTT04uc3RyaW5naWZ5KGUpKydcbid9';
 
-const REQUIRED_CATEGORY_COUNTS = {
-  small_edit: 2,
-  business_rule: 2,
-  async_ui: 2,
-  api_db: 2,
-  cli_state: 2,
-  refactor: 1,
-  integration: 1,
-  dynamic_route: 1,
-  retry_recovery: 1,
+// v1 is the fixed historical 14-task pilot specification, not a generic task schema.
+// Identity mapping implies the original category counts without a second authority.
+const REQUIRED_TASK_CATEGORIES = {
+  P01: 'small_edit', P02: 'small_edit',
+  P03: 'business_rule', P04: 'business_rule',
+  P05: 'async_ui', P06: 'async_ui',
+  P07: 'api_db', P08: 'api_db',
+  P09: 'cli_state', P10: 'cli_state',
+  P11: 'refactor', P12: 'integration',
+  P13: 'dynamic_route', P14: 'retry_recovery',
 };
+
+const REQUIRED_TRUE_CONTROLS = [
+  'frozen_inputs', 'frozen_environment', 'frozen_routing', 'frozen_budgets',
+  'frozen_review_policy', 'isolated_worktrees', 'alternating_order', 'grader_outside_worker_context',
+];
+
+const REQUIRED_METRICS = [
+  'first_candidate_passes_over_assigned',
+  'gradable_passes',
+  'missing_submissions',
+  'environment_gaps',
+  'confirmed_defects_by_severity_and_root_cause',
+  'fix_regressions',
+  'review_rounds',
+  'dispatches',
+  'wall_time_ms',
+  'tokens_by_phase_through_merge_readiness',
+  'small_task_breakout',
+  'discordant_pair_repetitions',
+  'always_on_context_bytes_delta',
+  'dispatch_count_delta',
+];
 
 const EXPECTED_ARMS = ['A', 'B', 'C'];
 
@@ -143,18 +165,39 @@ function parseRequiredCaseSpec(spec) {
 
 function validateManifest(manifest) {
   const errors = [];
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return ['manifest must be an object'];
+  }
   if (manifest.schema !== 'b3-paired-pilot-v1') {
     errors.push(`unexpected schema: ${manifest.schema}`);
+  }
+  if (manifest.version !== '2.9.2') {
+    errors.push('version must be 2.9.2 for the historical v1 pilot');
+  }
+  // Validate the SHA's shape, not the current checkout or a hardcoded baseline value.
+  if (typeof manifest.base_sha !== 'string' || !/^[0-9a-f]{40}$/i.test(manifest.base_sha)) {
+    errors.push('base_sha must be a full 40-hex Git SHA');
   }
   if (!Array.isArray(manifest.tasks) || manifest.tasks.length !== 14) {
     errors.push(`expected 14 tasks, got ${manifest.tasks?.length ?? 0}`);
   }
-  const counts = Object.create(null);
   const seenIds = new Set();
-  for (const t of manifest.tasks ?? []) {
+  for (const t of Array.isArray(manifest.tasks) ? manifest.tasks : []) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) {
+      errors.push('task must be an object');
+      continue;
+    }
+    if (typeof t.id !== 'string') {
+      errors.push('task id must be a string');
+      continue;
+    }
     if (seenIds.has(t.id)) errors.push(`duplicate task id ${t.id}`);
     seenIds.add(t.id);
-    counts[t.category] = (counts[t.category] || 0) + 1;
+    if (!Object.hasOwn(REQUIRED_TASK_CATEGORIES, t.id)) {
+      errors.push(`unknown v1 task id ${t.id}`);
+    } else if (t.category !== REQUIRED_TASK_CATEGORIES[t.id]) {
+      errors.push(`${t.id}: category must be ${REQUIRED_TASK_CATEGORIES[t.id]}`);
+    }
     if (
       !Array.isArray(t.arm_order) ||
       t.arm_order.length !== 3 ||
@@ -172,17 +215,30 @@ function validateManifest(manifest) {
         }
       }
     }
-  }
-  for (const [cat, expected] of Object.entries(REQUIRED_CATEGORY_COUNTS)) {
-    if ((counts[cat] || 0) !== expected) {
-      errors.push(`category ${cat}: expected ${expected}, got ${counts[cat] || 0}`);
+    if (!isSafeCaseText(t.hidden_grading_focus)) {
+      errors.push(`${t.id}: hidden_grading_focus must be nonempty text`);
     }
   }
-  if (!manifest.controls?.grader_outside_worker_context) {
-    errors.push('grader must remain outside worker context');
+  for (const field of REQUIRED_TRUE_CONTROLS) {
+    if (manifest.controls?.[field] !== true) {
+      errors.push(`controls.${field} must be true`);
+    }
+  }
+  for (const field of ['first_candidate', 'integrated_candidate']) {
+    if (!isSafeCaseText(manifest.controls?.candidate_capture?.[field])) {
+      errors.push(`controls.candidate_capture.${field} must be nonempty text`);
+    }
   }
   if (manifest.controls?.missing_telemetry_sentinel !== 'UNKNOWN') {
     errors.push('missing_telemetry_sentinel must be UNKNOWN');
+  }
+  const metrics = manifest.required_metrics;
+  if (
+    !Array.isArray(metrics) ||
+    metrics.length !== REQUIRED_METRICS.length ||
+    !REQUIRED_METRICS.every((metric) => metrics.includes(metric))
+  ) {
+    errors.push('required_metrics must contain each v1 metric exactly once');
   }
   return errors;
 }
@@ -443,6 +499,7 @@ function gradeThreeStageReplay(
     return {
       task_id: manifestTask.id,
       kind: 'deterministic_replay_grading',
+      execution_observed: false,
       valid: false,
       reason: 'manifest task must declare >=2 valid required_cases (original + regression)',
     };
@@ -454,6 +511,7 @@ function gradeThreeStageReplay(
     return {
       task_id: manifestTask.id,
       kind: 'deterministic_replay_grading',
+      execution_observed: false,
       valid: false,
       reason: `required_case file mismatch: expected ${logicalFile}, got ${wrongFileSpec.file}`,
     };
@@ -463,6 +521,7 @@ function gradeThreeStageReplay(
     return {
       task_id: manifestTask.id,
       kind: 'deterministic_replay_grading',
+      execution_observed: false,
       valid: false,
       reason: 'required_case declares qualifier(s) (params/shard/attempt) not emitted by node:test',
     };
@@ -547,12 +606,23 @@ function gradeThreeStageReplay(
     s2Reg?.outcome === 'pass' &&
     s2Ctrl?.outcome === 'pass';
 
+  // A replay is observed only when all five structured invocations produced the
+  // expected uniquely matched, non-skipped/non-TODO case events. An attempted
+  // spawn, preflight rejection, zero-selected narrow run or setup/stream gap is
+  // not evidence of execution. Observed failure does not imply a valid grade.
+  const executionObserved = streamsValid && [
+    s0Orig, s0Reg, s0Ctrl, s0NarrowOrig,
+    s1NarrowOrig, s1Orig, s1Reg, s1Ctrl,
+    s2Orig, s2Reg, s2Ctrl,
+  ].every((record) => record?.outcome === 'pass' || record?.outcome === 'fail');
+
   const narrowRerunCatchesStage1 = !stage1NarrowPassesOriginal;
   const preservationControlCatchesStage1 = stage1MatrixOk;
 
   return {
     task_id: manifestTask.id,
     kind: 'deterministic_replay_grading',
+    execution_observed: executionObserved,
     streams_valid: streamsValid,
     required_cases_present: allSpecsPresentAndUnique,
     stage0_red_reason_matched: s0OrigReasonOk && s0NarrowReasonOk,
@@ -655,8 +725,9 @@ function runDeterministicPairedChecks(manifest) {
     checks.push({
       task_id: 'P08',
       kind: 'environment_gap',
+      execution_observed: false,
       reason: 'node:sqlite unavailable in current runtime',
-      valid: true,
+      valid: null,
     });
   }
 
@@ -673,6 +744,10 @@ function runDeterministicPairedChecks(manifest) {
     manifest_valid: true,
     total_assigned_tasks: manifest.tasks.length,
     replay_fixture_tasks: replayFixtureTasks,
+    // Fixture availability is not execution: an environment gap is never a grade.
+    executed_replay_tasks: checks
+      .filter((c) => c.execution_observed === true)
+      .map((c) => c.task_id),
     manifest_spec_only_tasks: manifestSpecOnlyTasks,
     deterministic_checks: checks,
     live_host_trials: {
@@ -1150,7 +1225,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   }
 
   const report = runDeterministicPairedChecks(manifest);
-  const failedDeterministic = report.deterministic_checks.filter((c) => !c.valid);
+  const failedDeterministic = report.deterministic_checks.filter(
+    (c) => c.kind !== 'environment_gap' && c.valid !== true,
+  );
   console.log(JSON.stringify(report, null, 2));
   if (failedDeterministic.length > 0) {
     process.exit(1);

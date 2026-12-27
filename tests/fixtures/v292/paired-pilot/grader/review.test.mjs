@@ -17,9 +17,9 @@ function setup(t) {
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const dir = join(base, 'tests/fixtures/v292');
   cpSync(original, dir, { recursive: true });
-  const run = () => {
+  const run = (runEnv = env) => {
     const result = spawnSync(process.execPath, [join(dir, 'paired-pilot/grader/grade.mjs')], {
-      cwd: base, env, encoding: 'utf8', timeout: 30000,
+      cwd: base, env: runEnv, encoding: 'utf8', timeout: 30000,
     });
     assert.ifError(result.error);
     assert.notEqual(result.status, null, result.stderr);
@@ -46,7 +46,16 @@ for (const [label, edit] of [
     const file = join(dir, 'ui-selector-race/selector.test.mjs');
     writeFileSync(file, edit(readFileSync(file, 'utf8')));
     const result = run();
-    assert.notEqual(result.status, 0, 'grader produced a false positive: ' + label);
+    assert.equal(result.status, 1, 'grader produced a false positive: ' + label);
+    if (label === 'a stage 1 where the original test still fails') {
+      const report = JSON.parse(result.stdout);
+      const row = report.deterministic_checks.find(r => r.task_id === 'P05');
+      assert.equal(row.valid, false);
+      assert.equal(row.execution_observed, true, 'observed failed grade is still executed');
+      assert.ok(report.executed_replay_tasks.includes('P05'));
+    } else {
+      assertReplayNotObserved(result);
+    }
   });
 }
 
@@ -62,6 +71,7 @@ for (const [label, change] of [
     writeFileSync(file, JSON.stringify(manifest));
     const result = run();
     assert.notEqual(result.status, 0, 'grader accepted ' + label);
+    if (label === 'an absent case') assertReplayNotObserved(result);
   });
 }
 
@@ -148,6 +158,7 @@ for (const [what, change] of [
     writeFileSync(file, JSON.stringify(manifest));
     const result = run();
     assert.notEqual(result.status, 0, 'grader accepted ' + what);
+    if (what !== 'third mandatory case that never executed') assertReplayNotObserved(result);
   });
 }
 
@@ -375,4 +386,175 @@ test('v292_r3_1 parseNodeEventStream reconciles per-file summary by entryFile wh
     }),
   );
   assert.equal(badType.malformed, true);
+});
+
+function assertReplayEvidence(report, hasSqlite) {
+  assert.deepEqual(report.replay_fixture_tasks, ['P05', 'P08']);
+  assert.deepEqual(report.manifest_spec_only_tasks, [
+    'P01', 'P02', 'P03', 'P04', 'P06', 'P07', 'P09', 'P10', 'P11', 'P12', 'P13', 'P14',
+  ]);
+  assert.deepEqual(report.executed_replay_tasks, hasSqlite ? ['P05', 'P08'] : ['P05']);
+  assert.deepEqual(report.deterministic_checks.map(row => row.task_id), ['P05', 'P08']);
+  for (const row of report.deterministic_checks) {
+    if (row.task_id === 'P08' && !hasSqlite) {
+      assert.equal(row.kind, 'environment_gap');
+      assert.equal(row.valid, null, 'a non-executed replay is not a passing grade');
+      assert.equal(row.execution_observed, false);
+      assert.ok(!Object.hasOwn(row, 'per_case_matrix'));
+      continue;
+    }
+    assert.equal(row.kind, 'deterministic_replay_grading');
+    assert.equal(row.execution_observed, true);
+    assert.equal(row.valid, true);
+    assert.equal(row.stage0_red_reason_matched, true);
+    assert.equal(row.stage1_red_reason_matched, true);
+    assert.deepEqual(row.per_case_matrix, {
+      stage0: { original: 'fail', regression_target: 'pass', valid_control: 'pass' },
+      stage1: { original: 'pass', regression_target: 'fail', valid_control: 'pass' },
+      stage2: { original: 'pass', regression_target: 'pass', valid_control: 'pass' },
+    });
+  }
+  assert.equal(report.live_host_trials.status, 'NOT_RUN_OFFLINE');
+}
+
+function sqliteAvailable(probeEnv) {
+  const probe = spawnSync(process.execPath,
+    ['-e', "import('node:sqlite').then(()=>process.exit(0)).catch(()=>process.exit(1))"],
+    { env: probeEnv, encoding: 'utf8', timeout: 10000 });
+  assert.ifError(probe.error);
+  assert.ok(probe.status === 0 || probe.status === 1, probe.stderr);
+  return probe.status === 0;
+}
+
+test('v296_t001 exact replay evidence on unchanged v1 manifest', t => {
+  const { run } = setup(t);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.manifest_valid, true);
+  assert.equal(report.base_sha, '3c36f070b99a40270926f0acfdb91da3c7cc4d8d');
+  assertReplayEvidence(report, sqliteAvailable(env));
+});
+
+test('v296_t001 v1 metrics are order-independent and SHA validation checks shape', t => {
+  const { dir, run } = setup(t);
+  const file = join(dir, 'paired-pilot/manifest.json');
+  const manifest = JSON.parse(readFileSync(file, 'utf8'));
+  // This metadata-only alternate is a syntactically valid SHA, not actual baseline provenance.
+  manifest.base_sha = '1234567890abcdef1234567890abcdef12345678';
+  manifest.required_metrics.reverse();
+  writeFileSync(file, JSON.stringify(manifest));
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.base_sha, '1234567890abcdef1234567890abcdef12345678');
+  assertReplayEvidence(report, sqliteAvailable(env));
+});
+
+test('v296_t001 manifest rejects null root before replay', t => {
+  const { dir, run } = setup(t);
+  writeFileSync(join(dir, 'paired-pilot/manifest.json'), 'null');
+  const result = run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^PAIRED_PILOT_INVALID: manifest must be an object/);
+  assert.equal(result.stdout, '');
+});
+
+test('v296_t001 no SQLite is an environment gap, not executed evidence', t => {
+  let gapEnv = env;
+  if (sqliteAvailable(env)) {
+    if (!process.allowedNodeEnvironmentFlags.has('--no-experimental-sqlite')) {
+      t.skip('current SQLite-enabled runtime lacks a supported SQLite opt-out');
+      return;
+    }
+    gapEnv = { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, '--no-experimental-sqlite'].filter(Boolean).join(' ') };
+    assert.equal(sqliteAvailable(gapEnv), false, 'SQLite opt-out must actually disable SQLite');
+  }
+  const { run } = setup(t);
+  const result = run(gapEnv);
+  assert.equal(result.status, 0, result.stderr);
+  assertReplayEvidence(JSON.parse(result.stdout), false);
+});
+
+function assertInvalidManifest(run, file, raw, change, diagnostic) {
+  const manifest = JSON.parse(raw);
+  change(manifest);
+  writeFileSync(file, JSON.stringify(manifest));
+  const result = run();
+  assert.equal(result.status, 1, 'invalid manifest must exit 1');
+  assert.match(result.stderr, /^PAIRED_PILOT_INVALID:/);
+  assert.ok(result.stderr.includes(diagnostic), result.stderr);
+  assert.equal(result.stdout, '', 'validation must fail before replay');
+}
+
+for (const field of [
+  'frozen_inputs', 'frozen_environment', 'frozen_routing', 'frozen_budgets',
+  'frozen_review_policy', 'isolated_worktrees', 'alternating_order', 'grader_outside_worker_context',
+]) {
+  test('v296_t001 strict control ' + field, t => {
+    const { dir, run } = setup(t);
+    const file = join(dir, 'paired-pilot/manifest.json');
+    const raw = readFileSync(file, 'utf8');
+    for (const value of [false, undefined, 'true', 1]) {
+      assertInvalidManifest(run, file, raw, m => { m.controls[field] = value; }, field);
+    }
+  });
+}
+
+for (const [label, diagnostic, change] of [
+  ['missing capture first candidate', 'first_candidate', m => { delete m.controls.candidate_capture.first_candidate; }],
+  ['blank capture integrated candidate', 'integrated_candidate', m => { m.controls.candidate_capture.integrated_candidate = ' '; }],
+  ['absent capture metadata', 'candidate_capture', m => { delete m.controls.candidate_capture; }],
+  ['non-string capture metadata', 'first_candidate', m => { m.controls.candidate_capture.first_candidate = true; }],
+  ['missing required metrics', 'required_metrics', m => { delete m.required_metrics; }],
+  ['dropped required metric', 'required_metrics', m => { m.required_metrics = m.required_metrics.filter(x => x !== 'environment_gaps'); }],
+  ['duplicate metric replacing required metric', 'required_metrics', m => { m.required_metrics[1] = m.required_metrics[0]; }],
+  ['unknown metric', 'required_metrics', m => { m.required_metrics[1] = 'not_a_v1_metric'; }],
+  ['missing grading focus', 'hidden_grading_focus', m => { delete m.tasks[0].hidden_grading_focus; }],
+  ['blank grading focus', 'hidden_grading_focus', m => { m.tasks[0].hidden_grading_focus = ' '; }],
+  ['non-string grading focus', 'hidden_grading_focus', m => { m.tasks[0].hidden_grading_focus = 1; }],
+  ['non-string task id without string coercion', 'task id', m => { m.tasks[0].id = { toString: null }; }],
+  ['unknown P99 id preserving category counts', 'P99', m => { m.tasks[0].id = 'P99'; }],
+  ['swapped P01/P03 categories preserving counts', 'category', m => {
+    [m.tasks[0].category, m.tasks[2].category] = [m.tasks[2].category, m.tasks[0].category];
+  }],
+  ['duplicate id', 'duplicate task id', m => { m.tasks[1].id = 'P01'; }],
+  ['missing version', 'version', m => { delete m.version; }],
+  ['wrong version', 'version', m => { m.version = '9.9.9'; }],
+  ['invalid base SHA', 'base_sha', m => { m.base_sha = 'not_a_sha'; }],
+  ['missing base SHA', 'base_sha', m => { delete m.base_sha; }],
+  ['truncated base SHA', 'base_sha', m => { m.base_sha = m.base_sha.slice(0, -1); }],
+  ['unsafe path', 'malformed required_case', m => { m.tasks[0].required_cases[0] = 'file=../escape.mjs|case=x'; }],
+  ['non-array tasks', 'expected 14 tasks', m => { m.tasks = {}; }],
+  ['null task', 'task', m => { m.tasks[0] = null; }],
+]) {
+  test('v296_t001 manifest rejects ' + label, t => {
+    const { dir, run } = setup(t);
+    const file = join(dir, 'paired-pilot/manifest.json');
+    assertInvalidManifest(run, file, readFileSync(file, 'utf8'), change, diagnostic);
+  });
+}
+
+function assertReplayNotObserved(result) {
+  assert.equal(result.status, 1, 'invalid replay must exit 1');
+  const report = JSON.parse(result.stdout);
+  const row = report.deterministic_checks.find(r => r.task_id === 'P05');
+  assert.equal(row.valid, false);
+  assert.ok(!report.executed_replay_tasks.includes('P05'), 'unobserved P05 must not appear as executed');
+  assert.equal(row.execution_observed, false);
+}
+
+test('v296_t001 fewer than two required cases cannot count as executed', t => {
+  const { dir, run } = setup(t);
+  const p = join(dir, 'paired-pilot/manifest.json');
+  const m = JSON.parse(readFileSync(p, 'utf8'));
+  m.tasks.find(task => task.id === 'P05').required_cases.pop();
+  writeFileSync(p, JSON.stringify(m));
+  assertReplayNotObserved(run());
+});
+
+test('v296_t001 missing fixture cannot count as executed', t => {
+  const { dir, run } = setup(t);
+  rmSync(join(dir, 'ui-selector-race/selector.test.mjs'));
+  assertReplayNotObserved(run());
 });
