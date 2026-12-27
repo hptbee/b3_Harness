@@ -2,7 +2,45 @@
 
 B3 uses a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `agents/`, `workflows/`, `review-loop/`) mapped onto **Cursor**, **Codex**, **Claude Code**, and **Antigravity** without duplicating prose.
 
-> **Native CLI & zero-Rust bootstrap:** `b3 sync` and `b3 install <product|cursor|antigravity|global>` execute all sync, product-attach, NTFS junction (`DeviceIoControl`), symlink, manifest, and uninstall flows natively via the zero-dependency `b3` binary (`src/adapters/`). For releases with a matching asset or verified offline bundle, use [`../scripts/bootstrap-b3.ps1`](../scripts/bootstrap-b3.ps1) / [`../scripts/bootstrap-b3.sh`](../scripts/bootstrap-b3.sh) once to download/verify `SHA256SUMS.txt` and install `b3` (with exact pinned `--version` + 5 s bounded smoke check, cross-target `--dry-run`-only enforcement, and `--rollback` support, requiring zero Rust/Cargo/Node.js/Python/PowerShell/Bash at runtime); contributors can build via `cargo build --release`. Configured release workflow targets (`.github/workflows/release.yml`, not a guarantee of published assets): `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` (`arm64` Linux builds from source). [v2.9.5](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) publishes Windows x64 only; for Linux/macOS, build from a fresh isolated checkout of the exact release tag with `cargo build --release --locked`. Check the release asset list before using any bootstrap command below.
+## Release availability
+
+Use the [v2.9.6 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) to choose an installation path. The [release workflow](../.github/workflows/release.yml) lists four build targets. Only **Windows x64** (`x86_64-pc-windows-msvc`) has a published binary for this tag. Keep a matching canonical checkout (`B3_HOME`) for the rules, skills and workflows that `b3 sync` and `b3 install` use.
+
+- **Windows x64** — from the root of the v2.9.6 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.6`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.6`.
+- **Linux and macOS** — use the source build below. Choose a download only when the release provides your native target. Stop on a failed checksum or version check.
+- **Offline** — pre-stage a trusted native build with the matching canonical checkout, or use a [verified offline bundle](#upgrade-rollback-binarycanonical-compatibility--offlineauthenticated-distribution) for the target.
+
+### Build from source on Linux and macOS
+
+Run this Bash block during provisioning with Git and a trusted Rust/Cargo toolchain. Let the script create a fresh versioned checkout and build directory under your user account. Keep both outside the product tree and free of inherited project-specific Cargo configuration. For private access, configure a temporary Git credential helper in the provisioning environment. Keep tokens out of clone URLs and `.git/config`.
+
+```bash
+set -euo pipefail
+export B3_VERSION=v2.9.6
+export B3_HOME="$HOME/.local/share/b3_Harness-$B3_VERSION"
+build_dir="$HOME/.local/share/b3-build-$B3_VERSION"
+mkdir -p "$(dirname "$B3_HOME")"
+if [ ! -e "$B3_HOME" ]; then
+  git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+fi
+
+head=$(git -C "$B3_HOME" rev-parse HEAD)
+tag=$(git -C "$B3_HOME" rev-parse "refs/tags/$B3_VERSION^{commit}")
+source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
+if [ "$head" != "$tag" ] || [ "$head" != "ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78" ] || [ -n "$source_status" ]; then
+  echo "Expected a clean checkout of the pinned release. Use a fresh directory." >&2
+  exit 1
+fi
+
+(cd "$B3_HOME" && cargo build --release --locked --target-dir "$build_dir")
+[ -x "$build_dir/release/b3" ]
+export PATH="$build_dir/release:$PATH"
+version=$(b3 --version)
+[ "$version" = "b3 ${B3_VERSION#v}" ]
+printf '%s\n' "$version"
+```
+
+The build directory stays outside the checkout so a repeat run can check for tracked, untracked and ignored changes. If a check fails, preserve local work and provision a new directory. For a new shell, restore `B3_VERSION`, `B3_HOME` and the build directory's `release` entry on `PATH` before attaching a product.
 
 Do **not** commit duplicate skill, command, or agent trees under `.cursor/`, `.agents/`, `.claude/`, or `.codex/`. Only canonical `AGENTS.md` (plus the minimal `CLAUDE.md` `@AGENTS.md` bridge for Claude Code) lives in the source repo; local discovery links and `.agents/skills.json` are gitignored and generated on demand by `b3 sync` or `b3 install`.
 
@@ -142,14 +180,14 @@ Host-specific commands (`b3 install cursor` and `b3 install antigravity`) stay i
 ## Upgrade, Rollback, Binary/Canonical Compatibility & Offline/Authenticated Distribution
 
 - **Upgrade & `--rollback`:** [`../scripts/bootstrap-b3.ps1`](../scripts/bootstrap-b3.ps1) / [`../scripts/bootstrap-b3.sh`](../scripts/bootstrap-b3.sh) atomically replace the active binary while backing up the prior binary to `.prev` (and `--rollback` / `-Rollback` restores `.prev` after a 5 s bounded `--version` smoke check; cross-target checks are restricted to `--dry-run` / `-DryRun` only).
-- **Binary & canonical `B3_HOME` alignment:** Binary-only bootstrap is **not** a complete harness installation without a matching canonical `B3_HOME` checkout. When upgrading or rolling back `b3`, first check out the matching canonical `B3_HOME` tag/revision (e.g., `git checkout vX.Y.Z` in `B3_HOME`) before running `b3 install <cursor|antigravity|global> update` or `b3 sync --host <host>`, so the executable, generated adapters, and canonical `rules/`, `skills/`, and `workflows/` stay aligned (`b3 install` emits a warning when `B3_HOME` `Cargo.toml` version differs from the running `b3` binary, and preserves user-modified `.cursor/README.md` without `--force`).
+- **Binary and canonical checkout** — for an upgrade or rollback, prepare a separate checkout of the matching tag, point `B3_HOME` at it and confirm `b3 --version` before updating adapters or running `b3 sync`. The CLI warns when `Cargo.toml` and the binary disagree. A binary rollback restores only the executable. Keep the previous checkout available and preserve user edits when updating adapters.
 - **Authenticated & offline distribution:** For private GitHub repositories, bootstrap scripts prefer authenticated `gh release download` (`GH_TOKEN` / `GITHUB_TOKEN` or `gh auth status`) before falling back to `curl` / HTTP. For air-gapped or offline installs, pass `--release-dir <dir>` / `-ReleaseDir <dir>` pointing to a local bundle containing `b3-<target>[.exe]` and `SHA256SUMS.txt`, paired with a matching canonical `B3_HOME` checkout.
 
 ## Cloud & Ephemeral Sandbox Setup + Session Resume
 
 Ephemeral Linux cloud containers (**Codex Cloud** reusable environments or legacy setup/agent phases, and **Antigravity Remote Agents**) separate provisioning from restricted execution:
 
-- **Provisioning (`B3_HOME` + `b3` + adapter attach):** Run with `set -euo pipefail` against a user-writable `B3_HOME` (`${B3_HOME:-$HOME/.local/share/b3_Harness}`), use idempotent `git clone` / `fetch --detach` (`gh auth setup-git` or transient `-c credential.helper` when `GH_TOKEN`/`GITHUB_TOKEN` is set for private repos, never persisting tokens in `.git/config`), confirm canonical `B3_HOME` tag (`git describe --tags --exact-match` == `vX.Y.Z`) and `b3 --version` == `b3 X.Y.Z` after `scripts/bootstrap-b3.sh --version vX.Y.Z` when the asset exists (or a verified `--release-dir /home/antigravity/upload/...` bundle; otherwise build from a fresh isolated checkout of the pinned tag), and attach with `B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host <codex|antigravity>` (or `b3 install antigravity` when `~/.gemini/config` is writable). In current **Codex Cloud**, place installation in **Install Script** (with allowlisted **Network Secrets**) and startup/resume verification in **Start Skill**. See copy-paste procedures in [`codex/README.md`](codex/README.md) and [`antigravity/README.md`](antigravity/README.md).
+- **Provisioning** — follow the [pinned source build](#build-from-source-on-linux-and-macos) or stage a trusted native binary and matching `B3_HOME` before execution is restricted. Run the product attachment step for [Codex Cloud](codex/README.md#codex-cloud-current-reusable-environments--legacy) or [Antigravity Remote Agents](antigravity/README.md#4-remote-agents-linux-sandbox) from the product root. Restore `PATH` and `B3_HOME` in each execution environment.
 - **Ephemeral state (`B3_STATE_DIR`):** Set `B3_STATE_DIR=/tmp/b3-state` (or a writable run-scoped directory outside the Git worktree) when `~/.b3/state` is read-only or ephemeral.
 - **Same-session resume vs. cross-session recovery:**
   - *Same-session resume* preserves `current/<wt-key>`, run artifacts, and `b3 guard run-check --resume-packet` inside the active container lifecycle.
@@ -159,13 +197,13 @@ Ephemeral Linux cloud containers (**Codex Cloud** reusable environments or legac
 
 | Surface / Environment | Tier | Verified / Expected Behavior & Constraints | Reproducible Smoke Check |
 | --- | --- | --- | --- |
-| Native CLI & deterministic adapters (`b3 sync`, `b3 install`, `b3 guard`, `b3 config`, `bootstrap-b3.{sh,ps1}`) | `VERIFIED` | Tested by native Rust suites (`adapters_and_hosts`, `bootstrap_lifecycle`, `state_home_worktrees`, `eval_contracts`) across Windows & Unix links/checksums/state locks. | `cargo test --test adapters_and_hosts --test bootstrap_lifecycle --test state_home_worktrees` |
+| Native CLI & deterministic adapters (`b3 sync`, `b3 install`, `b3 guard`, `b3 config`, `bootstrap-b3.{sh,ps1}`) | `VERIFIED` | Local checks are recorded in the [release history](../CHANGELOG.md). Native suites (`adapters_and_hosts`, `bootstrap_lifecycle`, `state_home_worktrees`, `eval_contracts`) cover links, checksums and state locks. See the release record for platforms actually exercised. | `cargo test --test adapters_and_hosts --test bootstrap_lifecycle --test state_home_worktrees` |
 | Targeted in-workspace Antigravity (`/b3-ship` & subagent dispatch) | `VERIFIED` | Observed in [`../research/validation/antigravity-host-v1.md`](../research/validation/antigravity-host-v1.md). | See [`antigravity/README.md`](antigravity/README.md) §6 |
-| **Codex Cloud** (Current Reusable Environments: Install Script / Start Skill / Network Secrets / 7-day VM state + Legacy Setup Script) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Idempotent adapter attach, `B3_SKIP_CONFIG_INIT=1`, `B3_STATE_DIR`, saved-VM resume checks, and `SEQUENTIAL` fallback are implemented; live Codex Cloud container execution is not yet observed. | See [`codex/README.md`](codex/README.md#codex-cloud-smoke-test) |
-| **Antigravity Remote Agents** (Linux sandbox + `--release-dir` / global or product attach) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Linux prebuilt `x86_64-unknown-linux-gnu` bootstrap, `--release-dir`, `B3_STATE_DIR`, and plugin/product install paths are implemented; live remote sandbox run is not yet observed. | See [`antigravity/README.md`](antigravity/README.md#remote-agent-cloud-smoke-test) |
+| **Codex Cloud** (Current Reusable Environments: Install Script / Start Skill / Network Secrets / saved VM state + Legacy Setup Script) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Idempotent adapter attach, `B3_SKIP_CONFIG_INIT=1`, `B3_STATE_DIR`, saved-VM resume checks, and `SEQUENTIAL` fallback are implemented; live Codex Cloud container execution is not yet observed. | See [`codex/README.md`](codex/README.md#codex-cloud-smoke-test) |
+| **Antigravity Remote Agents** (Linux sandbox + `--release-dir` / global or product attach) | `SUPPORTED BUT NOT LIVE-VERIFIED` | Use a pinned Linux source build or trusted staged bundle, `B3_STATE_DIR` and a plugin or product install. Live remote execution remains unverified. | See [`antigravity/README.md`](antigravity/README.md#remote-agent-cloud-smoke-test) |
 | Live fresh Codex skill discovery, cross-project Antigravity plugin loading, `actual_model`, live IDE hooks | `SUPPORTED BUT NOT LIVE-VERIFIED` | File/manifest generation passes automated checks; live IDE/CLI runtime activation remains unverified until recorded under `research/validation/`. | [`codex/README.md`](codex/README.md) / [`antigravity/README.md`](antigravity/README.md) §6 |
 | Single-agent / non-isolated cloud or offline sessions | `DEGRADED` | Lacks parallel subagent isolation or network/`gh` access; degrades to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback`), records `SINGLE_AGENT_LIMIT` (blocks `HIGH`/`CRITICAL` `PASS`), and leaves remote `b3 pr` checks `UNKNOWN / INCOMPLETE`. | `b3 guard check-wave` / `workflows/references/dispatch-naming.md` |
-| Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir` / custom `[core] worktree`, symlinked config/policy, stale sandbox path reuse | `UNSUPPORTED` | Fails closed: `bootstrap-b3.sh` restricts cross-target to `--dry-run`; `arm64` Linux builds from source (`cargo build --release`) unless justified; detached Git topologies return `STATE_UNSAFE`; mismatched `repo_common_dir` / `product_root` / `b3_home` blocks resume. | `./scripts/bootstrap-b3.sh --dry-run` / `b3 guard run-check --resume-packet` |
+| Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir` / custom `[core] worktree`, symlinked config/policy, stale sandbox path reuse | `UNSUPPORTED` | Fails closed: `bootstrap-b3.sh` restricts cross-target to `--dry-run`; `arm64` Linux builds from source (`cargo build --release --locked`). Detached Git topologies return `STATE_UNSAFE`; mismatched `repo_common_dir` / `product_root` / `b3_home` blocks resume. | `./scripts/bootstrap-b3.sh --dry-run` / `b3 guard run-check --resume-packet` |
 
 ## Opt-in Event Hooks (`b3 hook install`)
 

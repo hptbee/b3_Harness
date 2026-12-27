@@ -34,7 +34,22 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-6-maintainability-hosts.md](v2-9-6-maintainability-hosts.md) | Hotspot, context and host evidence inventory |
 | [v2-9-6-master-plan.md](v2-9-6-master-plan.md) | Campaign tasks, evidence gates, dependencies and release preparation |
 | [v2-9-6-wave0-validation.md](v2-9-6-wave0-validation.md) | Independent cross-review and verification record |
+| [v2-9-6-wave1-pilot-preflight.md](v2-9-6-wave1-pilot-preflight.md) | T002 pilot preflight and isolation constraints |
+| [v2-9-6-initial-quality.md](v2-9-6-initial-quality.md) | T006 implementation quality and development evidence |
+| [v2-9-6-maintenance-evidence.md](v2-9-6-maintenance-evidence.md) | T008 maintainability comparisons for C06 and C07 |
+| [v2-9-6-host-evidence.md](v2-9-6-host-evidence.md) | T009 risk, merge authorization and Windows host checks |
+| [v2-9-6-cache-evidence.md](v2-9-6-cache-evidence.md) | T010 cache reproduction and evidence for deferring the optimization |
+| [v2-9-6-pilot-results.md](v2-9-6-pilot-results.md) | T011 public reviewer comparison and blocked blind trial |
+| [v2-9-6-release-readiness.md](v2-9-6-release-readiness.md) | T013 pre-release checklist. See the [changelog](../../CHANGELOG.md) for the release outcome. |
 | [v2-9-7-master-plan.md](v2-9-7-master-plan.md) | Daily workflows, recurrence prevention, public control and integrated release checks |
+| [v2-9-7-baseline.md](v2-9-7-baseline.md) | T001 frozen baseline and public controls |
+| [v2-9-7-t002-navigation.md](v2-9-7-t002-navigation.md) | T002 code navigation |
+| [v2-9-7-t003-impact.md](v2-9-7-t003-impact.md) | T003 change impact and test selection |
+| [v2-9-7-t004-hygiene.md](v2-9-7-t004-hygiene.md) | T004 diff hygiene |
+| [v2-9-7-t005-delta.md](v2-9-7-t005-delta.md) | T005 delta review, affected callers and ledger freshness |
+| [v2-9-7-t006-diagnostics.md](v2-9-7-t006-diagnostics.md) | T006 verification diagnostics and receipt freshness |
+| [v2-9-7-vitest-evidence.md](v2-9-7-vitest-evidence.md) | T007 optional Vitest adapter experiment |
+| [v2-9-7-packet-portability.md](v2-9-7-packet-portability.md) | T008 Windows resume-packet fixture portability |
 | [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |
 
 ## What was not done
@@ -50,4 +65,4 @@ For targeted real-host checks, correlate existing run/review artifacts without a
 
 | Host & Version | Revision | Requested vs Actual Model/Mode | Static/Native vs Live Scope | Outcome & Causal Evidence |
 | --- | --- | --- | --- | --- |
-| `<host> (<ver|UNKNOWN>)` | `<sha>` | `requested=<m> actual=<m|UNKNOWN>` | `<native|directly_observed|NOT_VERIFIED>` | `<PASS|FAIL|INCOMPLETE + receipt/ledger>` |
+| `<host> (<ver\|UNKNOWN>)` | `<sha>` | `requested=<m> actual=<m\|UNKNOWN>` | `<native\|directly_observed\|NOT_VERIFIED>` | `<PASS\|FAIL\|INCOMPLETE + receipt/ledger>` |

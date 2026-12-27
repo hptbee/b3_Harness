@@ -2,7 +2,7 @@
 
 **Status:** implemented adapter; targeted in-workspace `/b3-ship` and subagent dispatch were observed in [`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md), while cross-project global plugin loading, `actual_model`, live IDE hooks, and billed token telemetry remain `UNKNOWN / INCOMPLETE`.
 
-> **Native binary:** When the release publishes the matching asset or a verified offline bundle is available, obtain `b3` once via [`../../scripts/bootstrap-b3.ps1`](../../scripts/bootstrap-b3.ps1) / [`../../scripts/bootstrap-b3.sh`](../../scripts/bootstrap-b3.sh) (zero-Rust checksum-verified bootstrapper) or build from a fresh isolated checkout of the pinned tag with `cargo build --release --locked`. [v2.9.5](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) has no Linux/macOS prebuilt; on Unix replace the download step below with the source build and install the resulting native binary to the chosen user-writable bin directory before checking `b3 --version`.
+> **Native binary** — check [release availability](../README.md#release-availability) before installing. Use the verified installer for a published native target or [build from a fresh pinned checkout](../README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`. Keep `B3_HOME` aligned with the binary.
 
 ## This repo → Antigravity
 
@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | Targeted in-workspace `/b3-ship` & subagent dispatch | Verified inside workspace checkout ([`../../research/validation/antigravity-host-v1.md`](../../research/validation/antigravity-host-v1.md)) | `VERIFIED` |
 | Native adapter generation & verification (`b3 sync --host antigravity`, `b3 install product`, `b3 install antigravity`, `bootstrap-b3.sh`, `B3_STATE_DIR`) | File/link/manifest parity, SHA-256 verification, conflict guards, and clean uninstall via Rust integration tests | `VERIFIED` |
-| **Antigravity Remote Agents** (Linux sandbox + `--release-dir` / pinned `--version`) | Ephemeral container install (`b3 install product --host antigravity` or `b3 install antigravity` when `~/.gemini/config` is writable) | `SUPPORTED BUT NOT LIVE-VERIFIED` |
+| **Antigravity Remote Agents** (Linux sandbox with pinned source build or staged bundle) | Ephemeral container install (`b3 install product --host antigravity` or `b3 install antigravity` when `~/.gemini/config` is writable) | `SUPPORTED BUT NOT LIVE-VERIFIED` |
 | Cross-project global plugin loading (`~/.gemini/config/plugins/b3-harness/` + `skills.json`), `actual_model`, live IDE hooks (`b3 hook install`) | End-to-end activation across unrelated workspaces and IDE event-hook runtime | `SUPPORTED BUT NOT LIVE-VERIFIED` |
 | Single-agent / read-only `~/.gemini/config` / offline sandbox fallback | Degrades to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback` + `SINGLE_AGENT_LIMIT`) or repo-local `.agents/skills/`; remote `b3 pr` stays `UNKNOWN / INCOMPLETE` | `DEGRADED` |
 | Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir`, symlinked config/policy, stale sandbox path reuse | Fails closed (`--dry-run` only cross-target, `STATE_UNSAFE`, or `repo_common_dir` / `product_root` / `b3_home` mismatch on resume) | `UNSUPPORTED` |
@@ -100,55 +100,19 @@ b3 install product --product-root /path/to/your-product --host antigravity
 
 ## 4. Remote Agents (Linux Sandbox)
 
-Antigravity Remote Agents run in a Linux container (`x86_64-unknown-linux-gnu`) that may be network-connected or air-gapped with pre-staged bundles under `/home/antigravity/upload/...`.
+During provisioning, run the [Linux source build](../README.md#build-from-source-on-linux-and-macos). In an air-gapped sandbox, stage a trusted native Linux binary and matching checkout before restricting access, then set `B3_VERSION`, `B3_HOME` and `PATH`. Use `--release-dir` only with a verified bundle for the native target.
+
+From the product root in the same shell, attach the adapter. Use a writable `B3_STATE_DIR` outside the worktree.
 
 ```bash
 set -euo pipefail
-export B3_VERSION="vX.Y.Z"
-export B3_HOME="${B3_HOME:-$HOME/.local/share/b3_Harness}"
-export B3_STATE_DIR="/tmp/b3-state"
-mkdir -p "$(dirname "$B3_HOME")" "$HOME/.local/bin"
-
-# Option A — Online pinned release + matching canonical B3_HOME tag (idempotent & private-repo safe):
-git_auth_args=()
-if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
-  if command -v gh >/dev/null 2>&1; then
-    gh auth setup-git >/dev/null 2>&1 || true
-  else
-    git_auth_args=(-c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "${GH_TOKEN:-$GITHUB_TOKEN}"; }; f')
-  fi
-fi
-if [ -d "$B3_HOME/.git" ]; then
-  git "${git_auth_args[@]}" -C "$B3_HOME" fetch --depth 1 origin "refs/tags/${B3_VERSION}:refs/tags/${B3_VERSION}"
-  git -C "$B3_HOME" checkout --detach "refs/tags/${B3_VERSION}"
-else
-  git "${git_auth_args[@]}" clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
-fi
-[ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
-# Choose this bootstrap only when the pinned release includes your native target.
-"$B3_HOME/scripts/bootstrap-b3.sh" --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
-# Otherwise REPLACE the preceding command (not a retry/fallback) with a pinned source build.
-# For that path, choose a fresh dedicated checkout for B3_HOME before running this setup;
-# do not build from a reused dirty checkout or inherited local build configuration.
-# source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
-# [ -z "$source_status" ]
-# (cd "$B3_HOME" && cargo build --release --locked)
-# mkdir -p "$HOME/.local/bin" && install -m 755 "$B3_HOME/target/release/b3" "$HOME/.local/bin/b3"
-
-# Option B — Offline/uploaded bundle (pre-staged canonical B3_HOME at B3_VERSION + release dir under /home/antigravity/upload/...):
-# export B3_HOME="/home/antigravity/upload/b3_Harness"
-# [ "$(git -C "$B3_HOME" describe --tags --exact-match)" = "$B3_VERSION" ]
-# "$B3_HOME/scripts/bootstrap-b3.sh" --release-dir /home/antigravity/upload/b3-release --version "$B3_VERSION" --install-dir "$HOME/.local/bin"
-
-export PATH="$HOME/.local/bin:$PATH"
-[ "$(b3 --version)" = "b3 ${B3_VERSION#v}" ]
-
-# Product-scoped attach (works even when ~/.gemini/config is read-only or ephemeral):
+export B3_STATE_DIR="${B3_STATE_DIR:-$HOME/.b3/state}"
+version=$(b3 --version)
+[ "$version" = "b3 ${B3_VERSION#v}" ]
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host antigravity
-
-# Or global plugin install when ~/.gemini/config is writable:
-# B3_SKIP_CONFIG_INIT=1 b3 install antigravity --b3-home "$B3_HOME"
 ```
+
+For a global plugin install with writable `~/.gemini/config`, replace the final command with `B3_SKIP_CONFIG_INIT=1 b3 install antigravity --b3-home "$B3_HOME"`.
 
 - **Same-session resume vs. cross-session recovery:** Within one active remote sandbox, `B3_STATE_DIR` stores `current/<wt-key>` and `b3 guard run-check --resume-packet`. Across sessions, preserve `B3_STATE_DIR` **only** when host volume persistence is verified, and always validate repo identity (`repo_common_dir`), `product_root`, `b3_home`, `task_spec_fingerprint`, and worktree ownership before resuming. Never silently trust stale local paths from an earlier sandbox (`run-check` fails closed on `product_root_mismatch`, `b3_home_mismatch`, or repo-identity mismatch).
 - **Safe degradation:** If host subagent delegation or `~/.gemini/config` write access is unavailable, use repo-local `b3 install product --host antigravity` and degrade to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback`) + `SINGLE_AGENT_LIMIT`.
@@ -171,9 +135,9 @@ Run this manual verification in two local repositories (`repo-a`, `repo-b`) that
 
 ### Remote Agent cloud smoke test
 
-1. Provision a Linux Remote Agent container using Option A (`--version vX.Y.Z`) or Option B (`--release-dir /home/antigravity/upload/...`) above and verify `b3 --version` matches `vX.Y.Z`.
+1. Provision the Linux sandbox with the source build or staged Linux binary above. For v2.9.6, expect `b3 --version` to print `b3 2.9.6`.
 2. Verify adapter state: `ls .agents/skills/b3-ship/SKILL.md` (for `b3 install product`) or `b3 install antigravity verify --b3-home "$B3_HOME"` (when `~/.gemini/config` is writable).
-3. With `B3_STATE_DIR=/tmp/b3-state`, run `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`, `b3 guard run-check --resume-packet`, and `b3 config validate`, then trigger `/b3-plan` and record observed runtime results under `research/validation/`.
+3. With an isolated `B3_STATE_DIR`, run `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`, `b3 guard run-check --resume-packet`, and `b3 config validate`, then trigger `/b3-plan` and record observed runtime results under `research/validation/`.
 
 ## References
 
