@@ -12,13 +12,12 @@ Use the [v2.9.6 release assets](https://github.com/hptbee/b3_Harness/releases/ta
 
 ### Build from source on Linux and macOS
 
-Run this Bash block during provisioning with Git and a trusted Rust/Cargo toolchain. Let the script create a fresh versioned checkout and build directory under your user account. Keep both outside the product tree and free of inherited project-specific Cargo configuration. For private access, configure a temporary Git credential helper in the provisioning environment. Keep tokens out of clone URLs and `.git/config`.
+Run this Bash block during provisioning with Git and a trusted Rust/Cargo toolchain. Let the script resolve a clean pinned versioned checkout and create a unique fresh build directory under your user account. Keep both outside the product tree and free of inherited project-specific Cargo configuration. For private access, configure a temporary Git credential helper in the provisioning environment. Keep tokens out of clone URLs and `.git/config`.
 
 ```bash
 set -euo pipefail
 export B3_VERSION=v2.9.6
 export B3_HOME="$HOME/.local/share/b3_Harness-$B3_VERSION"
-build_dir="$HOME/.local/share/b3-build-$B3_VERSION"
 mkdir -p "$(dirname "$B3_HOME")"
 if [ ! -e "$B3_HOME" ]; then
   git clone --depth 1 --branch "$B3_VERSION" https://github.com/hptbee/b3_Harness.git "$B3_HOME"
@@ -32,15 +31,20 @@ if [ "$head" != "$tag" ] || [ "$head" != "ed2bd43cf9afd6362ae8137a12b6cb692a9c6b
   exit 1
 fi
 
-(cd "$B3_HOME" && cargo build --release --locked --target-dir "$build_dir")
-[ -x "$build_dir/release/b3" ]
-export PATH="$build_dir/release:$PATH"
-version=$(b3 --version)
+host=$(rustc -vV | awk '/^host: / { print $2 }')
+[ -n "$host" ]
+build_dir=$(mktemp -d "$HOME/.local/share/b3-build-$B3_VERSION.XXXXXXXX")
+(cd "$B3_HOME" && cargo build --release --locked --target "$host" --target-dir "$build_dir")
+bin="$build_dir/$host/release/b3"
+[ -x "$bin" ]
+version=$("$bin" --version)
 [ "$version" = "b3 ${B3_VERSION#v}" ]
+export PATH="$build_dir/$host/release:$PATH"
 printf '%s\n' "$version"
+printf 'Verified release directory: %s\n' "$build_dir/$host/release"
 ```
 
-The build directory stays outside the checkout so a repeat run can check for tracked, untracked and ignored changes. If a check fails, preserve local work and provision a new directory. For a new shell, restore `B3_VERSION`, `B3_HOME` and the build directory's `release` entry on `PATH` before attaching a product.
+The build directory is unique per invocation and stays outside the checkout. Explicitly targeting the actual Rust host triple and verifying the exact output executable prevents a stale binary or a configured default target from satisfying the check. If a check fails, preserve local work and provision a new directory. For a new shell, restore `B3_VERSION`, `B3_HOME` and prepend the exact reported verified release directory to `PATH` before attaching a product; do not substitute a previous build directory or an arbitrary binary with the same name.
 
 Do **not** commit duplicate skill, command, or agent trees under `.cursor/`, `.agents/`, `.claude/`, or `.codex/`. Only canonical `AGENTS.md` (plus the minimal `CLAUDE.md` `@AGENTS.md` bridge for Claude Code) lives in the source repo; local discovery links and `.agents/skills.json` are gitignored and generated on demand by `b3 sync` or `b3 install`.
 
