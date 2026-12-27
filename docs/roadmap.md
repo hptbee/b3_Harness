@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Integrated baseline (2026-12-27).** [#148](https://github.com/hptbee/b3_Harness/pull/148) integrated v2.9.6 into `main`. [#154](https://github.com/hptbee/b3_Harness/pull/154) finalized its [changelog entry](../CHANGELOG.md). See [releases](https://github.com/hptbee/b3_Harness/releases) for published artifacts and [system lifecycle](system-lifecycle.md) for component maturity.
+**Current baseline (2026-12-27).** [v2.9.6](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) includes [#148](https://github.com/hptbee/b3_Harness/pull/148) and [#154](https://github.com/hptbee/b3_Harness/pull/154). See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -42,7 +42,7 @@ For each version, intermediate PRs target its release branch. One cumulative rel
 
 ### Quality and field validation through v2.9.7
 
-Use existing capabilities first. Extend them only for demonstrated gaps and defer changes that lack evidence.
+The v2.9.6 campaign is complete. The owner retains the decision to release v2.9.7. Use existing capabilities first. Extend them only for demonstrated gaps and defer changes that lack evidence.
 
 #### Field validation — historical v2.9.4 pilot and v2.9.5 comparison baseline
 
@@ -60,9 +60,11 @@ Use existing capabilities first. Extend them only for demonstrated gaps and defe
 
 #### v2.9.6 — Quality, Review Effectiveness & Host Integration
 
+- **[Published on 2026-12-27](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6)** at `ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78`; campaign Master Plan v4 14/14, cumulative #148 and release metadata #154. Windows x64 assets and actual isolated published installation/upgrade/rollback verified; Linux/macOS source-build guidance only. Blind comparison remains BLOCKED/UNKNOWN; no quantitative quality/review-round or efficiency gain claimed.
+
 The [master plan](../research/validation/v2-9-6-master-plan.md) covered evaluation integrity, review guidance, handoffs and release preparation. The [audit](../research/validation/v2-9-6-wave0-audit.md), [metric definitions](../research/validation/v2-9-6-quality-evaluation.md), [host inventory](../research/validation/v2-9-6-maintainability-hosts.md) and [Decision029](../research/decisions/decision-029-v2-9-6-quality-measurement-and-maintainability.md) record the scope and trade-offs.
 
-The [T011 pilot](../research/validation/v2-9-6-pilot-results.md) used v2.9.5 as its comparison baseline. All six public reviewer-only pairs tied on the seeded cases. The blind trial could not start because grader isolation was unverified. First-pass quality gains and fewer review rounds remain `UNKNOWN`. GitHub Actions was deferred by the owner. Carry outstanding host, CI and maintenance checks into the integrated audit.
+The [T011 pilot](../research/validation/v2-9-6-pilot-results.md) used v2.9.5 as its comparison baseline. All six public reviewer-only pairs tied on the seeded cases. The blind trial could not start because grader isolation was unverified. GitHub Actions was deferred by the owner. Carry outstanding host, CI and maintenance checks into the integrated audit.
 
 #### v2.9.7 — Root Cause & Recurrence Prevention
 
@@ -125,10 +127,7 @@ Retain a change only when matched runs show a benefit and preserve defect detect
 
 **P2 · Harness Self-Evaluation.** Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, commands, roles and workflows. Trace conflicting instructions to their canonical sources and check precedence before proposing consolidation.
 
-Revisit two non-blocking observations from the [v2.9.6 review](https://github.com/hptbee/b3_Harness/pull/148) in the [paired-pilot grader](../tests/fixtures/v292/paired-pilot/grader/grade.mjs).
-
-- **OBS-01 — Order bias.** Every arm can appear in every position while one ordering dominates. Preregister a counterbalancing rule and compare balanced and skewed schedules before interpreting differences.
-- **OBS-02 — Test identity.** An escaped name pattern can also match a longer test name. Compare exact, suite-qualified selection with the current narrow run using prefix collisions and identical names in different suites. Preserve the valid P05/P08 controls and reject unexpected failures.
+- **Future evaluation investigations (LOW):** [OBS-01 experimental-order distribution balance and OBS-02 narrow selector precision](../research/validation/v2-9-9-review-observations.md), identified in independent review of PR #148 and accepted by the owner as non-blocking. Preserve historical v1 replay compatibility; neither is a current production runtime defect or unconditional implementation commitment.
 
 ##### Comparing proposed simplifications
 
