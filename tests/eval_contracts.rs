@@ -2088,11 +2088,29 @@ fn adaptive_implementation_and_debugging_contracts() {
     assert!(debugging.contains("reproduction, diagnostics, and ruled-out hypotheses"));
     assert!(debugging.contains("stop redundant work"));
     assert!(debugging.contains("checks are safe to run concurrently"));
+    let risk_gate = concat!(
+        "require `mechanical-check` and one fresh independent `b3-reviewer` ",
+        "(plus triggered specialists; report `SINGLE_AGENT_LIMIT` and `INCOMPLETE` ",
+        "if unavailable) before declaring `PASS`"
+    );
+    assert!(
+        debugging.contains(&format!(
+            "On `HIGH`/`CRITICAL` diffs (`b3 guard diff-scope`), also {risk_gate}"
+        )),
+        "direct debugging skill missing HIGH/CRITICAL independent review and triggered specialist gate"
+    );
     for path in [
         "commands/b3-debug.md",
         "adapters/command-skills/b3-debug/SKILL.md",
     ] {
-        assert!(read(path).contains("debugging/SKILL.md"), "{path}");
+        let command = read(path);
+        assert!(command.contains("debugging/SKILL.md"), "{path}");
+        assert!(
+            command.contains(&format!(
+                "For `HIGH`/`CRITICAL` fixes (`b3 guard diff-scope`), {risk_gate}"
+            )),
+            "{path}: missing HIGH/CRITICAL independent review and triggered specialist gate"
+        );
     }
 }
 
