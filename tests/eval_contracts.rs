@@ -4547,6 +4547,81 @@ fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
         );
     }
 
+    // T003: required small-scope ledger parity must be in the small procedure,
+    // not merely in the large-scope procedure or in global prose.
+    let strategy = read_lf("review-loop/strategy.md");
+    let (common, rest) = strategy
+        .split_once("## 1. XS / S / M")
+        .expect("small review path");
+    let (small, _) = rest
+        .split_once("## 2. L / XL / XXL")
+        .expect("large review path");
+    let sizing = common
+        .lines()
+        .find(|line| line.starts_with("2. **Sizing:**"))
+        .unwrap();
+    for token in [
+        "effective `HIGH`/`CRITICAL`",
+        "`final_review_required=true`",
+        "`bugbot=required`",
+        "existing ledger",
+        "else optional",
+        "`NOISE_ONLY` no ledger trigger->green else §1",
+    ] {
+        assert!(
+            sizing.contains(token),
+            "small mandatory ledger trigger missing: {token}"
+        );
+    }
+    let orchestrator = common
+        .lines()
+        .find(|line| line.starts_with("**Orchestrator:**"))
+        .unwrap();
+    assert!(
+        orchestrator.contains("`convergence.md` (S0/trajectories/Bugbot) on demand"),
+        "convergence load must retain S0, trajectories and Bugbot triggers"
+    );
+    let reviewer = small
+        .lines()
+        .find(|line| line.starts_with("1. **Reviewer:**"))
+        .unwrap();
+    assert!(
+        reviewer.contains("Required ledger:")
+            && reviewer.contains("hierarchical.md#manual-capacity-planning")
+            && reviewer.contains("review-ledger --action init")
+            && reviewer.contains("or resume"),
+        "small required ledger must preflight and init/resume"
+    );
+    let gate = small
+        .lines()
+        .find(|line| line.starts_with("2. **Gate:**"))
+        .unwrap();
+    for token in [
+        "review-ledger --action update",
+        "unit status/receipt/specialists",
+        "required coverage",
+        "0-unit ledger-level cov/final/specialists/rationale (`review-quality.md`), no `--unit-id`",
+        "fresh anti-anchored",
+        "--final-review-status REVIEWED",
+        "INDEPENDENT",
+        "exact-cap complete",
+        "no auto-raise/reset",
+        "Bugbot full-PR evidence",
+    ] {
+        assert!(
+            gate.contains(token),
+            "small required ledger evidence missing: {token}"
+        );
+    }
+    let ledger_check = gate
+        .find("`review-ledger --action check`=`LEDGER_GATE_PASS`")
+        .expect("small required ledger check before PASS");
+    let pass = gate.find("->`PASS`").expect("small PASS gate");
+    assert!(
+        ledger_check < pass && gate.contains("incl reuse"),
+        "small PASS requires current ledger even on reuse"
+    );
+
     // 4. All 5 review commands connect to unified quality standards while keeping distinct contracts.
     for (rel, req) in [
         ("commands/b3-review.md", "review-quality.md"),
