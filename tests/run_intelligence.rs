@@ -9896,31 +9896,125 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
         "wait_or_accept_active_workers"
     );
 
-    // 6e. Large optional open_findings list (500+) trims within packet_max_bytes with exact bytes == out.len()
-    write_lf(
-        &h_cont.repo.join(".b3/config.toml"),
-        "[context]\nmode = \"adaptive\"\npacket_max_bytes = 3072\n",
-    );
+    // 6e. Large optional open_findings list trims when required evidence fits.
+    // Measure the expanded required packet first: absolute refs vary by temp root.
+    let min_budget = b3::config::MIN_PACKET_MAX_BYTES;
+    let write_packet_budget = |budget| {
+        write_lf(
+            &h_cont.repo.join(".b3/config.toml"),
+            &format!("[context]\nmode = \"adaptive\"\npacket_max_bytes = {budget}\n"),
+        );
+    };
     let many_findings: String = (0..500)
         .map(|i| format!("- [minor] finding item number {i:04} details"))
         .collect::<Vec<_>>()
         .join("\n");
-    write_lf(
-        &h_cont.run_dir.join("findings.md"),
-        &format!("# Findings\n{many_findings}\n"),
+    let findings_path = h_cont.run_dir.join("findings.md");
+    write_lf(&findings_path, &format!("# Findings\n{many_findings}\n"));
+    write_packet_budget(min_budget);
+    let (c_expanded, out_expanded, err_expanded) =
+        h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
+    assert_eq!(c_expanded, 0, "{out_expanded}\n{err_expanded}");
+    let j_expanded = parse_json(&out_expanded).unwrap();
+    let bud_expanded = j_expanded.get("packet_budget").unwrap();
+    assert_eq!(json_str(bud_expanded, "mode"), "adaptive", "{out_expanded}");
+    assert_eq!(
+        json_str(bud_expanded, "status"),
+        "expanded_required",
+        "{out_expanded}"
     );
+    assert_eq!(
+        json_str(bud_expanded, "action_hint"),
+        "expand_or_decompose",
+        "{out_expanded}"
+    );
+    assert_eq!(
+        json_i64(bud_expanded, "max_bytes"),
+        Some(min_budget as i64),
+        "{out_expanded}"
+    );
+    assert_eq!(
+        json_i64(bud_expanded, "bytes"),
+        Some(out_expanded.len() as i64),
+        "{out_expanded}"
+    );
+    assert!(out_expanded.len() > min_budget, "{out_expanded}");
+    let expanded_findings = j_expanded.get("open_findings").unwrap();
+    assert_eq!(
+        json_i64(expanded_findings, "count"),
+        Some(500),
+        "{out_expanded}"
+    );
+    assert_eq!(
+        json_str_array(expanded_findings, "summaries"),
+        vec!["(+500 omitted; see refs)"],
+        "{out_expanded}"
+    );
+
+    // Only the disposable fixture's cap is fitted to observed required bytes.
+    // Retain 3072 when sufficient; leave headroom to keep some of 500 findings.
+    let trim_budget = (out_expanded.len() + 512).max(3072);
+    assert!(
+        trim_budget <= b3::config::MAX_PACKET_MAX_BYTES,
+        "required evidence leaves insufficient fixture trimming headroom: {trim_budget}"
+    );
+    write_packet_budget(trim_budget);
     let (c_big_f, out_big_f, err_big_f) =
         h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_big_f, 0, "{out_big_f}\n{err_big_f}");
     assert!(
-        out_big_f.len() <= 3072,
-        "resume packet exceeded 3072: {}",
+        out_big_f.len() <= trim_budget,
+        "resume packet exceeded {trim_budget}: {}",
         out_big_f.len()
     );
     let j_big_f = parse_json(&out_big_f).unwrap();
     let bud_big_f = j_big_f.get("packet_budget").unwrap();
-    assert_eq!(json_str(bud_big_f, "status"), "trimmed_optional");
+    assert_eq!(json_str(bud_big_f, "mode"), "adaptive", "{out_big_f}");
+    assert_eq!(
+        json_str(bud_big_f, "status"),
+        "trimmed_optional",
+        "{out_big_f}"
+    );
+    assert_eq!(json_i64(bud_big_f, "max_bytes"), Some(trim_budget as i64));
     assert_eq!(json_i64(bud_big_f, "bytes"), Some(out_big_f.len() as i64));
+    let big_findings = j_big_f.get("open_findings").unwrap();
+    assert_eq!(json_i64(big_findings, "count"), Some(500), "{out_big_f}");
+    let sums = json_str_array(big_findings, "summaries");
+    assert!(sums.len() > 1 && sums.len() <= 500, "{out_big_f}");
+    assert!(sums[0].contains("finding item number 0000"), "{out_big_f}");
+    let omitted = 501 - sums.len();
+    assert_eq!(
+        sums.last().unwrap(),
+        &format!("(+{omitted} omitted; see refs)"),
+        "{out_big_f}"
+    );
+    assert!(
+        json_i64(bud_big_f, "omitted_optional").is_some_and(|n| n >= omitted as i64),
+        "{out_big_f}"
+    );
+    for packet in [&j_expanded, &j_big_f] {
+        assert_eq!(json_str(packet, "status"), "RESUME_OK");
+        assert_eq!(
+            json_str(packet.get("artifact_refs").unwrap(), "findings"),
+            findings_path.to_string_lossy().replace('\\', "/")
+        );
+        assert_eq!(
+            json_i64(packet.get("completed").unwrap(), "completed_count"),
+            Some(1)
+        );
+    }
+    for field in [
+        "blockers",
+        "verified_receipts",
+        "active_workers",
+        "artifact_refs",
+    ] {
+        assert_eq!(
+            j_big_f.get(field),
+            j_expanded.get(field),
+            "{field}: {out_big_f}"
+        );
+    }
 
     // 6h. Non-empty ## Blockers in progress.md -> RESUME_ATTENTION (exit 2) + resolve_blockers
     let h_pb = RunHarness::new("ri-s28-pb", "ship");
