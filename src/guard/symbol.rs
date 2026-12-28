@@ -63,6 +63,25 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
+// Bounded, line-oriented RHS recognition; this is not a JS/TS parser.
+// Declaration names retain the existing minimum length. Bare parameters do not.
+fn js_arrow_rhs(rhs: &str) -> bool {
+    if let Some(params) = rhs.strip_prefix('(') {
+        return params
+            .find(')')
+            .is_some_and(|close| trim_leading_ws(&params[close + 1..]).starts_with("=>"));
+    }
+    let mut chars = rhs.bytes();
+    let ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    if !chars.next().is_some_and(ident_start) {
+        return false;
+    }
+    let len = 1 + chars
+        .take_while(|b| ident_start(*b) || b.is_ascii_digit())
+        .count();
+    trim_leading_ws(&rhs[len..]).starts_with("=>")
+}
+
 fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
     let lower = file_path.to_ascii_lowercase();
     let ext = Path::new(&lower).extension()?.to_str()?;
@@ -91,7 +110,7 @@ fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
                     sym_name = Some(name);
                 }
             } else {
-                // Reset `default`/`async` and try `^[ \t]*(export[ \t]+)?(?:const|let)[ \t]+IDENT[ \t]*=[ \t]*(?:async[ \t]+)?(?:\([^)]*\)[ \t]*=>|function([^a-zA-Z0-9_]|$))`
+                // Reset default/async and inspect a const/let declaration's RHS.
                 let mut cur_v = trim_leading_ws(line_body);
                 let mut exp_v = false;
                 if let Some(after_exp) = strip_kw(cur_v, "export") {
@@ -104,18 +123,19 @@ fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
                     if let Some((name, after_name)) = consume_ident_min3(after_decl, false) {
                         let after_ws = trim_leading_ws(after_name);
                         if let Some(after_eq) = after_ws.strip_prefix('=') {
-                            let mut rhs = trim_leading_ws(after_eq);
-                            if let Some(after_async) = strip_kw(rhs, "async") {
-                                rhs = after_async;
-                            }
-                            let is_arrow = rhs.starts_with('(')
-                                && rhs[1..].find(')').is_some_and(|close| {
-                                    trim_leading_ws(&rhs[2 + close..]).starts_with("=>")
+                            let rhs = trim_leading_ws(after_eq);
+                            let after_async = strip_kw(rhs, "async");
+                            // Try the bare parameter first: async itself may be its name.
+                            let is_arrow = js_arrow_rhs(rhs)
+                                || after_async.is_some_and(js_arrow_rhs)
+                                || rhs.strip_prefix("async").is_some_and(|tail| {
+                                    tail.starts_with('(') && js_arrow_rhs(tail)
                                 });
-                            let is_fn_expr = rhs.strip_prefix("function").is_some_and(|tail| {
+                            let fn_rhs = after_async.unwrap_or(rhs);
+                            let is_fn_expr = fn_rhs.strip_prefix("function").is_some_and(|tail| {
                                 tail.is_empty()
-                                    || !(tail.as_bytes()[0].is_ascii_alphanumeric()
-                                        || tail.as_bytes()[0] == b'_')
+                                    || tail.starts_with(['(', '*', '/', '\u{feff}'])
+                                    || tail.chars().next().is_some_and(char::is_whitespace)
                             });
                             if is_arrow || is_fn_expr {
                                 is_exp = exp_v;

@@ -28,6 +28,8 @@ Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, fr
 - `L1` local unused (compiler/linter); `L2` module orphans (`SYMBOL_ADVISORY` `orphan_internal`); `L3` exported API (`symbol-check`/workspace refs); `L4` dead flags/configs/deps (`cargo udeps`/`machete`, `knip`, `depcheck`; [`dependency-hygiene.md`](../../skills/engineering/refactoring/references/dependency-hygiene.md)).
 - **Production-consumer verification:** `unit tests != runtime/production caller`—check runtime/config/wire/DB edges before flagging/deleting `L2`/`L3`. `SYMBOL_ADVISORY` non-blocking; `SYMBOL_FINDINGS` (`dangling_refs`) blocks (`exit 2`) unless FP.
 
+- **Impact closure:** `SYMBOL_OK` is lexical, not dependency closure. Trace changed module/path + symbol identity through unchanged direct callers, re-exports and dynamic/config edges; reject unrelated namesakes. Mark each affected behavior `VERIFIED` (test/receipt), `UNAFFECTED_WITH_REASON`, or `UNRESOLVED`. Narrow green alone is not closure; widen to `FULL` if unproved. Localized `LOW` with proven closure stays narrow.
+
 ## 4. Duplicates, Complexity, Security & Boundaries
 
 - Offload AST/token dupes, complexity, SAST/secrets, boundaries to repo tools + `mechanical-check`; separate `CONFIRMED REDUNDANCY` from `INTENTIONAL COMPLEXITY` ([`residue-checklist.md`](../../skills/engineering/code-review/references/residue-checklist.md)), never LOC alone.
