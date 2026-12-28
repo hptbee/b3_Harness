@@ -2586,6 +2586,12 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     git_in(&r_led, &["commit", "-qm", "dev"]);
     let dev_sha = git_in(&r_led, &["rev-parse", "HEAD"]);
     git_in(&r_led, &["checkout", "-qb", "feat/pr-11", &lm_sha]);
+    // A distinct valid ancestor has the same tree, but is not the PR base.
+    git_in(
+        &r_led,
+        &["commit", "--allow-empty", "-qm", "pr11 alternate base"],
+    );
+    let alternate_base = git_in(&r_led, &["rev-parse", "HEAD"]);
     write_lf(&r_led.join("docs/pr11.md"), "p11\n");
     git_in(&r_led, &["add", "."]);
     git_in(&r_led, &["commit", "-qm", "p11"]);
@@ -2614,7 +2620,7 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         0,
     );
 
-    // Ledger from another target ref (feat/pr-12) -> ledger_target_mismatch
+    // An incompatible base (sibling branch) cannot record fresh review.
     let other_ref_led = st_path(&r_led, "other-ref.md");
     assert_eq!(
         run_b3(&[
@@ -2636,24 +2642,27 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         .0,
         0
     );
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--repo-root",
-            rl_str,
-            "--action",
-            "update",
-            "--ledger-path",
-            &other_ref_led,
-            "--unit-id",
-            "U01",
-            "--status",
-            "REVIEWED",
-        ])
-        .0,
-        0
+    let before_incompatible = fs::read(&other_ref_led).unwrap();
+    let (inc_c, _, inc_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        rl_str,
+        "--action",
+        "update",
+        "--ledger-path",
+        &other_ref_led,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+    ]);
+    assert_eq!(inc_c, 2, "{inc_err}");
+    assert!(
+        inc_err.contains("LEDGER_STALE: incompatible review update ancestry or merge-base"),
+        "{inc_err}"
     );
+    assert_eq!(fs::read(&other_ref_led).unwrap(), before_incompatible);
     let (lt_c, _, lt_err) = run_b3_env(
         &[
             "guard",
@@ -2674,6 +2683,42 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
     );
     assert_eq!(lt_c, 1);
     assert!(lt_err.contains("ledger_target_mismatch"), "{lt_err}");
+
+    // Even an internally valid reviewed ledger for a different ancestor
+    // cannot authorize this PR: its base identity must match exactly.
+    let alternate_base_led = st_path(&r_led, "alternate-base.md");
+    init_independent_ledger(&r_led, &alternate_base_led, &alternate_base);
+    let (valid_c, _, valid_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        rl_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        &alternate_base_led,
+    ]);
+    assert_eq!(valid_c, 0, "{valid_err}");
+    let (alt_c, _, alt_err) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            rl_str,
+            "--pr-number",
+            "11",
+            "--ledger-path",
+            &alternate_base_led,
+        ],
+        None,
+        &[
+            ("PATH", &mock_path),
+            ("B3_TEST_GH_DIR", fx11.to_str().unwrap()),
+        ],
+        &["B3_GH_BIN"],
+    );
+    assert_eq!(alt_c, 1);
+    assert!(alt_err.contains("ledger_target_mismatch"), "{alt_err}");
 
     // Ledger for another commit -> ledger_head_mismatch
     let other_head_led = st_path(&r_led, "other-head.md");

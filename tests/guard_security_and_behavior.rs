@@ -4636,28 +4636,10 @@ fn review_ledger_security_tamper_and_independence() {
     assert_eq!(st_c, 1);
     assert!(st_err.contains("LEDGER_CORRUPT:"), "{st_err}");
 
-    // M -> L escalation
+    // M -> L escalation: while HEAD is unchanged, check reports scope growth.
+    assert!(esc_raw.contains("passes_used=1"));
+    assert!(esc_raw.contains("max_passes=3"));
     write_lf(&esc_repo.join("docs/notes.md"), &"Doc line\n".repeat(850));
-    git_in(&esc_repo, &["add", "."]);
-    git_in(&esc_repo, &["commit", "-qm", "l-850"]);
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--repo-root",
-            esc_str,
-            "--action",
-            "update",
-            "--ledger-path",
-            &esc_lp,
-            "--unit-id",
-            "U01",
-            "--status",
-            "REVIEWED"
-        ])
-        .0,
-        0
-    );
     let (ml_c, _, ml_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4672,6 +4654,45 @@ fn review_ledger_security_tamper_and_independence() {
     assert!(
         ml_err.contains("LEDGER_STALE: size_class escalated (M->L)"),
         "{ml_err}"
+    );
+
+    // Committing the growth does not permit a legacy REVIEWED update.
+    git_in(&esc_repo, &["add", "."]);
+    git_in(&esc_repo, &["commit", "-qm", "l-850"]);
+    let (upd_c, _, upd_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        esc_str,
+        "--action",
+        "update",
+        "--ledger-path",
+        &esc_lp,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+    ]);
+    assert_eq!(upd_c, 2, "{upd_err}");
+    assert!(
+        upd_err.contains("LEDGER_STALE: review inventory changed; use --action reconcile"),
+        "{upd_err}"
+    );
+    assert_eq!(fs::read(&esc_lp).unwrap(), esc_raw.as_bytes());
+    let (moved_c, _, moved_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        esc_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        &esc_lp,
+    ]);
+    assert_eq!(moved_c, 2);
+    assert!(
+        moved_err.contains("LEDGER_STALE: head_sha moved"),
+        "{moved_err}"
     );
 
     // 3. H-08 review_independence: UNKNOWN default, SINGLE_AGENT_LIMIT blocks HIGH/CRITICAL, irreversible
