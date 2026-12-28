@@ -75,7 +75,7 @@ Sweep all applicable sibling surfaces before patching:
 8. Related host adapters.
 9. Other implementations of the same contract.
 
-Batch compatible fixes sharing one root cause while retaining independent verification for distinct defects. Request safe scope expansion when reachable equivalent defects sit outside owned files. Reject symptom-only patches when equivalent defects remain in affected scope. Prefer the simplest complete correction without speculative hardening or unrelated refactoring.
+For each discovered sibling, record its location, contract (violated invariant if defective), root cause/trigger conditions where applicable, and disposition: confirmed in-scope (fix and verify), valid lookalike (preserve with evidence of the distinct contract), or unresolved/unowned (return evidence and requested scope to Parent; no edit or closure by the worker). Do not infer equivalence from spelling alone or blanket-replace similar conditions. Batch compatible fixes sharing one root cause; independently verify each affected path and distinct defect. Reject symptom-only patches when equivalent defects remain in scope. Prefer the simplest complete correction without speculative hardening or unrelated refactoring.
 
 ## 6. Regression-Aware Delta+Impact Re-Review & Follow-Up Revalidation
 
