@@ -2328,8 +2328,13 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
         }
     }
     if let Some(bd) = meta.get("bugbot_dispatches") {
-        if bd.is_empty() || !bd.bytes().all(|b| b.is_ascii_digit()) {
+        if bd.is_empty() || !bd.bytes().all(|b| b.is_ascii_digit()) || bd.parse::<i64>().is_err() {
             return Err(fail("LEDGER_CORRUPT: invalid bugbot_dispatches", 1));
+        }
+    }
+    for k in ["bugbot_attempt_seq", "bugbot_dispatched_at"] {
+        if meta.get(k).is_some_and(|v| v.parse::<u64>().is_err()) {
+            return Err(fail(format!("LEDGER_CORRUPT: invalid {k}"), 1));
         }
     }
     if let Some(bc) = meta.get("behavioral_coverage") {
@@ -2401,12 +2406,25 @@ pub(crate) fn parse_review_ledger(full_path: &Path) -> Result<ReviewLedger, B3Er
         ));
     }
 
-    let used_p_hdr: i64 = meta["passes_used"].parse().unwrap_or(0);
-    let logged_passes: i64 = if !pass_entries.is_empty() {
-        pass_entries.iter().map(|p| p.delta).sum()
-    } else {
-        0
-    };
+    let used_p_hdr: i64 = meta["passes_used"]
+        .parse()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid passes_used range", 1))?;
+    let max_p_hdr: i64 = meta["max_passes"]
+        .parse()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid max_passes range", 1))?;
+    if max_p_hdr <= 0 || used_p_hdr < 0 {
+        return Err(fail("LEDGER_CORRUPT: invalid pass counter bounds", 1));
+    }
+    let logged_passes = pass_entries.iter().try_fold(0i64, |sum, p| {
+        sum.checked_add(p.delta)
+            .ok_or_else(|| fail("LEDGER_CORRUPT: pass log overflow", 1))
+    })?;
+    if pass_entries.last().is_some_and(|p| p.seq > used_p_hdr) {
+        return Err(fail(
+            "LEDGER_CORRUPT: pass log sequence exceeds passes_used",
+            1,
+        ));
+    }
     if used_p_hdr < logged_passes {
         return Err(fail(
             format!(
@@ -2788,6 +2806,12 @@ fn invoke_review_ledger_check_inner(
     pre_wt: Option<(&TreeFingerprintMaps, &str)>,
     pre_parsed: Option<ReviewLedger>,
 ) -> Result<LedgerCheckResult, B3Error> {
+    if is_reconciliation_history_file(ledger_full) {
+        return Err(fail(
+            "LEDGER_FAIL: archived ledger is historical evidence, not an active review target",
+            2,
+        ));
+    }
     let mut ledger = match pre_parsed {
         Some(l) => l,
         None => {
@@ -3035,7 +3059,12 @@ fn invoke_review_ledger_check_inner(
     let mut assigned_set = HashSet::new();
     for u in &ledger.units {
         for uf in split_canonical_path_csv(&u.files_csv) {
-            assigned_set.insert(uf);
+            if !assigned_set.insert(uf) {
+                return Err(fail(
+                    "LEDGER_INCOMPLETE: duplicate assigned review path; reconcile inventory",
+                    2,
+                ));
+            }
         }
     }
     let uncovered = sort_ordinal(
@@ -3056,6 +3085,15 @@ fn invoke_review_ledger_check_inner(
         ));
     }
 
+    if assigned_set
+        .iter()
+        .any(|f| !live_scope.review_files.contains(f))
+    {
+        return Err(fail(
+            "LEDGER_STALE: removed or renamed assigned paths; reconcile inventory",
+            2,
+        ));
+    }
     let unit_count = ledger.units.len();
     // Explicit cross_unit/final_review blockers always fail closed with LEDGER_BLOCKED
     // regardless of size, unit count, Bugbot mode, or 0-unit noise-only checks.
@@ -3087,6 +3125,17 @@ fn invoke_review_ledger_check_inner(
         None
     };
     let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths, pre_maps)?;
+    if validate_reconciliation_history(ledger_full, &ledger, &[], false)? {
+        let reconcile_hash = tree_snap.bugbot_tree_hash(root, &tracked_paths, ign_paths)?;
+        require_reconciled_candidate(
+            root,
+            &ledger,
+            ign_paths,
+            &ledger.meta["head_sha"],
+            &reconcile_hash,
+            cfg,
+        )?;
+    }
     let live_risk_noise = risk_bearing_noise_paths(&live_scope);
     let mut any_unit_high_or_crit = false;
 
@@ -3298,6 +3347,18 @@ fn invoke_review_ledger_check_inner(
 
     // Recompute required behavioral dimensions from effective declared/recorded + live scope
     // so omitting ledger keys or down-scoping risk cannot bypass checks once recorded.
+    if ledger.meta.contains_key("reconciled_from_sha256")
+        && (matches!(eff_size, "L" | "XL" | "XXL")
+            || matches!(eff_risk, "HIGH" | "CRITICAL")
+            || eff_guidance.final_review_required)
+        && eff_guidance.required_behavioral_dims != "none"
+        && !ledger.meta.contains_key("behavioral_coverage")
+    {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: behavioral_coverage required on reconciled candidate",
+            2,
+        ));
+    }
     if let Some(bc_raw) = ledger.meta.get("behavioral_coverage") {
         let has_unassigned_tracked_code = tracked_paths.iter().any(|p| {
             !assigned_set.contains(p.as_str()) && !(test_doc_or_asset_path(p) || test_test_path(p))
@@ -3322,6 +3383,15 @@ fn invoke_review_ledger_check_inner(
         )?;
     }
 
+    if ledger.meta.contains_key("reconciled_from_sha256")
+        && eff_guidance.final_review_required
+        && !ledger.meta.contains_key("final_review_status")
+    {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: final_review required on reconciled candidate",
+            2,
+        ));
+    }
     if let Some(fr_st) = ledger.meta.get("final_review_status") {
         match fr_st.as_str() {
             "BLOCKED" => return Err(fail("LEDGER_BLOCKED: final_review blocked", 2)),
@@ -4039,6 +4109,1026 @@ pub(crate) fn check_ledger_effective_run_gates(
     Ok(())
 }
 
+fn is_reconciliation_history_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let Some(stem) = name
+                .strip_prefix("ledger-history-")
+                .and_then(|s| s.strip_suffix(".md"))
+            else {
+                return false;
+            };
+            stem.split_once('-').is_some_and(|(prefix, digest)| {
+                prefix.len() == 16
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                    && is_hex64(digest)
+            })
+        })
+}
+
+fn ledger_history_prefix(path: &Path) -> String {
+    let key = normalize_key_case(&canonical_display_path(path));
+    format!(
+        "ledger-history-{}-",
+        &sha256_bytes_hex(key.as_bytes())[..16]
+    )
+}
+
+fn validate_reconciliation_history(
+    full_path: &Path,
+    ledger: &ReviewLedger,
+    raw: &[u8],
+    allow_interrupted: bool,
+) -> Result<bool, B3Error> {
+    let marker = ledger.meta.get("reconciled_from_sha256");
+    let has_identity = ledger.meta.contains_key("reconcile_repo_identity");
+    let has_fingerprint = ledger.meta.contains_key("reconcile_candidate_hash");
+    let has_policy = ledger.meta.contains_key("reconcile_policy_sha256");
+    if marker.is_some() != has_identity
+        || marker.is_some() != has_fingerprint
+        || marker.is_some() != has_policy
+        || (marker.is_none() && ledger.meta.contains_key("reconcile_reserved_units"))
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: incomplete reconciliation identity",
+            1,
+        ));
+    }
+    let prefix = ledger_history_prefix(full_path);
+    let parent = full_path
+        .parent()
+        .ok_or_else(|| fail("LEDGER_FAIL: missing ledger parent", 1))?;
+    let mut histories = Vec::new();
+    for entry in std::fs::read_dir(parent).map_err(|e| {
+        fail(
+            format!("LEDGER_FAIL: inspect reconciliation history: {e}"),
+            1,
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            fail(
+                format!("LEDGER_FAIL: inspect reconciliation history: {e}"),
+                1,
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(digest) = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".md"))
+        {
+            if !is_hex64(digest) {
+                return Err(fail(
+                    "LEDGER_CORRUPT: invalid reconciliation history name",
+                    1,
+                ));
+            }
+            histories.push(digest.to_string());
+        }
+    }
+    let digest = if let Some(digest) = marker {
+        if !is_hex64(digest)
+            || !is_hex64(&ledger.meta["reconcile_repo_identity"])
+            || !is_hex40(&ledger.meta["reconcile_candidate_hash"])
+            || !is_hex64(&ledger.meta["reconcile_policy_sha256"])
+            || !histories.iter().any(|h| h == digest)
+        {
+            return Err(fail(
+                "LEDGER_CORRUPT: missing or invalid reconciliation predecessor",
+                1,
+            ));
+        }
+        digest.clone()
+    } else if histories.is_empty() {
+        return Ok(false);
+    } else if allow_interrupted && histories.len() == 1 && histories[0] == sha256_bytes_hex(raw) {
+        // The immutable predecessor is written before the active ledger. A retry
+        // is permitted only when the still-active bytes are exactly its source.
+        histories.remove(0)
+    } else {
+        return Err(fail(
+            "LEDGER_STALE: missing reconciliation identity; resume reconciliation",
+            2,
+        ));
+    };
+    // Verify every predecessor and the monotonic accounting chain. The archive
+    // contains exact prior bytes, including previous archive links.
+    let mut descendant = ledger.clone();
+    let mut next = Some(digest);
+    let mut seen = HashSet::new();
+    while let Some(d) = next {
+        if !is_hex64(&d) || !seen.insert(d.clone()) {
+            return Err(fail(
+                "LEDGER_CORRUPT: invalid reconciliation history chain",
+                1,
+            ));
+        }
+        let predecessor = parent.join(format!("{prefix}{d}.md"));
+        let m = std::fs::symlink_metadata(&predecessor).map_err(|e| {
+            fail(
+                format!("LEDGER_FAIL: inspect reconciliation predecessor: {e}"),
+                1,
+            )
+        })?;
+        if !m.is_file() || is_reparse_or_symlink_meta(&m) || m.len() > 2 * 1024 * 1024 {
+            return Err(fail("LEDGER_CORRUPT: unsafe reconciliation predecessor", 1));
+        }
+        let bytes = std::fs::read(&predecessor).map_err(|e| {
+            fail(
+                format!("LEDGER_FAIL: read reconciliation predecessor: {e}"),
+                1,
+            )
+        })?;
+        if sha256_bytes_hex(&bytes) != d {
+            return Err(fail(
+                "LEDGER_CORRUPT: reconciliation predecessor digest changed",
+                1,
+            ));
+        }
+        let prev = parse_review_ledger(&predecessor)?;
+        let cap = descendant.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        let used = descendant.meta["passes_used"].parse::<i64>().unwrap_or(0);
+        let prev_cap = prev.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        let prev_used = prev.meta["passes_used"].parse::<i64>().unwrap_or(0);
+        let log_preserved = prev.pass_entries.len() <= descendant.pass_entries.len()
+            && prev
+                .pass_entries
+                .iter()
+                .zip(&descendant.pass_entries)
+                .all(|(a, b)| {
+                    a.seq == b.seq && a.scope == b.scope && a.kind == b.kind && a.delta == b.delta
+                });
+        let exact_new_charges = descendant
+            .pass_entries
+            .iter()
+            .skip(prev.pass_entries.len())
+            .try_fold(prev_used, |seq, entry| {
+                seq.checked_add(entry.delta).filter(|n| *n == entry.seq)
+            })
+            == Some(used);
+        let receipts_preserved = prev
+            .units
+            .iter()
+            .filter(|u| u.verify_receipt != "none")
+            .all(|u| {
+                let paths = split_canonical_path_csv(&u.files_csv);
+                descendant.units.iter().all(|new| {
+                    new.verify_receipt != "none"
+                        || !split_canonical_path_csv(&new.files_csv)
+                            .iter()
+                            .any(|p| paths.contains(p))
+                })
+            })
+            && (!prev
+                .meta
+                .get("ledger_verify_receipt")
+                .is_some_and(|r| r != "none")
+                || descendant
+                    .meta
+                    .get("ledger_verify_receipt")
+                    .is_some_and(|r| r != "none"));
+        if cap > prev_cap
+            || used < prev_used
+            || !log_preserved
+            || !exact_new_charges
+            || !receipts_preserved
+            || descendant.meta["base_sha"] != prev.meta["base_sha"]
+            || descendant.meta["target_ref"] != prev.meta["target_ref"]
+            || (prev.meta["budget_status"] == "EXHAUSTED"
+                && descendant.meta["budget_status"] != "EXHAUSTED")
+            || (prev.meta["review_independence"] == "SINGLE_AGENT_LIMIT"
+                && descendant.meta["review_independence"] != "SINGLE_AGENT_LIMIT")
+        {
+            return Err(fail(
+                "LEDGER_CORRUPT: reconciliation reset prior budget, lineage, or pass log",
+                1,
+            ));
+        }
+        next = prev.meta.get("reconciled_from_sha256").cloned();
+        descendant = prev;
+    }
+    let extra: Vec<&String> = histories.iter().filter(|d| !seen.contains(*d)).collect();
+    if !extra.is_empty()
+        && !(allow_interrupted && extra.len() == 1 && *extra[0] == sha256_bytes_hex(raw))
+    {
+        return Err(fail(
+            "LEDGER_STALE: interrupted or divergent reconciliation history; resume reconciliation",
+            2,
+        ));
+    }
+    Ok(true)
+}
+
+/// Validate the existing lineage candidate without stamping any new evidence.
+fn require_reconciled_candidate(
+    root: &Path,
+    ledger: &ReviewLedger,
+    ignored: &[String],
+    head: &str,
+    candidate_hash: &str,
+    cfg: &crate::config::B3Config,
+) -> Result<(), B3Error> {
+    let identity = sha256_bytes_hex(normalize_key_case(&canonical_display_path(root)).as_bytes());
+    if !ignored.is_empty()
+        || ledger.meta["reconcile_repo_identity"] != identity
+        || ledger.meta["head_sha"] != head
+        || ledger.meta["reconcile_candidate_hash"] != candidate_hash
+        || ledger.meta["reconcile_policy_sha256"] != sha256_bytes_hex(format!("{cfg:?}").as_bytes())
+    {
+        return Err(fail(
+            "LEDGER_STALE: reconciled candidate changed; repeat --action reconcile",
+            2,
+        ));
+    }
+    Ok(())
+}
+
+/// Repartition the existing review lineage; this never records a review or spends a pass.
+/// A unit is reusable only if its exact canonical path set and native verification
+/// fingerprint still agree with the authoritative inventory. The native inventory
+/// has no complete consumer graph, so material tree changes invalidate all units.
+fn reconcile_review_ledger(
+    root: &Path,
+    ledger_full: &Path,
+    ledger_rel: &str,
+    expected_base: &str,
+    expected_target: &str,
+    ignored: &[String],
+) -> Result<(String, i32), B3Error> {
+    if !ignored.is_empty() {
+        return Err(fail("LEDGER_FAIL: reconcile requires unmasked scope", 1));
+    }
+    let resolved = resolve_config(Some(root), None, &[]);
+    if let Some(err) = resolved.key_validation_error("review.bugbot") {
+        return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
+    }
+    let cfg = resolved.config;
+    // Match native Bugbot lock order: coordination root before ledger. Holding
+    // the root lock serializes all snapshot writers while we inspect blockers.
+    let coord_root = if cfg.review.bugbot != ReviewBugbotMode::Off {
+        let dir = resolve_bugbot_coord_base_dir(ledger_full)?.join(".bugbot-coord");
+        ensure_safe_coord_parent_dir(&dir, "Bugbot reconciliation directory")?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            fail(
+                format!("LEDGER_FAIL: create Bugbot coordination directory: {e}"),
+                1,
+            )
+        })?;
+        Some(dir)
+    } else {
+        None
+    };
+    let _coord_lock = coord_root
+        .as_ref()
+        .map(|dir| StateLockGuard::acquire(dir, "LEDGER_FAIL"))
+        .transpose()?;
+    let _lock = StateLockGuard::acquire(ledger_full.parent().unwrap_or(root), "LEDGER_FAIL")?;
+    let mut ledger = parse_review_ledger(ledger_full)?;
+    let raw = std::fs::read(ledger_full)
+        .map_err(|e| fail(format!("LEDGER_FAIL: read reconciliation source: {e}"), 1))?;
+    validate_reconciliation_history(ledger_full, &ledger, &raw, true)?;
+    let before = serialize_review_ledger(&ledger)?;
+    assert_no_bugbot_mode_downgrade(&ledger, cfg.review.bugbot)?;
+    let base = ledger.meta["base_sha"].clone();
+    let old_head = ledger.meta["head_sha"].clone();
+    let target = ledger.meta["target_ref"].clone();
+    // The caller must confirm the actual current integration base. Never adopt a
+    // different base, switch targets, or implicitly reset a lineage.
+    if expected_base.trim() != base
+        || (!expected_target.trim().is_empty() && expected_target.trim() != target)
+    {
+        return Err(fail(
+            "LEDGER_STALE: incompatible reconciliation base or target",
+            2,
+        ));
+    }
+    let repo_identity =
+        sha256_bytes_hex(normalize_key_case(&canonical_display_path(root)).as_bytes());
+    if ledger
+        .meta
+        .get("reconcile_repo_identity")
+        .is_some_and(|v| v != &repo_identity)
+    {
+        return Err(fail(
+            "LEDGER_STALE: reconciliation repository identity changed",
+            2,
+        ));
+    }
+    let target_commit = if target == "working_tree" {
+        String::new()
+    } else {
+        if ledger.meta["target_sha"] != old_head {
+            return Err(fail("LEDGER_CORRUPT: target/head identity mismatch", 1));
+        }
+        resolve_ledger_target_commit(root, &target)?
+    };
+    let live_head = if target_commit.is_empty() {
+        assert_valid_git_rev(root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+    } else {
+        target_commit.clone()
+    };
+    if resolve_effective_merge_base(root, &base, &old_head)? != base
+        || resolve_effective_merge_base(root, &base, &live_head)? != base
+        || resolve_effective_merge_base(root, &old_head, &live_head)? != old_head
+    {
+        return Err(fail(
+            "LEDGER_STALE: incompatible reconciliation ancestry or merge-base",
+            2,
+        ));
+    }
+    let cap = ledger.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid max_passes", 1))?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid passes_used", 1))?;
+    let logged = ledger.pass_entries.last().map_or(0, |p| p.seq);
+    let old_min = ledger
+        .units
+        .iter()
+        .filter(|u| u.status == "REVIEWED")
+        .count() as i64
+        + i64::from(ledger.meta["cross_unit_status"] == "REVIEWED")
+        + i64::from(ledger.meta.get("final_review_status").map(String::as_str) == Some("REVIEWED"));
+    if cap <= 0
+        || spent < old_min
+        || logged > spent
+        || (spent > cap && ledger.meta["budget_status"] != "EXHAUSTED")
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: inconsistent reconciliation budget",
+            1,
+        ));
+    }
+    let concurrency = ledger.meta["max_concurrency"]
+        .parse::<i32>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid max_concurrency", 1))?;
+    if concurrency <= 0 {
+        return Err(fail("LEDGER_CORRUPT: nonpositive max_concurrency", 1));
+    }
+    let inv = crate::guard::inventory::build_inventory_with_cfg(
+        root,
+        &base,
+        &target_commit,
+        ignored,
+        concurrency,
+        &cfg,
+        "LEDGER_FAIL",
+    )?;
+    let inventory_stamp = format!("{inv:?}");
+    if inv.is_empty {
+        return Err(fail("LEDGER_FAIL: EMPTY_DIFF", 2));
+    }
+    if let Some(pe) = inv.partition_error {
+        return Err(fail(pe, 2));
+    }
+    let live_scope = collect_scope_data(root, &base, &target_commit, ignored, "LEDGER_FAIL")?;
+    let risk_noise = risk_bearing_noise_paths(&live_scope);
+    let tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(&live_scope);
+    let tree_snap = RepoTreeSnapshot::build(root, &target_commit, ignored, None)?;
+    let full_hash = tree_snap.scope_paths_tree_hash(root, &tracked, ignored)?;
+    let mut snapshot = if target_commit.is_empty() {
+        resolve_or_create_snapshot_sha(root, "LEDGER_FAIL")?
+    } else {
+        target_commit.clone()
+    };
+    let old_snapshot = ledger.meta["snapshot_sha"].clone();
+    let snapshot_tree = assert_valid_git_rev(root, &snapshot, "tree", "LEDGER_FAIL", "snapshot")?;
+    let old_snapshot_tree =
+        if is_hex40(&old_snapshot) && try_rev_parse_commit(root, &old_snapshot)?.is_some() {
+            Some(assert_valid_git_rev(
+                root,
+                &old_snapshot,
+                "tree",
+                "LEDGER_FAIL",
+                "old snapshot",
+            )?)
+        } else {
+            None
+        };
+    // A detached working-tree snapshot can have a different commit timestamp but
+    // the same tree. Retain it on identical HEAD/tree so retries are idempotent.
+    if old_head == live_head && old_snapshot_tree.as_deref() == Some(&snapshot_tree) {
+        snapshot = old_snapshot.clone();
+    }
+
+    let old_size = ledger.meta["size_class"].clone();
+    let old_risk_rank = risk_tier_rank(&ledger.meta["risk_level"])
+        .ok_or_else(|| fail("LEDGER_CORRUPT: invalid risk level", 1))?;
+    let live_risk_rank = risk_tier_rank(inv.risk_level).unwrap_or(4);
+    let size = effective_size_label(&old_size, inv.size_class).to_string();
+    let risk = effective_risk_label(old_risk_rank, live_risk_rank).to_string();
+    let signals = merge_csv_unique(&ledger.meta["risk_signals"], &inv.risk_signals);
+    let old_contracts: Vec<String> = split_csv_list(&ledger.meta["contract_files"])
+        .into_iter()
+        .filter(|p| p != "none")
+        .collect();
+    let contracts = merge_path_lists(&old_contracts, &inv.contract_files);
+    let guidance = crate::guard::scope::derive_review_guidance(
+        &size,
+        &risk,
+        &signals,
+        &inv.review_files,
+        &contracts,
+        &inv.noise_files,
+    );
+    let policy_escalated = live_risk_rank > old_risk_rank
+        || ledger.meta["recommended_specialists"] != inv.recommended_specialists
+        || ledger.meta["l1_specialists"] != inv.l1_specialists
+        || ledger.meta["l1_skip_rationale"] != inv.l1_skip_rationale
+        || inv
+            .contract_files
+            .iter()
+            .any(|p| !old_contracts.contains(p));
+
+    let mut old_paths = HashSet::new();
+    let mut reserved_ids: HashSet<String> = ledger
+        .pass_entries
+        .iter()
+        .filter(|p| is_valid_unit_id_str(&p.scope))
+        .map(|p| p.scope.clone())
+        .collect();
+    if let Some(ids) = ledger.meta.get("reconcile_reserved_units") {
+        for id in split_csv_list(ids) {
+            if !is_valid_unit_id_str(&id) {
+                return Err(fail(
+                    "LEDGER_CORRUPT: invalid reconciliation reserved unit",
+                    1,
+                ));
+            }
+            reserved_ids.insert(id);
+        }
+    }
+    let mut old_sets = Vec::with_capacity(ledger.units.len());
+    for old in &ledger.units {
+        let paths = sort_ordinal(split_canonical_path_csv(&old.files_csv), false);
+        if paths.is_empty()
+            || paths.len() != old.files_cnt
+            || paths.iter().any(|p| !old_paths.insert(p.clone()))
+            || risk_tier_rank(&old.risk).is_none()
+            || !matches!(
+                old.status.as_str(),
+                "PENDING" | "IN_PROGRESS" | "REVIEWED" | "INCOMPLETE" | "STALE" | "BLOCKED"
+            )
+        {
+            return Err(fail(
+                "LEDGER_CORRUPT: inconsistent original unit inventory",
+                1,
+            ));
+        }
+        reserved_ids.insert(old.unit_id.clone());
+        old_sets.push(paths);
+    }
+    let mut rows = Vec::with_capacity(inv.units.len());
+    let mut matched = HashSet::new();
+    let mut unit_changed = false;
+    for fresh in &inv.units {
+        let paths = sort_ordinal(fresh.files.clone(), false);
+        let old_idx = old_sets.iter().position(|p| *p == paths);
+        let unit_id = if let Some(i) = old_idx {
+            matched.insert(i);
+            ledger.units[i].unit_id.clone()
+        } else {
+            let mut n = 1usize;
+            loop {
+                let id = format!("U{n:02}");
+                if reserved_ids.insert(id.clone()) {
+                    break id;
+                }
+                n += 1;
+            }
+        };
+        let mut fp_paths = fresh.files.clone();
+        fp_paths.extend(inv.contract_files.iter().cloned());
+        fp_paths.extend(risk_noise.iter().cloned());
+        let hash = tree_snap.scope_paths_tree_hash(root, &fp_paths, ignored)?;
+        let mut row = LedgerUnit {
+            unit_id,
+            group: fresh.group.clone(),
+            files_cnt: fresh.files_cnt,
+            lines_cnt: fresh.lines_cnt,
+            risk: fresh.risk.to_string(),
+            specialists: "none".to_string(),
+            rationale: "none".to_string(),
+            status: "PENDING".to_string(),
+            findings: "none".to_string(),
+            verify_receipt: "none".to_string(),
+            unit_tree_hash: hash,
+            files_csv: fresh.files_csv.clone(),
+        };
+        if let Some(i) = old_idx {
+            let old = &ledger.units[i];
+            // A blocked or unresolved unit must never disappear or become approved
+            // just because its paths were repartitioned or a file was deleted.
+            row.findings = old.findings.clone();
+            row.verify_receipt = old.verify_receipt.clone();
+            row.status = old.status.clone();
+            if old.unit_tree_hash != row.unit_tree_hash
+                || old.risk != row.risk
+                || old.lines_cnt != row.lines_cnt
+            {
+                unit_changed = true;
+                if old.status != "BLOCKED" {
+                    row.status = "STALE".to_string();
+                }
+            } else {
+                row.specialists = old.specialists.clone();
+                row.rationale = old.rationale.clone();
+            }
+        } else {
+            unit_changed = true;
+            // Prior receipt bindings remain explicit obligations on overlapping
+            // repartitioned scopes; a fresh receipt must cover the entire new unit.
+            if let Some(old) = ledger
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(i, u)| {
+                    u.verify_receipt != "none" && old_sets[*i].iter().any(|p| paths.contains(p))
+                })
+                .map(|(_, u)| u)
+                .next()
+            {
+                row.verify_receipt = old.verify_receipt.clone();
+            }
+        }
+        rows.push((row, old_idx));
+    }
+    for (i, old) in ledger.units.iter().enumerate() {
+        if !matched.contains(&i) {
+            unit_changed = true;
+            if old.status == "BLOCKED" || contains_unresolved_finding_word(&old.findings) {
+                return Err(fail(
+                    format!(
+                        "LEDGER_BLOCKED: cannot map unresolved unit {} across repartition",
+                        old.unit_id
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
+
+    let policy_changed = ledger
+        .meta
+        .get("reconcile_policy_sha256")
+        .is_some_and(|h| h != &sha256_bytes_hex(format!("{cfg:?}").as_bytes()));
+    let independence_required = matches!(risk.as_str(), "HIGH" | "CRITICAL")
+        || inv
+            .units
+            .iter()
+            .any(|u| matches!(u.risk, "HIGH" | "CRITICAL"))
+        || guidance.final_review_required
+        || ledger
+            .meta
+            .get("final_review_status")
+            .is_some_and(|s| s != "N_A");
+    let mut dependent_drift = policy_escalated
+        || (independence_required && ledger.meta["review_independence"] != "INDEPENDENT")
+        || policy_changed
+        || old_snapshot_tree.is_none()
+        || old_snapshot != old_head && !ledger.meta.contains_key("reconciled_from_sha256");
+    if !dependent_drift {
+        let historical = collect_scope_data(root, &base, &old_snapshot, ignored, "LEDGER_FAIL")?;
+        let historical_paths: HashSet<String> = historical.review_files.into_iter().collect();
+        if historical_paths != old_paths {
+            dependent_drift = true;
+        }
+    }
+    // A path extension or module boundary does not prove consumer isolation
+    // (documents/assets can be embedded inputs, tests can share fixtures).
+    // Until a complete dependency witness exists, any material tree delta
+    // invalidates every reviewed unit. Identical trees can retain scoped reviews.
+    if old_snapshot_tree.as_deref() != Some(&snapshot_tree) {
+        dependent_drift = true;
+    }
+    let snapshot_changed = old_snapshot_tree.as_deref() != Some(&snapshot_tree);
+    if target_commit.is_empty()
+        && !ledger.meta.contains_key("reconciled_from_sha256")
+        && !ledger
+            .meta
+            .get("cross_unit_tree_hash")
+            .is_some_and(|h| h == &full_hash && ledger.meta["cross_unit_status"] == "REVIEWED")
+        && !ledger.meta.get("final_review_tree_hash").is_some_and(|h| {
+            h == &full_hash
+                && ledger.meta.get("final_review_status").map(String::as_str) == Some("REVIEWED")
+        })
+        && !(ledger.units.len() == 1 && ledger.units[0].unit_tree_hash == full_hash)
+    {
+        // Legacy working-tree snapshots record initialization, not a complete
+        // dependency fingerprint at each review. No whole-scope witness -> stale.
+        dependent_drift = true;
+    }
+    // A fingerprint difference with identical snapshot trees may be index/working
+    // tree drift. Consumer closure cannot be inferred in this case.
+    if unit_changed && !snapshot_changed {
+        dependent_drift = true;
+    }
+    let candidate_hash = tree_snap.bugbot_tree_hash(root, &tracked, ignored)?;
+    let bound_scope_changed = [
+        "cross_unit_tree_hash",
+        "final_review_tree_hash",
+        "specialist_tree_hash",
+        "specialist_rationale_tree_hash",
+    ]
+    .iter()
+    .any(|k| {
+        ledger
+            .meta
+            .get(*k)
+            .is_some_and(|h| is_hex40(h) && h != &full_hash)
+    }) || ledger
+        .meta
+        .get("reconcile_candidate_hash")
+        .is_some_and(|h| h != &candidate_hash);
+    let material_change = old_head != live_head
+        || snapshot_changed
+        || unit_changed
+        || size != old_size
+        || policy_escalated
+        || bound_scope_changed
+        || dependent_drift
+        || ledger
+            .meta
+            .get("reconcile_policy_sha256")
+            .is_some_and(|h| h != &sha256_bytes_hex(format!("{cfg:?}").as_bytes()));
+    if material_change {
+        if ledger.meta.get("bugbot_status").map(String::as_str) == Some("dispatched") {
+            return Err(fail(
+                "LEDGER_INCOMPLETE: active Bugbot dispatch must be resolved before reconciliation",
+                2,
+            ));
+        }
+        if let Some(dir) = &coord_root {
+            for entry in std::fs::read_dir(dir).map_err(|e| {
+                fail(
+                    format!("LEDGER_FAIL: inspect prior Bugbot coordination: {e}"),
+                    1,
+                )
+            })? {
+                let entry = entry.map_err(|e| {
+                    fail(
+                        format!("LEDGER_FAIL: inspect prior Bugbot coordination: {e}"),
+                        1,
+                    )
+                })?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                ensure_safe_coord_parent_dir(&entry.path(), "prior Bugbot snapshot")?;
+                if let Some(state) = read_bugbot_coord_state(&entry.path())? {
+                    if state.base_sha == base
+                        && (!state.blockers.is_empty() || state.status == "dispatched")
+                    {
+                        return Err(fail("LEDGER_BLOCKED: unresolved prior Bugbot coordination prevents candidate reconciliation", 2));
+                    }
+                }
+            }
+        }
+    }
+    if bound_scope_changed && !snapshot_changed {
+        dependent_drift = true;
+    }
+    if material_change
+        && target_commit.is_empty()
+        && repo_has_uncommitted_masking_changes(root, ignored, None)?
+    {
+        // The snapshot commit alone cannot prove index/worktree equivalence.
+        dependent_drift = true;
+    }
+
+    let mut reused = Vec::new();
+    let mut invalidated = Vec::new();
+    let mut refresh_receipts = Vec::new();
+    let mut cache = HashMap::new();
+    for (row, old_idx) in &mut rows {
+        if old_idx.is_some() && dependent_drift {
+            if row.status != "BLOCKED" {
+                row.status = "STALE".to_string();
+            }
+            row.specialists = "none".to_string();
+            row.rationale = "none".to_string();
+        }
+        // An unchanged unit's review can remain usable even if its separately
+        // bound verification receipt needs replacement. Keep the stale reference
+        // (the native check must reject it); metadata-only refresh incurs no charge.
+        if row.verify_receipt != "none"
+            && validate_bound_verify_receipt(
+                root,
+                &row.verify_receipt,
+                &row.unit_id,
+                &row.files_csv,
+                ignored,
+                &target_commit,
+                false,
+                None,
+                &mut cache,
+            )
+            .is_err()
+        {
+            refresh_receipts.push(row.unit_id.clone());
+        }
+        if row.status == "REVIEWED"
+            && (contains_unresolved_finding_word(&row.findings) || !is_hex40(&row.unit_tree_hash))
+        {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: invalid reviewed unit {}", row.unit_id),
+                1,
+            ));
+        }
+        if old_idx.is_some() && row.status == "REVIEWED" {
+            reused.push(row.unit_id.clone());
+        } else {
+            invalidated.push(row.unit_id.clone());
+        }
+    }
+    ledger.units = rows.into_iter().map(|(row, _)| row).collect();
+    ledger
+        .meta
+        .insert("head_sha".to_string(), live_head.clone());
+    if !target_commit.is_empty() {
+        ledger
+            .meta
+            .insert("target_sha".to_string(), target_commit.clone());
+    }
+    ledger.meta.insert("snapshot_sha".to_string(), snapshot);
+    ledger.meta.insert("size_class".to_string(), size.clone());
+    ledger.meta.insert("risk_level".to_string(), risk.clone());
+    ledger.meta.insert("risk_signals".to_string(), signals);
+    ledger.meta.insert(
+        "recommended_specialists".to_string(),
+        inv.recommended_specialists,
+    );
+    ledger
+        .meta
+        .insert("l1_specialists".to_string(), inv.l1_specialists);
+    ledger.meta.insert(
+        "l1_skip_rationale".to_string(),
+        inv.l1_skip_rationale.to_string(),
+    );
+    ledger.meta.insert(
+        "contract_files".to_string(),
+        if contracts.is_empty() {
+            "none".to_string()
+        } else {
+            contracts.join(",")
+        },
+    );
+    ledger.meta.insert(
+        "generated_files".to_string(),
+        if inv.generated_files.is_empty() {
+            "none".to_string()
+        } else {
+            inv.generated_files.join(",")
+        },
+    );
+    ledger
+        .meta
+        .insert("unit_count".to_string(), ledger.units.len().to_string());
+    let need_cross = matches!(size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+    if ledger.meta["cross_unit_status"] != "BLOCKED" {
+        if need_cross && (material_change || ledger.meta["cross_unit_status"] == "N_A") {
+            ledger
+                .meta
+                .insert("cross_unit_status".to_string(), "STALE".to_string());
+            ledger
+                .meta
+                .insert("cross_unit_tree_hash".to_string(), "none".to_string());
+        } else if !need_cross && ledger.meta["cross_unit_status"] != "N_A" && material_change {
+            // Existing explicit incomplete review obligations cannot be silently waived.
+            ledger
+                .meta
+                .insert("cross_unit_status".to_string(), "STALE".to_string());
+            ledger
+                .meta
+                .insert("cross_unit_tree_hash".to_string(), "none".to_string());
+        }
+    }
+    let existing_final = ledger.meta.get("final_review_status").map(String::as_str);
+    if existing_final != Some("BLOCKED")
+        && (guidance.final_review_required || existing_final.is_some_and(|s| s != "N_A"))
+        && (material_change || existing_final.is_none() || existing_final == Some("N_A"))
+    {
+        ledger
+            .meta
+            .insert("final_review_status".to_string(), "STALE".to_string());
+        ledger
+            .meta
+            .insert("final_review_tree_hash".to_string(), "none".to_string());
+    }
+    if material_change {
+        let required = matches!(size.as_str(), "L" | "XL" | "XXL")
+            || matches!(risk.as_str(), "HIGH" | "CRITICAL")
+            || guidance.final_review_required
+            || ledger.meta.contains_key("behavioral_coverage");
+        if required {
+            let dims: Vec<String> = split_csv_list(&guidance.required_behavioral_dims)
+                .into_iter()
+                .filter(|d| d != "none")
+                .map(|d| format!("{d}=UNVERIFIED"))
+                .collect();
+            if dims.is_empty() {
+                ledger.meta.remove("behavioral_coverage");
+            } else {
+                ledger
+                    .meta
+                    .insert("behavioral_coverage".to_string(), dims.join(","));
+            }
+        }
+        for name in [
+            "reviewed_specialists",
+            "specialist_tree_hash",
+            "specialist_rationale",
+            "specialist_rationale_tree_hash",
+        ] {
+            ledger.meta.remove(name);
+        }
+    }
+    if ledger
+        .meta
+        .get("ledger_verify_receipt")
+        .is_some_and(|r| r != "none")
+    {
+        let r = &ledger.meta["ledger_verify_receipt"];
+        if validate_bound_verify_receipt(
+            root,
+            r,
+            "ledger",
+            &tracked.join(","),
+            ignored,
+            &target_commit,
+            false,
+            None,
+            &mut cache,
+        )
+        .is_err()
+        {
+            refresh_receipts.push("LEDGER".to_string());
+        }
+    }
+    // Keep all Bugbot metadata intact. Its native snapshot/base/head/tree check
+    // rejects old results; the existing dispatch path accounts for supersession
+    // and shared coordination. Reconciliation cannot spend or erase a dispatch.
+    let bugbot_stale = cfg.review.bugbot == ReviewBugbotMode::Required
+        && (ledger.meta.get("bugbot_status").map(String::as_str) != Some("completed")
+            || material_change);
+    let unit_pending = ledger
+        .units
+        .iter()
+        .filter(|u| u.status != "REVIEWED")
+        .count() as i64;
+    let cross_pending = !matches!(
+        ledger.meta["cross_unit_status"].as_str(),
+        "N_A" | "REVIEWED"
+    );
+    let final_pending = ledger
+        .meta
+        .get("final_review_status")
+        .is_some_and(|s| !matches!(s.as_str(), "N_A" | "REVIEWED"));
+    let minimum = unit_pending + i64::from(cross_pending) + i64::from(final_pending);
+    let remaining = (cap - spent).max(0);
+    let deficit = (minimum - remaining).max(0);
+    let exhausted = ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap;
+    let mut msg = format!(
+        "LEDGER_RECONCILED: path={ledger_rel} size={old_size}->{size} risk={risk} reused={} invalidated={} receipt_refresh={} passes={spent}/{cap} remaining={remaining} minimum_remaining_charges={minimum} deficit={deficit} full_scope_hash={full_hash}",
+        if reused.is_empty() { "none".to_string() } else { reused.join(",") },
+        if invalidated.is_empty() { "none".to_string() } else { invalidated.join(",") },
+        if refresh_receipts.is_empty() { "none".to_string() } else { refresh_receipts.join(",") },
+    );
+    if cfg.review.bugbot != ReviewBugbotMode::Off {
+        msg.push_str(if bugbot_stale {
+            " bugbot_remaining=REQUIRED_OR_REUSED budget_scope=local_b3_lower_bound"
+        } else {
+            " budget_scope=local_b3_lower_bound"
+        });
+    }
+    // Check the current target and inventory/fingerprints again immediately before
+    // publishing. Native locking excludes competing ledger writers; moving Git
+    // targets and dirty paths must not produce a mixed-candidate result.
+    let live_head_again = if target_commit.is_empty() {
+        assert_valid_git_rev(root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+    } else {
+        resolve_ledger_target_commit(root, &target)?
+    };
+    let again = collect_scope_data(root, &base, &target_commit, ignored, "LEDGER_FAIL")?;
+    let tracked_again = crate::guard::scope::tracked_review_and_risk_noise_paths(&again);
+    let snap_again = RepoTreeSnapshot::build(root, &target_commit, ignored, None)?;
+    let hash_again = snap_again.scope_paths_tree_hash(root, &tracked_again, ignored)?;
+    let candidate_again = snap_again.bugbot_tree_hash(root, &tracked_again, ignored)?;
+    let live_config_again = resolve_config(Some(root), None, &[]);
+    let inventory_again = crate::guard::inventory::build_inventory_with_cfg(
+        root,
+        &base,
+        &target_commit,
+        ignored,
+        concurrency,
+        &live_config_again.config,
+        "LEDGER_FAIL",
+    )?;
+    if live_head_again != live_head
+        || tracked_again != tracked
+        || full_hash != hash_again
+        || candidate_hash != candidate_again
+        || live_config_again.config != cfg
+        || live_config_again
+            .key_validation_error("review.bugbot")
+            .is_some()
+        || format!("{inventory_again:?}") != inventory_stamp
+    {
+        return Err(fail(
+            "LEDGER_STALE: candidate mutated during reconciliation; retry",
+            2,
+        ));
+    }
+    let digest = sha256_bytes_hex(&raw);
+    let predecessor =
+        ledger_full.with_file_name(format!("{}{digest}.md", ledger_history_prefix(ledger_full)));
+    let pending_archive = predecessor.exists();
+    if serialize_review_ledger(&ledger)? != before
+        || !ledger.meta.contains_key("reconciled_from_sha256")
+        || ledger.meta.get("reconcile_candidate_hash") != Some(&candidate_hash)
+        || policy_changed
+        || pending_archive
+    {
+        ledger
+            .meta
+            .insert("reconcile_repo_identity".to_string(), repo_identity);
+        ledger
+            .meta
+            .insert("reconcile_candidate_hash".to_string(), candidate_hash);
+        ledger.meta.insert(
+            "reconcile_policy_sha256".to_string(),
+            sha256_bytes_hex(format!("{cfg:?}").as_bytes()),
+        );
+        let mut ids: Vec<String> = reserved_ids.into_iter().collect();
+        ids.sort();
+        if !ids.is_empty() {
+            ledger
+                .meta
+                .insert("reconcile_reserved_units".to_string(), ids.join(","));
+        }
+        ledger
+            .meta
+            .insert("reconciled_from_sha256".to_string(), digest.clone());
+        let rendered = serialize_review_ledger(&ledger)?;
+        check_run_write_target(root, &predecessor, RunWriteAccess::OwnerOnly)?;
+        match std::fs::symlink_metadata(&predecessor) {
+            Ok(m)
+                if m.is_file()
+                    && !is_reparse_or_symlink_meta(&m)
+                    && m.len() == raw.len() as u64 =>
+            {
+                if std::fs::read(&predecessor)
+                    .map_err(|e| fail(format!("LEDGER_FAIL: read historical source: {e}"), 1))?
+                    != raw
+                {
+                    return Err(fail(
+                        "LEDGER_CORRUPT: historical source digest collision",
+                        1,
+                    ));
+                }
+            }
+            Ok(_) => return Err(fail("LEDGER_FAIL: unsafe historical ledger path", 1)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::fs::write_atomic_bytes(&predecessor, &raw)?
+            }
+            Err(e) => {
+                return Err(fail(
+                    format!("LEDGER_FAIL: inspect historical source: {e}"),
+                    1,
+                ))
+            }
+        }
+        write_atomic_lf(ledger_full, &rendered)?;
+        update_active_ledger_pointer(ledger_full)?;
+        msg.push_str(&format!(" historical_sha256={digest}"));
+    } else {
+        if ledger.meta.contains_key("reconciled_from_sha256") {
+            update_active_ledger_pointer(ledger_full)?;
+        }
+        msg.push_str(" unchanged=true");
+    }
+    if exhausted {
+        msg.push_str(" budget_status=EXHAUSTED");
+    }
+    let independence_blocked =
+        independence_required && ledger.meta["review_independence"] == "SINGLE_AGENT_LIMIT";
+    if independence_blocked {
+        msg.push_str(" independence=SINGLE_AGENT_LIMIT");
+    }
+    Ok((
+        msg,
+        if exhausted || deficit > 0 || independence_blocked {
+            2
+        } else {
+            0
+        },
+    ))
+}
+
 /// Executes `b3 guard review-ledger`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -4068,9 +5158,9 @@ pub fn run(
     force: bool,
 ) -> Result<(String, i32), B3Error> {
     let act = action.trim().to_ascii_lowercase();
-    if !matches!(act.as_str(), "init" | "update" | "check") {
+    if !matches!(act.as_str(), "init" | "update" | "check" | "reconcile") {
         return Err(fail(
-            "LEDGER_FAIL: --action must be init, update, or check",
+            "LEDGER_FAIL: --action must be init, update, check, or reconcile",
             1,
         ));
     }
@@ -4108,11 +5198,55 @@ pub fn run(
     else {
         return Err(fail("LEDGER_FAIL: invalid --ledger-path", 1));
     };
-    if matches!(act.as_str(), "init" | "update") {
+    if is_reconciliation_history_file(&ledger_full) {
+        return Err(fail(
+            "LEDGER_FAIL: archived ledger is historical evidence, not an active review target",
+            2,
+        ));
+    }
+    if matches!(act.as_str(), "init" | "update" | "reconcile") {
         check_run_write_target(&repo_root, &ledger_full, RunWriteAccess::OwnerOnly)?;
     }
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
+    if act == "reconcile" {
+        if force
+            || max_passes.is_some()
+            || passes_used.is_some()
+            || max_concurrency != 0
+            || [
+                unit_id,
+                status,
+                findings,
+                specialists,
+                rationale,
+                receipt_path,
+                cross_unit_status,
+                budget_status,
+                review_independence,
+                bugbot_status,
+                bugbot_scope,
+                bugbot_dispatch_id,
+                behavioral_coverage,
+                final_review_status,
+            ]
+            .iter()
+            .any(|s| !s.trim().is_empty())
+        {
+            return Err(fail(
+                "LEDGER_FAIL: reconcile cannot record reviews or modify budget/dispatch state",
+                1,
+            ));
+        }
+        return reconcile_review_ledger(
+            &repo_root,
+            &ledger_full,
+            &ledger_rel,
+            base_sha_raw,
+            target_ref_raw,
+            &ignored,
+        );
+    }
     if act == "init" {
         let resolved = resolve_config(Some(&repo_root), None, &[]);
         if let Some(err) = resolved.key_validation_error("review.bugbot") {
@@ -4229,8 +5363,38 @@ pub fn run(
 
         let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
         let mut init_pending_coord: Vec<PendingCoordWrite> = Vec::new();
+        let history_prefix = ledger_history_prefix(&ledger_full);
+        let history_parent = ledger_full.parent().unwrap_or(&repo_root);
+        let has_history = std::fs::read_dir(history_parent)
+            .map_err(|e| {
+                fail(
+                    format!("LEDGER_FAIL: inspect reconciliation history: {e}"),
+                    1,
+                )
+            })?
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&history_prefix) && n.ends_with(".md"))
+            });
+        if has_history {
+            return Err(fail(
+                "LEDGER_FAIL: cannot reset reconciled review lineage; restore active ledger",
+                1,
+            ));
+        }
         if ledger_full.is_file() {
             let parsed_existing = parse_review_ledger(&ledger_full);
+            if parsed_existing
+                .as_ref()
+                .is_ok_and(|l| l.meta.contains_key("reconciled_from_sha256"))
+            {
+                return Err(fail(
+                    "LEDGER_FAIL: cannot reset reconciled review lineage; use --action reconcile",
+                    1,
+                ));
+            }
             if !force {
                 let Ok(existing_led) = parsed_existing else {
                     return Err(fail(
@@ -4280,7 +5444,7 @@ pub fn run(
                 let old_p: i64 = existing_led.meta["passes_used"].parse().unwrap_or(0);
                 let old_m: i64 = existing_led.meta["max_passes"].parse().unwrap_or(0);
                 let old_exh = existing_led.meta["budget_status"] == "EXHAUSTED"
-                    || (old_m > 0 && old_p + 1 >= old_m);
+                    || (old_m > 0 && old_p.saturating_add(1) >= old_m);
                 for sid in ledger_recorded_lock_snaps(existing_led) {
                     if let Some(cd) = init_coord_dirs.get(&sid) {
                         queue_supersede_coord_dispatch(
@@ -4754,6 +5918,167 @@ pub fn run(
         };
         let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
 
+        let old_head_for_update = &ledger.meta["head_sha"];
+        let recorded_target = ledger.meta["target_ref"].clone();
+        let live_target = if recorded_target == "working_tree" {
+            String::new()
+        } else {
+            resolve_ledger_target_commit(&repo_root, &recorded_target)?
+        };
+        let live_head_for_update = if live_target.is_empty() {
+            assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+        } else {
+            live_target.clone()
+        };
+        let update_ancestry =
+            resolve_effective_merge_base(&repo_root, old_head_for_update, &live_head_for_update)?;
+        // Legacy same-lineage ancestor returns are necessary to independently
+        // resolve an old Bugbot snapshot blocker; a sibling history is not.
+        if resolve_effective_merge_base(
+            &repo_root,
+            &ledger.meta["base_sha"],
+            &live_head_for_update,
+        )? != ledger.meta["base_sha"]
+            || (update_ancestry != *old_head_for_update && update_ancestry != live_head_for_update)
+        {
+            return Err(fail(
+                "LEDGER_STALE: incompatible review update ancestry or merge-base",
+                2,
+            ));
+        }
+        let reconciled = validate_reconciliation_history(&ledger_full, &ledger, &[], false)?;
+        // Legacy multi-unit evidence cannot safely advance across a material HEAD
+        // change: an unchanged sibling's scoped hash alone proves no consumer
+        // dependency closure. Allow only commit advancement of the same recorded
+        // snapshot tree (the normal dirty-review -> commit flow).
+        let stamps_review = [status, cross_unit_status, final_review_status]
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("REVIEWED"))
+            || !specialists.trim().is_empty()
+            || !rationale.trim().is_empty()
+            || !bugbot_status.trim().is_empty();
+        if !reconciled
+            && ledger.units.len() > 1
+            && stamps_review
+            && old_head_for_update != &live_head_for_update
+        {
+            let old_snapshot = &ledger.meta["snapshot_sha"];
+            let old_tree = assert_valid_git_rev(
+                &repo_root,
+                old_snapshot,
+                "tree",
+                "LEDGER_FAIL",
+                "old snapshot",
+            )?;
+            let new_tree = assert_valid_git_rev(
+                &repo_root,
+                &live_head_for_update,
+                "tree",
+                "LEDGER_FAIL",
+                "live candidate",
+            )?;
+            if old_tree != new_tree
+                || (live_target.is_empty()
+                    && repo_has_uncommitted_masking_changes(&repo_root, &ignored, None)?)
+            {
+                return Err(fail("LEDGER_STALE: material multi-unit HEAD advancement requires --action reconcile", 2));
+            }
+        }
+        if reconciled {
+            let scope = collect_scope_data(
+                &repo_root,
+                &ledger.meta["base_sha"],
+                &live_target,
+                &ignored,
+                "LEDGER_FAIL",
+            )?;
+            let paths = crate::guard::scope::tracked_review_and_risk_noise_paths(&scope);
+            let snap = RepoTreeSnapshot::build(&repo_root, &live_target, &ignored, None)?;
+            let hash = snap.bugbot_tree_hash(&repo_root, &paths, &ignored)?;
+            require_reconciled_candidate(
+                &repo_root,
+                &ledger,
+                &ignored,
+                &live_head_for_update,
+                &hash,
+                &cfg_upd,
+            )?;
+            if !receipt_path.trim().is_empty() {
+                let (bound, required) = if unit_id.trim().is_empty() {
+                    (
+                        ledger
+                            .meta
+                            .get("ledger_verify_receipt")
+                            .map(String::as_str)
+                            .unwrap_or("none"),
+                        paths.join(","),
+                    )
+                } else {
+                    let u = ledger
+                        .units
+                        .iter()
+                        .find(|u| u.unit_id == unit_id.trim())
+                        .ok_or_else(|| fail("LEDGER_FAIL: unknown receipt unit", 1))?;
+                    (u.verify_receipt.as_str(), u.files_csv.clone())
+                };
+                if receipt_path.trim() == "none" && bound != "none" {
+                    return Err(fail("LEDGER_INCOMPLETE: reconciled receipt binding requires fresh replacement, not removal", 2));
+                }
+                if receipt_path.trim() != "none" {
+                    validate_bound_verify_receipt(
+                        &repo_root,
+                        receipt_path.trim(),
+                        "reconciled",
+                        &required,
+                        &ignored,
+                        &live_target,
+                        false,
+                        None,
+                        &mut HashMap::new(),
+                    )?;
+                }
+            }
+            let terminal = [status, cross_unit_status, final_review_status]
+                .iter()
+                .any(|s| {
+                    matches!(
+                        s.trim().to_ascii_uppercase().as_str(),
+                        "REVIEWED" | "INCOMPLETE" | "BLOCKED"
+                    )
+                });
+            let evidence = terminal
+                || !specialists.trim().is_empty()
+                || !rationale.trim().is_empty()
+                || !behavioral_coverage.trim().is_empty();
+            if evidence && target_ref_raw.trim() != ledger.meta["snapshot_sha"] {
+                return Err(fail("LEDGER_STALE: reconciled review update requires --target-ref <recorded snapshot_sha>", 2));
+            }
+            if evidence
+                && ledger.meta["review_independence"] == "INDEPENDENT"
+                && !review_independence
+                    .trim()
+                    .eq_ignore_ascii_case("INDEPENDENT")
+            {
+                return Err(fail("LEDGER_INCOMPLETE: explicitly confirm independent review for reconciled evidence", 2));
+            }
+            for (key, value) in [
+                ("cross_unit_status", cross_unit_status),
+                ("final_review_status", final_review_status),
+            ] {
+                if ledger.meta.get(key).map(String::as_str) == Some("BLOCKED")
+                    && !value.trim().is_empty()
+                    && !matches!(
+                        value.trim().to_ascii_uppercase().as_str(),
+                        "REVIEWED" | "BLOCKED"
+                    )
+                {
+                    return Err(fail(
+                        format!("LEDGER_BLOCKED: cannot waive {key} blocker"),
+                        2,
+                    ));
+                }
+            }
+        }
         let cur_max_passes: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
         if let Some(mp) = max_passes {
             if mp <= 0 {
@@ -5117,18 +6442,53 @@ pub fn run(
                 &ignored,
                 "LEDGER_FAIL",
             )?;
+            if need_unit_drift_check
+                || cu_val == "REVIEWED"
+                || fr_val == "REVIEWED"
+                || need_sp_hash
+                || need_rat_hash
+            {
+                let live_size = get_tshirt_size_with_thresholds(
+                    ls.review_files.len(),
+                    ls.total_lines,
+                    &cfg_upd.review.sizing,
+                );
+                let assigned: HashSet<String> = ledger
+                    .units
+                    .iter()
+                    .flat_map(|u| split_canonical_path_csv(&u.files_csv))
+                    .collect();
+                let actual: HashSet<String> = ls.review_files.iter().cloned().collect();
+                if assigned != actual
+                    || get_size_rank(live_size) > get_size_rank(&ledger.meta["size_class"])
+                {
+                    return Err(fail(
+                        "LEDGER_STALE: review inventory changed; use --action reconcile",
+                        2,
+                    ));
+                }
+            }
             let contracts: Vec<String> = ls
                 .review_files
                 .iter()
                 .filter(|f| test_contract_path(f))
                 .cloned()
                 .collect();
+            let metadata_contracts = if reconciled {
+                let recorded: Vec<String> = split_csv_list(&ledger.meta["contract_files"])
+                    .into_iter()
+                    .filter(|p| p != "none")
+                    .collect();
+                merge_path_lists(&recorded, &contracts)
+            } else {
+                contracts.clone()
+            };
             ledger.meta.insert(
                 "contract_files".to_string(),
-                if contracts.is_empty() {
+                if metadata_contracts.is_empty() {
                     "none".to_string()
                 } else {
-                    contracts.join(",")
+                    metadata_contracts.join(",")
                 },
             );
             if !ls.review_files.is_empty() || !ls.noise_files.is_empty() {
@@ -5139,12 +6499,23 @@ pub fn run(
                     overall.risk_level,
                     &ls.review_files,
                 );
+                let risk_level = if reconciled {
+                    effective_risk_label(
+                        risk_tier_rank(&ledger.meta["risk_level"]).unwrap_or(4),
+                        risk_tier_rank(overall.risk_level).unwrap_or(4),
+                    )
+                } else {
+                    overall.risk_level
+                };
+                let signals = if reconciled {
+                    merge_csv_unique(&ledger.meta["risk_signals"], &overall.risk_signals)
+                } else {
+                    overall.risk_signals
+                };
                 ledger
                     .meta
-                    .insert("risk_level".to_string(), overall.risk_level.to_string());
-                ledger
-                    .meta
-                    .insert("risk_signals".to_string(), overall.risk_signals);
+                    .insert("risk_level".to_string(), risk_level.to_string());
+                ledger.meta.insert("risk_signals".to_string(), signals);
                 ledger.meta.insert(
                     "recommended_specialists".to_string(),
                     overall.recommended_specialists,
@@ -5352,6 +6723,9 @@ pub fn run(
             + i64::from(cu_pass)
             + i64::from(fr_pass)
             + i64::from(ledger_sp_pass);
+        let base_non_bb_passes = cur_passes
+            .checked_add(non_bb_delta)
+            .ok_or_else(|| fail("LEDGER_CORRUPT: pass counter overflow", 1))?;
         let bs_req = budget_status.trim().to_ascii_uppercase();
         if !bs_req.is_empty() && bs_req != "OK" && bs_req != "EXHAUSTED" {
             return Err(fail(
@@ -5376,11 +6750,11 @@ pub fn run(
                     1,
                 ));
             }
-            if pu < cur_passes + non_bb_delta {
+            if pu < base_non_bb_passes {
                 return Err(fail(
                     format!(
                         "LEDGER_FAIL: passes_used ({pu}) cannot bypass consumed passes (minimum {})",
-                        cur_passes + non_bb_delta
+                        base_non_bb_passes
                     ),
                     1,
                 ));
@@ -5388,8 +6762,8 @@ pub fn run(
         }
         let eff_max_chk: i64 = max_passes.unwrap_or(cur_max_passes);
         let base_eff_passes = passes_used
-            .unwrap_or(cur_passes + non_bb_delta)
-            .max(cur_passes + non_bb_delta);
+            .unwrap_or(base_non_bb_passes)
+            .max(base_non_bb_passes);
         if bs_req == "OK" && eff_max_chk > 0 && base_eff_passes > eff_max_chk {
             return Err(fail(
                 format!(
@@ -5531,7 +6905,9 @@ pub fn run(
                             )?;
                         }
                     }
-                    let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
+                    let passes_after_abandon = base_eff_passes
+                        .checked_add(bb_abandoned_delta)
+                        .ok_or_else(|| fail("LEDGER_CORRUPT: Bugbot pass counter overflow", 1))?;
                     if eff_budget_st == "EXHAUSTED"
                         || (eff_max_chk > 0 && passes_after_abandon > eff_max_chk)
                     {
@@ -5559,7 +6935,10 @@ pub fn run(
 
                 if (own_completed || coord_completed_id.is_some())
                     && eff_budget_st != "EXHAUSTED"
-                    && (eff_max_chk <= 0 || base_eff_passes + bb_abandoned_delta <= eff_max_chk)
+                    && (eff_max_chk <= 0
+                        || base_eff_passes
+                            .checked_add(bb_abandoned_delta)
+                            .is_some_and(|p| p <= eff_max_chk))
                 {
                     let reused_id = if own_completed {
                         if let Some(mut cst) = read_bugbot_coord_state(&live_coord_dir)? {
@@ -5677,7 +7056,9 @@ pub fn run(
                             }
                         }
                     }
-                    let passes_after_abandon = base_eff_passes + bb_abandoned_delta;
+                    let passes_after_abandon = base_eff_passes
+                        .checked_add(bb_abandoned_delta)
+                        .ok_or_else(|| fail("LEDGER_CORRUPT: Bugbot pass counter overflow", 1))?;
                     let prev_coord = read_bugbot_coord_state(&live_coord_dir)?;
                     let prev_spent = prev_coord.as_ref().map(|c| c.spent_passes).unwrap_or(0);
                     let shared_max = prev_coord
@@ -5750,9 +7131,17 @@ pub fn run(
                             2,
                         ));
                     }
-                    let next_attempt = prev_disp + 1;
+                    let next_attempt = prev_disp.checked_add(1).ok_or_else(|| {
+                        fail("LEDGER_CORRUPT: Bugbot dispatch counter overflow", 1)
+                    })?;
                     let coord_seq = prev_coord.as_ref().map(|c| c.attempt_seq).unwrap_or(0);
-                    let next_seq = coord_seq.max(prev_seq).max(prev_disp as u64) + 1;
+                    let next_seq = coord_seq
+                        .max(prev_seq)
+                        .max(prev_disp as u64)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            fail("LEDGER_CORRUPT: Bugbot attempt counter overflow", 1)
+                        })?;
                     let use_epoch = if !prev_epoch.is_empty() {
                         prev_epoch
                     } else {
@@ -6173,7 +7562,9 @@ pub fn run(
             auto_delta += 1;
         }
 
-        let min_next_passes = cur_passes + auto_delta;
+        let min_next_passes = cur_passes
+            .checked_add(auto_delta)
+            .ok_or_else(|| fail("LEDGER_CORRUPT: pass counter overflow", 1))?;
         let new_passes = if let Some(pu) = passes_used {
             if pu < min_next_passes {
                 return Err(fail(
@@ -6437,6 +7828,35 @@ pub fn run(
         let ledger_exhausted = ledger.meta.get("budget_status").map(String::as_str)
             == Some("EXHAUSTED")
             || (eff_max_p > 0 && new_passes >= eff_max_p);
+        if reconciled {
+            validate_reconciliation_history(&ledger_full, &ledger, &[], false)?;
+            let now_cfg = resolve_config(Some(&repo_root), None, &[]);
+            if now_cfg.key_validation_error("review.bugbot").is_some() || now_cfg.config != cfg_upd
+            {
+                return Err(fail(
+                    "LEDGER_STALE: reconciliation policy changed during update",
+                    2,
+                ));
+            }
+            let now_head = if live_target.is_empty() {
+                assert_valid_git_rev(&repo_root, "HEAD", "commit", "LEDGER_FAIL", "HEAD")?
+            } else {
+                resolve_ledger_target_commit(&repo_root, &recorded_target)?
+            };
+            let scope = collect_scope_data(
+                &repo_root,
+                &ledger.meta["base_sha"],
+                &live_target,
+                &ignored,
+                "LEDGER_FAIL",
+            )?;
+            let paths = crate::guard::scope::tracked_review_and_risk_noise_paths(&scope);
+            let hash = RepoTreeSnapshot::build(&repo_root, &live_target, &ignored, None)?
+                .bugbot_tree_hash(&repo_root, &paths, &ignored)?;
+            require_reconciled_candidate(
+                &repo_root, &ledger, &ignored, &now_head, &hash, &cfg_upd,
+            )?;
+        }
         // Validate/serialize before flushing coord state so serialization errors never mutate state.
         let rendered = serialize_review_ledger(&ledger)?;
         // Flush coord state before mutating ledger so a crash never drops blocker updates.

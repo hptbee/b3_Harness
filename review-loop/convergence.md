@@ -44,6 +44,9 @@ Evaluate iteration progress across **multiple signals**: open confirmed blockers
 - **Immutable budget discipline:** Preserve `review.max_iterations` (`5`) and hierarchical ledger `max_passes` (`12`/`24`+); never extend limits, switch commands, reset counters, or suppress findings to fabricate `PASS`. Reserve sufficient budget for final verification + fresh independent review.
 - **Stop report (`INCOMPLETE` / `STUCK` / `FAIL`):** Record verified target SHA/tree, open blockers, fixed-but-unverified items, uninspected coverage, passes used, stop reason, and minimal next action.
 
+
+- **Scope evolution:** use [reconciliation](spec.md#ledger-charge-accounting), preserving charges and findings. Unresolved/in-flight Bugbot coordination blocks a moved candidate: finish the old attempt on its exact recorded candidate without discarding changes, or report the owner decision needed; never reset dispatch history. Implementation-version changes may also stale the conservative policy fingerprint.
+
 ## 5. Optional Bugbot Integration, Dispatch & Cross-Stage Reuse
 
 Configured under `[review]` (`src/config.rs`, default `bugbot = "off"`; unknown values fail closed):

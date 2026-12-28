@@ -2383,7 +2383,10 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
     write_lf(&repo.join("src/sub_b/mod_b.rs"), &big_b);
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-m", "multi unit commit"]);
-    let led_multi = format!("{rd}/review-loop/multi-unit/ledger.md");
+    // This is a separate review scenario, not a continuation of the earlier
+    // dirty/masked and partial-snapshot Bugbot dispatch fixtures.
+    let multi_rd = fresh_review_run(&repo);
+    let led_multi = format!("{multi_rd}/review-loop/multi-unit/ledger.md");
     assert_eq!(
         run_in_repo(
             &repo,
@@ -2402,6 +2405,8 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
                 "HEAD",
                 "--review-independence",
                 "INDEPENDENT",
+                "--max-passes",
+                "12",
             ]
         )
         .0,
@@ -2444,58 +2449,111 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
         .0,
         0
     );
-    // Commit a change in sub_b and mark U02 REVIEWED without re-running Bugbot -> Bugbot stays STALE!
+    // Commit a change in sub_b. A direct unit update must not silently advance
+    // a committed multi-unit review; explicit reconcile keeps Bugbot stale.
     write_lf(
         &repo.join("src/sub_b/mod_b.rs"),
         &format!("{big_b}pub fn fb_new() -> i32 {{ 99 }}\n"),
     );
     git_in(&repo, &["add", "src/sub_b/mod_b.rs"]);
     git_in(&repo, &["commit", "-m", "edit unit 2"]);
-    let raw_multi = std::fs::read_to_string(&led_multi).unwrap();
-    for uid in raw_multi
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("| U"))
-        .filter_map(|r| r.split('|').next().map(|n| format!("U{}", n.trim())))
-    {
-        assert_eq!(
-            run_in_repo(
-                &repo,
-                &[
-                    "guard",
-                    "review-ledger",
-                    "--action",
-                    "update",
-                    "--repo-root",
-                    r_str,
-                    "--ledger-path",
-                    &led_multi,
-                    "--unit-id",
-                    &uid,
-                    "--status",
-                    "REVIEWED",
-                    "--findings",
-                    "none",
-                ]
-            )
-            .0,
-            0
-        );
-    }
-    let _ = run_in_repo(
+    let before = std::fs::read(&led_multi).unwrap();
+    let first_uid = reconcile_units(&led_multi)
+        .values()
+        .next()
+        .unwrap()
+        .id
+        .clone();
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &led_multi,
+        &[
+            "--unit-id",
+            &first_uid,
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("material multi-unit HEAD advancement requires --action reconcile"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&led_multi).unwrap(), before);
+    let old_dispatches = ledger_kv_value(&led_multi, "bugbot_dispatches");
+    let old_spent = ledger_kv_value(&led_multi, "passes_used");
+    let (rc, msg) = reconcile_native(&repo, &led_multi, &v2_base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "reused"), "none");
+    assert_eq!(
+        ledger_kv_value(&led_multi, "bugbot_dispatches"),
+        old_dispatches
+    );
+    assert_eq!(ledger_kv_value(&led_multi, "passes_used"), old_spent);
+    let receipt = format!("{multi_rd}/evidence/multi-advance.verify");
+    let (rc, out, err) = run_in_repo(
         &repo,
         &[
             "guard",
-            "review-ledger",
-            "--action",
-            "update",
-            "--repo-root",
-            r_str,
-            "--ledger-path",
-            &led_multi,
-            "--cross-unit-status",
-            "REVIEWED",
+            "verify-run",
+            "--task-id",
+            "MULTI",
+            "--scope",
+            "full",
+            "--receipt-path",
+            &receipt,
+            "--verify-cmd",
+            "git diff --check",
         ],
     );
+    assert_eq!(rc, 0, "{out} {err}");
+    let scope = pr103_scope(&repo, &v2_base);
+    let coverage = pr103_inspected(&scope);
+    let specialists = kv_val(&scope, "recommended_specialists").unwrap();
+    let current = reconcile_units(&led_multi);
+    assert!(current.len() >= 2);
+    assert!(current
+        .values()
+        .all(|unit| matches!(unit.status.as_str(), "STALE" | "PENDING")));
+    for unit in current.values() {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &led_multi,
+            &[
+                "--unit-id",
+                &unit.id,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+                "--receipt-path",
+                &receipt,
+                "--specialists",
+                specialists,
+                "--behavioral-coverage",
+                &coverage,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let mut terminal = vec!["--cross-unit-status", "REVIEWED"];
+    if ledger_kv_value(&led_multi, "final_review_status") != "N_A" {
+        terminal.extend([
+            "--final-review-status",
+            "REVIEWED",
+            "--specialists",
+            specialists,
+        ]);
+    }
+    let (rc, msg) = reconcile_update(&repo, &led_multi, &terminal);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(
+        ledger_kv_value(&led_multi, "bugbot_dispatches"),
+        old_dispatches
+    );
+    // No redispatch or fake completion: old provider response cannot certify new HEAD.
     let (c_multi_chk, out_mc, err_mc) = run_in_repo(
         &repo,
         &[
@@ -2513,7 +2571,8 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
         c_multi_chk, 2,
         "updating unit U02/cross-unit must NOT refresh stale Bugbot evidence: {out_mc}\n{err_mc}"
     );
-    assert!(format!("{out_mc}\n{err_mc}").contains("LEDGER_STALE"));
+    assert!(format!("{out_mc}\n{err_mc}")
+        .contains("bugbot evidence invalidated by target, SHA, base, or policy change"));
 
     // 5. Rebase & base-branch drift invalidates prior Bugbot completion across review-ledger and merge-policy-check.
     git_in(&repo, &["checkout", "release/v2"]);
@@ -10152,7 +10211,8 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
     );
     assert_eq!(cc1, 0, "initial check failed: {co1}\n{ce1}");
 
-    // Modify non-contract unit file src/orders/svc.rs, re-verify, and update ONLY unit U01 (not cross_unit).
+    // Advancing a committed multi-unit ledger through a unit-only update is unsafe.
+    // Reconcile explicitly, refresh every unit and required coverage, but not cross-unit review.
     big_a.push_str("pub fn order_new() -> i32 { 999 }\n");
     write_lf(&repo.join("src/orders/svc.rs"), &big_a);
     git_in(&repo, &["add", "src/orders/svc.rs"]);
@@ -10181,35 +10241,60 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
         .next()
         .expect("orders unit");
-    assert_eq!(
-        run_in_repo(
+    let before = std::fs::read(&lp).unwrap();
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &lp,
+        &[
+            "--unit-id",
+            &orders_uid,
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--review-independence",
+            "INDEPENDENT",
+            "--receipt-path",
+            &v_full,
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("material multi-unit HEAD advancement requires --action reconcile"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&lp).unwrap(), before);
+    let (rc, msg) = reconcile_native(&repo, &lp, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "reused"), "none");
+    let current = reconcile_units(&lp);
+    assert_eq!(current.len(), units.len());
+    assert!(current.values().all(|unit| unit.status == "STALE"));
+    let coverage = pr103_inspected(&pr103_scope(&repo, &base));
+    for unit in current.values() {
+        let (rc, msg) = reconcile_update(
             &repo,
+            &lp,
             &[
-                "guard",
-                "review-ledger",
-                "--action",
-                "update",
-                "--repo-root",
-                r,
-                "--ledger-path",
-                &lp,
                 "--unit-id",
-                &orders_uid,
+                &unit.id,
                 "--status",
                 "REVIEWED",
                 "--findings",
                 "none",
-                "--review-independence",
-                "INDEPENDENT",
                 "--receipt-path",
                 &v_full,
-            ]
-        )
-        .0,
-        0
-    );
+                "--specialists",
+                "b3-architecture-reviewer,b3-security-reviewer,b3-performance-reviewer",
+                "--behavioral-coverage",
+                &coverage,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    assert_eq!(ledger_kv_value(&lp, "cross_unit_status"), "STALE");
 
-    // Must fail LEDGER_STALE: cross_unit invalidated!
+    // Cross-unit evidence must remain explicitly stale after refreshing every unit.
     let (cc2, co2, ce2) = run_in_repo(
         &repo,
         &[
@@ -10228,7 +10313,7 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         "non-contract unit edit must invalidate cross_unit_status: {co2}\n{ce2}"
     );
     assert!(
-        format!("{co2}\n{ce2}").contains("cross_unit invalidated"),
+        format!("{co2}\n{ce2}").contains("LEDGER_STALE: cross_unit stale"),
         "expected cross_unit invalidated: {co2}\n{ce2}"
     );
 }
@@ -15062,4 +15147,816 @@ fn v295_ledger_full_scope_hash_parity_and_stale_controls() {
     }
     let (rc, msg) = pr103_check(&repo, &path);
     assert_eq!(rc, 0, "{msg}");
+}
+
+#[derive(Debug)]
+struct ReconcileUnitWitness {
+    id: String,
+    status: String,
+    specialists: String,
+    receipt: String,
+}
+
+fn reconcile_units(path: &str) -> BTreeMap<String, ReconcileUnitWitness> {
+    let raw = std::fs::read_to_string(path).unwrap();
+    raw.lines()
+        .filter(|line| line.starts_with("| U"))
+        .map(|line| {
+            let c: Vec<_> = line.split('|').skip(1).take(12).map(str::trim).collect();
+            assert_eq!(c.len(), 12, "{line}");
+            (
+                c[11].to_string(),
+                ReconcileUnitWitness {
+                    id: c[0].to_string(),
+                    status: c[7].to_string(),
+                    specialists: c[5].to_string(),
+                    receipt: c[9].to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn reconcile_native(repo: &Path, path: &str, base: &str, flags: &[&str]) -> (i32, String) {
+    let mut args = vec![
+        "guard",
+        "review-ledger",
+        "--action",
+        "reconcile",
+        "--ledger-path",
+        path,
+        "--base-sha",
+        base,
+    ];
+    args.extend_from_slice(flags);
+    let (rc, out, err) = run_in_repo(repo, &args);
+    (rc, format!("{out} {err}"))
+}
+
+fn reconcile_value<'a>(msg: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}=");
+    msg.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {key}: {msg}"))
+}
+
+fn reconcile_pass_log(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("pass|"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn reconcile_update(repo: &Path, path: &str, flags: &[&str]) -> (i32, String) {
+    let snapshot = ledger_kv_value(path, "snapshot_sha");
+    let mut args = vec![
+        "--target-ref",
+        &snapshot,
+        "--review-independence",
+        "INDEPENDENT",
+    ];
+    args.extend_from_slice(flags);
+    update_review_ledger(repo, path, &args)
+}
+
+fn reconcile_write_commit(repo: &Path, file: &str, body: &str) {
+    write_lf(&repo.join(file), body);
+    git_in(repo, &["add", file]);
+    git_in(repo, &["commit", "-m", "fixture revision"]);
+}
+
+fn reconcile_receipt(repo: &Path, rd: &str, label: &str, file: &str) -> String {
+    let receipt = format!("{rd}/evidence/{label}.verify");
+    let (rc, out, err) = run_in_repo(
+        repo,
+        &[
+            "guard",
+            "verify-run",
+            "--task-id",
+            label,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            file,
+            "--receipt-path",
+            &receipt,
+            "--verify-cmd",
+            "git diff --check",
+        ],
+    );
+    assert_eq!(rc, 0, "native receipt: {out} {err}");
+    receipt
+}
+
+#[test]
+fn v297_reconcile_same_tree_reuse_stale_global_and_receipt_refresh() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-same", "off", "");
+    reconcile_write_commit(&repo, "src/auth/token.rs", "fn token() -> bool { true }\n");
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "12");
+    let scope = pr103_scope(&repo, &base);
+    let cov = pr103_inspected(&scope);
+    let specialists = kv_val(&scope, "recommended_specialists").unwrap();
+    assert!(specialists.contains("b3-security-reviewer"), "{scope}");
+    let rec = reconcile_receipt(&repo, &rd, "T001", "src/auth/token.rs");
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--specialists",
+            specialists,
+            "--receipt-path",
+            &rec,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--specialists",
+            specialists,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "original review: {msg}");
+    let old_passes = ledger_kv_value(&path, "passes_used");
+    let old_log = reconcile_pass_log(&path);
+    let old_row = reconcile_units(&path);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "reused"), "U01");
+    let original_tree = git_in(&repo, &["rev-parse", "HEAD^{tree}"]);
+    git_in(
+        &repo,
+        &["commit", "--allow-empty", "-m", "identical tree new HEAD"],
+    );
+    assert_eq!(git_in(&repo, &["rev-parse", "HEAD^{tree}"]), original_tree);
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 2, "pre-reconcile stale check: {msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "reused"), "U01");
+    assert_eq!(reconcile_value(&msg, "receipt_refresh"), "none");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), old_passes);
+    assert_eq!(reconcile_pass_log(&path), old_log);
+    let live = reconcile_units(&path);
+    let old = &old_row["src/auth/token.rs"];
+    let current = &live["src/auth/token.rs"];
+    assert_eq!(current.id, old.id);
+    assert_eq!(current.status, "REVIEWED");
+    assert_eq!(current.specialists, old.specialists);
+    assert_eq!(current.receipt, old.receipt, "cannot erase bound receipt");
+    assert_eq!(ledger_kv_value(&path, "cross_unit_status"), "STALE");
+    assert_eq!(ledger_kv_value(&path, "final_review_status"), "STALE");
+    assert!(ledger_kv_value(&path, "behavioral_coverage").contains("UNVERIFIED"));
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 2, "{msg}");
+    // Scoped receipt remains native-valid on this identical tree; HEAD movement alone
+    // does not prove stale verification. Material-drift receipt control is separate.
+    let (rc, out, err) = run_in_repo(&repo, &["guard", "verify-check", "--receipt-path", &rec]);
+    assert_eq!(rc, 0, "same-tree scoped receipt: {out} {err}");
+    assert!(format!("{out} {err}").contains("VERIFY_VALID"));
+    let fresh = reconcile_receipt(&repo, &rd, "T002", "src/auth/token.rs");
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &path,
+        &["--unit-id", "U01", "--receipt-path", "none"],
+    );
+    assert_ne!(rc, 0, "bound receipt cannot be erased: {msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &path,
+        &["--unit-id", "U01", "--receipt-path", &fresh],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), old_passes);
+    assert_eq!(reconcile_pass_log(&path), old_log);
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &path,
+        &[
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--specialists",
+            specialists,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 0, "fresh evidence: {msg}");
+}
+
+#[test]
+fn v297_reconcile_l_xl_budget_deficit_and_material_dependency_drift() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo(
+        "v297-reconcile-xl",
+        "off",
+        "auto_merge = \"disabled\"\nrequire_ci = false\nrequire_review = true\n",
+    );
+    for module in ["alpha", "beta", "gamma", "delta"] {
+        let body = (0..450)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "four review groups"]);
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "12");
+    assert_eq!(ledger_kv_value(&path, "size_class"), "L");
+    let old_units = reconcile_units(&path);
+    assert_eq!(old_units.len(), 4);
+    let scope = pr103_scope(&repo, &base);
+    let cov = pr103_inspected(&scope);
+    let specialists = kv_val(&scope, "recommended_specialists").unwrap();
+    for unit in old_units.values() {
+        let (rc, msg) = update_review_ledger(
+            &repo,
+            &path,
+            &[
+                "--unit-id",
+                &unit.id,
+                "--status",
+                "REVIEWED",
+                "--specialists",
+                specialists,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--specialists",
+            specialists,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let first = &old_units.values().next().unwrap().id;
+    let (rc, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", first, "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "7");
+    let old_log = reconcile_pass_log(&path);
+    let old_bytes = std::fs::read(&path).unwrap();
+    let added = (0..250)
+        .map(|i| format!("// delta added {i}\n"))
+        .collect::<String>();
+    reconcile_write_commit(&repo, "src/delta/extra.rs", &added);
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "safe persisted deficit: {msg}");
+    assert!(
+        msg.contains("LEDGER_RECONCILED") && msg.contains("size=L->XL"),
+        "{msg}"
+    );
+    assert_eq!(reconcile_value(&msg, "reused"), "none");
+    assert_eq!(reconcile_value(&msg, "passes"), "7/12");
+    assert_eq!(reconcile_value(&msg, "remaining"), "5");
+    assert_eq!(reconcile_value(&msg, "minimum_remaining_charges"), "6");
+    assert_eq!(reconcile_value(&msg, "deficit"), "1");
+    assert_eq!(ledger_kv_value(&path, "size_class"), "XL");
+    assert_eq!(reconcile_pass_log(&path), old_log);
+    let units = reconcile_units(&path);
+    assert_eq!(units.len(), 4);
+    assert!(units
+        .values()
+        .all(|unit| matches!(unit.status.as_str(), "STALE" | "PENDING")));
+    let changed = units
+        .iter()
+        .find(|(paths, _)| paths.contains("extra.rs"))
+        .unwrap()
+        .1;
+    assert!(
+        !old_units.values().any(|unit| unit.id == changed.id),
+        "addition cannot inherit historical unit ID"
+    );
+    let digest = reconcile_value(&msg, "historical_sha256");
+    let archive = std::fs::read_dir(Path::new(&path).parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(&format!("{digest}.md"))
+        })
+        .expect("immutable predecessor");
+    assert_eq!(std::fs::read(&archive).unwrap(), old_bytes);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--pr-state",
+            "OPEN",
+            "--ci-status",
+            "PASS",
+            "--review-status",
+            "UNKNOWN",
+            "--blocking-findings",
+            "0",
+            "--governance-status",
+            "CLEAR",
+            "--base-sha",
+            &base,
+            "--head-sha",
+            &head,
+            "--ledger-path",
+            &path,
+            "--local-only",
+        ],
+    );
+    assert_eq!(rc, 1, "{out} {err}");
+    assert!(
+        format!("{out} {err}").contains("LEDGER_"),
+        "merge-policy must reject incomplete ledger: {out} {err}"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("unchanged=true"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn v297_reconcile_structural_changes_and_blocker_lineage() {
+    for operation in [
+        "change",
+        "add",
+        "new-group",
+        "remove",
+        "delete-base",
+        "rename",
+        "risk",
+    ] {
+        let (_tmp, repo, base, rd) =
+            setup_r0x_repo(&format!("v297-reconcile-{operation}"), "off", "");
+        reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 1 }\n");
+        reconcile_write_commit(&repo, "src/branch_added.rs", "fn b() -> i32 { 2 }\n");
+        let path = format!("{rd}/review-loop/final/ledger.md");
+        init_review_ledger(&repo, &path, &base, "20");
+        let before = reconcile_units(&path);
+        assert_eq!(before.len(), 1);
+        let prior_receipt = if operation == "change" {
+            Some(reconcile_receipt(
+                &repo,
+                &rd,
+                "T003",
+                "src/branch_added.rs,src/file_a.rs",
+            ))
+        } else {
+            None
+        };
+        let mut initial = vec!["--unit-id", "U01", "--status", "REVIEWED"];
+        if let Some(ref receipt) = prior_receipt {
+            initial.extend(["--receipt-path", receipt]);
+        }
+        let (rc, msg) = update_review_ledger(&repo, &path, &initial);
+        assert_eq!(rc, 0, "{msg}");
+        let reviewed = reconcile_units(&path);
+        match operation {
+            "change" => reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 3 }\n"),
+            "add" => reconcile_write_commit(&repo, "src/extra.rs", "fn extra() {}\n"),
+            "new-group" => reconcile_write_commit(&repo, "tests/replay.rs", "fn replay() {}\n"),
+            "remove" => {
+                git_in(&repo, &["rm", "src/branch_added.rs"]);
+                git_in(&repo, &["commit", "-m", "remove branch-added path"]);
+            }
+            "delete-base" => {
+                git_in(&repo, &["rm", "src/file_a.rs"]);
+                git_in(&repo, &["commit", "-m", "delete base-tracked path"]);
+            }
+            "rename" => {
+                git_in(&repo, &["mv", "src/branch_added.rs", "src/renamed.rs"]);
+                git_in(&repo, &["commit", "-m", "rename unit path"]);
+            }
+            "risk" => reconcile_write_commit(&repo, "src/auth/token.rs", "fn token() {}\n"),
+            _ => unreachable!(),
+        }
+        let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+        assert_eq!(rc, 0, "{operation}: {msg}");
+        assert_eq!(reconcile_value(&msg, "reused"), "none", "{operation}");
+        assert_eq!(reconcile_value(&msg, "passes"), "1/20", "{operation}");
+        let after = reconcile_units(&path);
+        assert!(
+            after
+                .values()
+                .all(|u| matches!(u.status.as_str(), "STALE" | "PENDING")),
+            "{operation}: {after:?}"
+        );
+        if matches!(operation, "change" | "delete-base") {
+            assert_eq!(
+                after.keys().collect::<Vec<_>>(),
+                before.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(after.values().next().unwrap().id, "U01");
+            assert_eq!(after.values().next().unwrap().status, "STALE");
+        } else {
+            assert_ne!(
+                after.keys().collect::<Vec<_>>(),
+                before.keys().collect::<Vec<_>>(),
+                "{operation}"
+            );
+            for (files, unit) in &after {
+                if !before.contains_key(files) {
+                    assert_ne!(
+                        unit.id, "U01",
+                        "{operation}: unmatched scope must not recycle ID"
+                    );
+                }
+            }
+        }
+        if operation == "new-group" {
+            assert_eq!(after.len(), 2, "separate review group creates a unit");
+        }
+        if let Some(receipt) = prior_receipt {
+            let (rc, out, err) = run_in_repo(
+                &repo,
+                &["guard", "verify-check", "--receipt-path", &receipt],
+            );
+            assert_eq!(rc, 2, "{out} {err}");
+            assert!(format!("{out} {err}").contains("VERIFY_STALE"));
+            assert_eq!(reconcile_value(&msg, "receipt_refresh"), "U01");
+            assert_eq!(
+                after.values().next().unwrap().receipt,
+                reviewed.values().next().unwrap().receipt
+            );
+            let fresh = reconcile_receipt(&repo, &rd, "T004", "src/branch_added.rs,src/file_a.rs");
+            let (rc, msg) = reconcile_update(
+                &repo,
+                &path,
+                &["--unit-id", "U01", "--receipt-path", &fresh],
+            );
+            assert_eq!(rc, 0, "{msg}");
+            assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+            assert_eq!(
+                reconcile_units(&path).values().next().unwrap().status,
+                "STALE"
+            );
+        }
+        if operation == "risk" {
+            assert!(ledger_kv_value(&path, "risk_signals").contains("auth_security"));
+            assert!(
+                ledger_kv_value(&path, "recommended_specialists").contains("b3-security-reviewer")
+            );
+        }
+        let (rc, msg) = pr103_check(&repo, &path);
+        assert_eq!(rc, 2, "{operation}: {msg}");
+    }
+
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-blocked", "off", "");
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 4 }\n");
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "10");
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "BLOCKED",
+            "--findings",
+            "F101 OPEN",
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let old = std::fs::read(&path).unwrap();
+    reconcile_write_commit(&repo, "src/another.rs", "fn other() {}\n");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_BLOCKED"), "{msg}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        old,
+        "unmapped blocker must remain in original ledger"
+    );
+}
+
+#[test]
+fn v297_reconcile_history_recovery_concurrent_and_invalid_state() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-history", "off", "");
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 8 }\n");
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "8");
+    let (rc, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let old = std::fs::read(&path).unwrap();
+    let first = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(
+        &repo,
+        &["commit", "--allow-empty", "-m", "same tree descendant"],
+    );
+    let (rc, msg) = reconcile_native(&repo, &path, &first, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    for flags in [
+        &["--force"][..],
+        &["--ignore-dirty-paths", "src/file_a.rs"][..],
+        &["--passes-used", "0"][..],
+        &["--max-passes", "100"][..],
+    ] {
+        let (rc, msg) = reconcile_native(&repo, &path, &base, flags);
+        assert_ne!(rc, 0, "{flags:?}: {msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), old, "{flags:?}");
+    }
+    let start = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            start.wait();
+            reconcile_native(&repo, &path, &base, &[])
+        });
+        let b = s.spawn(|| {
+            start.wait();
+            reconcile_native(&repo, &path, &base, &[])
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert!(
+        results
+            .iter()
+            .any(|(rc, msg)| *rc == 0 && msg.contains("historical_sha256=")),
+        "{results:?}"
+    );
+    for (rc, msg) in &results {
+        assert!(
+            (*rc == 0 && msg.contains("LEDGER_RECONCILED"))
+                || (*rc == 1 && msg.contains("state lock held")),
+            "{msg}"
+        );
+    }
+    let live = std::fs::read(&path).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(msg.contains("unchanged=true"));
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+    let digest = ledger_kv_value(&path, "reconciled_from_sha256");
+    let archive = std::fs::read_dir(Path::new(&path).parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(&format!("{digest}.md"))
+        })
+        .expect("saved predecessor");
+    assert_eq!(std::fs::read(&archive).unwrap(), old);
+    // Controlled interrupted-publication witness in the disposable fixture only:
+    // archive has been persisted, active ledger has not yet been replaced.
+    std::fs::write(&path, &old).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "recover from persisted predecessor: {msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+    std::fs::write(&archive, b"corrupt historical predecessor").unwrap();
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_ne!(rc, 0, "{msg}");
+    assert!(msg.contains("LEDGER_CORRUPT"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+    std::fs::write(&archive, &old).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cap_mutant = text.replace("max_passes=8\n", "max_passes=99\n");
+    assert_ne!(cap_mutant, text);
+    write_lf(Path::new(&path), &cap_mutant);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_ne!(rc, 0, "cap mutation must fail: {msg}");
+    assert!(msg.contains("LEDGER_CORRUPT"), "{msg}");
+    std::fs::write(&path, &live).unwrap();
+    // A sibling branch cannot inherit approval through an identical-looking tree.
+    git_in(&repo, &["checkout", "--detach", &base]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 8 }\n");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+}
+
+#[test]
+fn v297_reconcile_exact_cap_and_exhausted() {
+    for exhausted in [false, true] {
+        let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-cap", "off", "");
+        reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 5 }\n");
+        let path = format!("{rd}/review-loop/final/ledger.md");
+        init_review_ledger(&repo, &path, &base, "2");
+        let mut first = vec!["--unit-id", "U01", "--status", "REVIEWED"];
+        if exhausted {
+            first.extend(["--budget-status", "EXHAUSTED"]);
+        }
+        let (rc, msg) = update_review_ledger(&repo, &path, &first);
+        assert_eq!(rc, 0, "{msg}");
+        reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 6 }\n");
+        let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+        assert_eq!(rc, if exhausted { 2 } else { 0 }, "{msg}");
+        assert_eq!(reconcile_value(&msg, "passes"), "1/2");
+        assert_eq!(reconcile_value(&msg, "remaining"), "1");
+        assert_eq!(reconcile_value(&msg, "minimum_remaining_charges"), "1");
+        assert_eq!(reconcile_value(&msg, "deficit"), "0");
+        if exhausted {
+            assert_eq!(ledger_kv_value(&path, "budget_status"), "EXHAUSTED");
+            let (rc, msg) = pr103_check(&repo, &path);
+            assert_eq!(rc, 2, "{msg}");
+        } else {
+            // LOW/XS review has no prior mandatory behavioral coverage.
+            // Exact budget completion must not acquire a new requirement silently.
+            let (rc, msg) =
+                reconcile_update(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+            assert_eq!(rc, 0, "{msg}");
+            assert_eq!(ledger_kv_value(&path, "passes_used"), "2");
+            assert_eq!(ledger_kv_value(&path, "budget_status"), "OK");
+            let (rc, msg) = pr103_check(&repo, &path);
+            assert_eq!(rc, 0, "exact cap completion: {msg}");
+        }
+    }
+}
+
+#[test]
+fn v297_reconcile_native_partition_split_and_merge() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-partition", "off", "");
+    for group in ["alpha", "beta"] {
+        let body = (0..80)
+            .map(|i| format!("// {group} {i}\n"))
+            .collect::<String>();
+        reconcile_write_commit(&repo, &format!("src/group/{group}/{group}.rs"), &body);
+    }
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "20");
+    let original = reconcile_units(&path);
+    assert_eq!(original.len(), 1);
+    let original_id = &original.values().next().unwrap().id;
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &["--unit-id", original_id, "--status", "REVIEWED"],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let personal = repo
+        .parent()
+        .unwrap()
+        .join("fake-home/missing-personal-config.toml");
+    write_lf(
+        &personal,
+        "[review]\nbugbot = \"off\"\nmax_loc_per_unit = 100\n",
+    );
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "reused"), "none");
+    let split = reconcile_units(&path);
+    assert_eq!(split.len(), 2, "{split:?}");
+    assert!(split
+        .values()
+        .all(|unit| unit.id != *original_id && unit.status == "PENDING"));
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    let bytes = std::fs::read(&path).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(msg.contains("unchanged=true"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    write_bugbot_mode(&repo, "off");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    let merged = reconcile_units(&path);
+    assert_eq!(merged.len(), 1);
+    let merged_id = &merged.values().next().unwrap().id;
+    assert_ne!(merged_id, original_id);
+    assert!(split.values().all(|unit| unit.id != *merged_id));
+    assert_eq!(merged.keys().next(), original.keys().next());
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+}
+
+#[test]
+fn v297_reconcile_shared_contract_and_legacy_advance_requires_reconcile() {
+    let (_tmp, repo, _, rd) = setup_r0x_repo("v297-reconcile-contract", "off", "");
+    reconcile_write_commit(&repo, "provider/rate.txt", "1\n");
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    reconcile_write_commit(
+        &repo,
+        "src/api/schema.proto",
+        "message Result { string value = 1; }\n",
+    );
+    reconcile_write_commit(
+        &repo,
+        "src/consumer/view.rs",
+        "fn view() -> &'static str { include_str!(\"../api/schema.proto\") }\n",
+    );
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "20");
+    let old = reconcile_units(&path);
+    assert_eq!(old.len(), 2);
+    assert!(ledger_kv_value(&path, "contract_files").contains("src/api/schema.proto"));
+    let specialists = ledger_kv_value(&path, "recommended_specialists");
+    for unit in old.values() {
+        let (rc, msg) = update_review_ledger(
+            &repo,
+            &path,
+            &[
+                "--unit-id",
+                &unit.id,
+                "--status",
+                "REVIEWED",
+                "--specialists",
+                &specialists,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let before = std::fs::read(&path).unwrap();
+    reconcile_write_commit(
+        &repo,
+        "src/api/schema.proto",
+        "message Result { int32 value = 1; }\n",
+    );
+    let consumer = &old["src/consumer/view.rs"].id;
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            consumer,
+            "--status",
+            "REVIEWED",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("material multi-unit HEAD advancement requires --action reconcile"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "passes"), "2/20");
+    assert_eq!(reconcile_value(&msg, "reused"), "none");
+    let current = reconcile_units(&path);
+    for (files, previous) in &old {
+        let now = &current[files];
+        assert_eq!(now.id, previous.id, "exact unchanged membership");
+        assert_eq!(now.status, "STALE");
+        assert_eq!(
+            now.specialists, "none",
+            "old specialist evidence must be invalidated"
+        );
+    }
+    assert_eq!(current["src/consumer/view.rs"].id, *consumer);
+    assert_eq!(ledger_kv_value(&path, "final_review_status"), "STALE");
+}
+
+#[test]
+fn v297_reconcile_active_bugbot_dispatch_preserved() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-reconcile-bugbot", "required", "");
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 9 }\n");
+    let path = format!("{rd}/review-loop/final/ledger.md");
+    init_review_ledger(&repo, &path, &base, "10");
+    let (rc, msg) = update_review_ledger(&repo, &path, &["--bugbot-status", "dispatched"]);
+    assert_eq!(rc, 0, "{msg}");
+    let _dispatch_id = extract_dispatch_id(&msg);
+    let coord = coord_file(&path);
+    let original = std::fs::read(&path).unwrap();
+    let original_coord = std::fs::read(&coord).unwrap();
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 10 }\n");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("active Bugbot dispatch must be resolved before reconciliation"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&coord).unwrap(), original_coord);
 }
