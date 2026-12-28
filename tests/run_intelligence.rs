@@ -9953,45 +9953,72 @@ fn s28d_resume_packet_blockers_continuous_scheduling_and_sequential() {
 
     // Only the disposable fixture's cap is fitted to observed required bytes.
     // Retain 3072 when sufficient; leave headroom to keep some of 500 findings.
-    let trim_budget = (out_expanded.len() + 512).max(3072);
-    assert!(
-        trim_budget <= b3::config::MAX_PACKET_MAX_BYTES,
-        "required evidence leaves insufficient fixture trimming headroom: {trim_budget}"
-    );
+    let fitted_budget = (out_expanded.len() + 512).max(3072);
+    let trim_budget = fitted_budget.min(b3::config::MAX_PACKET_MAX_BYTES);
+    // For extreme valid roots, even the maximum configured cap might not fit
+    // the required packet. At this five-digit boundary, only the budget
+    // metadata differs between fully omitted expansion and trimming.
+    let min_trim_bytes =
+        out_expanded.len() - "expanded_required".len() - "expand_or_decompose".len()
+            + "trimmed_optional".len()
+            + "none".len()
+            + trim_budget.to_string().len()
+            - min_budget.to_string().len();
+    let can_trim = fitted_budget == trim_budget || min_trim_bytes <= trim_budget;
     write_packet_budget(trim_budget);
     let (c_big_f, out_big_f, err_big_f) =
         h_cont.run_resume(&["--host-workers", "T002:a2=running", "--format", "json"]);
     assert_eq!(c_big_f, 0, "{out_big_f}\n{err_big_f}");
-    assert!(
-        out_big_f.len() <= trim_budget,
-        "resume packet exceeded {trim_budget}: {}",
-        out_big_f.len()
-    );
     let j_big_f = parse_json(&out_big_f).unwrap();
     let bud_big_f = j_big_f.get("packet_budget").unwrap();
     assert_eq!(json_str(bud_big_f, "mode"), "adaptive", "{out_big_f}");
-    assert_eq!(
-        json_str(bud_big_f, "status"),
-        "trimmed_optional",
-        "{out_big_f}"
-    );
     assert_eq!(json_i64(bud_big_f, "max_bytes"), Some(trim_budget as i64));
     assert_eq!(json_i64(bud_big_f, "bytes"), Some(out_big_f.len() as i64));
     let big_findings = j_big_f.get("open_findings").unwrap();
     assert_eq!(json_i64(big_findings, "count"), Some(500), "{out_big_f}");
     let sums = json_str_array(big_findings, "summaries");
-    assert!(sums.len() > 1 && sums.len() <= 500, "{out_big_f}");
-    assert!(sums[0].contains("finding item number 0000"), "{out_big_f}");
-    let omitted = 501 - sums.len();
-    assert_eq!(
-        sums.last().unwrap(),
-        &format!("(+{omitted} omitted; see refs)"),
-        "{out_big_f}"
-    );
-    assert!(
-        json_i64(bud_big_f, "omitted_optional").is_some_and(|n| n >= omitted as i64),
-        "{out_big_f}"
-    );
+    if can_trim {
+        assert_eq!(
+            json_str(bud_big_f, "status"),
+            "trimmed_optional",
+            "{out_big_f}"
+        );
+        assert!(
+            out_big_f.len() <= trim_budget,
+            "resume packet exceeded {trim_budget}: {}",
+            out_big_f.len()
+        );
+        assert!(!sums.is_empty() && sums.len() <= 500, "{out_big_f}");
+        if fitted_budget == trim_budget {
+            assert!(sums.len() > 1, "{out_big_f}");
+        }
+        if sums.len() > 1 {
+            assert!(sums[0].contains("finding item number 0000"), "{out_big_f}");
+        }
+        let omitted = 501 - sums.len();
+        assert_eq!(
+            sums.last().unwrap(),
+            &format!("(+{omitted} omitted; see refs)"),
+            "{out_big_f}"
+        );
+        assert!(
+            json_i64(bud_big_f, "omitted_optional").is_some_and(|n| n >= omitted as i64),
+            "{out_big_f}"
+        );
+    } else {
+        assert_eq!(
+            json_str(bud_big_f, "status"),
+            "expanded_required",
+            "{out_big_f}"
+        );
+        assert_eq!(
+            json_str(bud_big_f, "action_hint"),
+            "expand_or_decompose",
+            "{out_big_f}"
+        );
+        assert!(out_big_f.len() > trim_budget, "{out_big_f}");
+        assert_eq!(sums, vec!["(+500 omitted; see refs)"], "{out_big_f}");
+    }
     for packet in [&j_expanded, &j_big_f] {
         assert_eq!(json_str(packet, "status"), "RESUME_OK");
         assert_eq!(
