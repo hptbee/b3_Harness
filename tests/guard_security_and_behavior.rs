@@ -10508,6 +10508,23 @@ describe('mixed', () => {
 });
 "#,
     );
+    // Forward the real Node runner's byte streams unchanged, also retaining an
+    // independent measurement of the exact command output outside the repo.
+    write_lf(
+        &repo.join("tests/capture-node-events.mjs"),
+        r#"import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const [reporter, ...args] = process.argv.slice(2);
+const child = spawnSync(process.execPath, ['--test', '--test-reporter=' + reporter, ...args]);
+if (child.error) throw child.error;
+const prefix = process.env.B3_TEST_NODE_CAPTURE_PREFIX;
+writeFileSync(prefix + '.stdout', child.stdout);
+writeFileSync(prefix + '.stderr', child.stderr);
+process.stdout.write(child.stdout);
+process.stderr.write(child.stderr);
+process.exitCode = child.status ?? 1;
+"#,
+    );
     git_in(&repo, &["add", "tests/"]);
     git_in(&repo, &["commit", "-m", "add node test fixtures"]);
 
@@ -10530,7 +10547,17 @@ describe('mixed', () => {
         format!("node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' {extra}")
     };
 
-    // Positive: proven target + unrelated skip/todo in same suite -> PASS with log_path=none
+    // Positive: proven target + unrelated skip/todo in same suite -> PASS;
+    // event paths can make even a small test inventory exceed the log cap.
+    let capture_prefix = tmp.path.join("observed-node-events");
+    let capture_str = capture_prefix.to_str().unwrap();
+    let pass_env = [
+        ("B3_STATE_DIR", state_s),
+        ("B3_TEST_NODE_CAPTURE_PREFIX", capture_str),
+    ];
+    let capture_cmd = format!(
+        "node tests/capture-node-events.mjs '{NODE_EVENTS_REPORTER_DATA_URL}' tests/controls.test.mjs"
+    );
     let rec_pass = format!("{run_dir}/evidence/T_PASS.verify");
     let target_alpha = "file=tests/controls.test.mjs|suite=alpha|case=proven target";
     let (c_pass, o_pass, e_pass) = run_b3_env(
@@ -10542,7 +10569,7 @@ describe('mixed', () => {
             "--task-id",
             "T_PASS",
             "--verify-cmd",
-            &node_cmd("tests/controls.test.mjs"),
+            &capture_cmd,
             "--required-case",
             target_alpha,
             "--test-results-format",
@@ -10551,7 +10578,7 @@ describe('mixed', () => {
             &rec_pass,
         ],
         None,
-        &env,
+        &pass_env,
         &[],
     );
     assert_eq!(
@@ -10563,9 +10590,63 @@ describe('mixed', () => {
         "{o_pass}"
     );
     let pass_body = fs::read_to_string(&rec_pass).unwrap();
-    assert!(
-        pass_body.contains("log_path=none"),
-        "short pass output discarded without permanent log:\n{pass_body}"
+    assert!(pass_body.lines().any(|line| line == "status=PASS"));
+    assert!(pass_body.lines().any(|line| line == "exit_code=0"));
+    assert!(pass_body
+        .lines()
+        .any(|line| line == "proven_cases_format=node-test-events"));
+    assert!(pass_body.lines().any(|line| line
+        == r#"proven_cases=[{"file":"tests/controls.test.mjs","suite":["alpha"],"case":"proven target"}]"#));
+    let expected_cases =
+        b3::guard::test_proof::parse_required_cases(&[target_alpha.to_string()]).unwrap();
+    let expected_case_hash = b3::guard::test_proof::hash_proven_cases(&expected_cases);
+    assert!(pass_body
+        .lines()
+        .any(|line| line == format!("proven_cases_sha256={expected_case_hash}")));
+    let raw_stdout = fs::read_to_string(capture_prefix.with_extension("stdout")).unwrap();
+    let raw_stderr = fs::read_to_string(capture_prefix.with_extension("stderr")).unwrap();
+    let lines: Vec<&str> = raw_stdout.lines().chain(raw_stderr.lines()).collect();
+    let joined = lines.join("\n");
+    assert!(!joined.is_empty(), "real Node event stream required");
+    // verify-run counts normalized lines joined by LF, excluding the last LF.
+    // The existing compact PASS boundaries are 8192 bytes / 35 lines.
+    let retained = joined.len() > 8192 || lines.len() > 35;
+    let log_path = pass_body
+        .lines()
+        .find_map(|line| line.strip_prefix("log_path="))
+        .unwrap();
+    let log_hash = pass_body
+        .lines()
+        .find_map(|line| line.strip_prefix("log_sha256="));
+    let expected_log = format!("{rec_pass}.log");
+    if retained {
+        assert_ne!(
+            log_path, "none",
+            "over-budget PASS must retain its measured output"
+        );
+        assert_eq!(
+            fs::canonicalize(log_path).unwrap(),
+            fs::canonicalize(&expected_log).unwrap(),
+            "{pass_body}"
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_log).unwrap(),
+            format!("{joined}\n"),
+            "retained log must equal the emitted Node output"
+        );
+        assert_eq!(
+            log_hash.unwrap(),
+            b3::fs::sha256_file_hex(std::path::Path::new(&expected_log)).unwrap(),
+            "{pass_body}"
+        );
+    } else {
+        assert_eq!(log_path, "none", "{pass_body}");
+        assert!(log_hash.is_none() && !std::path::Path::new(&expected_log).exists());
+    }
+    eprintln!(
+        "Node PASS retention witness: {} joined bytes, {} lines, retained={retained}",
+        joined.len(),
+        lines.len()
     );
 
     // Negative controls via real Node native test runner:
