@@ -1,6 +1,6 @@
 # v2.9.7 master plan — Root Cause & Recurrence Prevention
 - plan_id: v297-daily-workflows
-- version: 9
+- version: 10
 - source: [Roadmap #155](https://github.com/hptbee/b3_Harness/pull/155) at `ba01640f920a6105a583ca28a331fd591fb74796`
 
 ## Scope
@@ -27,6 +27,14 @@ The first field check asks whether a fix that looks correct in the edited module
 - REQ7: Complete the [integrated audit](../../docs/roadmap.md#full-audit-and-real-world-validation) and prepare a revision-bound candidate, including maintenance equivalence and cross-component integration.
 - REQ8: Exercise authorization freshness for material changes, exact operation/revision and governance/editorial boundaries while preserving harmless-change reuse.
 
+- REQ9: P0 First-pass defect prevention; intent-first activation and bounded counterexamples before consequential Build.
+- REQ10: P0 Impact closure; actual consumer identity, re-exports/dynamic uncertainty, native advisory symbol recognition and test widening.
+- REQ11: P0 Semantic sibling remediation; root/invariant, valid lookalikes, unowned escalation.
+- REQ12: P0 Frozen independent discovery and root-deduplicated dependency-ordered remediation.
+- REQ13: P0 Original, applicable preservation and sibling witnesses before accepting consequential fixes.
+- REQ14: P1 Risk-triggered strongest realistic counterexample through existing reviewer/specialists; preserve low-risk fast paths.
+- REQ15: P0 Preregister and compare exact pre-extension/integrated evidence; L1 presence, L2 activation, L3 execution, L4 effectiveness separately.
+
 ## Exclusions
 
 Keep the 14 existing slash commands, existing roles, thin adapters, zero new Cargo dependencies and current default context budget. Avoid automatic cleanup, mandatory external installations, persistent telemetry and a separate finding database. Leave readiness aggregation and profiling to v2.9.8, [OBS-01/02](v2-9-9-review-observations.md) and instruction audits to v2.9.9, and migration qualification to v3.0. Preserve the historical replay contract. GitHub Actions remain DEFERRED_BY_OWNER; do not install or invoke prohibited host CLIs. No merge to main, release, tag or publication follows from this plan.
@@ -45,6 +53,15 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
 - estimate: L
 - risk: HIGH
 - warning: split
+
+## Extension scope and execution decisions (owner amendment)
+
+Original draft 9e59d8fa287fbee0d84125ec76a697a397a460bb and main ba01640f920a6105a583ca28a331fd591fb74796 remain historical. Freeze actual clean pre-extension commit/tree after previous ledger and live IDE policy increment, before T014-T019 changes. Distinguish released v2.9.6 ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78, original draft, pre-extension, each intermediate and final candidate/main/merge preview. T021 is T020-A preregistration; T020 is T020-B integrated comparison; both native tasks. Reopen T013 only after extensions. Preserve T001–T012 evidence and existing INV1–INV3; no private product access.
+
+Require separate L1 presence, L2 activation (source vs observed), L3 execution (actual selected action vs fixture), L4 effectiveness (what discrimination or matched behavior proves). Dispositions IMPLEMENTED, KEEP_VERIFIED, KEEP_WITH_LIMITATIONS, ACTIVATION_GAP, EXECUTION_GAP, EFFECTIVENESS_UNKNOWN, BEHAVIOR_UNVERIFIED, DEFER_WITH_EVIDENCE, BLOCKED. Presence, static contracts and known-answer controls alone do not establish causal quality or review-round gains. Do not force changes to avoid KEEP; preserve correct/alternate/legitimate controls, missing attempts and denominators by task and unique root.
+
+One writer per path. After T021, parallel T014/T015/T016 disjoint; T017 follows T014/T016 for shared eval/semantic handoff; T018 follows T017, T019 follows T018/T015 to serialize review-quality. Parent verifies exact scope, integrates eligible intermediate PRs only into release/v2.9.7, independently cross-reviews each increment and uses only scoped rollback (never user work or ledger history). Keep 14 commands, zero dependencies, Rust1.75, 13,567 B always-on, per-file caps; no new roles/global schemas/telemetry/parser or universal extra review turns. Live IDE OPTIONAL/DEFERRED_BY_OWNER/NOT_VERIFIED, no live runs; macOS mandatory, Actions deferred. No final merge/tag/release/publication.
+
 
 ## Tasks
 
@@ -170,11 +187,92 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
   - AC2: Confirm locked metadata and the built binary version. List missing platform evidence. Leave published release links and artifacts untouched.
 - verification: cargo metadata --locked --no-deps --format-version 1
 
-### T013
+### T021
 - depends_on: [T012@integrated]
+- scope: research/validation/v2-9-7-extension-pilot-prereg.md
+- read_only_deps: research/validation/v2-9-7-master-plan.md, research/validation/v2-9-7-baseline.md, research/validation/v2-9-7-t003-impact.md, research/validation/v2-9-7-t005-delta.md, research/validation/v2-9-7-field-results.md, research/validation/v2-9-6-pilot-results.md, tests/fixtures/v292/paired-pilot/README.md
+- reqs: REQ15, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Before implementation freeze clean pre-extension commit/tree including previous ledger/policy, environment, exact inputs and 12 categories: async race, stale, zero/missing, transaction, retry, authorization, wire contract, unchanged consumer, shared utility, cache, incomplete fix, duplicate finding roots. Preregister comparable scope/budgets/order/pairs/denominators, bad/reference/alternate/legitimate controls, staged preservation/siblings where applicable, missing attempts. Run actual baseline grader/P05/P08; manifest-only distinct.
+  - AC2: Separate deterministic discrimination, workflow activation, implementation quality, independent reviewer detection, remediation and full convergence. Verify isolation across all tools before any blind exposure; otherwise blind BLOCKED/UNKNOWN and strongest feasible public/nonblind independent control. No answer disclosure to treatment, paid calls or fake metrics.
+- verification: node tests/fixtures/v292/paired-pilot/grader/grade.mjs
+
+### T014
+- depends_on: [T021@integrated]
+- scope: skills/engineering/problem-solving/SKILL.md, skills/engineering/problem-solving/references/build-method.md, workflows/feature-implementation.md, tests/eval_contracts.rs, tests/fixtures/v297/first-pass-cache.test.mjs, research/validation/v2-9-7-t014-first-pass.md
+- read_only_deps: workflows/ship.md, skills/engineering/planning/SKILL.md, skills/engineering/testing-strategy/SKILL.md, commands/b3-implement.md
+- reqs: REQ9, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Trace actual planning/decomposition/testing and Build activation on standalone/delegated/packetized paths, intent/risk promotion. Repair demonstrated route/handoff gaps using existing references. Consequential or packetized work identifies bounded 1–3 realistic counterexamples before edit to influence implementation/test choice; no reasoning transcript/universal checklist. Preserve genuine XS/S LOW, per-file/default budgets.
+  - AC2: Actual public deferred-promise cache witness: narrow/known-bad stale in-flight or failed-refresh retry, reference and alternate legitimate pass, unaffected scope and normal control, no sleeps. Exact Node counts/negative sensitivity, native structural selector, L1–L4; do not infer model quality lift.
+- verification: cargo test --offline --locked --test eval_contracts v297_first_pass_intent_promotion_and_counterexample_binding -- --exact
+
+### T015
+- depends_on: [T021@integrated]
+- scope: src/guard/symbol.rs, tests/guard_security_and_behavior.rs, workflows/references/static-analysis.md, research/validation/v2-9-7-t015-impact-closure.md
+- read_only_deps: research/validation/v2-9-7-t002-navigation.md, research/validation/v2-9-7-t003-impact.md, workflows/references/context-routing.md, src/guard/scope.rs, src/guard/inventory.rs
+- reqs: REQ10, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Reproduce JS/TS native form observations: exported/local parenthesized/plain, single-letter/_/$, async modifier/parameter/no-space, multiline, typed/generic, non-arrow, comments/strings, namesake, re-export and dynamic. If proven, extend bounded existing lexical parser for plain/async supported single-line declarations; preserve existing supported forms, reject obvious inline false matches, document unsupported multiline/TS and preexisting block-comment/template ambiguity, no general parser or semantic claim.
+  - AC2: Reproduce historical formatter narrow-only green but unchanged invoice/re-export/direct/dynamic consumer broken and unrelated same-name SYMBOL_OK false closure. Strengthen existing on-demand module/path identity and affected behavior VERIFIED, UNAFFECTED_WITH_REASON, UNRESOLVED; full if closure unproved, localized LOW remains narrow. New exact selector and existing no-lint, quoted/Unicode/special paths; report actual L1–L4.
+- verification: cargo test --offline --locked --test guard_security_and_behavior t015_symbol_arrow_forms_preserve_advisory_consumer_scope -- --exact
+
+### T016
+- depends_on: [T021@integrated]
+- scope: skills/engineering/code-review/references/review-quality.md, agents/b3-fixer.md, skills/engineering/debugging/SKILL.md, tests/fixtures/v297/root-cause-siblings.test.mjs, research/validation/v2-9-7-t016-root-siblings.md
+- read_only_deps: review-loop/convergence.md, review-loop/strategy.md, skills/engineering/pr-feedback/SKILL.md, workflows/research-ship.md, workflows/ship.md
+- reqs: REQ11, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Trace named remediation entrypoints and actual #149/#151/#152/#153 merged history; distinguish related invariants vs independent/new mechanisms; no hindsight agent claims. Keep nine-surface guidance; if gap proven strengthen semantic sibling disposition with invariant/root/trigger, confirmed in-scope, proven valid lookalike, unresolved/unowned to Parent; no blanket replace by spelling or uncontrolled scope. Preserve reviewer read-only and budgets.
+  - AC2: Public zero/falsy witness baseline, root-only residual, blanket replacement breaks legitimately prohibited zero, semantic correction and alternate pass; valid controls plus unowned escalation. Execute Node controls and structural route assertions, L1–L4 not causal.
+- verification: node --test tests/fixtures/v297/root-cause-siblings.test.mjs
+
+### T017
+- depends_on: [T021@integrated, T014@integrated, T016@integrated]
+- scope: review-loop/convergence.md, review-loop/hierarchical.md, review-loop/strategy.md, tests/eval_contracts.rs, tests/fixtures/v297/review-consolidation.test.mjs, research/validation/v2-9-7-t017-consolidation.md
+- read_only_deps: agents/b3-reviewer.md, agents/b3-fixer.md, skills/engineering/code-review/references/review-quality.md, src/guard/ledger.rs, src/guard/wave.rs
+- reqs: REQ12, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Prove shared mutable candidate danger when one L2 fixes before cohort SHARED_READ_ONLY finishes. Disjoint writers do not prove stable reader refs. Require frozen exact cohort complete applicable discovery before shared edit, critical immediate report/abort unfinished scope INCOMPLETE; isolated immutable work only with proof. Existing dedup retains IDs/evidence/locations, same symptoms/different roots, siblings, independent/prerequisite-ordered batches and optional/legitimate cases. Preserve risk specialists/low-risk single review/budgets, link native explicit reconcile. Strategy ≤5200 B.
+  - AC2: Public multi-defect/duplicate/sibling/dependent/legitimate/optional control, frozen cohort and actual consolidation preserve locations and root count, reject premature shared writes/lost facts/conflicts. Actual Node plus static contract; L1–L4, no review-round claim.
+- verification: node --test tests/fixtures/v297/review-consolidation.test.mjs
+
+### T018
+- depends_on: [T017@integrated]
+- scope: skills/engineering/code-review/references/review-quality.md, skills/engineering/verification/SKILL.md, tests/fixtures/v297/preservation-witness.test.mjs, research/validation/v2-9-7-t018-preservation.md
+- read_only_deps: agents/b3-fixer.md, review-loop/convergence.md, review-loop/strategy.md, research/validation/v2-9-7-t005-delta.md, research/validation/v2-9-7-regression-replay.md
+- reqs: REQ13, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Close demonstrated acceptance activation gap with original/preservation/sibling applicable witness binding via canonical review-quality and verification, exact candidate evidence per finding; missing required witness FIXED/UNVERIFIED, not VERIFIED; no universal three tests, preserve existing receipts/independence and caps.
+  - AC2: Actual stage0 original fails/preservation yes, stage1 original-only green but prior valid/sibling red, stage2 all pass plus alternate. Existing native required-case receipt controls where feasible reject declared all when narrow original only. Node actual case identities, RED/GREEN, structural source and L1–L4; preserve historical replay.
+- verification: node --test tests/fixtures/v297/preservation-witness.test.mjs
+
+### T019
+- depends_on: [T018@integrated, T015@integrated]
+- scope: agents/b3-reviewer.md, skills/engineering/code-review/SKILL.md, skills/engineering/code-review/references/review-quality.md, tests/fixtures/v297/adversarial-review.test.mjs, research/validation/v2-9-7-t019-adversarial.md
+- read_only_deps: src/guard/scope.rs, review-loop/strategy.md, review-loop/convergence.md, agents/b3-security-reviewer.md
+- reqs: REQ14, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Trace standalone/dispatched review activation and native risk guidance, repair proven material/triggered strongest plausible counterexample gap via existing role/shared P2/P3, bounded evidence and speculation separate. Preserve required specialists/full review, genuine low-risk fast path; no universal role/round/cost.
+  - AC2: Synthetic state change after initial admission control (no actual provider/target) snapshot-only happy path pass but counterexample red, correct current-state and epoch-bound alternates pass; benign low-risk control. Exact public outcomes and activation L1–L4, no runtime-security or causal claims. Fresh independent reviewer designs extra control beyond author.
+- verification: node --test tests/fixtures/v297/adversarial-review.test.mjs
+
+### T020
+- depends_on: [T021@integrated, T014@integrated, T015@integrated, T016@integrated, T017@integrated, T018@integrated, T019@integrated]
+- scope: research/validation/v2-9-7-extension-pilot-results.md
+- read_only_deps: research/validation/v2-9-7-extension-pilot-prereg.md, research/validation/v2-9-7-t014-first-pass.md, research/validation/v2-9-7-t015-impact-closure.md, research/validation/v2-9-7-t016-root-siblings.md, research/validation/v2-9-7-t017-consolidation.md, research/validation/v2-9-7-t018-preservation.md, research/validation/v2-9-7-t019-adversarial.md
+- reqs: REQ15, INV1, INV2, INV3
+- acceptance_criteria:
+  - AC1: Replay preregistered public corpus on exact frozen arms, comparable budgets/order, missing/incomplete, correct/alternate/legitimate controls, selected/passed/failed/skipped, unique roots/residuals. Repeat affected after remediation, retain historical attempts. Actual historical grader and P05/P08 vs manifest-only.
+  - AC2: Feasible fresh independent nonblind paired worker proxy with comparable tasks, pre-review artifacts and independent grader, no answer exposure; blind only if tool-wide isolation proven otherwise UNKNOWN. Distinguish six experiment types and L1–L4, first-pass/review rounds/quality/recurrence/false positives/regressions/cost/duration per comparable denominator or UNKNOWN. No causal claim from static or known-answer, no paid calls.
+- verification: node tests/fixtures/v292/paired-pilot/grader/grade.mjs
+
+
+### T013
+- depends_on: [T012@integrated, T014@integrated, T015@integrated, T016@integrated, T017@integrated, T018@integrated, T019@integrated, T020@integrated]
 - scope: research/validation/v2-9-7-release-readiness.md, docs/ship-and-review-guide.md, research/validation/v2-9-7-integrated-audit.md, research/validation/README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, tests/adapters_and_hosts.rs, tests/run_intelligence.rs, research/validation/v2-9-7-t004-hygiene.md, tests/guard_security_and_behavior.rs, src/guard/ledger.rs, src/cli.rs, tests/review_convergence_acceptance.rs, tests/eval_contracts.rs, review-loop/spec.md, review-loop/convergence.md, docs/roadmap.md, docs/evaluation.md, docs/system-lifecycle.md, docs/ci-architecture.md, CHANGELOG.md, research/validation/v2-9-7-field-results.md
 - read_only_deps: Cargo.toml, Cargo.lock, scripts/README.md, docs/configuration.md, src/guard/inventory.rs, src/guard/merge_policy.rs, src/guard/freshness.rs
-- reqs: REQ7, INV1, INV2, INV3
+- reqs: REQ7, REQ9, REQ10, REQ11, REQ12, REQ13, REQ14, REQ15, INV1, INV2, INV3
 - acceptance_criteria:
   - AC1: Integrate a pending checklist first, together with three source-backed documentation-only corrections. In the ship-and-review diagram clarify the XXL default is the resolved scaled initial cap (max(24, ceil(2.5 * max(unit_count, 1)) + 2)); verify against the ledger source and configuration reference, with capacity examples. Correct T010 AC2 to distinguish 30 observed test-case outcomes across three actual Node/SQLite invocations (broken 3P/7F, correct 10P, alternate 10P); reconcile retained TAP logs and manifest. Add validation index links for T009-T011 and T013 and verify all four targets resolve. Preserve original evidence identities and outcomes; no change to T001-T012 task definitions, runtime, fixtures or review policy. Record exact corrections and verification in the checklist. Freeze the actual candidate SHA and tree, current main and clean merge preview. Execute the final gates below. Keep results outside the tested tree and summarize them in the single cumulative PR.
   - AC2: Obtain fresh independent cumulative review and resolve verified blockers. The first cumulative review found installation documentation regressions in the three explicitly scoped adapter READMEs: same-version stale build output can be selected with inherited Cargo target configuration; offline/cloud attachment must bind both the exact published release checkout and clean canonical B3_HOME instead of relying on an executable version alone; fresh-run resume-packet success must not be implied without the prerequisite plan/progress. Restore fail-fast precise source/output and checkout pin checks and distinguish the expected fresh-run negative control from real persisted-run resume. Reproduce the unsafe cases and repaired controls in disposable provider-free shell fixtures, or use direct native/source evidence for the fresh-run diagnostic; cover valid alternatives, no real install or live workflow claim. The Linux external-target full suite also reproduced the existing b3_home_pointer_rejects_unc_and_reparse_parents fixture relying on executable checkout ancestry or a real user home pointer after rejecting unsafe pointers. Within tests/adapters_and_hosts.rs only, first prove the same fixture failure with an external executable and its valid fallback in an isolated canonical snapshot; then make the selector hermetic by running a copied executable under that snapshot and requiring the exact expected fallback for both UNC forms and the symlink/junction parent. Preserve all unsafe-pointer assertions, run exact targeted negative/positive controls with external targets and full Windows/Linux candidate gates; do not modify native B3_HOME resolution. The complete disposable Linux prototype run with no-fail-fast (838 passed, one failed, zero ignored/filtered) exposed one further historical fixture failure: s22_f05_complete_resume_identity_and_deferred_can_adopt in tests/run_intelligence.rs expects b3_home_mismatch after rejecting a relative pointer with B3_HOME removed, but external executable ancestry and empty ambient home produce b3_home_resolution_failed. Prove unchanged baseline/current failure and explicit safe fallback, then isolate the ambient HOME/USERPROFILE for only the three pointer controls with a known valid canonical home pointer (or equivalent minimal hermetic fixture); preserve the unsafe relative pointer rejection, absolute valid pointer precedence, mismatch and can_adopt assertions, and all other S22 controls. No native behavior change. Run the exact selector on Linux and Windows and full corrected candidate on both. Record bounded documentation and test-only corrections and verification in the checklist, no production runtime change. Re-freeze the corrected candidate, repeat affected gates and mandatory exact final candidate checks if either revision moves, preserve prior evidence honestly. Keep the PR draft for missing mandatory evidence. Leave merge, tag and publication to the owner.
@@ -182,6 +280,8 @@ Run `b3 guard plan-check --plan-path research/validation/v2-9-7-master-plan.md` 
   - AC4: If the frozen full-suite evidence confirms the existing Node native event pilot fixture assumes a compact PASS log irrespective of actual serialized output, isolate the exact baseline and long/ordinary valid path controls first. Scope only its positive proof/log-retention assertions in tests/guard_security_and_behavior.rs: separate required-case PASS from actual compact thresholds, use exact emitted stream counts and retained log path/content/hash evidence when required, preserve no-log positive control and all existing negative cases. Keep native verifier thresholds, parser, runtime and default budgets unchanged. Revalidate affected selectors and required exact candidate gates after integrating the confirmed fixture fix; retain failed full runs as historical. No new task, command, dependency, release authority or review-cap reset.
   - AC5 (owner-authorized after draft 9e59d8f): Reproduce the stale ledger and L-to-XL inventory limitation in disposable fixtures. Extend the existing review-ledger command with explicit reconciliation only: verify repository/base/target/HEAD ancestry and recompute authoritative inventory; match exact canonical unit file sets plus fingerprints, policy and dependency applicability, fail closed when proof is unavailable; invalidate changed/dependent/added units and stale receipts, specialists, cross/final review and behavioral evidence; preserve recorded pass history, 7/12 original consumption, authorized cap, exhaustion, unresolved blockers and Bugbot dispatch accounting. Reject unrelated mutation flags, malformed identity, incompatible lineage, ambiguous blocked-unit correspondence or unsupported dispatch state. Use existing locking and atomic persistence, preserve auditable historical bytes, deterministic idempotence, and report actual remaining mandatory-charge deficit without bypass or cap increase. Test the owner-requested 25 control categories and mutation sensitivity (including unchanged, drift, add/remove/rename/split/merge, escalation, dependency/risk, lineage, stale evidence, exact cap, exhaustion, blocked findings, concurrency/recovery, merge-policy fail closed) in existing convergence acceptance and ledger tests; independently review governance before applying to a disposable copy and then the existing PR ledger. No extra slash command, dependency or always-on context.
   - AC6 (owner-authorized release policy effective v2.9.7): Representative live Cursor, Codex, Claude Code and Antigravity workflow validation is OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED under the [release validation policy](../../docs/roadmap.md#release-validation-policy), not a release blocker by itself. This supersedes only the historical T011 AC2 live-host release prerequisite, not its results or native platform obligations. Do not run live workflows. Preserve native adapter/install/contract/security/verification/independent review and mandatory platform validation, including macOS; hosted Actions remain DEFERRED_BY_OWNER. Update authoritative roadmap and scoped consumer docs/contracts consistently; preserve historical results and clarify supersession rather than claim PASS. Validate exact policy contract `v297_live_ide_optional_release_policy_preserves_mandatory_gates`, existing platform contracts, strict context and documentation links. Re-freeze exact candidate and current main; rerun required native Windows/Linux, MSRV, full tests, Node, packaging, freshness and independent cumulative review gates, and report actual macOS evidence or blocker. Keep existing PR #178 draft if mandatory gaps remain. No final merge, tag, release or publication.
+  - AC7: After T021/T014-T020 integrated, reopen T013 exact final: current main/merge preview/tree/inventory/risk, native reconcile disposable then actual ledger retaining original 7/12, cap/history, no reset/force/edit; report actual remaining mandatory charge deficit. Full applicable Windows/Linux locked native discovery/counts, Rust1.75, Node historical+extension public fixtures, S22/S28d/S41/log retention, strict context, links/anchors, native verify/merge, package/install/upgrade/rollback, fresh independent cumulative review/new counterexample. macOS required NOT_VERIFIED unless actual, live IDE OPTIONAL/DEFERRED_BY_OWNER/NOT_VERIFIED no live run, Actions deferred. Update same sole draft PR #178 actual L1–L4/evidence/limitations, no unproven gains, no main merge/tag/release/publication.
+
 - verification: cargo test --locked
 
 ## Integration decisions
