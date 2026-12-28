@@ -6638,3 +6638,56 @@ fn v297_first_pass_intent_promotion_and_counterexample_binding() {
         .join("tests/fixtures/v297/first-pass-cache.test.mjs")
         .is_file());
 }
+
+#[test]
+fn v297_review_cohort_freeze_and_consolidation_contract() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let hierarchical = read_lf("review-loop/hierarchical.md");
+    let (_, tail) = hierarchical.split_once("### Level 2 ").unwrap();
+    let (l2, _) = tail.split_once("### Level 3 ").unwrap();
+    let discovery = l2
+        .find("**Frozen discovery cohort:**")
+        .expect("missing cohort barrier");
+    let remediation = l2.find("**Bounded unit loop:**").unwrap();
+    assert!(
+        discovery < remediation,
+        "cohort barrier must precede fixing"
+    );
+    for token in [
+        "all applicable independent discovery",
+        "before any shared candidate edit",
+        "writer disjointness is not reader stability",
+        "immutable isolated snapshot",
+        "unfinished scope `INCOMPLETE`",
+        "no cross-anchoring",
+        "optional lanes",
+    ] {
+        assert!(
+            l2[discovery..remediation].contains(token),
+            "cohort missing {token}"
+        );
+    }
+    let convergence = read_lf("review-loop/convergence.md");
+    for token in [
+        "all original IDs, evidence and distinct affected",
+        "similar symptoms with different roots",
+        "prerequisite order",
+        "independent compatible batches",
+        "legitimate controls",
+        "review-ledger --action reconcile",
+    ] {
+        assert!(convergence.contains(token), "convergence missing {token}");
+    }
+    let strategy = read_lf("review-loop/strategy.md");
+    assert!(strategy.contains("L2 frozen cohorts before edits"));
+    assert!(strategy.contains("`LOW`: 0-tok checks+`b3-reviewer`"));
+    assert!(strategy.len() <= 5200);
+    assert!(root
+        .join("tests/fixtures/v297/review-consolidation.test.mjs")
+        .is_file());
+}
