@@ -8242,13 +8242,25 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
             id = h.run_id
         ));
     };
+    let assert_blocked_result = |expected_sub: &str, (c, o, e): (i32, String, String)| {
+        assert_eq!(c, 2, "expected blocked ({expected_sub}): {o}\n{e}");
+        let j = parse_json(&o).unwrap();
+        assert_eq!(json_str(&j, "status"), "RUN_BLOCKED", "{o}");
+        assert_eq!(json_bool(&j, "can_adopt"), Some(false), "{o}");
+        assert!(
+            json_str_array(&j, "identity_blockers")
+                .iter()
+                .any(|b| b.contains(expected_sub)),
+            "expected {expected_sub} in identity_blockers: {o}"
+        );
+    };
     let assert_blocked = |expected_sub: &str, extra_env: &[(&str, &str)], remove_keys: &[&str]| {
         let mut envs = vec![("B3_HOME", bh.as_str())];
         if extra_env.iter().any(|(k, _)| *k == "B3_HOME") || remove_keys.contains(&"B3_HOME") {
             envs.clear();
         }
         envs.extend_from_slice(extra_env);
-        let (c, o, e) = h.b3_with_env(
+        let result = h.b3_with_env(
             &[
                 "guard",
                 "run-check",
@@ -8262,16 +8274,7 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
             &envs,
             remove_keys,
         );
-        assert_eq!(c, 2, "expected blocked ({expected_sub}): {o}\n{e}");
-        let j = parse_json(&o).unwrap();
-        assert_eq!(json_str(&j, "status"), "RUN_BLOCKED", "{o}");
-        assert_eq!(json_bool(&j, "can_adopt"), Some(false), "{o}");
-        assert!(
-            json_str_array(&j, "identity_blockers")
-                .iter()
-                .any(|b| b.contains(expected_sub)),
-            "expected {expected_sub} in identity_blockers: {o}"
-        );
+        assert_blocked_result(expected_sub, result);
     };
 
     let pr_line = format!("- product_root: {wr}");
@@ -8366,35 +8369,57 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
     write_meta_prog(&[&pr_line, &cm_line, &old_home_line, pid_line, br_line]);
     assert_blocked("b3_home_mismatch", &[("B3_HOME", alt_home_s.as_str())], &[]);
 
-    // Isolate the known fallback from executable location and the real user home.
+    // Exercise the user-home fallback, not Cargo's executable location.
+    // The resolver inspects four executable ancestors; five fresh neutral
+    // directories keep it outside any canonical checkout, even under TEMP.
+    let exe_dir = h.tmp.path.join("neutral-exe/a/b/c/d");
+    fs::create_dir_all(&exe_dir).unwrap();
+    let exe_name = if cfg!(windows) { "b3.exe" } else { "b3" };
+    let copied_bin = exe_dir.join(exe_name);
+    fs::copy(common::b3_bin(), &copied_bin).unwrap();
+    assert!(copied_bin.ancestors().skip(1).take(4).all(|p| {
+        !p.join("AGENTS.md").exists() && !p.join("skills").exists() && !p.join("commands").exists()
+    }));
     let fallback_user_home = h.tmp.path.join("fallback-user-home");
     write_lf(
         &fallback_user_home.join(".cursor/b3-home"),
         &format!("{bh}\n"),
     );
-    let fallback_user_home_s = fallback_user_home.to_string_lossy().into_owned();
-    let fallback_env = [
-        ("HOME", fallback_user_home_s.as_str()),
-        ("USERPROFILE", fallback_user_home_s.as_str()),
-    ];
+    let wrong_user_home = h.tmp.path.join("wrong-user-home");
+    write_lf(
+        &wrong_user_home.join(".cursor/b3-home"),
+        &format!("{alt_home_s}\n"),
+    );
+    let pointer_check = |user_home: &Path| {
+        let out = std::process::Command::new(&copied_bin)
+            .current_dir(&h.repo)
+            .env_remove("B3_HOME")
+            .env("HOME", user_home)
+            .env("USERPROFILE", user_home)
+            .env("B3_STATE_DIR", &h.state_dir)
+            .args([
+                "guard",
+                "run-check",
+                "--repo-root",
+                &wr,
+                "--namespace",
+                "ship",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run isolated copied b3 binary");
+        (
+            out.status.code().unwrap_or(-1),
+            common::norm_lf(&out.stdout),
+            common::norm_lf(&out.stderr),
+        )
+    };
 
     // Relative `..` in `.b3/home` is ignored cleanly (must not resolve outside repo).
     write_lf(&h.repo.join(".b3").join("home"), "../alt-b3-home\n");
     write_meta_prog(&[&pr_line, &cm_line, &bh_line, pid_line, br_line]);
-    let (c_fallback, o_fallback, e_fallback) = h.b3_with_env(
-        &[
-            "guard",
-            "run-check",
-            "--repo-root",
-            &wr,
-            "--namespace",
-            "ship",
-            "--format",
-            "json",
-        ],
-        &fallback_env,
-        &["B3_HOME"],
-    );
+    let (c_fallback, o_fallback, e_fallback) = pointer_check(&fallback_user_home);
     assert_eq!(
         c_fallback, 0,
         "relative pointer must fall back: {o_fallback}\n{e_fallback}"
@@ -8406,28 +8431,19 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
         "{o_fallback}"
     );
 
+    // The same expected identity must reject a different valid user-home fallback.
+    assert_blocked_result("b3_home_mismatch", pointer_check(&wrong_user_home));
     let alt_line = format!("- b3_home: {alt_home_s}");
     write_meta_prog(&[&pr_line, &cm_line, &alt_line, pid_line, br_line]);
-    assert_blocked("b3_home_mismatch", &fallback_env, &["B3_HOME"]);
+    assert_blocked_result("b3_home_mismatch", pointer_check(&fallback_user_home));
 
     write_lf(&h.repo.join(".b3").join("home"), &format!("{alt_home_s}\n"));
     write_meta_prog(&[&pr_line, &cm_line, &old_home_line, pid_line, br_line]);
-    assert_blocked("b3_home_mismatch", &fallback_env, &["B3_HOME"]);
+    assert_blocked_result("b3_home_mismatch", pointer_check(&fallback_user_home));
+    write_meta_prog(&[&pr_line, &cm_line, &bh_line, pid_line, br_line]);
+    assert_blocked_result("b3_home_mismatch", pointer_check(&fallback_user_home));
     write_meta_prog(&[&pr_line, &cm_line, &alt_line, pid_line, br_line]);
-    let (c_ptr, o_ptr, e_ptr) = h.b3_with_env(
-        &[
-            "guard",
-            "run-check",
-            "--repo-root",
-            &wr,
-            "--namespace",
-            "ship",
-            "--format",
-            "json",
-        ],
-        &fallback_env,
-        &["B3_HOME"],
-    );
+    let (c_ptr, o_ptr, e_ptr) = pointer_check(&fallback_user_home);
     assert_eq!(
         c_ptr, 0,
         "canonical .b3/home pointer should match cleanly: {o_ptr}\n{e_ptr}"
