@@ -1,6 +1,6 @@
 # v2.9.7 master plan — Root Cause & Recurrence Prevention
 - plan_id: v297-daily-workflows
-- version: 10
+- version: 11
 - source: [Roadmap #155](https://github.com/hptbee/b3_Harness/pull/155) at `ba01640f920a6105a583ca28a331fd591fb74796`
 
 ## Scope
@@ -239,11 +239,11 @@ One writer per path. After T021, parallel T014/T015/T016 disjoint; T017 follows 
 
 ### T018
 - depends_on: [T017@integrated]
-- scope: skills/engineering/code-review/references/review-quality.md, skills/engineering/verification/SKILL.md, tests/fixtures/v297/preservation-witness.test.mjs, research/validation/v2-9-7-t018-preservation.md
-- read_only_deps: agents/b3-fixer.md, review-loop/convergence.md, review-loop/strategy.md, research/validation/v2-9-7-t005-delta.md, research/validation/v2-9-7-regression-replay.md
+- scope: skills/engineering/code-review/references/review-quality.md, skills/engineering/verification/SKILL.md, agents/b3-fixer.md, tests/fixtures/v297/preservation-witness.test.mjs, research/validation/v2-9-7-t018-preservation.md
+- read_only_deps: review-loop/convergence.md, review-loop/strategy.md, research/validation/v2-9-7-t005-delta.md, research/validation/v2-9-7-regression-replay.md
 - reqs: REQ13, INV1, INV2, INV3
 - acceptance_criteria:
-  - AC1: Close demonstrated acceptance activation gap with original/preservation/sibling applicable witness binding via canonical review-quality and verification, exact candidate evidence per finding; missing required witness FIXED/UNVERIFIED, not VERIFIED; no universal three tests, preserve existing receipts/independence and caps.
+  - AC1: Close demonstrated acceptance activation gap with original/preservation/sibling applicable witness binding via canonical review-quality and verification, exact candidate evidence per finding; missing required witness FIXED/UNVERIFIED, not VERIFIED; no universal three tests, preserve existing receipts/independence and caps. Fixer producer must honor the same witness/status rule even when explicit verify_cmd or reuse skips the verification skill; no generic green upgrade.
   - AC2: Actual stage0 original fails/preservation yes, stage1 original-only green but prior valid/sibling red, stage2 all pass plus alternate. Existing native required-case receipt controls where feasible reject declared all when narrow original only. Node actual case identities, RED/GREEN, structural source and L1–L4; preserve historical replay.
 - verification: node --test tests/fixtures/v297/preservation-witness.test.mjs
 
