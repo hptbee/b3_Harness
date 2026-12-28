@@ -8225,6 +8225,102 @@ fn s21_f04_context_packet_canonical_scope_and_separate_active_dispatch() {
 }
 
 #[test]
+fn s22_copied_executable_spawn_retry_policy_is_bounded_and_exact() {
+    use std::process::{ExitStatus, Output};
+    use std::time::Duration;
+
+    let completed = |code: u32| {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        #[cfg(unix)]
+        let status = ExitStatus::from_raw((code as i32) << 8);
+        #[cfg(windows)]
+        let status = ExitStatus::from_raw(code);
+        Output {
+            status,
+            stdout: b"completed stdout".to_vec(),
+            stderr: b"completed stderr".to_vec(),
+        }
+    };
+    let delay = |ms| Duration::from_millis(ms);
+    let mut calls = 0;
+    let mut waits = Vec::new();
+    let recovered = common::retry_copied_executable_output(
+        true,
+        || {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::from_raw_os_error(26))
+            } else {
+                Ok(completed(0))
+            }
+        },
+        |d| waits.push(d),
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(waits, [delay(20)]);
+    assert_eq!(recovered.status.code(), Some(0));
+
+    // Persistent Linux ETXTBSY must stop with the same errno after five waits.
+    calls = 0;
+    waits.clear();
+    let failed = common::retry_copied_executable_output(
+        true,
+        || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(26))
+        },
+        |d| waits.push(d),
+    )
+    .unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(26));
+    assert_eq!(calls, 6);
+    assert_eq!(
+        waits,
+        [delay(20), delay(40), delay(80), delay(160), delay(320)]
+    );
+
+    // No retry of unrelated errno on Linux, or the same raw errno elsewhere.
+    for (linux, errno) in [(true, 2), (false, 26)] {
+        calls = 0;
+        waits.clear();
+        let failed = common::retry_copied_executable_output(
+            linux,
+            || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(errno))
+            },
+            |d| waits.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(failed.raw_os_error(), Some(errno));
+        assert_eq!(calls, 1);
+        assert!(waits.is_empty());
+    }
+
+    // A real completed status (even failure) is not a spawn error.
+    calls = 0;
+    waits.clear();
+    let nonzero = common::retry_copied_executable_output(
+        true,
+        || {
+            calls += 1;
+            Ok(completed(7))
+        },
+        |d| waits.push(d),
+    )
+    .unwrap();
+    assert_eq!(nonzero.status.code(), Some(7));
+    assert_eq!(nonzero.stdout, b"completed stdout");
+    assert_eq!(nonzero.stderr, b"completed stderr");
+    assert_eq!(calls, 1);
+    assert!(waits.is_empty());
+}
+
+#[test]
 fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
     let h = RunHarness::new("ri-s22", "ship");
     let base_sha = h.head_sha();
@@ -8391,24 +8487,25 @@ fn s22_f05_complete_resume_identity_and_deferred_can_adopt() {
         &format!("{alt_home_s}\n"),
     );
     let pointer_check = |user_home: &Path| {
-        let out = std::process::Command::new(&copied_bin)
-            .current_dir(&h.repo)
-            .env_remove("B3_HOME")
-            .env("HOME", user_home)
-            .env("USERPROFILE", user_home)
-            .env("B3_STATE_DIR", &h.state_dir)
-            .args([
-                "guard",
-                "run-check",
-                "--repo-root",
-                &wr,
-                "--namespace",
-                "ship",
-                "--format",
-                "json",
-            ])
-            .output()
-            .expect("run isolated copied b3 binary");
+        let out = common::copied_executable_output(
+            std::process::Command::new(&copied_bin)
+                .current_dir(&h.repo)
+                .env_remove("B3_HOME")
+                .env("HOME", user_home)
+                .env("USERPROFILE", user_home)
+                .env("B3_STATE_DIR", &h.state_dir)
+                .args([
+                    "guard",
+                    "run-check",
+                    "--repo-root",
+                    &wr,
+                    "--namespace",
+                    "ship",
+                    "--format",
+                    "json",
+                ]),
+        )
+        .expect("run isolated copied b3 binary");
         (
             out.status.code().unwrap_or(-1),
             common::norm_lf(&out.stdout),

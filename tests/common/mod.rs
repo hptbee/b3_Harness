@@ -138,6 +138,37 @@ pub fn b3_bin() -> &'static str {
     env!("CARGO_BIN_EXE_b3")
 }
 
+// Only isolated copied-executable fixtures use this. Linux can temporarily
+// reject exec while a writable handle is still open on the copied inode.
+// Retry only the exact spawn I/O error; every completed child is final.
+pub fn copied_executable_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    retry_copied_executable_output(
+        cfg!(target_os = "linux"),
+        || command.output(),
+        std::thread::sleep,
+    )
+}
+
+// Injectable operation and delay keep the retry-policy controls deterministic.
+pub fn retry_copied_executable_output(
+    linux: bool,
+    mut output: impl FnMut() -> std::io::Result<std::process::Output>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<std::process::Output> {
+    // Linux ETXTBSY is errno 26; no newer ErrorKind or libc dependency.
+    let mut delays = [20, 40, 80, 160, 320].into_iter();
+    loop {
+        let result = output();
+        if linux && matches!(&result, Err(err) if err.raw_os_error() == Some(26)) {
+            if let Some(ms) = delays.next() {
+                wait(std::time::Duration::from_millis(ms));
+                continue;
+            }
+        }
+        return result;
+    }
+}
+
 pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

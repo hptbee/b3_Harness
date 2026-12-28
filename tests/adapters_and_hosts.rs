@@ -2608,19 +2608,20 @@ fn smart_b3_home_auto_discovery() {
     let copied_bin = exe_dir.join(exe_name);
     fs::copy(b3_bin(), &copied_bin).unwrap();
     let uh_exe = tmp.path.join("uh-exe");
-    let exe_out = Command::new(&copied_bin)
-        .current_dir(&unrelated_cwd)
-        .env_remove("B3_HOME")
-        .env("B3_SKIP_CONFIG_INIT", "1")
-        .args([
-            "install",
-            "cursor",
-            "install",
-            "--user-home",
-            uh_exe.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run copied b3 binary");
+    let exe_out = common::copied_executable_output(
+        Command::new(&copied_bin)
+            .current_dir(&unrelated_cwd)
+            .env_remove("B3_HOME")
+            .env("B3_SKIP_CONFIG_INIT", "1")
+            .args([
+                "install",
+                "cursor",
+                "install",
+                "--user-home",
+                uh_exe.to_str().unwrap(),
+            ]),
+    )
+    .expect("run copied b3 binary");
     assert_eq!(
         exe_out.status.code(),
         Some(0),
@@ -2896,17 +2897,18 @@ fn b3_home_pointer_rejects_unc_and_reparse_parents() {
     let ambient_home = tmp.path.join("ambient-home");
     fs::create_dir_all(&ambient_home).unwrap();
     let install = |cwd: &Path, user_home: &Path| {
-        Command::new(&copied_bin)
-            .current_dir(cwd)
-            .env_remove("B3_HOME")
-            .env("HOME", &ambient_home)
-            .env("USERPROFILE", &ambient_home)
-            .env("B3_SKIP_CONFIG_INIT", "1")
-            .env("B3_STATE_DIR", common::default_test_state_dir())
-            .args(["install", "cursor", "install", "--user-home"])
-            .arg(user_home)
-            .output()
-            .expect("run copied b3 binary")
+        common::copied_executable_output(
+            Command::new(&copied_bin)
+                .current_dir(cwd)
+                .env_remove("B3_HOME")
+                .env("HOME", &ambient_home)
+                .env("USERPROFILE", &ambient_home)
+                .env("B3_SKIP_CONFIG_INIT", "1")
+                .env("B3_STATE_DIR", common::default_test_state_dir())
+                .args(["install", "cursor", "install", "--user-home"])
+                .arg(user_home),
+        )
+        .expect("run copied b3 binary")
     };
 
     // 1. UNC / network paths inside `.b3/home` must be ignored without failing CLI execution.
