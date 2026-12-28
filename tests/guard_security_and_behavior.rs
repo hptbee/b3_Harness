@@ -6346,6 +6346,151 @@ fn t015_symbol_arrow_forms_preserve_advisory_consumer_scope() {
 }
 
 #[test]
+fn t015_symbol_simple_ts_annotation_transition_preserves_real_removals() {
+    let tmp = TempDirGuard::new("t015-ts-transition");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    let symbol = |base: &str| {
+        run_b3(&[
+            "guard",
+            "symbol-check",
+            "--repo-root",
+            root,
+            "--base-sha",
+            base,
+        ])
+    };
+    let transitions = [("forms.ts", "doubleText"), ("forms.tsx", "tripleText")];
+    for (path, name) in transitions {
+        write_lf(
+            &repo.join(path),
+            &format!("export const {name} = value => value + value;\n"),
+        );
+    }
+    // Unchanged actual named consumers, not just unrelated lexical references.
+    write_lf(
+        &repo.join("consumer.ts"),
+        "import { doubleText } from './forms.ts';\nimport { tripleText } from './forms.tsx';\ndoubleText('a');\ntripleText('a');\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "baseline bare arrows"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    for (path, name) in transitions {
+        for annotated in [
+            format!("export const {name}: (value: string) => string = value => value + value;\n"),
+            format!("export const {name} = (value: string): string => value + value;\n"),
+        ] {
+            write_lf(&repo.join(path), &annotated);
+            let (rc, out, err) = symbol(&base);
+            assert_eq!(rc, 0, "{path}: {annotated}{out}\n{err}");
+            assert_eq!(extract_kv(&out, "removed_symbols"), Some("none"), "{out}");
+            assert_eq!(extract_kv(&out, "dangling_refs"), Some("none"), "{out}");
+            git_in(&repo, &["restore", path]);
+        }
+    }
+
+    // Commit each newly recognized declaration form with unchanged callers.
+    write_lf(
+        &repo.join("forms.ts"),
+        "export const doubleText: (value: string) => string = value => value + value;\n",
+    );
+    write_lf(
+        &repo.join("forms.tsx"),
+        "export const tripleText = (value: string): string => value + value;\n",
+    );
+    // Conservative non-arrow and beyond-boundary controls stay unrecognized.
+    let negatives = [
+        ("typedValue", "const typedValue: string = 'text';"),
+        (
+            "namedCallable",
+            "const namedCallable: (x: string) => string = callable;",
+        ),
+        (
+            "typedFunction",
+            "const typedFunction: (x: string) => string = function (x) { return x; };",
+        ),
+        (
+            "genericReturn",
+            "const genericReturn = (x: string): Promise<string> => Promise.resolve(x);",
+        ),
+        (
+            "unionReturn",
+            "const unionReturn = (x: string): string | number => x;",
+        ),
+        (
+            "nestedReturn",
+            "const nestedReturn = (x: string): (y: string) => string => y => x + y;",
+        ),
+        (
+            "genericVariable",
+            "const genericVariable: (x: string) => Promise<string> = x => Promise.resolve(x);",
+        ),
+        (
+            "unionVariable",
+            "const unionVariable: (x: string) => string | number = x => x;",
+        ),
+        (
+            "nestedVariable",
+            "const nestedVariable: (x: (y: string) => string) => string = x => x('a');",
+        ),
+        (
+            "multiType",
+            "const multiType:\n  (x: string) => string = x => x;",
+        ),
+    ];
+    write_lf(
+        &repo.join("negative.ts"),
+        &(negatives
+            .iter()
+            .map(|(_, line)| *line)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    write_lf(
+        &repo.join("negative-refs.ts"),
+        &negatives
+            .iter()
+            .map(|(name, _)| format!("// lexical reference: {name}\n"))
+            .collect::<String>(),
+    );
+    write_lf(
+        &repo.join("forms.js"),
+        "export const ordinaryJs = value => value;\n",
+    );
+    write_lf(
+        &repo.join("consumer.js"),
+        "import { ordinaryJs } from './forms.js';\nordinaryJs('a');\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "typed forms and unchanged JS"]);
+    let typed_base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // A genuine removal of the newly recognized typed arrows still blocks.
+    for path in ["forms.ts", "forms.tsx", "negative.ts", "forms.js"] {
+        write_lf(&repo.join(path), "// declarations removed\n");
+    }
+    let (rc, out, err) = symbol(&typed_base);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert_eq!(
+        extract_kv(&out, "removed_symbols"),
+        Some("doubleText,ordinaryJs,tripleText"),
+        "{out}"
+    );
+    assert_eq!(
+        extract_kv(&out, "exported_removed"),
+        Some("doubleText,ordinaryJs,tripleText"),
+        "{out}"
+    );
+    assert_eq!(
+        extract_kv(&out, "dangling_refs"),
+        Some("doubleText(1f),ordinaryJs(1f),tripleText(1f)"),
+        "{out}"
+    );
+}
+
+#[test]
 fn f01_checkpoint_path_respects_repo_case_sensitivity() {
     let tmp = TempDirGuard::new("f01-case");
 

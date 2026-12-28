@@ -63,23 +63,52 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
-// Bounded, line-oriented RHS recognition; this is not a JS/TS parser.
-// Declaration names retain the existing minimum length. Bare parameters do not.
-fn js_arrow_rhs(rhs: &str) -> bool {
-    if let Some(params) = rhs.strip_prefix('(') {
-        return params
-            .find(')')
-            .is_some_and(|close| trim_leading_ws(&params[close + 1..]).starts_with("=>"));
-    }
-    let mut chars = rhs.bytes();
+// ASCII JS identifier tail; the existing declaration-name minimum is separate.
+fn js_ident_tail(s: &str) -> Option<&str> {
+    let mut chars = s.bytes();
     let ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
     if !chars.next().is_some_and(ident_start) {
-        return false;
+        return None;
     }
     let len = 1 + chars
         .take_while(|b| ident_start(*b) || b.is_ascii_digit())
         .count();
-    trim_leading_ws(&rhs[len..]).starts_with("=>")
+    Some(trim_leading_ws(&s[len..]))
+}
+
+// A deliberately narrow TS type name: no generic, union, nested or multiline type.
+fn ts_simple_type_tail(s: &str) -> Option<&str> {
+    js_ident_tail(trim_leading_ws(s))
+}
+
+// Accept only a single-parameter function-type variable annotation followed
+// by a real assignment; the existing RHS arrow recognizer handles the value.
+fn ts_simple_arrow_initializer(s: &str) -> Option<&str> {
+    let signature = trim_leading_ws(s.strip_prefix(':')?).strip_prefix('(')?;
+    let param_type = js_ident_tail(trim_leading_ws(signature))?.strip_prefix(':')?;
+    let after_param = ts_simple_type_tail(param_type)?.strip_prefix(')')?;
+    let result_type = trim_leading_ws(after_param).strip_prefix("=>")?;
+    let rhs = ts_simple_type_tail(result_type)?.strip_prefix('=')?;
+    if rhs.starts_with(['>', '=']) {
+        return None;
+    }
+    Some(rhs)
+}
+
+// Bounded, line-oriented RHS recognition; this is not a JS/TS parser.
+fn js_arrow_rhs(rhs: &str, ts: bool) -> bool {
+    if let Some(params) = rhs.strip_prefix('(') {
+        return params.find(')').is_some_and(|close| {
+            let tail = trim_leading_ws(&params[close + 1..]);
+            tail.starts_with("=>")
+                || (ts
+                    && tail
+                        .strip_prefix(':')
+                        .and_then(ts_simple_type_tail)
+                        .is_some_and(|rest| rest.starts_with("=>")))
+        });
+    }
+    js_ident_tail(rhs).is_some_and(|tail| tail.starts_with("=>"))
 }
 
 fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
@@ -122,14 +151,23 @@ fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
                 {
                     if let Some((name, after_name)) = consume_ident_min3(after_decl, false) {
                         let after_ws = trim_leading_ws(after_name);
-                        if let Some(after_eq) = after_ws.strip_prefix('=') {
+                        let ts = matches!(ext, "ts" | "tsx");
+                        let untyped = after_ws.strip_prefix('=');
+                        let initializer = untyped.or_else(|| {
+                            if ts {
+                                ts_simple_arrow_initializer(after_ws)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(after_eq) = initializer {
                             let rhs = trim_leading_ws(after_eq);
                             let after_async = strip_kw(rhs, "async");
                             // Try the bare parameter first: async itself may be its name.
-                            let is_arrow = js_arrow_rhs(rhs)
-                                || after_async.is_some_and(js_arrow_rhs)
+                            let is_arrow = js_arrow_rhs(rhs, ts)
+                                || after_async.is_some_and(|tail| js_arrow_rhs(tail, ts))
                                 || rhs.strip_prefix("async").is_some_and(|tail| {
-                                    tail.starts_with('(') && js_arrow_rhs(tail)
+                                    tail.starts_with('(') && js_arrow_rhs(tail, ts)
                                 });
                             let fn_rhs = after_async.unwrap_or(rhs);
                             let is_fn_expr = fn_rhs.strip_prefix("function").is_some_and(|tail| {
@@ -137,7 +175,7 @@ fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
                                     || tail.starts_with(['(', '*', '/', '<', '\u{feff}'])
                                     || tail.chars().next().is_some_and(char::is_whitespace)
                             });
-                            if is_arrow || is_fn_expr {
+                            if is_arrow || (untyped.is_some() && is_fn_expr) {
                                 is_exp = exp_v;
                                 sym_name = Some(name);
                             }
