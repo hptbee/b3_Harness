@@ -4,7 +4,7 @@ B3 evaluates whether the right artifact activates, whether the result meets requ
 
 Application test suites for product work live in those products. Evals for B3 itself live under `evals/`.
 
-Run `cargo test --locked --test eval_contracts` for the YAML schema, activation, boundary, rule, command, review-loop and workflow fixtures. The [CI workflow](../.github/workflows/ci.yml) includes these checks. Hosted Actions were `DEFERRED_BY_OWNER` for [v2.9.6](../CHANGELOG.md). Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM evaluation and capability benchmarks remain deferred (decision-005). Live IDE activation and hook checks remain `NOT_VERIFIED`. See the [fixture inventory](../evals/README.md) and [test ownership matrix](ci-architecture.md).
+Run `cargo test --locked --test eval_contracts` for the YAML schema, activation, boundary, rule, command, review-loop and workflow fixtures. The [CI workflow](../.github/workflows/ci.yml) includes these checks. Hosted Actions were `DEFERRED_BY_OWNER` for [v2.9.6](../CHANGELOG.md). Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM evaluation and capability benchmarks remain deferred (decision-005). Live IDE activation and hook checks remain `NOT_VERIFIED`. Under the [release validation policy](roadmap.md#release-validation-policy) effective v2.9.7, representative live IDE workflow validation is OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED for this campaign, while required platform and native adapter validation remain mandatory. See the [fixture inventory](../evals/README.md) and [test ownership matrix](ci-architecture.md).
 
 ## Reported live implementation evidence
 
@@ -121,7 +121,7 @@ Each case records: intent, input, expected bucket or outcome, and the artifact u
 
 ## Optimization measurement (proposed methodology)
 
-**Optional across milestones.** Use a paired comparison when deciding between alternatives or substantiating an efficiency claim. No [roadmap milestone](roadmap.md) requires a benchmark. Continue to run regression tests, static context checks and real workflow validation even when runtime usage is unavailable.
+**Optional across milestones.** Use a paired comparison when deciding between alternatives or substantiating an efficiency claim. No [roadmap milestone](roadmap.md) requires a benchmark. Continue to run mandatory regression, native adapter, static context and platform checks even when runtime usage is unavailable; optional live IDE workflow evidence is governed by the [release validation policy](roadmap.md#release-validation-policy).
 
 This method follows the [engineering principles](engineering-philosophy.md). Runtime usage and savings remain unverified until measured.
 

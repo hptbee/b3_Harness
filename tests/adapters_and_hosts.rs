@@ -6481,7 +6481,7 @@ fn v291_b3_planner_materializes_readonly_across_host_adapters() {
         "{claude_planner}"
     );
     // Validate the effective Claude tool allowlist in the linked agent header.
-    // This covers the file contract only. Run a live host smoke test separately.
+    // This covers the file contract only. Live IDE smoke tests, if undertaken, are separate optional evidence.
     let normalized = claude_planner.replace("\r\n", "\n");
     let (header, _) = normalized
         .strip_prefix("---\n")

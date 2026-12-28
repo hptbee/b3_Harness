@@ -3515,6 +3515,134 @@ fn v2_4_5_review_intelligence_and_convergence_contracts() {
     }
 }
 
+/// The release-policy revision changes live IDE evidence only; native/platform
+/// requirements and exact-candidate release checks remain independent.
+#[test]
+fn v297_live_ide_optional_release_policy_preserves_mandatory_gates() {
+    let root = repo_root();
+    let read = |path: &str| {
+        normalize_lf(&fs::read_to_string(root.join(path)).expect("read release-policy contract"))
+    };
+    let roadmap = read("docs/roadmap.md");
+    let section = roadmap
+        .split_once("##### Release validation policy\n")
+        .expect("canonical release validation policy")
+        .1
+        .split_once("\n### Proposed follow-up milestones")
+        .expect("bounded policy section")
+        .0;
+    for clause in [
+        "Starting with v2.9.7, representative live IDE workflow validation for Cursor, Codex, Claude Code and Antigravity is OPTIONAL.",
+        "DEFERRED_BY_OWNER / NOT_VERIFIED",
+        "Missing optional live IDE evidence alone does not block release readiness and must not be reported as PASS.",
+        "making it mandatory again requires explicit owner approval.",
+        "Required platform validation, including macOS, remains a separate mandatory release gate.",
+        "Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required.",
+        "Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver.",
+    ] {
+        assert!(
+            section.contains(clause),
+            "required release policy clause: {clause}"
+        );
+    }
+    for old in [
+        "Complete representative product-repo workflows across the supported hosts;",
+        "required regression, platform and live workflow checks",
+        "platform checks, and real workflow validation in normal development",
+    ] {
+        assert!(
+            !roadmap.contains(old),
+            "contradictory live IDE requirement: {old}"
+        );
+    }
+    for (path, link, clause) in [
+        (
+            "docs/evaluation.md",
+            "roadmap.md#release-validation-policy",
+            "required platform and native adapter validation remain mandatory",
+        ),
+        (
+            "docs/system-lifecycle.md",
+            "roadmap.md#release-validation-policy",
+            "does not waive required platform validation, including macOS",
+        ),
+        (
+            "docs/ci-architecture.md",
+            "roadmap.md#release-validation-policy",
+            "Required native platform validation (Windows, Linux and macOS), MSRV and exact-candidate release gates remain mandatory",
+        ),
+        (
+            "docs/ship-and-review-guide.md",
+            "roadmap.md#release-validation-policy",
+            "not a waiver of mandatory native, platform or independent review gates",
+        ),
+        (
+            "adapters/README.md",
+            "../docs/roadmap.md#release-validation-policy",
+            "required platform validation including macOS remain mandatory",
+        ),
+        (
+            "CHANGELOG.md",
+            "docs/roadmap.md#release-validation-policy",
+            "Required platform validation, including macOS, native adapter tests, independent review, verification and security gates remain mandatory",
+        ),
+        (
+            "research/validation/v2-9-7-field-results.md",
+            "../../docs/roadmap.md#release-validation-policy",
+            "Historical T011 policy:",
+        ),
+        (
+            "research/validation/v2-9-7-integrated-audit.md",
+            "../../docs/roadmap.md#release-validation-policy",
+            "Historical T010 policy:",
+        ),
+    ] {
+        let doc = read(path);
+        assert!(doc.contains(link), "{path}: missing canonical policy link");
+        assert!(doc.contains(clause), "{path}: policy boundary missing");
+    }
+    let evaluation = read("docs/evaluation.md");
+    assert!(
+        !evaluation.contains(
+            "Continue to run regression tests, static context checks and real workflow validation"
+        ),
+        "evaluation reintroduces mandatory live IDE checks"
+    );
+    let checklist = read("research/validation/v2-9-7-release-readiness.md");
+    let platform_row = checklist
+        .lines()
+        .find(|line| line.starts_with("| macOS native source/platform |"))
+        .expect("separate mandatory macOS validation row");
+    assert!(
+        platform_row.contains("If unavailable, record NOT_VERIFIED and keep the PR draft."),
+        "macOS remains mandatory when unavailable"
+    );
+    let live_row = checklist
+        .lines()
+        .find(|line| line.starts_with("| Optional live IDE workflows |"))
+        .expect("separate optional live IDE validation row");
+    assert!(
+        live_row.contains("OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED")
+            && live_row.contains("missing live workflow evidence alone does not block readiness.")
+            && live_row.contains("No live workflows in this campaign."),
+        "optional T013 live IDE evidence must not block readiness or be run"
+    );
+    let plan = read("research/validation/v2-9-7-master-plan.md");
+    let policy_amendment = plan
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("- AC6 (owner-authorized release policy effective v2.9.7):")
+        })
+        .expect("master plan v9 policy amendment");
+    assert!(
+        policy_amendment.contains("OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED")
+            && policy_amendment.contains("This supersedes only the historical T011 AC2 live-host release prerequisite, not its results or native platform obligations.")
+            && policy_amendment.contains("mandatory platform validation, including macOS"),
+        "AC6 must explicitly supersede historical T011 live-host prerequisite only"
+    );
+}
+
 #[test]
 fn v251_f03_release_pipeline_sha_pinning_and_preflight_proof_contracts() {
     let root = repo_root();
