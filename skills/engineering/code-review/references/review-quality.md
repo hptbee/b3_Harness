@@ -29,6 +29,7 @@ Command boundaries stay distinct:
 - Inspect the entire applicable change scope in Pass 1 — **continue investigating independent defect classes after finding the first blocker**.
 - Do not let implementation rationales or the first finding narrow discovery.
 - Sweep equivalent sibling paths and examine relevant unchanged callers before reporting.
+- For MEDIUM+ or material contract/state/trust/integration changes (even if labeled LOW), challenge the strongest plausible counterexample to a changed invariant in P2/P3: trace the condition and consequence, use bounded targeted validation where practical in the current pass, and report observed evidence separately from unproven `SPECULATIVE` hypotheses. Missing mandatory evidence remains `INCOMPLETE`. No extra exercise for genuine LOW changes without such impact; this supplements, never replaces, triggered specialists, full-scope discovery or required independent final review.
 - For plausible high-impact `SPECULATIVE` hypotheses, perform bounded inexpensive targeted validation when practical; keep unproven hypotheses separate from `CONFIRMED` defects.
 
 ## 3. Adaptive Complementary Perspectives (`A..E`)
