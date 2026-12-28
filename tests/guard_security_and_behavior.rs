@@ -6197,9 +6197,12 @@ fn t015_symbol_arrow_forms_preserve_advisory_consumer_scope() {
             "functionSpace",
             "export const functionSpace = function\u{a0}(x) { return x; };",
         ),
+        ("genericFunction", "export const genericFunction = function<T>(x: T): T { return x; };"),
+        ("asyncGenericFunction", "export const asyncGenericFunction = async function<T>(x: T): Promise<T> { return x; };"),
         ("typedParam", "export const typedParam = (x: number) => x;"),
     ];
     let negatives = [
+        ("genericArrow", "const genericArrow = <T>(x: T) => x;"),
         ("nonArrow", "const nonArrow = x + 1;"),
         ("nestedArrow", "const nestedArrow = wrap(x => x);"),
         ("asyncCall", "const asyncCall = asyncNamed(x);"),

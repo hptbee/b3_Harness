@@ -134,7 +134,7 @@ fn extract_symbol_decl(file_path: &str, line_body: &str) -> Option<SymbolDecl> {
                             let fn_rhs = after_async.unwrap_or(rhs);
                             let is_fn_expr = fn_rhs.strip_prefix("function").is_some_and(|tail| {
                                 tail.is_empty()
-                                    || tail.starts_with(['(', '*', '/', '\u{feff}'])
+                                    || tail.starts_with(['(', '*', '/', '<', '\u{feff}'])
                                     || tail.chars().next().is_some_and(char::is_whitespace)
                             });
                             if is_arrow || is_fn_expr {
