@@ -45,7 +45,7 @@ Evaluate iteration progress across **multiple signals**: open confirmed blockers
 - **Stop report (`INCOMPLETE` / `STUCK` / `FAIL`):** Record verified target SHA/tree, open blockers, fixed-but-unverified items, uninspected coverage, passes used, stop reason, and minimal next action.
 
 
-- **Scope evolution:** use explicit `review-ledger --action reconcile` per [reconciliation](spec.md#ledger-charge-accounting) for moved candidate/inventory, preserving charges and findings; refresh invalidated evidence using native results. Unresolved/in-flight Bugbot coordination blocks a moved candidate: finish the old attempt on its exact recorded candidate without discarding changes, or report the owner decision needed; never reset dispatch history. Implementation-version changes may also stale the conservative policy fingerprint.
+- **Scope evolution:** use explicit `review-ledger --action reconcile` per [reconciliation](spec.md#ledger-charge-accounting) for moved candidate/inventory, preserving charges and findings; refresh invalidated evidence using native results. Unresolved/in-flight Bugbot coordination blocks a moved candidate: finish the old attempt on its exact recorded candidate without discarding changes, or report the owner decision needed; never reset dispatch history. Implementation-version changes may also stale the conservative policy fingerprint. For a genuine capacity growth case use the read-only proposal described in the spec; no agent may apply it, reinterpret a proposal digest as approval, or consume unapproved capacity.
 
 ## 5. Optional Bugbot Integration, Dispatch & Cross-Stage Reuse
 

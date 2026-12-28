@@ -15960,3 +15960,347 @@ fn v297_reconcile_active_bugbot_dispatch_preserved() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read(&coord).unwrap(), original_coord);
 }
+
+#[test]
+fn v297_capacity_proposal_preserves_ledger_and_requires_owner_authorization() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-capacity-proposal", "off", "");
+    for module in ["alpha", "beta", "gamma", "delta"] {
+        let body = (0..450)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "four review groups"]);
+    let path = format!("{rd}/review-loop/capacity/ledger.md");
+    init_review_ledger(&repo, &path, &base, "12");
+    assert_eq!(ledger_kv_value(&path, "size_class"), "L");
+    let proposal = |flags: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &path,
+            "--base-sha",
+            &base,
+        ];
+        args.extend_from_slice(flags);
+        let (rc, out, err) = run_in_repo(&repo, &args);
+        (rc, format!("{out}{err}"))
+    };
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("no reconciled scope-growth history"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (rc, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let log = reconcile_pass_log(&path);
+    for module in [
+        "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    ] {
+        let body = (0..600)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "expanded native inventory"]);
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "stale without reconciliation: {msg}");
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(matches!(rc, 0 | 2) && msg.contains("size=L->XXL"), "{msg}");
+    let directory = Path::new(&path).parent().unwrap();
+    let snapshot = || -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let frozen = snapshot();
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("OWNER_AUTHORIZATION_REQUIRED:") && msg.contains("applied=false"),
+        "{msg}"
+    );
+    assert!(!msg.contains("LEDGER_GATE_PASS"), "{msg}");
+    assert_eq!(reconcile_value(&msg, "historical_size"), "L");
+    assert_eq!(reconcile_value(&msg, "current_size"), "XXL");
+    assert_eq!(reconcile_value(&msg, "cap"), "12");
+    assert_eq!(reconcile_value(&msg, "spent"), "1");
+    let count: i64 = reconcile_value(&msg, "current_units").parse().unwrap();
+    let minimum: i64 = reconcile_value(&msg, "minimum_remaining_charges")
+        .parse()
+        .unwrap();
+    assert_eq!(minimum, count + 2, "{msg}");
+    let cap: i64 = reconcile_value(&msg, "proposed_cap").parse().unwrap();
+    assert_eq!(cap, 24.max((5 * count + 1) / 2 + 2));
+    assert_eq!(
+        reconcile_value(&msg, "proposed_remaining"),
+        (cap - 1).to_string()
+    );
+    assert_eq!(reconcile_value(&msg, "capacity_proposal_sha256").len(), 64);
+    assert_eq!(proposal(&[]), (rc, msg.clone()));
+    assert_eq!(snapshot(), frozen);
+    assert_eq!(reconcile_pass_log(&path), log);
+    assert_eq!(ledger_kv_value(&path, "max_passes"), "12");
+    for flags in [
+        vec!["--max-passes", "100"],
+        vec!["--force"],
+        vec!["--passes-used", "0"],
+        vec!["--ignore-dirty-paths", "src/file_a.rs"],
+        vec!["--unit-id", "U01", "--status", "REVIEWED"],
+        vec!["--rationale", "owner approves"],
+    ] {
+        let (rc, msg) = proposal(&flags);
+        assert_eq!(rc, 1, "{flags:?}: {msg}");
+    }
+    let (rc, msg) = reconcile_update(&repo, &path, &["--max-passes", "100"]);
+    assert_eq!(rc, 1, "{msg}");
+    assert!(msg.contains("cannot raise max_passes"), "{msg}");
+    assert_eq!(snapshot(), frozen);
+    let (rc, msg) = proposal(&["--target-ref", "HEAD"]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("incompatible proposal base or target"),
+        "{msg}"
+    );
+    write_lf(&repo.join("src/file_a.rs"), "fn dirty() {}\n");
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("exact clean candidate"), "{msg}");
+    git_in(&repo, &["restore", "src/file_a.rs"]);
+    assert_eq!(snapshot(), frozen);
+    // Post-reconcile candidate move: even unchanged tracked trees must not
+    // authorize a proposal for a different clean HEAD. Restore the exact identity.
+    let candidate = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(
+        &repo,
+        &["commit", "--allow-empty", "-m", "new clean candidate"],
+    );
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("exact clean candidate"), "{msg}");
+    git_in(&repo, &["checkout", "--detach", &candidate]);
+    assert_eq!(snapshot(), frozen);
+    // A valid Bugbot-off config change alone also invalidates the proposal.
+    let personal = repo
+        .parent()
+        .unwrap()
+        .join("fake-home/missing-personal-config.toml");
+    write_lf(
+        &personal,
+        "[review]\nbugbot = \"off\"\nmax_iterations = 6\n",
+    );
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("reconciled candidate changed"), "{msg}");
+    write_bugbot_mode(&repo, "off");
+    assert_eq!(snapshot(), frozen);
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("OWNER_AUTHORIZATION_REQUIRED"), "{msg}");
+    let history = frozen
+        .keys()
+        .find(|name| name.starts_with("ledger-history-"))
+        .unwrap();
+    let history_path = directory.join(history);
+    let original = frozen.get(history).unwrap();
+    let mut changed = original.clone();
+    changed.extend(b"\n# changed archive\n");
+    std::fs::write(&history_path, changed).unwrap();
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 1, "{msg}");
+    assert!(msg.contains("predecessor digest changed"), "{msg}");
+    std::fs::write(&history_path, original).unwrap();
+    assert_eq!(snapshot(), frozen);
+    // Native ordinary N_A updates are allowed to record metadata without cost.
+    // They nevertheless cannot remove mandatory current cross/final obligations
+    // from the independent proposal lower bound. No proposal mutation is allowed.
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &path,
+        &["--cross-unit-status", "N_A", "--final-review-status", "N_A"],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "cross_unit_status"), "N_A");
+    assert_eq!(ledger_kv_value(&path, "final_review_status"), "N_A");
+    assert_eq!(reconcile_pass_log(&path), log);
+    let contradictory = snapshot();
+    let (rc, msg) = proposal(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("OWNER_AUTHORIZATION_REQUIRED") && msg.contains("applied=false"),
+        "{msg}"
+    );
+    assert_eq!(
+        reconcile_value(&msg, "minimum_remaining_charges"),
+        minimum.to_string(),
+        "{msg}"
+    );
+    assert_eq!(
+        reconcile_value(&msg, "deficit"),
+        (minimum - 11).max(0).to_string(),
+        "{msg}"
+    );
+    assert_eq!(snapshot(), contradictory);
+    let (rc, msg) = pr103_check(&repo, &path);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(!msg.contains("LEDGER_GATE_PASS"), "{msg}");
+}
+
+#[test]
+fn v297_capacity_proposal_rejects_non_growth_exhaustion_and_shared_constraints() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-capacity-negative", "off", "");
+    for module in ["alpha", "beta", "gamma", "delta"] {
+        let body = (0..550)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "XL review groups"]);
+    let path = format!("{rd}/review-loop/capacity/ledger.md");
+    init_review_ledger(&repo, &path, &base, "12");
+    assert_eq!(ledger_kv_value(&path, "size_class"), "XL");
+    let proposal = || {
+        let (rc, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "capacity-proposal",
+                "--ledger-path",
+                &path,
+                "--base-sha",
+                &base,
+            ],
+        );
+        (rc, format!("{out}{err}"))
+    };
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(matches!(rc, 0 | 2), "{msg}");
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("no eligible bounded scope-growth"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for module in [
+        "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    ] {
+        let body = (0..600)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "expanded inventory"]);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(matches!(rc, 0 | 2) && msg.contains("size=XL->XXL"), "{msg}");
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("OWNER_AUTHORIZATION_REQUIRED"), "{msg}");
+    let exact = std::fs::read(&path).unwrap();
+    write_bugbot_mode(&repo, "required");
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("shared Bugbot capacity UNKNOWN"), "{msg}");
+    write_bugbot_mode(&repo, "off");
+    let coord = Path::new(&rd).join("review-loop/.bugbot-coord");
+    std::fs::create_dir(&coord).unwrap();
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("shared Bugbot capacity UNKNOWN"), "{msg}");
+    std::fs::remove_dir(&coord).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), exact);
+    // A native cap reduction cannot be reinterpreted as an eligible increase.
+    let (rc, msg) = reconcile_update(&repo, &path, &["--max-passes", "11"]);
+    assert_eq!(rc, 0, "{msg}");
+    let reduced = std::fs::read(&path).unwrap();
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("cap was explicitly reduced"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), reduced);
+    let (rc, msg) = reconcile_update(&repo, &path, &["--budget-status", "EXHAUSTED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let exhausted = std::fs::read(&path).unwrap();
+    let (rc, msg) = proposal();
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("exhausted budget cannot be restored"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), exhausted);
+}
+
+#[test]
+fn v297_capacity_proposal_same_class_native_unit_growth() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-capacity-xxl-growth", "off", "");
+    for index in 0..10 {
+        let module = format!("group_{index:02}");
+        let body = (0..600)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "XXL initial native inventory"]);
+    let path = format!("{rd}/review-loop/capacity/ledger.md");
+    init_review_ledger(&repo, &path, &base, "");
+    assert_eq!(ledger_kv_value(&path, "size_class"), "XXL");
+    let initial_units = reconcile_units(&path).len() as i64;
+    let initial_cap: i64 = ledger_kv_value(&path, "max_passes").parse().unwrap();
+    assert_eq!(initial_cap, 24.max((5 * initial_units + 1) / 2 + 2));
+    for index in 10..13 {
+        let module = format!("group_{index:02}");
+        let body = (0..600)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "XXL additional review units"]);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(
+        matches!(rc, 0 | 2) && msg.contains("size=XXL->XXL"),
+        "{msg}"
+    );
+    let updated = std::fs::read(&path).unwrap();
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &path,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let msg = format!("{out}{err}");
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("OWNER_AUTHORIZATION_REQUIRED") && msg.contains("applied=false"),
+        "{msg}"
+    );
+    assert_eq!(reconcile_value(&msg, "historical_size"), "XXL");
+    assert_eq!(reconcile_value(&msg, "current_size"), "XXL");
+    let current_count: i64 = reconcile_value(&msg, "current_units").parse().unwrap();
+    assert!(current_count > initial_units, "{msg}");
+    assert_eq!(reconcile_value(&msg, "cap"), initial_cap.to_string());
+    assert_eq!(
+        reconcile_value(&msg, "proposed_cap"),
+        (24.max((5 * current_count + 1) / 2 + 2)).to_string()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), updated);
+}
