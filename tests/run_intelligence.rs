@@ -15279,6 +15279,146 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         ),
     ));
 
+    let packet_config = h.repo.join(".b3/config.toml");
+    let max_cap = b3::config::MAX_PACKET_MAX_BYTES as i64;
+    let min_cap = b3::config::MIN_PACKET_MAX_BYTES as i64;
+    let set_adaptive_cap = |cap: i64| {
+        assert!(
+            (min_cap..=max_cap).contains(&cap),
+            "invalid witness cap {cap}"
+        );
+        write_lf(
+            &packet_config,
+            &format!("[context]\nmode = \"adaptive\"\npacket_max_bytes = {cap}\n"),
+        );
+    };
+    let measured_json_bytes = |packet: &JsonValue, raw: &str| -> i64 {
+        let budget = packet.get("packet_budget").unwrap();
+        let bytes = json_i64(budget, "bytes").expect("canonical packet byte count");
+        // CLI JSON is pretty-printed; the budget measures canonical compact JSON.
+        assert_eq!(bytes, packet.to_json_string().len() as i64, "{raw}");
+        bytes
+    };
+    // A capped witness uses native content, then computes a candidate's exact
+    // minimum serialized length at MAX (using five-digit MAX as the measured
+    // bytes field). If that length exceeds MAX, no supported cap can fit it.
+    let json_trim_floor = |packet: &JsonValue, bytes: i64, savings: i64, omitted: i64| {
+        let meta = format!(
+            r#"{{"mode":"adaptive","bytes":{max_cap},"max_bytes":{max_cap},"status":"trimmed_optional","omitted_optional":{omitted},"action_hint":"none","runtime_tokens":"UNKNOWN"}}"#
+        );
+        bytes - savings - packet.get("packet_budget").unwrap().to_json_string().len() as i64
+            + meta.len() as i64
+    };
+    let assert_capped_json = |packet: &JsonValue, raw: &str, cap: i64, expected: &str| {
+        let budget = packet.get("packet_budget").unwrap();
+        assert_eq!(json_str(budget, "mode"), "adaptive", "{raw}");
+        assert_eq!(json_str(budget, "status"), expected, "{raw}");
+        assert_eq!(json_i64(budget, "max_bytes"), Some(cap), "{raw}");
+        assert!(
+            json_i64(budget, "omitted_optional").is_some_and(|n| n > 0),
+            "{raw}"
+        );
+        let bytes = measured_json_bytes(packet, raw);
+        if expected == "expanded_required" {
+            assert!(bytes > cap, "{raw}");
+            assert_eq!(
+                json_str(budget, "action_hint"),
+                "expand_or_decompose",
+                "{raw}"
+            );
+        } else {
+            assert!(bytes <= cap, "{raw}");
+        }
+        bytes
+    };
+
+    let compact_line = |raw: &str, prefix: &str| {
+        raw.lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}: {raw}"))
+            .to_string()
+    };
+    let assert_compact_findings = |raw: &str, full: &str| {
+        let actual = compact_line(raw, "open_findings=");
+        let expected = compact_line(full, "open_findings=");
+        let budget = compact_line(raw, "packet_budget=");
+        assert!(budget.starts_with("packet_budget=mode:adaptive|"), "{raw}");
+        assert_eq!(
+            compact_line(raw, "refs="),
+            compact_line(full, "refs="),
+            "{raw}"
+        );
+        if actual != expected {
+            let (actual_count, actual_summaries) = actual.split_once("|summaries:").unwrap();
+            let (expected_count, expected_summaries) = expected.split_once("|summaries:").unwrap();
+            assert_eq!(actual_count, expected_count, "{raw}");
+            // These bounded fixture summaries do not contain the separator.
+            let summaries: Vec<_> = actual_summaries.split(" ; ").collect();
+            let all: Vec<_> = expected_summaries.split(" ; ").collect();
+            let retained = summaries.len() - 1;
+            assert!(retained < all.len(), "{raw}");
+            assert_eq!(summaries[..retained], all[..retained], "{raw}");
+            let omitted = all.len() - retained;
+            assert_eq!(
+                summaries[retained],
+                format!("(+{omitted} omitted; see refs)"),
+                "{raw}"
+            );
+            assert!(
+                budget.contains("|status:trimmed_optional|")
+                    || budget.contains("|status:expanded_required|"),
+                "{raw}"
+            );
+            assert!(
+                budget
+                    .split('|')
+                    .find_map(|p| p.strip_prefix("omitted_optional:"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n >= omitted),
+                "{raw}"
+            );
+        }
+    };
+
+    let assert_default_findings = |packet: &JsonValue, full: &JsonValue, raw: &str| {
+        let actual = packet.get("open_findings").unwrap();
+        let expected = full.get("open_findings").unwrap();
+        assert_eq!(actual.get("count"), expected.get("count"), "{raw}");
+        assert_eq!(
+            packet.get("artifact_refs"),
+            full.get("artifact_refs"),
+            "{raw}"
+        );
+        let summaries = json_str_array(actual, "summaries");
+        let all = json_str_array(expected, "summaries");
+        if summaries != all {
+            let retained = summaries
+                .len()
+                .checked_sub(1)
+                .expect("missing omission sentinel");
+            assert!(retained < all.len(), "{raw}");
+            assert_eq!(summaries[..retained], all[..retained], "{raw}");
+            let omitted = all.len() - retained;
+            assert_eq!(
+                summaries[retained],
+                format!("(+{omitted} omitted; see refs)"),
+                "{raw}"
+            );
+            let budget = packet.get("packet_budget").unwrap();
+            assert!(
+                matches!(
+                    json_str(budget, "status").as_str(),
+                    "trimmed_optional" | "expanded_required"
+                ),
+                "{raw}"
+            );
+            assert!(
+                json_i64(budget, "omitted_optional").is_some_and(|n| n >= omitted as i64),
+                "{raw}"
+            );
+        }
+    };
+
     // 1. Resume packet JSON & compact parity + recovery fields.
     let (rc_j, j_res, raw_j) = h.run_check_isolated_json(&["--resume-packet"]);
     assert_eq!(rc_j, 2, "{raw_j}");
@@ -15321,7 +15461,43 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
             .any(|u| u.starts_with("T003:")),
         "unproven completed task must surface in blockers.unproven_work: {raw_j}"
     );
-    let of = j_res.get("open_findings").unwrap();
+    // Check the complete parsed summaries in native mode; the default adaptive
+    // packet may legitimately omit optional summaries along long paths.
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (initial_full_rc, initial_full, raw_initial_full) =
+        h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(initial_full_rc, 2, "{raw_initial_full}");
+    assert_eq!(
+        json_str(initial_full.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_initial_full}"
+    );
+    assert_default_findings(&j_res, &initial_full, &raw_j);
+    for key in [
+        "requirements",
+        "invariants",
+        "decisions",
+        "remaining_criteria",
+        "artifact_refs",
+    ] {
+        assert_eq!(j_res.get(key), initial_full.get(key), "{key}: {raw_j}");
+    }
+    // The native fixture config itself makes the worktree dirty; compare the
+    // required failure blocker rather than that transient worktree observation.
+    assert_eq!(
+        blockers.get("unproven_work"),
+        initial_full.get("blockers").unwrap().get("unproven_work"),
+        "{raw_j}"
+    );
+    let (initial_compact_rc, initial_compact, initial_compact_err) =
+        h.run_resume(&["--format", "compact"]);
+    assert_eq!(
+        initial_compact_rc, 2,
+        "{initial_compact}\n{initial_compact_err}"
+    );
+    assert!(compact_line(&initial_compact, "packet_budget=").contains("|status:native_unbounded|"));
+    fs::remove_file(&packet_config).unwrap();
+    let of = initial_full.get("open_findings").unwrap();
     assert_eq!(
         of.get("count").and_then(JsonValue::as_i64),
         Some(2),
@@ -15350,46 +15526,183 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     );
 
     // Compact mode parity: must NOT print blockers=none when unproven_work is present.
-    let (rc_c, out_c, err_c) = h.b3(&[
-        "guard",
-        "run-check",
-        "--repo-root",
-        &wr,
-        "--resume-packet",
-        "--format",
-        "compact",
-    ]);
+    let (rc_c, out_c, err_c) = h.run_resume(&["--format", "compact"]);
     assert_eq!(rc_c, 2, "{out_c}\n{err_c}");
     assert!(!out_c.contains("\nblockers=none\n"), "{out_c}");
     assert!(out_c.contains("unproven_work=T003:"), "{out_c}");
     assert!(out_c.contains("decisions=D1:"), "{out_c}");
     assert!(out_c.contains("remaining_criteria=T002:"), "{out_c}");
     assert!(out_c.contains("logs_dir:"), "{out_c}");
+    assert!(out_c.contains("open_findings=count:2|"), "{out_c}");
+    assert_compact_findings(&out_c, &initial_compact);
 
-    // 2. Tight packet_max_bytes trims evidence_attention BEFORE open_findings!
-    let full_bytes = j_res
-        .get("packet_budget")
-        .and_then(|b| b.get("bytes"))
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(3000);
-    let tight_budget = (full_bytes - 20).max(2048);
-    write_lf(
-        &h.repo.join(".b3/config.toml"),
-        &format!("[context]\npacket_max_bytes = {tight_budget}\n"),
+    // 2. Calibrate against an untrimmed adaptive packet, not the default packet
+    // (which might already have been trimmed on a longer legitimate path).
+    // The original missing-receipt hint is only a few bytes larger than its
+    // omission sentinel. Make the priority witness substantive by collecting
+    // an actual failed T003 receipt; restore the original missing-receipt
+    // setup after this one comparison.
+    let evidence_witness_receipt = h.receipt_path("T003");
+    let evidence_witness_log = h.run_dir.join("logs/T003-priority.verify.log");
+    let (ew_rc, ew_out, ew_err) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T003",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo EVIDENCE_FIRST_MARKER; exit 1",
+        "--receipt-path",
+        &evidence_witness_receipt,
+        "--log-path",
+        &evidence_witness_log.to_string_lossy().replace('\\', "/"),
+        "--relevant-paths",
+        "src/t3.rs",
+    ]);
+    assert_eq!(ew_rc, 1, "{ew_out}\n{ew_err}");
+    assert!(ew_out.contains("VERIFY_FAIL: exit=1") || ew_err.contains("VERIFY_FAIL: exit=1"));
+    assert!(fs::read_to_string(&evidence_witness_log)
+        .unwrap()
+        .lines()
+        .any(|line| line == "EVIDENCE_FIRST_MARKER"));
+    let t3_failed = done_row(
+        "T003",
+        &wr,
+        &base_sha,
+        "src/t3.rs",
+        "none",
+        &evidence_witness_receipt,
+        &fp3,
+        "a3",
+    )
+    .replacen("| completed |", "| failed |", 1)
+    .replacen("| PASS |", "| FAIL |", 1);
+    h.write_progress(&format!(
+        "{hdr}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        pending_row("T002", &wr, &base_sha, "src/t2.rs", &fp2),
+        t3_failed
+    ));
+
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (untrim_rc, untrim, raw_untrim) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(untrim_rc, 2, "{raw_untrim}");
+    assert_eq!(
+        json_str(untrim.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_untrim}"
     );
+    let full_bytes = measured_json_bytes(&untrim, &raw_untrim);
+    // A single completed ID cannot usefully shrink to its omission sentinel.
+    let completed = untrim.get("completed").unwrap();
+    assert_eq!(json_str_array(completed, "completed_ids"), vec!["T001"]);
+    let full_ev = json_str_array(&untrim, "evidence_attention");
+    assert!(!full_ev.is_empty(), "{raw_untrim}");
+    let omitted_ev = JsonValue::Array(vec![JsonValue::str(format!(
+        "(+{} omitted; see refs)",
+        full_ev.len()
+    ))]);
+    let evidence_savings = untrim
+        .get("evidence_attention")
+        .unwrap()
+        .to_json_string()
+        .len() as i64
+        - omitted_ev.to_json_string().len() as i64;
+    assert!(
+        evidence_savings > 6,
+        "insufficient evidence span: {raw_untrim}"
+    );
+    let priority_floor =
+        json_trim_floor(&untrim, full_bytes, evidence_savings, full_ev.len() as i64);
+    let tight_budget = (full_bytes - evidence_savings / 2)
+        .max(priority_floor)
+        .min(max_cap);
+    set_adaptive_cap(tight_budget);
     let (rc_trim, j_trim, raw_trim) = h.run_check_isolated_json(&["--resume-packet"]);
     assert_eq!(rc_trim, 2, "{raw_trim}");
-    let trim_of = json_str_array(j_trim.get("open_findings").unwrap(), "summaries");
-    assert!(
-        trim_of.iter().any(|s| s.contains("R002:")),
-        "open_findings must survive ahead of evidence_attention/completed_ids under tight budget: {raw_trim}"
-    );
-    let trim_ev = json_str_array(&j_trim, "evidence_attention");
-    assert!(
-        trim_ev.iter().any(|s| s.contains("omitted")),
+    if priority_floor <= max_cap {
+        assert_capped_json(&j_trim, &raw_trim, tight_budget, "trimmed_optional");
+        assert_eq!(
+            j_trim.get("open_findings"),
+            untrim.get("open_findings"),
+            "open_findings must survive ahead of evidence_attention/completed_ids: {raw_trim}"
+        );
+    } else {
+        // Even the fully omitted evidence group cannot leave findings intact
+        // at MAX. Check the minimum packet to distinguish trim from expansion.
+        set_adaptive_cap(min_cap);
+        let (floor_rc, floor, raw_floor) = h.run_check_isolated_json(&["--resume-packet"]);
+        assert_eq!(floor_rc, 2, "{raw_floor}");
+        let floor_bytes = assert_capped_json(&floor, &raw_floor, min_cap, "expanded_required");
+        let omitted = json_i64(floor.get("packet_budget").unwrap(), "omitted_optional").unwrap();
+        let minimum = json_trim_floor(&floor, floor_bytes, 0, omitted);
+        let status = if minimum > max_cap {
+            "expanded_required"
+        } else {
+            "trimmed_optional"
+        };
+        assert_capped_json(&j_trim, &raw_trim, max_cap, status);
+        assert_default_findings(&j_trim, &untrim, &raw_trim);
+        eprintln!("F02 step2 no-fit priority_floor={priority_floor} minimum={minimum} max={max_cap} status={status}");
+    }
+    assert_eq!(
+        j_trim.get("evidence_attention"),
+        Some(&omitted_ev),
         "evidence_attention should be trimmed before open_findings: {raw_trim}"
     );
-    let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
+    for required in [
+        "requirements",
+        "invariants",
+        "decisions",
+        "remaining_criteria",
+        "blockers",
+        "artifact_refs",
+        "completed",
+    ] {
+        assert_eq!(
+            j_trim.get(required),
+            untrim.get(required),
+            "lost {required}: {raw_trim}"
+        );
+    }
+    eprintln!("F02 step2 root={} canonical_full={} cap={} canonical_trim={} priority_floor={} pretty_full={} pretty_trim={}", h.repo.to_string_lossy().len(), full_bytes, tight_budget, measured_json_bytes(&j_trim, &raw_trim), priority_floor, raw_untrim.len(), raw_trim.len());
+
+    h.write_progress(&format!(
+        "{hdr}{}{}{}",
+        done_row("T001", &wr, &base_sha, "src/t1.rs", &c1, &r1, &fp1, "a1"),
+        pending_row("T002", &wr, &base_sha, "src/t2.rs", &fp2),
+        done_row(
+            "T003",
+            &wr,
+            &base_sha,
+            "src/t3.rs",
+            "none",
+            "none",
+            &fp3,
+            "a3"
+        )
+    ));
+    fs::remove_file(&evidence_witness_receipt).unwrap();
+    fs::remove_file(&evidence_witness_log).unwrap();
+
+    fs::remove_file(&packet_config).unwrap();
+    let (restored_rc, restored, raw_restored) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(restored_rc, rc_j, "{raw_restored}");
+    for key in [
+        "blockers",
+        "artifact_refs",
+        "open_findings",
+        "evidence_attention",
+    ] {
+        assert_eq!(
+            restored.get(key),
+            j_res.get(key),
+            "restored {key}: {raw_restored}"
+        );
+    }
 
     // 3. Task packet parity: resolved requirement text, invariants, ownership_status, receipt_status.
     let (pk_c, pk_out, pk_err) = h.b3(&[
@@ -15702,7 +16015,30 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         Some("CANDIDATE_READY"),
         "open findings must block CANDIDATE_READY: {raw_f03_full}"
     );
+    let (f03_default_rc, f03_default, raw_f03_default) =
+        h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(f03_default_rc, 2, "{raw_f03_default}");
+    assert_eq!(
+        json_str(&f03_default, "next_action"),
+        "resolve_blockers",
+        "{raw_f03_default}"
+    );
+    let (f03_default_cc, f03_default_co, f03_default_ce) = h.run_resume(&["--format", "compact"]);
+    assert_eq!(f03_default_cc, 2, "{f03_default_co}\n{f03_default_ce}");
+    assert!(
+        f03_default_co.contains("open_findings=count:8|")
+            && f03_default_co.contains("next_action=resolve_blockers")
+            && !f03_default_co.contains("CANDIDATE_READY"),
+        "{f03_default_co}"
+    );
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
     let (f03_rc, j_f03, raw_f03) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(
+        json_str(j_f03.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_f03}"
+    );
+    assert_default_findings(&f03_default, &j_f03, &raw_f03_default);
     assert_eq!(f03_rc, 2, "{raw_f03}");
     assert_ne!(
         json_str(&j_f03, "next_action"),
@@ -15744,16 +16080,10 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
         "metadata sub-bullets must not become findings: {f03_sums:?}"
     );
 
-    let (f03_cc, f03_co, f03_ce) = h.b3(&[
-        "guard",
-        "run-check",
-        "--repo-root",
-        &wr,
-        "--resume-packet",
-        "--format",
-        "compact",
-    ]);
+    let (f03_cc, f03_co, f03_ce) = h.run_resume(&["--format", "compact"]);
     assert_eq!(f03_cc, 2, "{f03_co}\n{f03_ce}");
+    assert!(compact_line(&f03_co, "packet_budget=").contains("|status:native_unbounded|"));
+    assert_compact_findings(&f03_default_co, &f03_co);
     assert!(
         f03_co.contains("open_findings=count:8|")
             && f03_co.contains("R001a:")
@@ -15767,6 +16097,8 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
             && !f03_co.contains("CANDIDATE_READY"),
         "compact output must preserve F03 open findings & resolve_blockers: {f03_co}\n{f03_ce}"
     );
+
+    fs::remove_file(&packet_config).unwrap();
 
     // 10. Optional log_excerpts must trim FIRST under tight packet_max_bytes so critical
     //     recovery fields (requirements, invariants, decisions, open_findings) are never crowded out.
@@ -15841,46 +16173,231 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
             .is_some_and(|s| s.lines().any(|line| line == big_marker)),
         "native mode must collect actual big-log marker before trimming: {raw_wl}"
     );
-    let wl_bytes = json_i64(wl_budget, "bytes").expect("native packet byte count");
-    let tight_logs_budget =
-        (wl_bytes - 40).clamp(2048, b3::config::DEFAULT_PACKET_MAX_BYTES as i64);
-    write_lf(
-        &h.repo.join(".b3/config.toml"),
-        &format!("[context]\npacket_max_bytes = {tight_logs_budget}\n"),
+    // Native full/bare packets isolate size calibration from adaptive trimming.
+    let full_log = j_with_logs;
+    assert_eq!(
+        full_log.get("open_findings"),
+        j_f03.get("open_findings"),
+        "{raw_wl}"
     );
+    let raw_full_log = raw_wl;
+    write_lf(&packet_config, "[context]\nmode = \"native\"\n");
+    let (no_log_rc, no_log, raw_no_log) = h.run_check_isolated_json(&["--resume-packet"]);
+    assert_eq!(no_log_rc, 2, "{raw_no_log}");
+    assert_eq!(
+        json_str(no_log.get("packet_budget").unwrap(), "status"),
+        "native_unbounded",
+        "{raw_no_log}"
+    );
+    assert!(no_log.get("log_excerpts").is_none(), "{raw_no_log}");
+    let full_log_bytes = measured_json_bytes(&full_log, &raw_full_log);
+    let no_log_bytes = measured_json_bytes(&no_log, &raw_no_log);
+
+    let compact_bytes = |raw: &str| -> i64 {
+        let budget = compact_line(raw, "packet_budget=");
+        let declared = budget
+            .split('|')
+            .find_map(|s| s.strip_prefix("bytes:"))
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        assert_eq!(declared, raw.len() as i64, "{raw}");
+        declared
+    };
+    let compact_trim_floor = |raw: &str, savings: i64, omitted: i64| {
+        let meta = format!("packet_budget=mode:adaptive|bytes:{max_cap}|max:{max_cap}|status:trimmed_optional|omitted_optional:{omitted}|telemetry:UNKNOWN");
+        compact_bytes(raw) - savings - compact_line(raw, "packet_budget=").len() as i64
+            + meta.len() as i64
+    };
+    let assert_capped_compact = |raw: &str, cap: i64, status: &str| {
+        let budget = compact_line(raw, "packet_budget=");
+        assert!(budget.starts_with("packet_budget=mode:adaptive|"), "{raw}");
+        assert!(
+            budget.contains(&format!("|max:{cap}|status:{status}|omitted_optional:")),
+            "{raw}"
+        );
+        let omitted = budget
+            .split('|')
+            .find_map(|s| s.strip_prefix("omitted_optional:"))
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        assert!(omitted > 0, "{raw}");
+        if status == "expanded_required" {
+            assert!(
+                compact_bytes(raw) > cap && budget.contains("|hint:expand_or_decompose|"),
+                "{raw}"
+            );
+        } else {
+            assert!(compact_bytes(raw) <= cap, "{raw}");
+        }
+        omitted
+    };
+    let (full_c, full_co, full_ce) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    let (bare_c, bare_co, bare_ce) = h.run_resume(&["--format", "compact"]);
+    assert_eq!(full_c, 2, "{full_co}\n{full_ce}");
+    assert_eq!(bare_c, 2, "{bare_co}\n{bare_ce}");
+    assert!(compact_line(&full_co, "packet_budget=").contains("|status:native_unbounded|"));
+    assert!(compact_line(&bare_co, "packet_budget=").contains("|status:native_unbounded|"));
+    assert!(compact_line(&full_co, "log_excerpt|T002|").contains(big_marker));
+    assert!(!bare_co.contains("log_excerpt|"));
+
+    let required_json = [
+        "requirements",
+        "invariants",
+        "decisions",
+        "remaining_criteria",
+        "blockers",
+        "artifact_refs",
+        "verified_receipts",
+        "next_action",
+    ];
+    let required_compact = [
+        "requirements=",
+        "invariants=",
+        "decisions=",
+        "remaining_criteria=",
+        "unproven_work=",
+        "refs=",
+        "verified_receipts=",
+        "next_action=",
+    ];
+    let assert_required_json = |packet: &JsonValue, raw: &str| {
+        for key in required_json {
+            assert_eq!(packet.get(key), full_log.get(key), "lost {key}: {raw}");
+        }
+        assert_default_findings(packet, &full_log, raw);
+        assert_eq!(
+            json_str(packet.get("log_excerpts").unwrap(), "_omitted"),
+            "(+1 omitted; see logs_dir)",
+            "{raw}"
+        );
+        assert!(
+            packet.get("log_excerpts").unwrap().get("T002").is_none(),
+            "{raw}"
+        );
+    };
+    let assert_required_compact = |raw: &str| {
+        assert_compact_findings(raw, &full_co);
+        for prefix in required_compact {
+            assert_eq!(
+                compact_line(raw, prefix),
+                compact_line(&full_co, prefix),
+                "{raw}"
+            );
+        }
+        assert!(
+            raw.contains("open_findings=count:8|")
+                && raw.contains("log_excerpt|_omitted|(+1 omitted; see logs_dir)")
+                && !raw.contains("log_excerpt|T002|"),
+            "{raw}"
+        );
+    };
+
+    // Independently prove required expansion at the supported minimum; this is
+    // not a successful trim-order witness.
+    set_adaptive_cap(min_cap);
+    let (exp_rc, expanded, raw_exp) =
+        h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
+    assert_eq!(exp_rc, 2, "{raw_exp}");
+    let exp_bytes = assert_capped_json(&expanded, &raw_exp, min_cap, "expanded_required");
+    assert_required_json(&expanded, &raw_exp);
+    let (exp_c, exp_co, exp_ce) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    assert_eq!(exp_c, 2, "{exp_co}\n{exp_ce}");
+    let exp_omitted_c = assert_capped_compact(&exp_co, min_cap, "expanded_required");
+    assert_required_compact(&exp_co);
+
+    // Compute the logs-only trim floor at MAX from native bare output plus
+    // the exact omission marker and budget metadata. Only choose the strict
+    // ranking witness when the floor fits; otherwise test the supported MAX
+    // against the separately measured fully trimmed minimum.
+    let omitted_json_field = r#","log_excerpts":{"_omitted":"(+1 omitted; see logs_dir)"}"#;
+    let omitted_compact_line = "log_excerpt|_omitted|(+1 omitted; see logs_dir)\n";
+    let json_priority_floor =
+        json_trim_floor(&no_log, no_log_bytes, -(omitted_json_field.len() as i64), 1);
+    let compact_priority_floor =
+        compact_trim_floor(&bare_co, -(omitted_compact_line.len() as i64), 1);
+    let midpoint_cap = |full: i64, bare: i64, floor: i64| {
+        assert!(
+            full - bare > 128,
+            "insufficient optional span: full={full}, bare={bare}"
+        );
+        (bare + (full - bare) / 2).max(floor).min(max_cap)
+    };
+    let tight_logs_budget = midpoint_cap(full_log_bytes, no_log_bytes, json_priority_floor);
+    let compact_cap = midpoint_cap(
+        compact_bytes(&full_co),
+        compact_bytes(&bare_co),
+        compact_priority_floor,
+    );
+    let json_expected_status = if json_priority_floor <= max_cap {
+        "trimmed_optional"
+    } else {
+        let omitted = json_i64(expanded.get("packet_budget").unwrap(), "omitted_optional").unwrap();
+        let minimum = json_trim_floor(&expanded, exp_bytes, 0, omitted);
+        eprintln!("F02 step10 JSON no-fit priority_floor={json_priority_floor} minimum={minimum} max={max_cap}");
+        if minimum > max_cap {
+            "expanded_required"
+        } else {
+            "trimmed_optional"
+        }
+    };
+    let compact_expected_status = if compact_priority_floor <= max_cap {
+        "trimmed_optional"
+    } else {
+        let minimum = compact_trim_floor(&exp_co, 0, exp_omitted_c);
+        eprintln!("F02 step10 compact no-fit priority_floor={compact_priority_floor} minimum={minimum} max={max_cap}");
+        if minimum > max_cap {
+            "expanded_required"
+        } else {
+            "trimmed_optional"
+        }
+    };
+    set_adaptive_cap(tight_logs_budget);
     let (tl_rc, j_trimmed_logs, raw_tl) =
         h.run_check_isolated_json(&["--resume-packet", "--include-logs"]);
     assert_eq!(tl_rc, 2, "{raw_tl}");
-    let tl_budget = j_trimmed_logs.get("packet_budget").unwrap();
-    assert_eq!(json_str(tl_budget, "mode"), "adaptive", "{raw_tl}");
-    assert_eq!(
-        json_str(tl_budget, "status"),
-        "trimmed_optional",
-        "{raw_tl}"
+    let tl_bytes = assert_capped_json(
+        &j_trimmed_logs,
+        &raw_tl,
+        tight_logs_budget,
+        json_expected_status,
     );
-    assert_eq!(
-        json_i64(tl_budget, "max_bytes"),
-        Some(tight_logs_budget),
-        "{raw_tl}"
-    );
-    assert!(
-        json_i64(tl_budget, "bytes").is_some_and(|n| n <= tight_logs_budget),
-        "{raw_tl}"
-    );
-    assert!(
-        j_trimmed_logs
-            .get("log_excerpts")
-            .and_then(|l| l.get("_omitted"))
-            .and_then(JsonValue::as_str)
-            .is_some_and(|s| s.contains("omitted")),
-        "optional log_excerpts must trim FIRST under tight budget (full={wl_bytes}, cap={tight_logs_budget}): {raw_tl}\nfull={raw_wl}"
-    );
-    let tl_of = json_str_array(j_trimmed_logs.get("open_findings").unwrap(), "summaries");
-    assert!(
-        tl_of.iter().any(|s| s.contains("R004:")) && tl_of.iter().any(|s| s.contains("R005:")),
-        "open_findings must survive when optional log_excerpts are trimmed: {raw_tl}"
-    );
-    let _ = fs::remove_file(h.repo.join(".b3/config.toml"));
+    assert_required_json(&j_trimmed_logs, &raw_tl);
+    if json_priority_floor <= max_cap {
+        assert_eq!(
+            json_i64(
+                j_trimmed_logs.get("packet_budget").unwrap(),
+                "omitted_optional"
+            ),
+            Some(1),
+            "{raw_tl}"
+        );
+        for key in ["completed", "evidence_attention", "open_findings"] {
+            assert_eq!(
+                j_trimmed_logs.get(key),
+                full_log.get(key),
+                "log-first priority lost {key}: {raw_tl}"
+            );
+        }
+    }
+    set_adaptive_cap(compact_cap);
+    let (trim_c, trim_co, trim_ce) = h.run_resume(&["--include-logs", "--format", "compact"]);
+    assert_eq!(trim_c, 2, "{trim_co}\n{trim_ce}");
+    let trim_omitted_c = assert_capped_compact(&trim_co, compact_cap, compact_expected_status);
+    assert_required_compact(&trim_co);
+    if compact_priority_floor <= max_cap {
+        assert_eq!(trim_omitted_c, 1, "{trim_co}");
+        for prefix in ["completed=", "evidence_attention=", "open_findings="] {
+            assert_eq!(
+                compact_line(&trim_co, prefix),
+                compact_line(&full_co, prefix),
+                "log-first priority lost {prefix}: {trim_co}"
+            );
+        }
+    }
+    eprintln!("F02 step10 root={} json_full={} json_bare={} cap={} json_trim={} json_expanded={} json_priority_floor={} json_omitted={} compact_full={} compact_bare={} compact_cap={} compact_trim={} compact_expanded={} compact_priority_floor={} compact_omitted={} pretty_full={} pretty_trim={} pretty_expanded={}", h.repo.to_string_lossy().len(), full_log_bytes, no_log_bytes, tight_logs_budget, tl_bytes, exp_bytes, json_priority_floor, json_i64(j_trimmed_logs.get("packet_budget").unwrap(), "omitted_optional").unwrap(), compact_bytes(&full_co), compact_bytes(&bare_co), compact_cap, compact_bytes(&trim_co), compact_bytes(&exp_co), compact_priority_floor, trim_omitted_c, raw_full_log.len(), raw_tl.len(), raw_exp.len());
+    fs::remove_file(&packet_config).unwrap();
 
     // Security checks below still inspect the default adaptive packet for leaks.
     // If an excerpt was omitted, require an explicit omission and the raw-log
