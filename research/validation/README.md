@@ -53,6 +53,14 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-7-regression-replay.md](v2-9-7-regression-replay.md) | T009 regression replay and root/sibling disposition |
 | [v2-9-7-integrated-audit.md](v2-9-7-integrated-audit.md) | T010 integrated cross-layer audit and public controls |
 | [v2-9-7-field-results.md](v2-9-7-field-results.md) | T011 field controls, host/platform evidence and limitations |
+| [v2-9-7-extension-pilot-prereg.md](v2-9-7-extension-pilot-prereg.md) | T021 frozen preregistration and public comparator |
+| [v2-9-7-t014-first-pass.md](v2-9-7-t014-first-pass.md) | T014 intent-first routing and bounded counterexample controls |
+| [v2-9-7-t015-impact-closure.md](v2-9-7-t015-impact-closure.md) | T015 lexical symbol coverage and consumer-closure guidance |
+| [v2-9-7-t016-root-siblings.md](v2-9-7-t016-root-siblings.md) | T016 semantic sibling disposition and historical evidence |
+| [v2-9-7-t017-consolidation.md](v2-9-7-t017-consolidation.md) | T017 frozen reviewer cohort and dependency-ordered consolidation |
+| [v2-9-7-t018-preservation.md](v2-9-7-t018-preservation.md) | T018 applicable witness binding and native proof controls |
+| [v2-9-7-t019-adversarial.md](v2-9-7-t019-adversarial.md) | T019 bounded material-risk counterexample review |
+| [v2-9-7-extension-pilot-results.md](v2-9-7-extension-pilot-results.md) | T020 paired public comparison, nonblind proxy and limitations |
 | [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | T013 prevalidation and pending final release-readiness checklist |
 | [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |
 
