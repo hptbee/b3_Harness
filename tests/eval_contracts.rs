@@ -6594,7 +6594,46 @@ fn v297_first_pass_intent_promotion_and_counterexample_binding() {
     }
     assert!(feature.find("Before fast path").unwrap() < feature.find("| Fast-path |").unwrap());
     assert!(feature.contains("Ship Scope.2") && feature.contains("no packet/resume/handoff"));
-    assert!(feature.contains("consequential/packetized work"));
+    let plan = feature
+        .lines()
+        .find(|line| line.starts_with("| Plan |"))
+        .unwrap();
+    assert!(
+        plan.contains("or inline only on unpromoted/unpacketized `XS`/`S`+`LOW`"),
+        "feature Plan must exclude promoted/packetized inline bypass"
+    );
+    let feature_build = feature
+        .lines()
+        .find(|line| line.starts_with("| Build |"))
+        .unwrap();
+    assert!(feature_build.contains("promoted/consequential/packetized work"));
+    let fast = solving
+        .lines()
+        .find(|line| line.starts_with("- **XS/S Low-Risk Fast Path:**"))
+        .unwrap();
+    assert!(fast.contains("`workflows/feature-implementation.md` Fast-path gates"));
+    assert!(fast.contains("`ship.md` as applicable"));
+    assert!(fast.contains("any Fast-path FULL trigger"));
+    let feature_fast = feature
+        .lines()
+        .find(|line| line.starts_with("| Fast-path |"))
+        .unwrap();
+    for token in [
+        "compatible model/effort",
+        "unproven closure",
+        "manifest/config",
+        "contract",
+        "cross-boundary",
+        "CI",
+        "final_review_required=false",
+    ] {
+        assert!(
+            feature_fast.contains(token),
+            "referenced Fast-path missing {token}"
+        );
+    }
+    assert!(build.contains("for promoted, consequential or packetized tasks"));
+    assert!(build.contains("Before editing promoted, consequential or packetized behavior"));
     assert!(repo_root()
         .join("tests/fixtures/v297/first-pass-cache.test.mjs")
         .is_file());

@@ -53,3 +53,22 @@ Initial native attempts lacked MSVC linker; the failed log E87579A9F1FC1B0AAD3F2
 - **L4** bounded deterministic discrimination: bad and narrow rejected, valid alternatives and preservation cases pass. Agent first-pass acceptance, escaped bugs, causal quality uplift, review rounds, actual tokens/cost and full lifecycle **EFFECTIVENESS_UNKNOWN / BEHAVIOR_UNVERIFIED**. The fixture is not evidence of production cache correctness and does not modify the frozen T021 oracle.
 
 AC1/AC2 supported within T014 scope; independent review and cumulative BATCH/FULL evidence remain Parent-owned pending shared checks (T020/T013). No independent self-certification, release, merge or platform-readiness claim.
+
+## Independent-review correction (superseding intermediate guidance only)
+
+Review of ccde48be7f40835fa67922bf419288adefae5e2e identified two activation/preservation defects: the feature workflow Plan still allowed an unconditional inline fallback and Build omitted explicitly promoted work; the compacted direct fast path dropped its authoritative feature/Ship gate reference, including model/effort compatibility and FULL trigger coverage. The expanded structural selector first reproduced the Plan gap (RC101, 0P/1F, "feature Plan must exclude promoted/packetized inline bypass", SHA-256 24D7F921948266F573AC1E69F3C6FDFCF539455D61411B92860901F30D961244).
+
+Correct the feature Plan to allow inline only when unpromoted/unpacketized XS/S LOW; explicitly include promoted work in feature Build and both applicability and pre-edit counterexample rules in the Build method. The direct skill now explicitly uses all feature Fast-path gates (Ship gates as applicable) and every listed FULL trigger, preserving compatible model/effort, final-review requirement, manifest/config, unproven closure, contract, cross-boundary, CI and native recommendations. This is a reference to the relevant gate row, not a nested workflow or extra lifecycle step. No old selector was relaxed. The new exact selector asserts row-specific requirements and the referenced guard predicates.
+
+| Post-review rerun | Actual outcome | External SHA-256 |
+| --- | --- | --- |
+| Exact selector after correction | RC0, 1P/0F (31 filtered) | 4BE146DB5E1F33D59F9DDBBF86FEB5206CE202F998DE7AF65EB48E3E10DA905B |
+| Reintroduce unconditional Plan inline bypass | RC101, intended assertion | 07EEDBD791DB2C87D1775FBFDDC2930A004BFAD936B27622AD7D0E700338EFCB |
+| Replace all FULL triggers with contract/CI subset | RC101, intended `fast.contains("any Fast-path FULL trigger")` assertion | 5B55246D68566B60A64F914E0B0C4FDEF4EAC0509BBF726CEA8A74C89EA93832 |
+| Restore both files byte-identically; exact selector again | RC0, 1P/0F (31 filtered) | 4BE146DB5E1F33D59F9DDBBF86FEB5206CE202F998DE7AF65EB48E3E10DA905B |
+| Full `eval_contracts` | RC0, 32/32 PASS, zero fail/ignored/filtered, 63.45s | 14B1EAF172D69421517CE9625CD64D4A7FCBC3B7385C968108053CF3C1F8B5F8 |
+| Strict native context | RC0, 13,567 B always-on; 0 warnings; skill 3998 B (LF) <= 4000 B | EF5734887C87C1E4DC5CB618FBB5AFCF767D9D2BCFB06F73564939672DEAB433 |
+| Pinned formatting check | RC0 | E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 |
+| Pinned Clippy exact test target, deny warnings | RC0 | 574320036154FFD9CCE42279E98349BD5B48DAA217FCB3B3CFEE84260152825E |
+
+Replayed all four Node TAP variant commands on unchanged public fixture; 20 selected, 16P/4 intended F, 0 skipped/cancelled/TODO, same failure identities and outcome boundaries as above. Raw immutable post-review SHA-256: bad RC1 2P/3F 021F6D972D7D873468E6D778429BCFCBD4D3766BD84DCFC92B34581EF1BD9D25; narrow RC1 4P/1F 959D36F95F4F9A35A0C6AC3AFEBB3AB7E8F339323BB0C40DEDBCC55F361830A8; reference RC0 5P/0F 5C6A1D7054806D0977C3F2DDFE707BFBAED4F4C3DA9FDE552F0DA2E19EE9A274; alternate RC0 5P/0F DF816ED0A64975494C5101CF0BCF8B3BF4440D86689FF1E9085A20CCFE38BAFE. These reruns supersede intermediate guidance evidence for the corrected candidate; prior evidence remains historical. L1-L4 scope and effectiveness limitations unchanged; Parent still owns independent final review and cumulative gates.
