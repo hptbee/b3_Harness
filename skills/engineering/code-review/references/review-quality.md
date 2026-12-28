@@ -83,6 +83,7 @@ For every meaningful fix:
 - Compare pre-fix and post-fix behavior; confirm the original defect is resolved and previously valid behavior remains intact.
 - Check for newly introduced failure modes, affected downstream callers, and interactions across batched fixes.
 - Verify both positive and negative controls; prefer RED-to-GREEN regression proof when reproducible. Never weaken assertions or alter expected behavior solely to get green tests.
+- **Acceptance per finding:** Map the original failing witness, applicable preservation controls, and confirmed sibling paths/valid lookalikes to actual case identities, outcomes, exact candidate and fresh evidence (receipt where required). State why an otherwise expected witness is inapplicable; no universal three tests. Rerun affected witnesses on drift or prove evidence reuse. Missing required witness leaves the edit `FIXED` and evidence `UNVERIFIED`, never `VERIFIED` or resolved by a generic green check. This does not replace independent review or ledger gates.
 - Use delta-first review with impact expansion: skip unrelated unchanged work, **but invalidate and re-review previously reviewed files whenever a shared contract or invariant changes**.
 
 For standalone follow-up `/b3-review`:
