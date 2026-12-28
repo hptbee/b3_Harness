@@ -112,7 +112,28 @@ For each fix, link the failing and passing cases to the revisions tested and ide
 
 Starting with v2.9.7, representative live IDE workflow validation for Cursor, Codex, Claude Code and Antigravity is OPTIONAL. For this campaign its status is **DEFERRED_BY_OWNER / NOT_VERIFIED**; do not run live IDE workflows. Missing optional live IDE evidence alone does not block release readiness and must not be reported as PASS. Recommend live validation where relevant to host integration changes or major releases; making it mandatory again requires explicit owner approval.
 
-Required platform validation, including macOS, remains a separate mandatory release gate. Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required. Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver. See [CI architecture](ci-architecture.md) and [evaluation](evaluation.md) for evidence boundaries.
+Windows and Linux native validation are always mandatory. macOS native validation is conditional for local release readiness, assessed against actual distribution targets, the exact cumulative candidate and stronger applicable contracts. Use source and behavior analysis, not filenames, labels, or assumptions that all Unix platforms behave alike.
+
+| Local release policy case | Applicability | Missing evidence disposition |
+| --- | --- | --- |
+| Windows native | REQUIRED | BLOCK |
+| Linux native | REQUIRED | BLOCK |
+| macOS prebuilt binary or platform-specific package | REQUIRED | BLOCK |
+| macOS-specific runtime or filesystem behavior change | REQUIRED | BLOCK |
+| Material macOS case-sensitivity change | REQUIRED | BLOCK |
+| macOS-specific executable resolution, permissions or path handling change | REQUIRED | BLOCK |
+| macOS-specific installation, rollback or adapter integration change | REQUIRED | BLOCK |
+| Confirmed macOS regression | REQUIRED | BLOCK |
+| Material platform-dependent behavior not established by Windows/Linux evidence | REQUIRED | BLOCK |
+| Stronger applicable release contract | REQUIRED | BLOCK |
+| Material macOS applicability uncertain | UNRESOLVED | BLOCK |
+| No macOS trigger, with source-backed rationale | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED |
+| Optional representative live IDE workflows | NOT_REQUIRED | DEFERRED_BY_OWNER / NOT_VERIFIED |
+| Contradictory platform claims and release assets | UNRESOLVED | BLOCK |
+
+A documentation-only or test-only change does not itself require macOS; assess its actual effect alongside all other candidate changes. Any mandatory trigger takes precedence; investigate material uncertainty and keep readiness blocked until resolved. Record actual `MACOS_NATIVE`, `MACOS_REQUIRED` and `MACOS_DISPOSITION` for the exact candidate. When no trigger applies, record NOT_VERIFIED, false and DEFERRED_WITH_RATIONALE with the source-backed decision; this is not a native PASS. When applicable, run native macOS validation or record NOT_VERIFIED and block readiness. Cross-compilation, Windows/Linux results, inspection or a skipped suite cannot establish native macOS PASS.
+
+Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required. Preserve MSRV, packaging, installation, upgrade and rollback, and exact-candidate evidence. A local decision does not weaken the configured hosted CI/release contract, including its macOS matrix and required release assets. Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver. See [CI architecture](ci-architecture.md) and [evaluation](evaluation.md) for evidence boundaries.
 
 ### Proposed follow-up milestones
 

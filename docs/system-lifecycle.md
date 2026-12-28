@@ -100,7 +100,7 @@ Rejected candidates belong in `research/rejected/` (or a personal lesson labeled
 | Standalone agent runtime / generic CLI runtime adapter | **Deferred (`decision-021`)**; current orchestration is executed by the active coding-agent host. A public mock-based adapter contract remains conditional Phase 6 roadmap work until a concrete external runtime demonstrates an unmet need. |
 | Measured token/cost advantage over host baseline | **Not verified**; static context caps are measured, end-to-end billed usage and cost per verified task have no established benchmark. |
 
-From v2.9.7, representative live IDE workflow validation is OPTIONAL under the [release validation policy](roadmap.md#release-validation-policy); unavailable live results remain NOT_VERIFIED. This does not waive required platform validation, including macOS, or any native adapter, verification or security gate.
+From v2.9.7, representative live IDE workflow validation is OPTIONAL under the [release validation policy](roadmap.md#release-validation-policy); unavailable live results remain NOT_VERIFIED. This does not waive required platform validation (Windows/Linux mandatory, macOS conditional under that policy) or any native adapter, verification or security gate.
 
 Do not skip Research → Synthesis when adding more skills. Do not tell agents the review loop is unspecified: the procedure exists; product-repo exercise and host isolation remain unverified.
 
