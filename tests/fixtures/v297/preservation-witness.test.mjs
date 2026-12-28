@@ -66,6 +66,14 @@ if (stage !== undefined) {
     const fixer = read('agents/b3-fixer.md');
     assert.match(fixer, /verification\/SKILL\.md/);
     assert.match(fixer, /review-quality\.md/);
+    const producer = fixer.split('4. Map edits to IDs:')[1];
+    assert.ok(producer, 'fixer acceptance rule');
+    for (const phrase of ['review-quality.md', 'section 6', 'verify_cmd', '--reuse-from',
+      'applicable', 'candidate', 'case identities', 'FIXED', 'UNVERIFIED', 'VERIFIED only',
+      'Never emit']) {
+      assert.ok(producer.includes(phrase), 'fixer producer: ' + phrase);
+    }
+    assert.ok(!producer.includes('VERIFIED` on green check'), 'generic green upgrade');
     assert.match(read('commands/b3-review.md'), /review-quality\.md/);
     assert.match(read('workflows/ship.md'), /review-quality\.md/);
     assert.match(read('workflows/research-ship.md'), /review-quality\.md/);
