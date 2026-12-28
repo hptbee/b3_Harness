@@ -6546,3 +6546,56 @@ fn v293_pr_b1_minimal_sufficient_change_contracts() {
         );
     }
 }
+
+#[test]
+fn v297_first_pass_intent_promotion_and_counterexample_binding() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let solving = read_lf("skills/engineering/problem-solving/SKILL.md");
+    let build = read_lf("skills/engineering/problem-solving/references/build-method.md");
+    let feature = read_lf("workflows/feature-implementation.md");
+    let ship = read_lf("workflows/ship.md");
+    let direct = read_lf("commands/b3-implement.md");
+
+    assert!(direct.contains("skips `workflows/feature-implementation.md`"));
+    assert!(direct.contains("skills/engineering/problem-solving/SKILL.md"));
+    let promotion = solving
+        .find("Before fast path")
+        .expect("missing intent-first promotion");
+    assert!(promotion < solving.find("XS/S Low-Risk Fast Path").unwrap());
+    for token in [
+        "standalone promotes XS/S LOW to detailed per Ship Scope.2",
+        "API/contract/schema/auth/migration/concurrency/data-integrity/prod/new layer/subsystem/cache/custom algo or parser",
+        "recheck gates",
+        "reports drift/missing to Parent",
+        "Worker drift blocks affected edits.",
+        "no promotion/packet/resume/handoff",
+        "Promoted, consequential or packetized work requires",
+        "else inline (`XS`/`S`+`LOW`) if unpromoted/unpacketized",
+    ] {
+        assert!(solving.contains(token), "problem-solving missing {token}");
+    }
+    assert!(ship.contains("API/contract/schema/auth/migration/concurrency/data-integrity/prod/new layer/subsystem/cache/custom algo or parser"));
+    for token in [
+        "consequential or packetized",
+        "1-3 realistic counterexamples",
+        "Before editing",
+        "implementation and check choice",
+        "independently",
+        "no mandatory reasoning transcript",
+        "clear `XS`/`S`+`LOW` fast-path",
+        "trimmed hint must never remove a required check",
+    ] {
+        assert!(build.contains(token), "Build method missing {token}");
+    }
+    assert!(feature.find("Before fast path").unwrap() < feature.find("| Fast-path |").unwrap());
+    assert!(feature.contains("Ship Scope.2") && feature.contains("no packet/resume/handoff"));
+    assert!(feature.contains("consequential/packetized work"));
+    assert!(repo_root()
+        .join("tests/fixtures/v297/first-pass-cache.test.mjs")
+        .is_file());
+}

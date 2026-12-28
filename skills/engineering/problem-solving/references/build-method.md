@@ -1,6 +1,6 @@
 # Shared Build Method (On-Demand)
 
-Loaded from `problem-solving/SKILL.md` Build step for consequential or packetized tasks. Skip on clear `XS`/`S`+`LOW` fast-path edits (preserve escalation for risky one-line changes). Keep test design in `testing-strategy` and evidence rules in `verification`.
+Loaded from `problem-solving/SKILL.md` Build step for consequential or packetized tasks, inline or dispatched. Skip on clear `XS`/`S`+`LOW` fast-path edits only after intent promotion is ruled out (Ship Scope.2); if a packet signals higher intent/risk than its assigned route, report drift to Parent before affected edits. Keep test design in `testing-strategy` and evidence rules in `verification`.
 
 ## 1. Context, Identity & Contract Reuse
 
@@ -10,10 +10,10 @@ Loaded from `problem-solving/SKILL.md` Build step for consequential or packetize
 
 ## 2. Prevent the Wrong Implementation
 
-Before editing consequential behavior (no mandatory reasoning transcript):
+Before editing consequential or packetized behavior (no mandatory reasoning transcript):
 1. Establish **what must change** and **what must remain true**.
 2. Inspect the relevant caller, state owner or side effect, and nearest existing pattern.
-3. Identify a plausible wrong implementation and the smallest observation that distinguishes it from the required result.
+3. Identify 1-3 realistic counterexamples: plausible wrong implementations and the smallest observations distinguishing them from the required result. Reuse applicable planning pre-mortem/failure-mode witnesses; let them influence implementation and check choice.
 4. Derive the expected outcome independently of the new code.
 
 Implement the **smallest complete observable behavior** (correctness and safety take precedence over brevity; keep routine low-risk changes lightweight):
