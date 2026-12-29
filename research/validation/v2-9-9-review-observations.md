@@ -1,6 +1,8 @@
-# v2.9.9 - Future self-evaluation observations from v2.9.6 review
+# v2.9.10 - Self-evaluation observations from the v2.9.6 review
 
-**Status: INVESTIGATE / LOW / non-blocking.** Origin: independent review of [PR #148](https://github.com/hptbee/b3_Harness/pull/148), reviewed candidate `46d9a78bd2dbb66b3704fdc1f1495f03b7a062de`. The owner accepted these as future investigation for v2.9.9; neither is a release blocker or a production runtime defect. No implementation commitment. The published [v2.9.6 release](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) is separately bound to `ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78`.
+**INVESTIGATE / LOW / non-blocking.** Independent review of [PR #148](https://github.com/hptbee/b3_Harness/pull/148) raised these observations on candidate `46d9a78bd2dbb66b3704fdc1f1495f03b7a062de`. The published [v2.9.6 release](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) is separately bound to `ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78`.
+
+The filename preserves the original v2.9.9 assignment for historical links. [Decision 030](../decisions/decision-030-post-v2-9-7-roadmap.md) moves both investigations to [v2.9.10](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality). Neither observation is a release blocker, a confirmed production defect or a commitment to change behavior.
 
 ## OBS-01 - Experimental order distribution balance
 
@@ -14,4 +16,4 @@
 - **Future investigation:** Examine exact source/suite-qualified test identity, anchor/escape semantics, nested suites and duplicate names, Node runner version differences, expected versus observed identities, and narrow execution isolation.
 - **Acceptance for any future change:** Use positive and negative substring collisions, duplicate/nested suite names, regex metacharacters, valid alternate passing controls and expected failures across supported Node versions. Prove selected identities and expected observation boundaries without losing legitimate historical replay behavior or weakening failure attribution. Distinguish a narrower execution measurement from overall replay correctness.
 
-Keep these in the [v2.9.9 self-evaluation roadmap](../../docs/roadmap.md#v299--harness-self-evaluation). The v2.9.7 recurrence-prevention, v2.9.8 efficiency and v3.0 RC/stable boundaries remain unchanged.
+Record any new observations separately from the historical replay results.

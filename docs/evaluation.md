@@ -190,3 +190,16 @@ Equivalently, `Efficiency (proposed) = Verified useful results / Total execution
 | Tiny, overhead-dominated tasks (e.g., 1–2 small edits or single-file fix) | Sequential | Orchestration, wave checks, and Context Packet overhead exceed any concurrency gain |
 | 2+ disjoint medium/large modules with worktree/path isolation | Bounded parallel wave | Independent writes/reads amortize coordination overhead and reduce wall-clock latency |
 | Partially conflicting tasks (shared contracts, ledgers, or overlapping `watched_paths`) | Partitioned sub-waves + single-writer integration | Independent slices run concurrently; shared-state updates serialize to avoid rework and `WAVE_CONFLICT` |
+
+### Matched task pilot
+
+The [roadmap](roadmap.md#proposed-follow-up-milestones) separates two questions. For v2.9.9 compare B3 before and after **one optimization**. For v2.9.10 compare **the same host with and without B3**. Keep the two comparisons separate. This proposed pilot is optional and has no results yet.
+
+Start with six anonymized tasks per comparison, one attempt per arm per task (12 initial attempts). Include two small fixes, an asynchronous UI race, an API change affecting an unchanged consumer, a multi-module refactor and recovery after interruption. Use public substitutes where needed. Keep private source, transcripts and usage logs out of the repository.
+
+1. Freeze the starting SHA, requirements, allowed paths, expected behavior and independent checks. Match the host, model, effort, tools and budget. Isolate workspaces, vary arm order and record the actual order. Reserve fresh cases for follow-up.
+2. Save each candidate before review, after internal remediation and at independent acceptance. Record the outcome at each available stage. Count a corrective round when review leads to edits and another check. Track review-only reruns and reviewer calls separately.
+3. Have an independent grader compare the same cases, including valid alternatives and previously working consumers. Claim blinding only when isolation is demonstrated. Track confirmed unique defects that escaped review, new regressions introduced by fixes and recurrences after a verified repair.
+4. Report first-pass and final acceptances against all assigned tasks per arm. Show missing attempts, retries, interventions and matched ties. Include failed attempts in total cost. With zero verified completions the cost per result is undefined. Missing usage stays `UNKNOWN`.
+
+Treat a small pilot as descriptive. If live attempts are unavailable, report only what deterministic replay exercised. The [v2.9.7 pilot](#v297-public-implementation-comparison) did not measure end-to-end review rounds.
