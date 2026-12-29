@@ -61,7 +61,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-7-t018-preservation.md](v2-9-7-t018-preservation.md) | T018 applicable witness binding and native proof controls |
 | [v2-9-7-t019-adversarial.md](v2-9-7-t019-adversarial.md) | T019 bounded material-risk counterexample review |
 | [v2-9-7-extension-pilot-results.md](v2-9-7-extension-pilot-results.md) | T020 paired public comparison, nonblind proxy and limitations |
-| [v2-9-7-t022-capacity-amendment.md](v2-9-7-t022-capacity-amendment.md) | T022 read-only capacity proposal; actual trusted owner amendment remains blocked. |
+| [v2-9-7-t022-capacity-amendment.md](v2-9-7-t022-capacity-amendment.md) | T022 historical capacity proposal and owner-revised Adaptive Review Budget evidence. |
 | [v2-9-7-t023-platform-policy.md](v2-9-7-t023-platform-policy.md) | T023 conditional platform policy, deterministic controls and provisional applicability. |
 | [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | T013 prevalidation and pending final release-readiness checklist |
 | [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |

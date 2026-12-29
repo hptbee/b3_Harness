@@ -6,6 +6,8 @@ Owner-approved local policy revision for v2.9.7 onward. Windows and Linux native
 
 This increment changes documentation and executable documentation-contract tests, not runtime code, configuration, native adapter implementation, bootstrap scripts or hosted workflows. Mandatory MSRV, packaging/install/upgrade/rollback, security, verification, authorization, independent review and exact-candidate freshness are unchanged. T013 must make the final decision on the actual integrated candidate, not these isolated policy checks.
 
+> **2026-12-29 owner decision (v2.9.7 only):** MACOS_NATIVE=NOT_VERIFIED; MACOS_EXECUTION=DEFERRED_BY_OWNER; EXCEPTION_SCOPE=v2.9.7 ONLY. The historical material filesystem finding below and stronger independent publication contracts remain; no native PASS, general policy change or macOS CI waiver. Missing actual macOS execution alone is not an active local owner-readiness blocker for this version.
+
 ## Preliminary cumulative platform-impact assessment
 
 Read-only source comparison of historical candidate f2601fd31d390322fee367b9de7db64341f0dc98 against ba01640f920a6105a583ca28a331fd591fb74796, before T022. Review all relevant final changes again after integration and confirm the intended distribution; a configured matrix is not evidence of published assets.
