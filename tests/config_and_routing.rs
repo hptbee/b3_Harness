@@ -4764,6 +4764,100 @@ fn v298_f01_nested_absent_validation_directories_are_not_left_behind() {
 }
 
 #[test]
+fn v298_r02_concurrent_cli_waiter_survives_optional_directory_cleanup() {
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new("v298-r02-waiter");
+    for scope in ["personal", "project"] {
+        for preexisting in [false, true] {
+            let root = tmp.path.join(format!("{scope}-{preexisting}"));
+            let (home, repo, target, dep) = if scope == "personal" {
+                let h = root.join("z-home");
+                let r = root.join("a-repo/deep");
+                (h.clone(), r.clone(), h.join(".b3"), r.join(".b3"))
+            } else {
+                let h = root.join("a-home/deep");
+                let r = root.join("z-repo");
+                (h.clone(), r.clone(), r.join(".b3"), h.join(".b3"))
+            };
+            if scope == "project" {
+                clone_seeded_git_repo(&repo);
+            }
+            fs::create_dir_all(&target).unwrap();
+            if preexisting {
+                fs::create_dir_all(&dep).unwrap();
+            }
+            let config = target.join("config.toml");
+            fs::write(
+                &config,
+                "[models]\nrouting = \"adaptive\"\n[planning]\nclarification_gate = true\n",
+            )
+            .unwrap();
+            let held = target.join(".b3-config.write-lock");
+            let dependency_lock = dep.join(".b3-config.write-lock");
+            fs::write(&held, "fixture-held").unwrap();
+            let invoke = |key: &str, value: &str| {
+                run_cfg(
+                    &[
+                        "config",
+                        "set",
+                        "--scope",
+                        scope,
+                        "--user-home",
+                        home.to_str().unwrap(),
+                        "--repo-root",
+                        repo.to_str().unwrap(),
+                        key,
+                        value,
+                    ],
+                    Some(&root),
+                    &[],
+                )
+            };
+            let started = Barrier::new(2);
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| invoke("models.routing", "fixed"));
+                // A has acquired the validation dependency and is blocked
+                // by the fixture-held target lock. Observe the real lock,
+                // not merely the passage of time.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dependency_lock.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    dependency_lock.is_file(),
+                    "creator did not prepare dependency"
+                );
+                let b = s.spawn(|| {
+                    started.wait();
+                    invoke("planning.clarification_gate", "false")
+                });
+                started.wait();
+                // Give the CLI waiter an opportunity to observe the lock.
+                // The private unit witness fixes the exact interleaving;
+                // this is the actual process-level preservation control.
+                std::thread::sleep(Duration::from_millis(200));
+                fs::remove_file(&held).unwrap();
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a.0, 0, "{a:?}");
+            assert_eq!(b.0, 0, "{b:?}");
+            let content = fs::read_to_string(config).unwrap();
+            assert!(content.contains("routing = \"fixed\""), "{content}");
+            assert!(content.contains("clarification_gate = false"), "{content}");
+            assert!(!held.exists() && !dependency_lock.exists());
+            if preexisting {
+                assert!(dep.is_dir());
+            } else if dep.exists() {
+                // If the waiter acquired the marker before creator cleanup,
+                // only an empty, unowned directory can safely remain.
+                assert_eq!(fs::read_dir(&dep).unwrap().count(), 0);
+            }
+        }
+    }
+}
+#[test]
 fn v298_f01_concurrent_cli_updates_and_cross_layer_validation() {
     use std::sync::Barrier;
     let tmp = TempDirGuard::new("v298-config-pairs");

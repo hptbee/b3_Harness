@@ -2894,28 +2894,50 @@ fn optional_config_has_regular_file_ancestor(path: &Path) -> bool {
     false
 }
 
+#[derive(Debug)]
+enum ConfigLockAttemptError {
+    DirectoryDisappeared(B3Error),
+    Fatal(B3Error),
+}
+
+impl ConfigLockAttemptError {
+    fn directory_io(error: std::io::Error, diagnostic: B3Error) -> Self {
+        if error.kind() == ErrorKind::NotFound {
+            Self::DirectoryDisappeared(diagnostic)
+        } else {
+            Self::Fatal(diagnostic)
+        }
+    }
+}
+
+impl From<B3Error> for ConfigLockAttemptError {
+    fn from(error: B3Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
 fn config_mutation_lock_path(
     dest: &Path,
     created: &mut CreatedConfigDirs,
-) -> Result<PathBuf, B3Error> {
+) -> Result<PathBuf, ConfigLockAttemptError> {
     if dest
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(CONFIG_WRITE_LOCK))
     {
-        return Err(fail(
+        return Err(ConfigLockAttemptError::Fatal(fail(
             "CONFIG_FAIL: config path is reserved for the write lock",
             1,
-        ));
+        )));
     }
     if path_has_reparse(dest) {
-        return Err(fail(
+        return Err(ConfigLockAttemptError::Fatal(fail(
             format!(
                 "CONFIG_FAIL: refusing symlink/reparse config path at {}",
                 dest.display()
             ),
             1,
-        ));
+        )));
     }
     let parent = dest
         .parent()
@@ -2925,42 +2947,67 @@ fn config_mutation_lock_path(
     let missing: Vec<_> = parent.ancestors().take_while(|p| !p.is_dir()).collect();
     for dir in missing.into_iter().rev() {
         if path_has_reparse(dir) {
-            return Err(fail(
+            return Err(ConfigLockAttemptError::Fatal(fail(
                 format!(
                     "CONFIG_FAIL: refusing symlink/reparse config directory {}",
                     dir.display()
                 ),
                 1,
-            ));
+            )));
         }
         match fs::create_dir(dir) {
             Ok(()) => created.0.push(dir.to_path_buf()),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // The creator may remove the directory between create_dir
+                // returning AlreadyExists and our recheck. Only a concrete
+                // NotFound recheck is a retry; reject files and unsafe links.
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) if meta.is_dir() && !is_reparse_or_symlink_meta(&meta) => {}
+                    Err(recheck) => {
+                        let diagnostic = fail(
+                            format!(
+                                "CONFIG_FAIL: cannot inspect config directory {}: {recheck}",
+                                dir.display()
+                            ),
+                            1,
+                        );
+                        return Err(ConfigLockAttemptError::directory_io(recheck, diagnostic));
+                    }
+                    Ok(_) => {
+                        return Err(ConfigLockAttemptError::Fatal(fail(
+                            format!("CONFIG_FAIL: cannot create {}: {e}", dir.display()),
+                            1,
+                        )));
+                    }
+                }
+            }
             Err(e) => {
-                return Err(fail(
+                let diagnostic = fail(
                     format!("CONFIG_FAIL: cannot create {}: {e}", dir.display()),
                     1,
-                ));
+                );
+                return Err(ConfigLockAttemptError::directory_io(e, diagnostic));
             }
         }
     }
     if path_has_reparse(dest) {
-        return Err(fail(
+        return Err(ConfigLockAttemptError::Fatal(fail(
             format!(
                 "CONFIG_FAIL: refusing symlink/reparse config path at {}",
                 dest.display()
             ),
             1,
-        ));
+        )));
     }
     let canonical = fs::canonicalize(parent).map_err(|e| {
-        fail(
+        let diagnostic = fail(
             format!(
                 "CONFIG_FAIL: cannot resolve config directory {}: {e}",
                 parent.display()
             ),
             1,
-        )
+        );
+        ConfigLockAttemptError::directory_io(e, diagnostic)
     })?;
     #[cfg(windows)]
     let canonical = PathBuf::from(crate::fs::normalize_abs_path_str(&canonical));
@@ -2971,7 +3018,7 @@ impl ConfigMutationGuard {
     fn acquire(
         path: PathBuf,
         created_dirs: std::sync::Arc<CreatedConfigDirs>,
-    ) -> Result<Self, B3Error> {
+    ) -> Result<Self, ConfigLockAttemptError> {
         let path_ref = &path;
         let token = format!(
             "{}-{}\n",
@@ -2984,10 +3031,10 @@ impl ConfigMutationGuard {
         for _ in 0..200 {
             match fs::symlink_metadata(path_ref) {
                 Ok(m) if !m.is_file() || is_reparse_or_symlink_meta(&m) => {
-                    return Err(fail(
+                    return Err(ConfigLockAttemptError::Fatal(fail(
                         format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
                         1,
-                    ));
+                    )));
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -2998,20 +3045,20 @@ impl ConfigMutationGuard {
                     continue;
                 }
                 Err(e) => {
-                    return Err(fail(
+                    return Err(ConfigLockAttemptError::Fatal(fail(
                         format!(
                             "CONFIG_FAIL: cannot inspect config write lock {}: {e}",
                             path.display()
                         ),
                         1,
-                    ));
+                    )));
                 }
             }
             if path_has_reparse(path_ref) {
-                return Err(fail(
+                return Err(ConfigLockAttemptError::Fatal(fail(
                     format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
                     1,
-                ));
+                )));
             }
             match OpenOptions::new()
                 .write(true)
@@ -3022,13 +3069,13 @@ impl ConfigMutationGuard {
                     if let Err(e) = f.write_all(token.as_bytes()) {
                         drop(f);
                         let _ = fs::remove_file(path_ref);
-                        return Err(fail(
+                        return Err(ConfigLockAttemptError::Fatal(fail(
                             format!(
                                 "CONFIG_FAIL: cannot write config lock {}: {e}",
                                 path.display()
                             ),
                             1,
-                        ));
+                        )));
                     }
                     return Ok(Self {
                         path,
@@ -3040,24 +3087,25 @@ impl ConfigMutationGuard {
                 #[cfg(windows)]
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
                 Err(e) => {
-                    return Err(fail(
+                    let diagnostic = fail(
                         format!(
                             "CONFIG_FAIL: cannot acquire config lock {}: {e}",
                             path.display()
                         ),
                         1,
-                    ));
+                    );
+                    return Err(ConfigLockAttemptError::directory_io(e, diagnostic));
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        Err(fail(
+        Err(ConfigLockAttemptError::Fatal(fail(
             format!(
                 "CONFIG_FAIL: config write lock held at {}; wait for the active command or remove it manually only after confirming no B3 writer is running",
                 path.display()
             ),
             1,
-        ))
+        )))
     }
 }
 
@@ -3067,6 +3115,28 @@ impl ConfigMutationGuard {
 pub(crate) fn acquire_config_mutation_locks(
     targets: &[&Path],
 ) -> Result<Vec<ConfigMutationGuard>, B3Error> {
+    // A cooperating writer may remove its validation-only directories
+    // between preparation and acquisition. Rebuild the entire ordered
+    // lock set after that specific IO failure, never after contention or
+    // a permission/unsafe-path error. Each failed attempt drops its guards
+    // and owned empty directories before the next attempt.
+    const MAX_ATTEMPTS: usize = 4;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match acquire_config_mutation_locks_once(targets) {
+            Ok(locks) => return Ok(locks),
+            Err(ConfigLockAttemptError::DirectoryDisappeared(error)) if attempt == MAX_ATTEMPTS => {
+                return Err(error);
+            }
+            Err(ConfigLockAttemptError::DirectoryDisappeared(_)) => {}
+            Err(ConfigLockAttemptError::Fatal(error)) => return Err(error),
+        }
+    }
+    unreachable!("bounded acquisition loop always returns on last attempt")
+}
+
+fn acquire_config_mutation_locks_once(
+    targets: &[&Path],
+) -> Result<Vec<ConfigMutationGuard>, ConfigLockAttemptError> {
     let mut created = CreatedConfigDirs::default();
     let mut paths = targets
         .iter()
@@ -3925,6 +3995,68 @@ pub fn run_config_cli(
 mod tests {
     use super::*;
 
+    #[test]
+    fn v298_r02_prepared_waiter_rebuilds_after_directory_cleanup() {
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("cfg-r02");
+        let target = tmp.join("z-existing/config.toml");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let dependency = tmp.join("a-missing/deep/.b3/config.toml");
+        let owner = acquire_config_mutation_locks(&[&dependency]).unwrap();
+
+        // Prepare while the creator holds its lock, then drop the creator
+        // before the waiter attempts acquisition. This witnesses the exact
+        // disappearance without any scheduling or timing dependency.
+        let mut dirs = CreatedConfigDirs::default();
+        let path = config_mutation_lock_path(&dependency, &mut dirs).unwrap();
+        assert!(dirs.0.is_empty());
+        drop(owner);
+        assert!(!dependency.parent().unwrap().exists());
+        let attempt = ConfigMutationGuard::acquire(path, std::sync::Arc::new(dirs));
+        assert!(matches!(
+            attempt,
+            Err(ConfigLockAttemptError::DirectoryDisappeared(_))
+        ));
+        let locks = acquire_config_mutation_locks(&[&target, &dependency]).unwrap();
+        assert_eq!(locks.len(), 2);
+        assert!(dependency
+            .parent()
+            .unwrap()
+            .join(CONFIG_WRITE_LOCK)
+            .is_file());
+        drop(locks);
+        assert!(!tmp.join("a-missing").exists());
+        assert!(target.parent().unwrap().is_dir());
+        assert!(matches!(
+            ConfigLockAttemptError::directory_io(
+                std::io::Error::from(ErrorKind::PermissionDenied),
+                fail("permission denied", 1),
+            ),
+            ConfigLockAttemptError::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn v298_r02_cleanup_never_deletes_unowned_waiter_directory() {
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("cfg-r02-owner");
+        let dest = tmp.join("dependency/.b3/config.toml");
+        let owner = acquire_config_mutation_locks(&[&dest]).unwrap();
+        // Retain the creator's cleanup Arc to deterministically pause
+        // between releasing its marker and attempting directory removal.
+        let cleanup = owner[0]._created_dirs.clone();
+        drop(owner);
+        let waiter = acquire_config_mutation_locks(&[&dest]).unwrap();
+        assert!(waiter[0]._created_dirs.0.is_empty());
+        let lock = waiter[0].path.clone();
+        let token = fs::read_to_string(&lock).unwrap();
+        drop(cleanup);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), token);
+        drop(waiter);
+        assert!(!lock.exists());
+        // The original creator could not remove a nonempty directory;
+        // the waiter cannot safely claim ownership of an existing directory.
+        // An empty directory may conservatively remain in this interleaving.
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 0);
+    }
     #[test]
     fn v298_config_mutation_guard_owns_only_its_token_and_deduplicates_directory() {
         let root = std::env::temp_dir().join(format!(
