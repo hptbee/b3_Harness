@@ -4,9 +4,9 @@ B3 uses a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `ag
 
 ## Release availability
 
-Use the [v2.9.6 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) to choose an installation path. The [release workflow](../.github/workflows/release.yml) lists four build targets. Only **Windows x64** (`x86_64-pc-windows-msvc`) has a published binary for this tag. Keep a matching canonical checkout (`B3_HOME`) for the rules, skills and workflows that `b3 sync` and `b3 install` use.
+Use the [v2.9.7 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7) to choose an installation path. The [release workflow](../.github/workflows/release.yml) lists four build targets. Only **Windows x64** (`x86_64-pc-windows-msvc`) has a published binary for this tag. Keep a matching canonical checkout (`B3_HOME`) for the rules, skills and workflows that `b3 sync` and `b3 install` use. The [v2.9.7 tag](https://github.com/hptbee/b3_Harness/tree/v2.9.7) resolves to `6e0523afe25e037a76e74c4488ae7110a3fdc35f`. Windows and Linux native verification passed; macOS native remains NOT_VERIFIED (owner-deferred for v2.9.7 only).
 
-- **Windows x64** — from the root of the v2.9.6 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.6`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.6`.
+- **Windows x64** — from the root of the v2.9.7 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.7`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.7`.
 - **Linux and macOS** — use the source build below. Choose a download only when the release provides your native target. Stop on a failed checksum or version check.
 - **Offline** — pre-stage a trusted native build with the matching canonical checkout, or use a [verified offline bundle](#upgrade-rollback-binarycanonical-compatibility--offlineauthenticated-distribution) for the target.
 
@@ -16,7 +16,7 @@ Run this Bash block during provisioning with Git and a trusted Rust/Cargo toolch
 
 ```bash
 set -euo pipefail
-export B3_VERSION=v2.9.6
+export B3_VERSION=v2.9.7
 export B3_HOME="$HOME/.local/share/b3_Harness-$B3_VERSION"
 mkdir -p "$(dirname "$B3_HOME")"
 if [ ! -e "$B3_HOME" ]; then
@@ -26,7 +26,7 @@ fi
 head=$(git -C "$B3_HOME" rev-parse HEAD)
 tag=$(git -C "$B3_HOME" rev-parse "refs/tags/$B3_VERSION^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
-if [ "$head" != "$tag" ] || [ "$head" != "ed2bd43cf9afd6362ae8137a12b6cb692a9c6b78" ] || [ -n "$source_status" ]; then
+if [ "$head" != "$tag" ] || [ "$head" != "6e0523afe25e037a76e74c4488ae7110a3fdc35f" ] || [ -n "$source_status" ]; then
   echo "Expected a clean checkout of the pinned release. Use a fresh directory." >&2
   exit 1
 fi
@@ -209,7 +209,7 @@ Ephemeral Linux cloud containers (**Codex Cloud** reusable environments or legac
 | Single-agent / non-isolated cloud or offline sessions | `DEGRADED` | Lacks parallel subagent isolation or network/`gh` access; degrades to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback`), records `SINGLE_AGENT_LIMIT` (blocks `HIGH`/`CRITICAL` `PASS`), and leaves remote `b3 pr` checks `UNKNOWN / INCOMPLETE`. | `b3 guard check-wave` / `workflows/references/dispatch-naming.md` |
 | Cross-target live bootstrap, `arm64` Linux prebuilts, `--separate-git-dir` / custom `[core] worktree`, symlinked config/policy, stale sandbox path reuse | `UNSUPPORTED` | Fails closed: `bootstrap-b3.sh` restricts cross-target to `--dry-run`; `arm64` Linux builds from source (`cargo build --release --locked`). Detached Git topologies return `STATE_UNSAFE`; mismatched `repo_common_dir` / `product_root` / `b3_home` blocks resume. | `./scripts/bootstrap-b3.sh --dry-run` / `b3 guard run-check --resume-packet` |
 
-Representative live IDE workflow validation is OPTIONAL from v2.9.7 under the [release validation policy](../docs/roadmap.md#release-validation-policy), and DEFERRED_BY_OWNER / NOT_VERIFIED for this campaign. Native adapter tests, installation/configuration, filesystem discovery and mapping, Windows/Linux native validation and applicable macOS platform validation remain mandatory. Optional live checks do not supersede native tests or independent verification.
+Representative live IDE workflow validation is OPTIONAL from v2.9.7 under the [release validation policy](../docs/roadmap.md#release-validation-policy), and was DEFERRED_BY_OWNER / NOT_VERIFIED for the v2.9.7 campaign. Native adapter tests, installation/configuration, filesystem discovery and mapping, Windows/Linux native validation and applicable macOS platform validation remain mandatory. Optional live checks do not supersede native tests or independent verification.
 
 ## Opt-in Event Hooks (`b3 hook install`)
 

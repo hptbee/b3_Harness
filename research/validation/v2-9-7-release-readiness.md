@@ -1,6 +1,8 @@
 # v2.9.7 T013 — integrated release-readiness checklist
 
-**Status: PREVALIDATION / PENDING.** This is a checklist, not a release receipt or final-candidate PASS. Integrate it first on the version branch; freeze the resulting actual SHA and tree and current main SHA and tree. Keep actual final verification evidence outside the tested tree and report it in exactly one cumulative release/v2.9.7 → main draft PR. Do not insert a predicted SHA or retrospective PASS into this file.
+**Historical status at freeze: PREVALIDATION / PENDING.** This is a checklist, not a release receipt or final-candidate PASS. Integrate it first on the version branch; freeze the resulting actual SHA and tree and current main SHA and tree. Keep actual final verification evidence outside the tested tree and report it in exactly one cumulative release/v2.9.7 → main draft PR. Do not insert a predicted SHA or retrospective PASS into this file.
+
+> **Post-release navigation (2026-12-29):** This checklist and its pre-freeze outcomes remain historical evidence. See the [merged PR #178 final report](https://github.com/hptbee/b3_Harness/pull/178) and [published v2.9.7 release](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7) for the actual immutable release identity, verification and owner disposition. The checklist is not the final receipt.
 
 ## Integrated foundation and scoped pre-freeze corrections
 

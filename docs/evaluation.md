@@ -4,7 +4,7 @@ B3 evaluates whether the right artifact activates, whether the result meets requ
 
 Application test suites for product work live in those products. Evals for B3 itself live under `evals/`.
 
-Run `cargo test --locked --test eval_contracts` for the YAML schema, activation, boundary, rule, command, review-loop and workflow fixtures. The [CI workflow](../.github/workflows/ci.yml) includes these checks. Hosted Actions were `DEFERRED_BY_OWNER` for [v2.9.6](../CHANGELOG.md). Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM evaluation and capability benchmarks remain deferred (decision-005). Live IDE activation and hook checks remain `NOT_VERIFIED`. Under the [release validation policy](roadmap.md#release-validation-policy) effective v2.9.7, representative live IDE workflow validation is OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED for this campaign, while Windows/Linux native and applicable macOS platform validation and native adapter validation remain mandatory. See the [fixture inventory](../evals/README.md) and [test ownership matrix](ci-architecture.md).
+Run `cargo test --locked --test eval_contracts` for the YAML schema, activation, boundary, rule, command, review-loop and workflow fixtures. The [CI workflow](../.github/workflows/ci.yml) includes these checks. Hosted Actions were `DEFERRED_BY_OWNER` for v2.9.6 and [v2.9.7](../CHANGELOG.md). Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM evaluation and capability benchmarks remain deferred (decision-005). Live IDE activation and hook checks remain `NOT_VERIFIED`. Under the [release validation policy](roadmap.md#release-validation-policy) effective v2.9.7, representative live IDE workflow validation is OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED for the v2.9.7 campaign, while Windows/Linux native and applicable macOS platform validation and native adapter validation remain mandatory. See the [fixture inventory](../evals/README.md) and [test ownership matrix](ci-architecture.md).
 
 ## Reported live implementation evidence
 
@@ -16,6 +16,10 @@ The [v2.9.6 pilot report](../research/validation/v2-9-6-pilot-results.md) separa
 
 - **Public reviewer-only comparison** — all six pairs tied on the predefined outcomes. Each arm found 4/4 seeded root causes and correctly classified the two clean controls within the tested scope. The comparison did not measure implementation or remediation rounds.
 - **Blind trial** — each of the three experiments assigned eight cases per arm. None were attempted because the team could not verify isolation of the answer keys. First-pass acceptance, defect escapes, review-round reduction and comparative cost remain unknown. Keep public results separate from those missing observations.
+
+## v2.9.7 public implementation comparison
+
+The [extension pilot](../research/validation/v2-9-7-extension-pilot-results.md) matched 25 public fixture commands across frozen arms and observed eight nonblind implementation attempts. Both arms accepted 4/4 attempts; the 28/28 independent oracle controls establish the tested distinctions, not a statistically demonstrated improvement in first-pass quality. Separate reviewer-only, matched remediation and full lifecycle comparisons were not executed; review-round reduction, defect recurrence, escapes, runtime tokens, cost and latency remain UNKNOWN. Actual deterministic release validation is recorded in [PR #178](https://github.com/hptbee/b3_Harness/pull/178) and is not a controlled efficacy trial.
 
 ## What to test
 

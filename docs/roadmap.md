@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-27).** [v2.9.6](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) includes [#148](https://github.com/hptbee/b3_Harness/pull/148) and [#154](https://github.com/hptbee/b3_Harness/pull/154). See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
+**Current baseline (2026-12-29).** [v2.9.7 — Root Cause & Recurrence Prevention](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7) is stable/latest, at `6e0523afe25e037a76e74c4488ae7110a3fdc35f` ([#178](https://github.com/hptbee/b3_Harness/pull/178)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -10,14 +10,14 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-The next priority is to help developers find affected code, choose tests and review fixes in everyday work. Use the v2.9.7 audit to identify where existing tools fall short. Measure repeated work in v2.9.8 and evaluate which guidance to keep in v2.9.9.
+The v2.9.7 audit strengthened code navigation, test selection, root-cause remediation and review evidence. Proposed v2.9.8 work measures repeated work before selecting optimizations; v2.9.9 evaluates which guidance to keep. Neither milestone is implemented by this documentation update.
 
 ```mermaid
 flowchart TD
     Done["v2.9.4 released: core reliability + integration hardening"] --> Field["Field validation on frozen baseline"]
     Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
-    Tune --> Hosts["v2.9.6: Quality, Review Effectiveness & Host Integration"]
-    Hosts --> Audit["v2.9.7: Full Audit & Real-World Validation"]
+    Tune --> Hosts["v2.9.6 released: Quality, Review Effectiveness & Host Integration"]
+    Hosts --> Audit["v2.9.7 released: Root Cause & Recurrence Prevention"]
     Audit --> Prevent["Prevent recurring defects in everyday changes"]
     Prevent --> Cost["v2.9.8: Execution efficiency"]
     Cost --> Evaluate["v2.9.9: Harness self-evaluation"]
@@ -42,7 +42,7 @@ For each version, intermediate PRs target its release branch. One cumulative rel
 
 ### Quality and field validation through v2.9.7
 
-The v2.9.6 campaign is complete. The owner retains the decision to release v2.9.7. Use existing capabilities first. Extend them only for demonstrated gaps and defer changes that lack evidence.
+The v2.9.6 and v2.9.7 campaigns are complete. The owner retains future merge, tag and publication decisions. Use existing capabilities first. Extend them only for demonstrated gaps and defer changes that lack evidence.
 
 #### Field validation — historical v2.9.4 pilot and v2.9.5 comparison baseline
 
@@ -67,6 +67,9 @@ The [master plan](../research/validation/v2-9-6-master-plan.md) covered evaluati
 The [T011 pilot](../research/validation/v2-9-6-pilot-results.md) used v2.9.5 as its comparison baseline. All six public reviewer-only pairs tied on the seeded cases. The blind trial could not start because grader isolation was unverified. GitHub Actions was deferred by the owner. Carry outstanding host, CI and maintenance checks into the integrated audit.
 
 #### v2.9.7 — Root Cause & Recurrence Prevention
+
+- **[Published on 2026-12-29](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7)** at `6e0523afe25e037a76e74c4488ae7110a3fdc35f`; [PR #178](https://github.com/hptbee/b3_Harness/pull/178) records Master Plan v17, exact release verification and the one-time historical ledger disposition. Windows 846/846 and Linux 861/861 native tests and separate SHA-bound release proofs passed; Windows-only release assets and actual remote installation, upgrade and rollback verified. macOS native is NOT_VERIFIED / DEFERRED_BY_OWNER for v2.9.7 only; live IDE workflows optional/NOT_VERIFIED and hosted Actions deferred. The native historical ledger remained blocked (7/12 unchanged); the scoped [owner exception](https://github.com/hptbee/b3_Harness/pull/178#issuecomment-8172543103) expired with this campaign. No future policy or stronger hosted requirement was waived.
+- **Outcome and limitations:** existing navigation, impact closure, review, root/sibling and regression controls strengthened; native reconciliation and Adaptive Review Budget implemented within supported eligibility. Eight nonblind implementation attempts tied (4/4 each); actual first-pass/recurrence/review-round improvement and efficiency remain unproven. The following original v2.9.7 priorities/acceptance criteria are retained as historical scope, not an assertion that every proposed field experiment was performed.
 
 ##### Everyday development priorities
 
@@ -110,7 +113,7 @@ For each fix, link the failing and passing cases to the revisions tested and ide
 
 ##### Release validation policy
 
-Starting with v2.9.7, representative live IDE workflow validation for Cursor, Codex, Claude Code and Antigravity is OPTIONAL. For this campaign its status is **DEFERRED_BY_OWNER / NOT_VERIFIED**; do not run live IDE workflows. Missing optional live IDE evidence alone does not block release readiness and must not be reported as PASS. Recommend live validation where relevant to host integration changes or major releases; making it mandatory again requires explicit owner approval.
+Starting with v2.9.7, representative live IDE workflow validation for Cursor, Codex, Claude Code and Antigravity is OPTIONAL. For the v2.9.7 campaign its status was **DEFERRED_BY_OWNER / NOT_VERIFIED**; no live IDE workflows were run. Missing optional live IDE evidence alone does not block release readiness and must not be reported as PASS. Recommend live validation where relevant to host integration changes or major releases; making it mandatory again requires explicit owner approval.
 
 Windows and Linux native validation are always mandatory. macOS native validation is conditional for local release readiness, assessed against actual distribution targets, the exact cumulative candidate and stronger applicable contracts. Use source and behavior analysis, not filenames, labels, or assumptions that all Unix platforms behave alike.
 
@@ -196,4 +199,4 @@ See [`decision-026`](../research/decisions/decision-026-capability-assessment-va
 
 ## Historical Baseline & Decisions
 
-Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.6` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.7` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).

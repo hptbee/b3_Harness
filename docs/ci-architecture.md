@@ -21,9 +21,9 @@
 
 ## 2. Current Dependency-Aware CI & Release Pipeline
 
-This diagram describes the [configured workflow](../.github/workflows/release.yml). Check [release availability](../adapters/README.md#release-availability) for actual downloads. For v2.9.6 the published binary covers Windows x64 only. The [release record](../CHANGELOG.md) marks hosted Actions as `DEFERRED_BY_OWNER`.
+This diagram describes the [configured workflow](../.github/workflows/release.yml). Check [release availability](../adapters/README.md#release-availability) for actual downloads. For [v2.9.7](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7) the published binary covers Windows x64 only; Linux native verification passed, Linux/macOS have source-build guidance, and macOS native remains NOT_VERIFIED (owner-deferred for v2.9.7 only). The [release record](../CHANGELOG.md) marks hosted Actions as `DEFERRED_BY_OWNER`.
 
-The [release validation policy](roadmap.md#release-validation-policy) makes representative live IDE workflow validation OPTIONAL from v2.9.7; this campaign is DEFERRED_BY_OWNER / NOT_VERIFIED for those workflows. The configured workflows are native checks, not live IDE sessions. Windows and Linux native validation, MSRV and exact-candidate release gates remain mandatory. Local macOS readiness follows the conditional policy; the configured CI and hosted release workflows retain their stronger macOS verification and package requirements. Hosted Actions remain DEFERRED_BY_OWNER; no skipped job or unavailable platform counts as PASS.
+The [release validation policy](roadmap.md#release-validation-policy) makes representative live IDE workflow validation OPTIONAL from v2.9.7; the v2.9.7 campaign was DEFERRED_BY_OWNER / NOT_VERIFIED for those workflows. The configured workflows are native checks, not live IDE sessions. Windows and Linux native validation, MSRV and exact-candidate release gates remain mandatory. Local macOS readiness follows the conditional policy; the configured CI and hosted release workflows retain their stronger macOS verification and package requirements. Hosted Actions remain DEFERRED_BY_OWNER; no skipped job or unavailable platform counts as PASS.
 
 ### Diagram G — CI, Verification & Release Pipeline
 
