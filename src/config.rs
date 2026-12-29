@@ -2873,6 +2873,27 @@ impl Drop for ConfigMutationGuard {
     }
 }
 
+// An optional layer behind a plain file cannot be a cooperating writer's
+// destination. Inspect from root to leaf; an ambiguous stat, link, special
+// file or genuinely absent directory is not proof of such obstruction.
+fn optional_config_has_regular_file_ancestor(path: &Path) -> bool {
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if !is_reparse_or_symlink_meta(&meta) => {
+                if meta.is_file() {
+                    return true;
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn config_mutation_lock_path(
     dest: &Path,
     created: &mut CreatedConfigDirs,
@@ -3627,7 +3648,9 @@ pub fn run_config_cli(
                 Vec::new()
             } else {
                 let mut targets = vec![target_path.as_path()];
-                if let Some(p) = dependency.as_deref().filter(|p| !path_has_reparse(p)) {
+                if let Some(p) = dependency.as_deref().filter(|p| {
+                    !path_has_reparse(p) && !optional_config_has_regular_file_ancestor(p)
+                }) {
                     targets.push(p);
                 }
                 acquire_config_mutation_locks(&targets)?

@@ -4628,6 +4628,67 @@ fn v298_f01_config_write_lock_busy_dry_run_and_recovery() {
 }
 
 #[test]
+fn v298_f01_regular_file_ancestor_blocks_only_optional_layer() {
+    let tmp = TempDirGuard::new("v298-config-obstructed-layer");
+    let mut success = Vec::new();
+    for scope in ["personal", "project"] {
+        let home = tmp.path.join(format!("{scope}-home"));
+        let repo = tmp.path.join(format!("{scope}-repo"));
+        fs::create_dir_all(&home).unwrap();
+        clone_seeded_git_repo(&repo);
+        let (target, obstruction, other_scope) = if scope == "personal" {
+            (home.join(".b3/config.toml"), repo.join(".b3"), "project")
+        } else {
+            (repo.join(".b3/config.toml"), home.join(".b3"), "personal")
+        };
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "[models]\nrouting = \"adaptive\"\n").unwrap();
+        fs::write(&obstruction, "plain-file-obstruction\n").unwrap();
+        let invoke = |target_scope: &str| {
+            run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--scope",
+                    target_scope,
+                    "--user-home",
+                    home.to_str().unwrap(),
+                    "--repo-root",
+                    repo.to_str().unwrap(),
+                    "models.routing",
+                    "fixed",
+                ],
+                Some(&repo),
+                &[],
+            )
+        };
+        let (rc, out, err) = invoke(scope);
+        success.push((scope, rc, out, err, fs::read_to_string(&target).unwrap()));
+        assert_eq!(
+            fs::read_to_string(&obstruction).unwrap(),
+            "plain-file-obstruction\n"
+        );
+        let (rc, out, err) = invoke(other_scope);
+        assert_ne!(rc, 0, "obstructed target itself must reject: {out}\n{err}");
+        assert_eq!(
+            fs::read_to_string(&obstruction).unwrap(),
+            "plain-file-obstruction\n"
+        );
+        assert!(!target
+            .parent()
+            .unwrap()
+            .join(".b3-config.write-lock")
+            .exists());
+    }
+    assert!(
+        success
+            .iter()
+            .all(|(_, rc, _, _, contents)| *rc == 0 && contents.contains("fixed")),
+        "{success:?}"
+    );
+}
+
+#[test]
 fn v298_f01_nested_absent_validation_directories_are_not_left_behind() {
     let tmp = TempDirGuard::new("v298-config-nested-lock");
     let home = tmp.path.join("home");
