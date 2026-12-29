@@ -9755,8 +9755,22 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
         );
         (code, format!("{out} {err}"))
     };
-    let (code, msg) =
-        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    // Satisfy independent non-specialist gates before exercising the waiver.
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--final-review-status",
+            "REVIEWED",
+        ],
+    );
     assert_eq!(code, 0, "{msg}");
     let (code, msg) = check();
     assert_eq!(code, 2, "control: {msg}");
@@ -9770,6 +9784,10 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
     assert_eq!(code, 0, "{msg}");
     let (code, msg) = check();
     assert_eq!(code, 2, "unrelated rationale cleared the gate: {msg}");
+    assert!(
+        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{msg}"
+    );
 
     let (code, msg) = update_review_ledger(
         &repo,
@@ -9817,7 +9835,17 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -9826,6 +9854,10 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
     update(&["--unit-id", "U01", "--rationale", &reason]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(
+        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{msg}"
+    );
     update(&[
         "--unit-id",
         "U01",
@@ -9870,7 +9902,17 @@ fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -9878,6 +9920,10 @@ fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
     update(&["--unit-id", "U01", "--rationale", &reason]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(
+        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{msg}"
+    );
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
     update(&[
         "--unit-id",
@@ -9921,7 +9967,17 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let reason =
         format!("Skip b3-architecture-reviewer for {scoped} because scoped package is vendored");
     update(&["--unit-id", "U01", "--rationale", &reason]);
@@ -9929,6 +9985,10 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     assert_eq!(
         code, 2,
         "waiving {scoped} must NOT waive {plain} via '@' boundary: {msg}"
+    );
+    assert!(
+        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{msg}"
     );
     update(&[
         "--unit-id",
@@ -9950,10 +10010,20 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     git_in(&repo2, &["commit", "-m", "case-sensitive api bundle"]);
     let path2 = format!("{rd2}/review-loop/case/ledger.md");
     init_review_ledger(&repo2, &path2, &base2, "6");
+    let cov2 = pr103_inspected(&pr103_scope(&repo2, &base2));
     let (c, m) = update_review_ledger(
         &repo2,
         &path2,
-        &["--unit-id", "U01", "--status", "REVIEWED"],
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov2,
+            "--final-review-status",
+            "REVIEWED",
+        ],
     );
     assert_eq!(c, 0, "{m}");
     let reason2 =
@@ -9978,6 +10048,10 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     assert_eq!(
         code, 2,
         "waiving {lower} must NOT waive distinct Git path {upper}: {out} {err}"
+    );
+    assert!(
+        format!("{out} {err}").contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{out} {err}"
     );
     // Exact case match in rationale MUST pass.
     let reason_exact =
@@ -10042,7 +10116,17 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -10054,6 +10138,10 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
     ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the API bundle still needs coverage: {msg}");
+    assert!(
+        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        "{msg}"
+    );
     update(&[
         "--unit-id",
         "U01",
@@ -10177,6 +10265,7 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         }
     };
     mark_all_units(true);
+    let initial_coverage = pr103_inspected(&pr103_scope(&repo, &base));
     assert_eq!(
         run_in_repo(
             &repo,
@@ -10190,6 +10279,10 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
                 "--ledger-path",
                 &lp,
                 "--cross-unit-status",
+                "REVIEWED",
+                "--behavioral-coverage",
+                &initial_coverage,
+                "--final-review-status",
                 "REVIEWED",
             ]
         )
@@ -12802,7 +12895,8 @@ fn pr103_sibling_cross_unit_and_unit_blockers_survive_intermediate_and_reset_tra
 #[test]
 fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
     // 1. diff-scope --prev-sha surfaces modified risk-bearing noise in delta_files.
-    //    Even without --final-review-status (bugbot=off), editing bundle.min.js stales unit_tree_hash.
+    //    With bugbot=off, editing bundle.min.js still stales unit_tree_hash.
+    //    Establish the now-mandatory behavioral and final review prerequisites first.
     let (_tmp1, repo1, base1, rd1) = setup_r0x_repo("pr103-sib-noise-off", "off", "");
     git_in(&repo1, &["checkout", "-b", "feat/pr103-sib-noise"]);
     let bundle1 = repo1.join("src/api/bundle.min.js");
@@ -12813,6 +12907,7 @@ fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
     let prev1 = git_in(&repo1, &["rev-parse", "HEAD"]);
     let path1 = format!("{rd1}/review-loop/final/ledger.md");
     init_review_ledger(&repo1, &path1, &base1, "8");
+    let cov1 = pr103_inspected(&pr103_scope(&repo1, &base1));
     let (code, msg) = update_review_ledger(
         &repo1,
         &path1,
@@ -12823,6 +12918,10 @@ fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
             "REVIEWED",
             "--specialists",
             "b3-architecture-reviewer",
+            "--behavioral-coverage",
+            &cov1,
+            "--final-review-status",
+            "REVIEWED",
         ],
     );
     assert_eq!(code, 0, "{msg}");
