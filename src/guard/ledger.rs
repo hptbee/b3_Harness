@@ -2202,6 +2202,29 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
         }
     }
 
+    let origin = meta.get("adaptive_origin");
+    let adaptive_policy = meta.get("adaptive_policy_sha256");
+    if origin.is_some() != adaptive_policy.is_some()
+        || origin.is_some_and(|s| !matches!(s.as_str(), "default" | "explicit"))
+        || adaptive_policy.is_some_and(|s| !is_hex64(s))
+        || meta
+            .get("adaptive_cap_restricted")
+            .is_some_and(|s| s != "true")
+        || (origin.is_some_and(|s| s == "explicit")
+            && !meta.contains_key("adaptive_cap_restricted"))
+        || meta.get("adaptive_transition").is_some_and(|s| {
+            s != "v1"
+                || origin.map(String::as_str) != Some("default")
+                || !meta.contains_key("reconciled_from_sha256")
+                || meta.contains_key("adaptive_cap_restricted")
+        })
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: invalid adaptive capacity provenance",
+            1,
+        ));
+    }
+
     if meta["schema"] != "b3-review-ledger-v1" {
         return Err(fail(
             format!("LEDGER_CORRUPT: unsupported schema '{}'", meta["schema"]),
@@ -3132,7 +3155,7 @@ fn invoke_review_ledger_check_inner(
         None
     };
     let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths, pre_maps)?;
-    if validate_reconciliation_history(ledger_full, &ledger, &[], false)? {
+    if validate_reconciliation_history(root, ledger_full, &ledger, &[], false)? {
         let reconcile_hash = tree_snap.bugbot_tree_hash(root, &tracked_paths, ign_paths)?;
         require_reconciled_candidate(
             root,
@@ -4143,24 +4166,28 @@ fn ledger_history_prefix(path: &Path) -> String {
 }
 
 fn validate_reconciliation_history(
+    root: &Path,
     full_path: &Path,
     ledger: &ReviewLedger,
     raw: &[u8],
     allow_interrupted: bool,
 ) -> Result<bool, B3Error> {
-    inspect_reconciliation_history(full_path, ledger, raw, allow_interrupted)
+    inspect_reconciliation_history(root, full_path, ledger, raw, allow_interrupted)
         .map(|oldest| oldest.is_some())
 }
 
 struct ReconciliationHistory {
     oldest_digest: String,
     oldest: ReviewLedger,
+    accepted: Option<(String, ReviewLedger)>,
+    cap_restricted: bool,
     cross_was_applicable: bool,
     final_was_applicable: bool,
 }
 
 /// Return the oldest digest-validated predecessor and historical explicit obligations.
 fn inspect_reconciliation_history(
+    root: &Path,
     full_path: &Path,
     ledger: &ReviewLedger,
     raw: &[u8],
@@ -4245,6 +4272,7 @@ fn inspect_reconciliation_history(
     let mut final_was_applicable = false;
     let mut next = Some(digest);
     let mut seen = HashSet::new();
+    let mut edges = Vec::new();
     while let Some(d) = next {
         oldest_digest = d.clone();
         if !is_hex64(&d) || !seen.insert(d.clone()) {
@@ -4320,11 +4348,20 @@ fn inspect_reconciliation_history(
                     .meta
                     .get("ledger_verify_receipt")
                     .is_some_and(|r| r != "none"));
-        if cap > prev_cap
+        if (cap > prev_cap) != descendant.meta.contains_key("adaptive_transition")
             || used < prev_used
             || !log_preserved
             || !exact_new_charges
             || !receipts_preserved
+            || ["adaptive_origin", "adaptive_policy_sha256"]
+                .iter()
+                .any(|key| descendant.meta.get(*key) != prev.meta.get(*key))
+            || prev
+                .meta
+                .get("reconcile_repo_identity")
+                .is_some_and(|id| descendant.meta.get("reconcile_repo_identity") != Some(id))
+            || (prev.meta.contains_key("adaptive_cap_restricted")
+                && !descendant.meta.contains_key("adaptive_cap_restricted"))
             || descendant.meta["base_sha"] != prev.meta["base_sha"]
             || descendant.meta["target_ref"] != prev.meta["target_ref"]
             || (prev.meta["budget_status"] == "EXHAUSTED"
@@ -4342,6 +4379,7 @@ fn inspect_reconciliation_history(
             .meta
             .get("final_review_status")
             .is_some_and(|status| status != "N_A");
+        edges.push((d.clone(), prev.clone(), descendant));
         next = prev.meta.get("reconciled_from_sha256").cloned();
         descendant = prev;
     }
@@ -4354,9 +4392,45 @@ fn inspect_reconciliation_history(
             2,
         ));
     }
+    let mut accepted = None;
+    let mut restricted = descendant.meta.contains_key("adaptive_cap_restricted")
+        || descendant.meta.get("adaptive_origin").map(String::as_str) != Some("default");
+    let mut earlier_cross = false;
+    let mut earlier_final = false;
+    for (digest, prev, next) in edges.iter().rev() {
+        earlier_cross |= prev.meta["cross_unit_status"] != "N_A";
+        earlier_final |= prev
+            .meta
+            .get("final_review_status")
+            .is_some_and(|s| s != "N_A");
+        let previous_cap = prev.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        let next_cap = next.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        if next_cap > previous_cap {
+            let anchor = accepted.as_ref().map(|(_, l)| l).unwrap_or(&descendant);
+            if restricted {
+                return Err(fail(
+                    "LEDGER_CORRUPT: adaptive transition exceeds explicit capacity restriction",
+                    1,
+                ));
+            }
+            validate_adaptive_transition(
+                root,
+                prev,
+                next,
+                anchor,
+                digest,
+                earlier_cross,
+                earlier_final,
+            )?;
+            accepted = Some((digest.clone(), next.clone()));
+        }
+        restricted |= next_cap < previous_cap || next.meta.contains_key("adaptive_cap_restricted");
+    }
     Ok(Some(ReconciliationHistory {
         oldest_digest,
         oldest: descendant,
+        accepted,
+        cap_restricted: restricted,
         cross_was_applicable,
         final_was_applicable,
     }))
@@ -4469,14 +4543,231 @@ fn proposal_default_cap(
     ))
 }
 
-/// Advisory only. No human-owner credential verifier exists in the native
-/// trust boundary: neither a proposal hash nor worktree ownership is approval.
+/// Bind native policy and classification implementation, not a caller statement.
+fn adaptive_policy_sha256(cfg: &crate::config::B3Config) -> String {
+    // Normalize checkout line endings so identical policy source hashes on all hosts.
+    let scope_hash = sha256_bytes_hex(include_str!("scope.rs").replace("\r\n", "\n").as_bytes());
+    let inventory_hash = sha256_bytes_hex(
+        include_str!("inventory.rs")
+            .replace("\r\n", "\n")
+            .as_bytes(),
+    );
+    sha256_bytes_hex(
+        format!("b3-adaptive-budget-v1\n{scope_hash}\n{inventory_hash}\n{cfg:?}").as_bytes(),
+    )
+}
+
+fn adaptive_minimum(
+    ledger: &ReviewLedger,
+    inventory: &crate::guard::inventory::InventoryResult,
+    historical_cross: bool,
+    historical_final: bool,
+) -> Result<i64, B3Error> {
+    let live_rank = risk_tier_rank(inventory.risk_level)
+        .ok_or_else(|| fail("LEDGER_CORRUPT: invalid inventory risk level", 1))?;
+    let recorded_rank = risk_tier_rank(&ledger.meta["risk_level"])
+        .ok_or_else(|| fail("LEDGER_CORRUPT: invalid ledger risk level", 1))?;
+    let signals = merge_csv_unique(&ledger.meta["risk_signals"], &inventory.risk_signals);
+    let contracts = merge_path_lists(
+        &split_csv_list(&ledger.meta["contract_files"])
+            .into_iter()
+            .filter(|path| path != "none")
+            .collect::<Vec<_>>(),
+        &inventory.contract_files,
+    );
+    let guidance = crate::guard::scope::derive_review_guidance(
+        inventory.size_class,
+        effective_risk_label(recorded_rank, live_rank),
+        &signals,
+        &inventory.review_files,
+        &contracts,
+        &inventory.noise_files,
+    );
+    let cross_required = (matches!(inventory.size_class, "L" | "XL" | "XXL")
+        && inventory.units.len() > 1)
+        || historical_cross;
+    let final_required = guidance.final_review_required || historical_final;
+    Ok(minimum_pending_review_charges(ledger)
+        + i64::from(cross_required && ledger.meta["cross_unit_status"] == "N_A")
+        + i64::from(
+            final_required
+                && !ledger
+                    .meta
+                    .get("final_review_status")
+                    .is_some_and(|status| status != "N_A"),
+        ))
+}
+
+fn adaptive_origin_cap(
+    root: &Path,
+    ledger: &ReviewLedger,
+    anchor: &ReviewLedger,
+    cfg: &crate::config::B3Config,
+) -> Result<
+    (
+        crate::guard::inventory::InventoryResult,
+        crate::guard::inventory::InventoryResult,
+    ),
+    B3Error,
+> {
+    let head = &ledger.meta["head_sha"];
+    let old_head = &anchor.meta["head_sha"];
+    let base = &ledger.meta["base_sha"];
+    if base != &anchor.meta["base_sha"]
+        || ledger.meta["target_ref"] != anchor.meta["target_ref"]
+        || resolve_effective_merge_base(root, base, head)? != *base
+        || resolve_effective_merge_base(root, old_head, head)? != *old_head
+        || assert_valid_git_rev(root, head, "tree", "LEDGER_FAIL", "adaptive HEAD")?
+            != assert_valid_git_rev(
+                root,
+                &ledger.meta["snapshot_sha"],
+                "tree",
+                "LEDGER_FAIL",
+                "adaptive snapshot",
+            )?
+        || assert_valid_git_rev(
+            root,
+            old_head,
+            "tree",
+            "LEDGER_FAIL",
+            "adaptive baseline HEAD",
+        )? != assert_valid_git_rev(
+            root,
+            &anchor.meta["snapshot_sha"],
+            "tree",
+            "LEDGER_FAIL",
+            "adaptive baseline snapshot",
+        )?
+    {
+        return Err(fail(
+            "LEDGER_STALE: incompatible adaptive baseline snapshot or ancestry",
+            2,
+        ));
+    }
+    Ok((
+        proposal_inventory(root, ledger, head, cfg)?,
+        proposal_inventory(root, anchor, old_head, cfg)?,
+    ))
+}
+
+fn adaptive_eligibility(
+    ledger: &ReviewLedger,
+    current: &crate::guard::inventory::InventoryResult,
+    anchor: &crate::guard::inventory::InventoryResult,
+    cfg: &crate::config::B3Config,
+    restricted: bool,
+    minimum: i64,
+) -> Result<Option<&'static str>, B3Error> {
+    let cap = ledger.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid capacity", 1))?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
+    let proposed = proposal_default_cap(current, cfg)?;
+    let previous_default = proposal_default_cap(anchor, cfg)?;
+    let reason = if !ledger.meta.contains_key("adaptive_origin") {
+        Some("CAP_ORIGIN_UNKNOWN")
+    } else if restricted
+        || ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
+        || ledger.meta.contains_key("adaptive_cap_restricted")
+    {
+        Some("EXPLICIT_CAP_RESTRICTION")
+    } else if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg)) {
+        Some("CLASSIFICATION_POLICY_CHANGED")
+    } else if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
+        Some("EXHAUSTED")
+    } else if proposed <= cap
+        || proposed <= previous_default
+        || (get_size_rank(current.size_class) <= get_size_rank(anchor.size_class)
+            && current.units.len() <= anchor.units.len())
+        || current.files_count < anchor.files_count
+        || current.lines_count <= anchor.lines_count
+        || !anchor
+            .review_files
+            .iter()
+            .all(|path| current.review_files.contains(path))
+    {
+        Some("NO_MATERIAL_SCOPE_GROWTH")
+    } else if minimum <= cap - spent {
+        Some("SUFFICIENT_CURRENT_CAPACITY")
+    } else {
+        None
+    };
+    Ok(reason)
+}
+
+/// A cap-changing edge must be exactly the native transition from the
+/// archived source. Later native writes archive that immediate successor.
+#[allow(clippy::too_many_arguments)]
+fn validate_adaptive_transition(
+    root: &Path,
+    prev: &ReviewLedger,
+    descendant: &ReviewLedger,
+    anchor: &ReviewLedger,
+    digest: &str,
+    historical_cross: bool,
+    historical_final: bool,
+) -> Result<(), B3Error> {
+    let resolved = resolve_config(Some(root), None, &[]);
+    if !resolved.layer_errors.is_empty()
+        || !resolved.invalid_keys.is_empty()
+        || resolved.config.review.bugbot != ReviewBugbotMode::Off
+    {
+        return Err(fail(
+            "LEDGER_STALE: adaptive history policy indeterminate",
+            2,
+        ));
+    }
+    let cfg = &resolved.config;
+    let (current, old) = adaptive_origin_cap(root, prev, anchor, cfg)?;
+    let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
+    let previous_default = proposal_default_cap(&old, cfg)?;
+    let restriction = anchor.meta["max_passes"].parse::<i64>().ok() != Some(previous_default)
+        || prev.meta["max_passes"] != anchor.meta["max_passes"];
+    if let Some(reason) = adaptive_eligibility(prev, &current, &old, cfg, restriction, minimum)? {
+        return Err(fail(
+            format!("LEDGER_CORRUPT: invalid adaptive history: {reason}"),
+            1,
+        ));
+    }
+    let mut expected = prev.clone();
+    expected.meta.insert(
+        "max_passes".to_string(),
+        proposal_default_cap(&current, cfg)?.to_string(),
+    );
+    expected
+        .meta
+        .insert("reconciled_from_sha256".to_string(), digest.to_string());
+    expected
+        .meta
+        .insert("adaptive_transition".to_string(), "v1".to_string());
+    if serialize_review_ledger(descendant)? != serialize_review_ledger(&expected)? {
+        return Err(fail(
+            "LEDGER_CORRUPT: adaptive transition changed non-capacity state",
+            1,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CapacityObservation {
+    message: String,
+    eligible_cap: Option<i64>,
+    minimum_remaining: i64,
+    unchanged: bool,
+    raw: String,
+}
+
+/// Observe exact candidate and independently derived capacity without writing.
 fn capacity_proposal_observation(
     root: &Path,
     ledger_full: &Path,
     expected_base: &str,
     expected_target: &str,
-) -> Result<String, B3Error> {
+    allow_interrupted: bool,
+) -> Result<CapacityObservation, B3Error> {
     let raw = read_review_ledger_text(ledger_full)?;
     let ledger = parse_review_ledger_text(&raw)?;
     if expected_base != ledger.meta["base_sha"]
@@ -4487,23 +4778,33 @@ fn capacity_proposal_observation(
             2,
         ));
     }
-    let Some(history) =
-        inspect_reconciliation_history(ledger_full, &ledger, raw.as_bytes(), false)?
+    let Some(history) = inspect_reconciliation_history(
+        root,
+        ledger_full,
+        &ledger,
+        raw.as_bytes(),
+        allow_interrupted,
+    )?
     else {
         return Err(fail(
             "LEDGER_INCOMPLETE: no reconciled scope-growth history",
             2,
         ));
     };
+    if !ledger.meta.contains_key("reconciled_from_sha256") {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: no reconciled scope-growth history",
+            2,
+        ));
+    }
     let history_hash = &history.oldest_digest;
-    let oldest = &history.oldest;
+    let oldest = history
+        .accepted
+        .as_ref()
+        .map(|(_, ledger)| ledger)
+        .unwrap_or(&history.oldest);
     let cfg = resolve_config(Some(root), None, &[]);
-    if !cfg.layer_errors.is_empty()
-        || cfg
-            .invalid_keys
-            .keys()
-            .any(|k| k.starts_with("review.") || k == "parallel.max_concurrency")
-    {
+    if !cfg.layer_errors.is_empty() || !cfg.invalid_keys.is_empty() {
         return Err(fail(
             "LEDGER_FAIL: CONFIG_INVALID: proposal policy indeterminate",
             2,
@@ -4608,73 +4909,33 @@ fn capacity_proposal_observation(
             2,
         ));
     }
-    let historical_cap = oldest.meta["max_passes"]
-        .parse::<i64>()
-        .map_err(|_| fail("LEDGER_CORRUPT: invalid historical max_passes", 1))?;
-    if cap != historical_cap {
-        // A later explicit cap reduction is a distinct policy choice; do not
-        // treat earlier scope growth as a reason to undo it.
-        return Err(fail(
-            "LEDGER_INCOMPLETE: proposal cap was explicitly reduced",
-            2,
-        ));
-    }
-    let proposed = proposal_default_cap(&current_inventory, &cfg)?;
+    let scope_default = proposal_default_cap(&current_inventory, &cfg)?;
+    let proposed = cap.max(scope_default);
     let historical_default = proposal_default_cap(&old_inventory, &cfg)?;
-    if proposed <= cap
-        || proposed <= historical_default
-        || (get_size_rank(current_inventory.size_class) <= get_size_rank(old_inventory.size_class)
-            && current_inventory.units.len() <= old_inventory.units.len())
-    {
-        return Err(fail(
-            "LEDGER_INCOMPLETE: no eligible bounded scope-growth capacity increase",
-            2,
-        ));
-    }
-    // Recorded N_A/absent metadata cannot make a mandatory gate free. Use
-    // the same effective scope/risk/contract guidance as the native ledger
-    // gate, and preserve explicitly applicable historical obligations.
-    let live_rank = risk_tier_rank(current_inventory.risk_level)
-        .ok_or_else(|| fail("LEDGER_CORRUPT: invalid inventory risk level", 1))?;
-    let recorded_rank = risk_tier_rank(&ledger.meta["risk_level"])
-        .ok_or_else(|| fail("LEDGER_CORRUPT: invalid ledger risk level", 1))?;
-    let signals = merge_csv_unique(
-        &ledger.meta["risk_signals"],
-        &current_inventory.risk_signals,
-    );
-    let contracts = merge_path_lists(
-        &split_csv_list(&ledger.meta["contract_files"])
-            .into_iter()
-            .filter(|path| path != "none")
-            .collect::<Vec<_>>(),
-        &current_inventory.contract_files,
-    );
-    let guidance = crate::guard::scope::derive_review_guidance(
-        current_inventory.size_class,
-        effective_risk_label(recorded_rank, live_rank),
-        &signals,
-        &current_inventory.review_files,
-        &contracts,
-        &current_inventory.noise_files,
-    );
-    let cross_required = (matches!(current_inventory.size_class, "L" | "XL" | "XXL")
-        && current_inventory.units.len() > 1)
-        || history.cross_was_applicable;
-    let final_required = guidance.final_review_required || history.final_was_applicable;
-    let minimum = minimum_pending_review_charges(&ledger)
-        + i64::from(cross_required && ledger.meta["cross_unit_status"] == "N_A")
-        + i64::from(
-            final_required
-                && !ledger
-                    .meta
-                    .get("final_review_status")
-                    .is_some_and(|status| status != "N_A"),
-        );
+    let minimum = adaptive_minimum(
+        &ledger,
+        &current_inventory,
+        history.cross_was_applicable,
+        history.final_was_applicable,
+    )?;
+    let historical_cap = oldest.meta["max_passes"].parse::<i64>().unwrap_or(0);
+    let reason = adaptive_eligibility(
+        &ledger,
+        &current_inventory,
+        &old_inventory,
+        &cfg,
+        history.cap_restricted || historical_cap != cap || historical_cap != historical_default,
+        minimum,
+    )?;
+    let unchanged = history.accepted.is_some()
+        && ledger.meta["head_sha"] == oldest.meta["head_sha"]
+        && cap == historical_cap
+        && !history.cap_restricted
+        && ledger.meta["budget_status"] != "EXHAUSTED";
     let remaining = cap - spent;
     let after = proposed - spent;
     let slack = after - minimum;
-    // Digest binds the exact observed lineage, ledger identity and proposal.
-    // It is not an approval or permission to apply the proposal.
+    // Bind the exact observed lineage, ledger identity and deterministic calculation.
     let ledger_path_hash =
         sha256_bytes_hex(normalize_key_case(&canonical_display_path(ledger_full)).as_bytes());
     let ledger_hash = sha256_bytes_hex(raw.as_bytes());
@@ -4687,7 +4948,19 @@ fn capacity_proposal_observation(
         current_inventory.units.len(), (minimum - remaining).max(0), proposed - cap,
     );
     let proposal_id = sha256_bytes_hex(format!("b3-capacity-proposal-v1\n{proposal}").as_bytes());
-    Ok(format!("OWNER_AUTHORIZATION_REQUIRED: capacity_proposal_sha256={proposal_id} {proposal} applied=false"))
+    let diagnostic = match reason {
+        None => "LEDGER_CAPACITY_ELIGIBLE".to_string(),
+        Some(reason) => format!("LEDGER_CAPACITY_INELIGIBLE: {reason}"),
+    };
+    Ok(CapacityObservation {
+        message: format!(
+            "{diagnostic}: capacity_proposal_sha256={proposal_id} {proposal} applied=false"
+        ),
+        eligible_cap: reason.is_none().then_some(proposed),
+        minimum_remaining: minimum,
+        unchanged,
+        raw,
+    })
 }
 
 fn review_ledger_capacity_proposal(
@@ -4697,17 +4970,98 @@ fn review_ledger_capacity_proposal(
     expected_target: &str,
 ) -> Result<(String, i32), B3Error> {
     // Advisory observations must not create even a temporary native state lock.
-    // A changed observation fails closed; an application would require a
-    // separate trusted owner verifier and atomic locked revalidation.
-    let first = capacity_proposal_observation(root, ledger_full, expected_base, expected_target)?;
-    let second = capacity_proposal_observation(root, ledger_full, expected_base, expected_target)?;
+    let first =
+        capacity_proposal_observation(root, ledger_full, expected_base, expected_target, false)?;
+    let second =
+        capacity_proposal_observation(root, ledger_full, expected_base, expected_target, false)?;
     if first != second {
         return Err(fail(
             "LEDGER_STALE: capacity proposal observation changed",
             2,
         ));
     }
-    Ok((first, 2))
+    Ok((first.message, 2))
+}
+
+fn archive_ledger_source(root: &Path, ledger_full: &Path, raw: &[u8]) -> Result<String, B3Error> {
+    let digest = sha256_bytes_hex(raw);
+    let predecessor =
+        ledger_full.with_file_name(format!("{}{digest}.md", ledger_history_prefix(ledger_full)));
+    check_run_write_target(root, &predecessor, RunWriteAccess::OwnerOnly)?;
+    match std::fs::symlink_metadata(&predecessor) {
+        Ok(m) if m.is_file() && !is_reparse_or_symlink_meta(&m) && m.len() == raw.len() as u64 => {
+            if std::fs::read(&predecessor)
+                .map_err(|e| fail(format!("LEDGER_FAIL: read historical source: {e}"), 1))?
+                != raw
+            {
+                return Err(fail(
+                    "LEDGER_CORRUPT: historical source digest collision",
+                    1,
+                ));
+            }
+        }
+        Ok(_) => return Err(fail("LEDGER_FAIL: unsafe historical ledger path", 1)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::fs::write_atomic_bytes(&predecessor, raw)?
+        }
+        Err(e) => {
+            return Err(fail(
+                format!("LEDGER_FAIL: inspect historical source: {e}"),
+                1,
+            ))
+        }
+    }
+    Ok(digest)
+}
+
+fn adapt_review_capacity(
+    root: &Path,
+    ledger_full: &Path,
+    expected_base: &str,
+    expected_target: &str,
+) -> Result<(String, i32), B3Error> {
+    let _lock = StateLockGuard::acquire(ledger_full.parent().unwrap_or(root), "LEDGER_FAIL")?;
+    let first =
+        capacity_proposal_observation(root, ledger_full, expected_base, expected_target, true)?;
+    let second =
+        capacity_proposal_observation(root, ledger_full, expected_base, expected_target, true)?;
+    if first != second {
+        return Err(fail(
+            "LEDGER_STALE: adaptive capacity observation changed",
+            2,
+        ));
+    }
+    let Some(cap) = first.eligible_cap else {
+        return if first.unchanged {
+            update_active_ledger_pointer(ledger_full)?;
+            Ok((format!("LEDGER_CAPACITY_UNCHANGED: {}", first.message), 0))
+        } else {
+            Ok((first.message, 2))
+        };
+    };
+    let mut ledger = parse_review_ledger_text(&first.raw)?;
+    let previous = ledger.meta["max_passes"].clone();
+    let digest = sha256_bytes_hex(first.raw.as_bytes());
+    ledger
+        .meta
+        .insert("max_passes".to_string(), cap.to_string());
+    ledger
+        .meta
+        .insert("reconciled_from_sha256".to_string(), digest.clone());
+    ledger
+        .meta
+        .insert("adaptive_transition".to_string(), "v1".to_string());
+    let rendered = serialize_review_ledger(&ledger)?;
+    archive_ledger_source(root, ledger_full, first.raw.as_bytes())?;
+    write_atomic_lf(ledger_full, &rendered)?;
+    update_active_ledger_pointer(ledger_full)?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
+    let remaining = cap - spent;
+    let minimum = first.minimum_remaining;
+    let slack = remaining - minimum;
+    Ok((format!("LEDGER_CAPACITY_ADAPTED: previous_cap={previous} new_cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} planning_slack={slack} remaining_deficit={} historical_sha256={digest} applied=true gate_acceptance=NOT_EVALUATED", (-slack).max(0)), 0))
 }
 
 /// Repartition the existing review lineage; this never records a review or spends a pass.
@@ -4753,7 +5107,7 @@ fn reconcile_review_ledger(
     let mut ledger = parse_review_ledger(ledger_full)?;
     let raw = std::fs::read(ledger_full)
         .map_err(|e| fail(format!("LEDGER_FAIL: read reconciliation source: {e}"), 1))?;
-    validate_reconciliation_history(ledger_full, &ledger, &raw, true)?;
+    validate_reconciliation_history(root, ledger_full, &ledger, &raw, true)?;
     let before = serialize_review_ledger(&ledger)?;
     assert_no_bugbot_mode_downgrade(&ledger, cfg.review.bugbot)?;
     let base = ledger.meta["base_sha"].clone();
@@ -5423,38 +5777,12 @@ fn reconcile_review_ledger(
                 .meta
                 .insert("reconcile_reserved_units".to_string(), ids.join(","));
         }
+        ledger.meta.remove("adaptive_transition");
         ledger
             .meta
             .insert("reconciled_from_sha256".to_string(), digest.clone());
         let rendered = serialize_review_ledger(&ledger)?;
-        check_run_write_target(root, &predecessor, RunWriteAccess::OwnerOnly)?;
-        match std::fs::symlink_metadata(&predecessor) {
-            Ok(m)
-                if m.is_file()
-                    && !is_reparse_or_symlink_meta(&m)
-                    && m.len() == raw.len() as u64 =>
-            {
-                if std::fs::read(&predecessor)
-                    .map_err(|e| fail(format!("LEDGER_FAIL: read historical source: {e}"), 1))?
-                    != raw
-                {
-                    return Err(fail(
-                        "LEDGER_CORRUPT: historical source digest collision",
-                        1,
-                    ));
-                }
-            }
-            Ok(_) => return Err(fail("LEDGER_FAIL: unsafe historical ledger path", 1)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::fs::write_atomic_bytes(&predecessor, &raw)?
-            }
-            Err(e) => {
-                return Err(fail(
-                    format!("LEDGER_FAIL: inspect historical source: {e}"),
-                    1,
-                ))
-            }
-        }
+        archive_ledger_source(root, ledger_full, &raw)?;
         write_atomic_lf(ledger_full, &rendered)?;
         update_active_ledger_pointer(ledger_full)?;
         msg.push_str(&format!(" historical_sha256={digest}"));
@@ -5513,10 +5841,10 @@ pub fn run(
     let act = action.trim().to_ascii_lowercase();
     if !matches!(
         act.as_str(),
-        "init" | "update" | "check" | "reconcile" | "capacity-proposal"
+        "init" | "update" | "check" | "reconcile" | "capacity-proposal" | "adapt-capacity"
     ) {
         return Err(fail(
-            "LEDGER_FAIL: --action must be init, update, check, reconcile, or capacity-proposal",
+            "LEDGER_FAIL: --action must be init, update, check, reconcile, capacity-proposal, or adapt-capacity",
             1,
         ));
     }
@@ -5560,17 +5888,23 @@ pub fn run(
             2,
         ));
     }
-    if matches!(act.as_str(), "init" | "update" | "reconcile") {
+    if matches!(
+        act.as_str(),
+        "init" | "update" | "reconcile" | "adapt-capacity"
+    ) {
         check_run_write_target(&repo_root, &ledger_full, RunWriteAccess::OwnerOnly)?;
     }
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
-    if matches!(act.as_str(), "reconcile" | "capacity-proposal") {
+    if matches!(
+        act.as_str(),
+        "reconcile" | "capacity-proposal" | "adapt-capacity"
+    ) {
         if force
             || max_passes.is_some()
             || passes_used.is_some()
             || max_concurrency != 0
-            || (act == "capacity-proposal" && !ignored.is_empty())
+            || (act != "reconcile" && !ignored.is_empty())
             || [
                 unit_id,
                 status,
@@ -5602,6 +5936,9 @@ pub fn run(
                 base_sha_raw,
                 target_ref_raw,
             );
+        }
+        if act == "adapt-capacity" {
+            return adapt_review_capacity(&repo_root, &ledger_full, base_sha_raw, target_ref_raw);
         }
         return reconcile_review_ledger(
             &repo_root,
@@ -6028,6 +6365,25 @@ pub fn run(
             inv.max_concurrency.to_string(),
         );
         meta.insert("max_passes".to_string(), effective_max_passes.to_string());
+        // Reinitializing an existing ledger is governed by the legacy init
+        // contract, never evidence of a fresh default adaptive-budget lineage.
+        let explicit_adaptive_restriction = max_passes.is_some() || ledger_full.exists();
+        meta.insert(
+            "adaptive_origin".to_string(),
+            if explicit_adaptive_restriction {
+                "explicit"
+            } else {
+                "default"
+            }
+            .to_string(),
+        );
+        meta.insert(
+            "adaptive_policy_sha256".to_string(),
+            adaptive_policy_sha256(&cfg),
+        );
+        if explicit_adaptive_restriction {
+            meta.insert("adaptive_cap_restricted".to_string(), "true".to_string());
+        }
         meta.insert("passes_used".to_string(), "0".to_string());
         meta.insert("budget_status".to_string(), "OK".to_string());
         meta.insert("review_independence".to_string(), ri_init);
@@ -6282,6 +6638,13 @@ pub fn run(
             (HashMap::new(), Vec::new(), ledger_lock, locked_led)
         };
         let owner_key = normalize_key_case(&canonical_display_path(&ledger_full));
+        // Seal an exact cap-changing successor before the first ordinary write.
+        // A retry can recover its pending archive only if the active bytes match.
+        let adaptive_source = if ledger.meta.contains_key("adaptive_transition") {
+            Some(read_review_ledger_text(&ledger_full)?)
+        } else {
+            None
+        };
 
         let old_head_for_update = &ledger.meta["head_sha"];
         let recorded_target = ledger.meta["target_ref"].clone();
@@ -6311,7 +6674,13 @@ pub fn run(
                 2,
             ));
         }
-        let reconciled = validate_reconciliation_history(&ledger_full, &ledger, &[], false)?;
+        let reconciled = validate_reconciliation_history(
+            &repo_root,
+            &ledger_full,
+            &ledger,
+            adaptive_source.as_deref().unwrap_or("").as_bytes(),
+            adaptive_source.is_some(),
+        )?;
         // Legacy multi-unit evidence cannot safely advance across a material HEAD
         // change: an unchanged sibling's scoped hash alone proves no consumer
         // dependency closure. Allow only commit advancement of the same recorded
@@ -8158,6 +8527,11 @@ pub fn run(
         }
 
         if let Some(mp) = max_passes {
+            if mp < cur_max_passes {
+                ledger
+                    .meta
+                    .insert("adaptive_cap_restricted".to_string(), "true".to_string());
+            }
             ledger.meta.insert("max_passes".to_string(), mp.to_string());
         }
         let eff_max_p: i64 = ledger.meta["max_passes"].parse().unwrap_or(0);
@@ -8194,7 +8568,9 @@ pub fn run(
             == Some("EXHAUSTED")
             || (eff_max_p > 0 && new_passes >= eff_max_p);
         if reconciled {
-            validate_reconciliation_history(&ledger_full, &ledger, &[], false)?;
+            if adaptive_source.is_none() {
+                validate_reconciliation_history(&repo_root, &ledger_full, &ledger, &[], false)?;
+            }
             let now_cfg = resolve_config(Some(&repo_root), None, &[]);
             if now_cfg.key_validation_error("review.bugbot").is_some() || now_cfg.config != cfg_upd
             {
@@ -8221,6 +8597,14 @@ pub fn run(
             require_reconciled_candidate(
                 &repo_root, &ledger, &ignored, &now_head, &hash, &cfg_upd,
             )?;
+        }
+        if let Some(raw) = adaptive_source {
+            let digest = archive_ledger_source(&repo_root, &ledger_full, raw.as_bytes())?;
+            ledger.meta.remove("adaptive_transition");
+            ledger
+                .meta
+                .insert("reconciled_from_sha256".to_string(), digest);
+            validate_reconciliation_history(&repo_root, &ledger_full, &ledger, &[], false)?;
         }
         // Validate/serialize before flushing coord state so serialization errors never mutate state.
         let rendered = serialize_review_ledger(&ledger)?;
