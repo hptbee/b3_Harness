@@ -3359,6 +3359,25 @@ fn test_verify_receipt_inner(
                 );
             }
         };
+    // Native parser provenance is optional for historical receipts, but if
+    // present it must be canonical, attached to actual PASS case proof, and
+    // consistent with the fixed Node runner label. Neutral reports choose
+    // their own runner label; that label alone is not parser provenance.
+    if let Some(raw) = kv.get("proven_cases_parser") {
+        let valid = TestResultsFormat::parse(raw).is_some_and(|parser| {
+            parser.as_str() == raw
+                && parsed_status.is_pass()
+                && parsed_proven_cases
+                    .as_ref()
+                    .is_some_and(|cases| !cases.is_empty())
+                && (parser != TestResultsFormat::NodeTestEvents
+                    || kv.get("proven_cases_format").map(String::as_str)
+                        == Some(TestResultsFormat::NodeTestEvents.as_str()))
+        });
+        if !valid {
+            return fail_res(1, "VERIFY_CORRUPT: invalid proven_cases_parser".to_string());
+        }
+    }
     if !valid_timestamp_utc(&kv["timestamp_utc"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid timestamp_utc".to_string());
     }
@@ -7928,7 +7947,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         (None, None)
     };
 
-    if has_reuse {
+    // An explicit raw results destination requires fresh execution and
+    // the existing path validation/lock below. A completed receipt cannot
+    // prove that output was materialized or safely owned at this path.
+    if has_reuse && case_opts.test_results_file.trim().is_empty() {
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
         } else {
@@ -8049,6 +8071,20 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     ..
                 }) = parsed
                 {
+                    // Required case identities alone do not prove that the
+                    // explicitly requested parser accepted the report.
+                    // Legacy proofs remain inspectable, but decline ambiguous
+                    // completed reuse under a specified parser.
+                    let requested_parser = case_opts.test_results_format.trim();
+                    if !parsed_required_cases.is_empty()
+                        && !requested_parser.is_empty()
+                        && !TestResultsFormat::parse(requested_parser).is_some_and(|parser| {
+                            kv.get("proven_cases_parser").map(String::as_str)
+                                == Some(parser.as_str())
+                        })
+                    {
+                        continue;
+                    }
                     let existing_task = kv.get("task_id").map(String::as_str).unwrap_or("unknown");
                     let same_task = existing_task == eff_task_id;
                     let same_file = cand_disp == receipt_rel
@@ -8377,6 +8413,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         }
                         if let Some(fmt) = kv.get("proven_cases_format") {
                             receipt_fields.push(format!("proven_cases_format={fmt}"));
+                        }
+                        if let Some(parser) = kv.get("proven_cases_parser") {
+                            receipt_fields.push(format!("proven_cases_parser={parser}"));
                         }
                         if let (Some(pc), Some(psha)) =
                             (kv.get("proven_cases"), kv.get("proven_cases_sha256"))
@@ -8888,7 +8927,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let input_mutated = head_changed || tree_changed || env_changed;
 
     let tool_unavailable = summary.tool_unavailable;
-    let mut proven_cases_meta: Option<(String, String, String, usize)> = None;
+    let mut proven_cases_meta: Option<(TestResultsFormat, String, String, String, usize)> = None;
     let mut unproven_reason: Option<String> = None;
 
     let (status_val, failure_kind): (&str, Option<&str>) = if timed_out {
@@ -8919,7 +8958,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         } => {
                             let enc = encode_proven_cases_field(&proven_cases);
                             let sha = hash_proven_cases(&proven_cases);
-                            proven_cases_meta = Some((runner, enc, sha, proven_cases.len()));
+                            proven_cases_meta = Some((fmt, runner, enc, sha, proven_cases.len()));
                             ("PASS", None)
                         }
                         RequiredCaseProofOutcome::Unproven { reason } => {
@@ -9056,7 +9095,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 sanitize_receipt_single_line(reason)
             ));
         }
-        if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+        if let Some((parser, ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+            receipt_fields.push(format!("proven_cases_parser={}", parser.as_str()));
             receipt_fields.push(format!(
                 "proven_cases_format={}",
                 sanitize_receipt_single_line(runner)
@@ -9133,7 +9173,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
         let extra = match proven_cases_meta {
-            Some((_, _, _, n)) => format!(" proven_cases={n}"),
+            Some((_, _, _, _, n)) => format!(" proven_cases={n}"),
             None => String::new(),
         };
         return Ok((
@@ -14407,6 +14447,101 @@ mod tests {
             "expected merge-policy to reject via reused_read_paths_changed, got: {}",
             err_mp_c.message
         );
+    }
+
+    #[test]
+    fn v299_t012_cancelled_dispatch_receipt_cannot_supply_completed_reuse() {
+        use super::{verify_check, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::runs::{run_dispatch, RunDispatchOptions};
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (repo, _state) = init_test_repo("t012-cancelled-reuse");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "base"]);
+        let base = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let repo_s = repo.as_str();
+        let source_id =
+            crate::guard::runs::new_run(&repo_s, "t012-source", "20261230-0201", "ship").unwrap();
+        let source_dir =
+            crate::guard::runs::resolve_run(&repo_s, &source_id, "ship", false).unwrap();
+        write_atomic_lf(
+            &Path::new(&source_dir).join("master-plan.md"),
+            "# Plan T012\n- version: 1\n\n## Tasks\n\n### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: works\n- verification: echo ok\n",
+        )
+        .unwrap();
+        write_atomic_lf(
+            &Path::new(&source_dir).join("progress.md"),
+            &format!("# Progress\n- run_id: {source_id}\n- run_base_sha: {base}\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n|T001|pending||||||||||||\n"),
+        )
+        .unwrap();
+        let fp = crate::guard::paths::load_live_plan_task_fps(Path::new(&source_dir), false)
+            .unwrap()
+            .unwrap()["T001"]
+            .clone();
+        let mut dispatch = RunDispatchOptions {
+            repo_root: &repo_s,
+            namespace: "ship",
+            run_id: &source_id,
+            action: "record",
+            task_id: "T001",
+            agent_id: "worker-1",
+            plan_version: "1",
+            fingerprint: &fp,
+            mode: "SEQUENTIAL",
+            worker_root: &repo_s,
+            base_sha: &base,
+            write_paths: "src/a.rs",
+            read_paths: "",
+            stage: "",
+            host_confirmed: false,
+            outcome: "",
+            attempt_id: "",
+        };
+        assert_eq!(run_dispatch(&dispatch).unwrap().1, 0);
+        let source = format!("{source_dir}/evidence/T001.verify");
+        let (msg, code) = verify_run_with_options(
+            &repo_s, "echo ok", &source, "T001", "scoped", "src/a.rs", "", "", "none", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(msg.starts_with("VERIFY_PASS:"));
+        let original = fs::read(&source).unwrap();
+        // A native completed command is not completed dispatch acceptance.
+        dispatch.action = "exit";
+        dispatch.plan_version = "";
+        dispatch.fingerprint = "";
+        dispatch.mode = "";
+        dispatch.worker_root = "";
+        dispatch.base_sha = "";
+        dispatch.write_paths = "";
+        dispatch.host_confirmed = true;
+        dispatch.outcome = "cancelled";
+        dispatch.attempt_id = "T001#1";
+        assert_eq!(run_dispatch(&dispatch).unwrap().1, 0);
+        let (msg, code) =
+            verify_check(&repo_s, &source, "echo ok", "src/a.rs", "", "", false).unwrap();
+        assert_ne!(code, 0, "{msg}");
+        assert!(msg.contains("VERIFY_ATTEMPT_MISMATCH"), "{msg}");
+
+        let dest_id =
+            crate::guard::runs::new_run(&repo_s, "t012-dest", "20261230-0202", "ship").unwrap();
+        let dest_dir = crate::guard::runs::resolve_run(&repo_s, &dest_id, "ship", false).unwrap();
+        let dest = format!("{dest_dir}/evidence/T001.verify");
+        let (msg, code) = verify_run_with_options(
+            &repo_s, "echo ok", &dest, "T001", "scoped", "src/a.rs", "", "", &source, None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(
+            msg.starts_with("VERIFY_PASS:"),
+            "cancelled source cannot be reused: {msg}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
     }
 
     #[test]

@@ -14284,3 +14284,210 @@ fn v299_t011_extensionless_cargo_config_invalidates_native_receipts() {
     assert_eq!(rc, 0, "{out}");
     assert!(out.contains("VERIFY_REUSED:"), "{out}");
 }
+
+#[test]
+fn v299_t012_explicit_parser_and_results_path_reuse_contract() {
+    let tmp = TempDirGuard::new("v299-t012-parser");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("tests/probe.test"), "alpha\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed parser probe"]);
+    let r = repo.to_str().unwrap();
+    let counter = tmp.path.join("executions");
+    let report = r#"{"schema":"b3-test-results-v1","runner":"neutral-fixture","complete":true,"suite_failed":false,"cases":[{"file":"tests/probe.test","case":"alpha","status":"pass"}]}"#;
+    let write_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -LiteralPath $env:B3_VERIFY_RESULTS_PATH -Value '{}'",
+            report.replace('\'', "''")
+        )
+    } else {
+        format!("printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"", report)
+    };
+    // The standalone counter helper exits before a subsequent Windows
+    // report writer can execute. Use a marker without an early exit.
+    let marker_path = counter.to_string_lossy().replace('\\', "/");
+    let marker_cmd = if cfg!(windows) {
+        format!(
+            "Add-Content -LiteralPath '{}' -Value 'run'",
+            marker_path.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "printf 'run\\n' >> '{}'",
+            marker_path.replace('\'', "'\\''")
+        )
+    };
+    let cmd = format!("{marker_cmd}; {write_cmd}");
+    let case = "file=tests/probe.test|case=alpha";
+    let path = |name: &str| canonical_test_artifact(&repo, &format!("evidence/{name}.verify"));
+    let count = || fs::read_to_string(&counter).map_or(0, |s| s.lines().count());
+    let run = |dest: &str, parser: &str, reuse: Option<&str>, file: Option<&str>| {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            &cmd,
+            "--task-id",
+            "T012",
+            "--receipt-path",
+            dest,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "tests/probe.test",
+            "--required-case",
+            case,
+            "--test-results-format",
+            parser,
+        ];
+        if let Some(p) = reuse {
+            args.extend(["--reuse-from", p]);
+        }
+        if let Some(p) = file {
+            args.extend(["--test-results-file", p]);
+        }
+        run_b3(&args)
+    };
+    let check = |dest: &str| {
+        run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            dest,
+            "--expected-cmd",
+            &cmd,
+            "--expected-scope",
+            "scoped",
+            "--relevant-paths",
+            "tests/probe.test",
+            "--required-case",
+            case,
+        ])
+    };
+    let source = path("source");
+    let (rc, out, err) = run(&source, "b3-test-results-v1", None, None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(count(), 1);
+    let original = fs::read_to_string(&source).unwrap();
+    assert!(original.contains("proven_cases_format=neutral-fixture\n"));
+    assert!(original.contains("proven_cases_parser=b3-test-results-v1\n"));
+    assert_eq!(check(&source).0, 0);
+
+    // Native canonical parser aliases preserve proof reuse; runner label is not
+    // overwritten with the parser identity.
+    let alias = path("alias");
+    let (rc, out, err) = run(&alias, "B3-TEST-RESULTS-V1", Some(&source), None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+    assert_eq!(count(), 1);
+    let alias_body = fs::read_to_string(&alias).unwrap();
+    assert!(alias_body.contains("proven_cases_format=neutral-fixture\n"));
+    assert!(alias_body.contains("proven_cases_parser=b3-test-results-v1\n"));
+
+    // Same command and case, incompatible requested parser: baseline reused
+    // the neutral proof even though actual Node event parsing is unproven.
+    let mismatch = path("mismatch");
+    let (rc, out, err) = run(&mismatch, "node-test-events", Some(&source), None);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_CASE_UNPROVEN") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 2);
+
+    // Legacy case proof remains valid for inspection but cannot prove an
+    // explicit parser identity. Only the replacement's actual proof is stamped.
+    let legacy = path("legacy");
+    let legacy_body = original.replace("proven_cases_parser=b3-test-results-v1\n", "");
+    write_lf(Path::new(&legacy), &legacy_body);
+    assert_eq!(check(&legacy).0, 0);
+    // An unspecified parser asks for case proof alone; retain the supported
+    // historical contract rather than blanket-invalidating receipts.
+    let (rc, out, err) = run(&path("legacy-proof-only"), "", Some(&legacy), None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+    assert_eq!(count(), 2);
+    let (rc, out, err) = run(
+        &path("legacy-dest"),
+        "b3-test-results-v1",
+        Some(&legacy),
+        None,
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 3);
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), legacy_body);
+
+    let malformed = path("malformed");
+    for parser in ["unsupported", "NODE-TEST-EVENTS", "node-test-events"] {
+        write_lf(
+            Path::new(&malformed),
+            &original.replace(
+                "proven_cases_parser=b3-test-results-v1",
+                &format!("proven_cases_parser={parser}"),
+            ),
+        );
+        let (rc, out, err) = check(&malformed);
+        assert_ne!(rc, 0, "{out}\n{err}");
+        assert!(
+            out.contains("VERIFY_CORRUPT: invalid proven_cases_parser"),
+            "{out}"
+        );
+    }
+    let (rc, out, err) = run(
+        &path("malformed-dest"),
+        "b3-test-results-v1",
+        Some(&malformed),
+        None,
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 4);
+
+    // A raw result path is an actual output obligation, not proof material
+    // that can be reconstructed from case receipt metadata.
+    let results = tmp.path.join("fresh-results.json");
+    let dest = path("explicit");
+    let (rc, out, err) = run(
+        &dest,
+        "b3-test-results-v1",
+        Some(&source),
+        Some(results.to_str().unwrap()),
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 5);
+    assert_eq!(fs::read_to_string(&results).unwrap().trim(), report);
+    let prior = fs::read(&dest).unwrap();
+    let unsafe_path = repo.join("tests/probe.test");
+    let raw_input = fs::read(&unsafe_path).unwrap();
+    let (rc, out, err) = run(
+        &dest,
+        "b3-test-results-v1",
+        Some(&source),
+        Some(unsafe_path.to_str().unwrap()),
+    );
+    assert_ne!(rc, 0, "{out}\n{err}");
+    assert!(
+        !out.contains("VERIFY_REUSED:") && !out.contains("VERIFY_PASS:"),
+        "{out}"
+    );
+    assert_eq!(count(), 5);
+    assert_eq!(fs::read(&dest).unwrap(), prior);
+    assert_eq!(fs::read(&unsafe_path).unwrap(), raw_input);
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+}
