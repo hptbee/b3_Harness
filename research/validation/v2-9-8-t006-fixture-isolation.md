@@ -102,3 +102,22 @@ Final exact native targeted command: cargo +1.100.0 test --locked --offline --te
 Final formatting RC0 hash 67C9880BFB24FC0F6CDBCAAD8D0B1801B444D21B25BEB5291B9C2C8D0E89B633; all-target Clippy -D warnings RC0 hash 8FDD09C2D19D6C16A33479619D335C5ECB55093339E2F88A20AEA1A9F69B9208.
 
 Follow-up evidence manifest: 25 entries, SHA-256 `1363B9E1FB04B9417722E2D359288B69AB70F0DE094DA88576A77A358F1ED4C8`. Original 43-entry evidence manifest is unchanged (`2BFFB8BF29F84A412098ADD781B2B991E7DDD803655ED120B0401900D5FAA00A`). Exact final six-row integrated matrix still required.
+
+## Linux staged matrix and post-AC5 affected revalidation (plan v7)
+
+The exact fixture candidate `79e58c2f2f5fadf6c4650366a1293f65bca5efb7` (tree `97075f5f9302acc9030d25bcd4f9edd4f20d777e`) ran all six independently isolated native full-suite rows with pinned Rust/Cargo 1.100.0, Git 2.56.1 and Node 24.24.0, using `cargo +1.100.0 test --locked --offline --no-fail-fast -- --test-threads={2,4}`. All source statuses and tracked diffs were empty. All sixteen suite summaries, 878 unique suite-qualified identities per row, and zero failed/ignored/measured/filtered tests were independently checked. All 861 historical names were retained, 17 new tests executed, and all 17 reconstructed historical failure identities passed every row.
+
+| Temp ancestry | Threads | Pass/fail | Raw SHA-256 |
+|---|---:|---:|---|
+| Neutral | 2 | 878/0 | `75b956b2358a98c73907e016b05a88420007f41ce56bf26e85053cebb3b79528` |
+| Neutral | 4 | 878/0 | `8d050b025088b7b8c68b2ee9d9ead94d389da59fa33ea4906af6ce1db2a5078d` |
+| Valid Git ancestor | 2 | 878/0 | `707cb130365f328f4f739e797389b144e10ff31acc5a4415d9f57ad9f4c447a4` |
+| Valid Git ancestor | 4 | 878/0 | `581136b05e3bf597bdec26d184a033ae563da4803394a2a0538f7cc838588ce8` |
+| Malformed placeholder | 2 | 878/0 | `0df0d74c3dfbbb63b79e5cc31e5666924dcab9761e7591d4e0849ba4235e7c4d` |
+| Malformed placeholder | 4 | 878/0 | `262c8af1b1c975168a4da233b678b2f90e5db5cc9240e43b97dee76c2f85f239` |
+
+Full matrix archive SHA-256 `7582c74e18afca3bdf2ddfb63f6e7662fad5ad299ab4cfd029bb9d0a0bed6846`; independently validated 44/44 outer and 36/36 nested manifest entries, report SHA-256 `b971ad05598e0de75d31d382c6b5ee364b6a8525d6f73d9f6ddad75c12d85f9f`. These are historical stage results, not fresh full-suite evidence for the subsequent source revision.
+
+T002 AC5 was then corrected on exact `428ce3f530df11df3e8ff5e7128a6a5a927b0a89` (tree `79ff16dfe29bcfae6bcd885a173ab359e86e0e16`). Independently compared 14 fixture-related Git blobs: 12 unchanged; only `src/config.rs` (+24/-1 AC5 helper) and `tests/config_and_routing.rs` (+61/-0 additive AC5 regression) changed, in addition to two documentation paths. Six new focused rows (same three ancestries and both 2/4 thread settings) executed 101/101 selected tests each, 606 actual executions across 54 commands all RC0: full config integration 32, config library 5, full adapters 41, matched guard integration 4, library 12, native core 1, PR 2, run 1, state 3. All 17 historical failure controls, AC5, F13, bare/adverse and adapter controls passed. The 788 harness filters per row are intentional for the focused command groups, with zero failed/ignored/measured. All sources were clean. Focused archive SHA-256 `05031f165d3083b2fe6bd57411e27b87a551e012ca909fdaea6a00e8cbf20421`, report SHA-256 `46b9ef1060d6bb6b873ae927063eed5dc7b7eca0a3bb5be09447e6d7bb4a39a8`; independent audit verified 312/312 outer and 300/300 nested manifest entries and identical names across the six rows.
+
+Disposition: stage T006 accepted under AC6 with exact original six full rows plus fresh affected verification, no runtime relaxation or stale-as-current assertion. T009 must still rerun all six full rows and applicable final gates on the final immutable SHA/tree; this report does not assert final readiness.
