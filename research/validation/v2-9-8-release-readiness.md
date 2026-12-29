@@ -1,6 +1,6 @@
 # v2.9.8 release readiness - final validation contract (pre-freeze)
 
-[Master Plan v8](v2-9-8-master-plan.md), plan ID `v298-reliability-hotfix`. T001–T008 staged acceptance precedes T009; [cumulative review](v2-9-8-t008-cross-review.md) is recorded at the prior source-equivalent candidate. This tracked document is a prevalidation contract, not a post-test PASS claim. The final immutable commit/tree, current main and merge preview, exact execution logs, independent review evidence and final disposition belong in the single cumulative Draft PR and external durable evidence, so recording results does not change the candidate under test.
+[Master Plan v9](v2-9-8-master-plan.md), plan ID `v298-reliability-hotfix`. T001–T008 staged acceptance precedes T009; [cumulative review](v2-9-8-t008-cross-review.md) is recorded at the prior source-equivalent candidate. This tracked document is a prevalidation contract, not a post-test PASS claim. The final immutable commit/tree, current main and merge preview, exact execution logs, independent review evidence and final disposition belong in the single cumulative Draft PR and external durable evidence, so recording results does not change the candidate under test.
 
 | Scope | Staged evidence (not final freshness) |
 |---|---|
@@ -22,3 +22,7 @@ Platform applicability: configuration filesystem locks/atomic writes, Git path/t
 Remediation R01-R03 and V298-COMPAT-01 dispositions, RED/GREEN controls, historical identities and the independent cumulative review must be stated separately. If macOS remains unavailable, give the exact recommended native commands, candidate identity and evidence expected, without claiming execution.
 
 Only a cumulative Draft PR `release/v2.9.8` to `main` is authorized. No Ready transition, main merge, tag, publication, release or future roadmap implementation. Report technical verification, governance and platform readiness separately; any remaining required gate failure or missing evidence must be explicit. Do not claim a release.
+
+## v9 final pre-merge discovery correction
+
+The independent exact e6b24bb pre-merge check confirmed empty validation-only child .b3 could silently select personal fallback over enclosing project policy. Owner directed a narrow fix and release. AC8 source/regression and independent review documented in T002/T008. Exact predecessor full technical evidence remains historical; perform current affected verification and apply any full-gate scheduling or owner exception only under actual current identity and explicit approval. Do not treat prior exact-SHA exceptions as transferable. One actual Windows post-merge release proof and applicable Linux full release verification on the verified merged tree, no redundant separate full Windows execution. No branch protection override or source edit during release.
