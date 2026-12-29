@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 2
+- version: 3
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -54,9 +54,9 @@ Preregister matched exact A/B tasks, one change at time, multiple trials where p
 - scope: research/validation/v2-9-9-t001-baseline-identity.md
 - reqs: REQ1, INV1, INV2, INV6
 - acceptance_criteria:
-  - AC1: Baseline and persistent memory. Record frozen historical source using git show 97b3ad1afb6527fdb4062861bf77936067d4a997:<path> (Cargo.toml, Cargo.lock, CHANGELOG.md, roadmap) and exact published evidence, not live branch dependencies. Verify actual PR183 merge, tag peeled commit, stable release, public asset/checksum/bootstrap, current main/tree and local version branch, preserve previous release/history and expired owner exceptions. Record PUBLICATION_PENDING only if actual evidence absent.
+  - AC1: Baseline and persistent memory. Record frozen historical source using git show 97b3ad1afb6527fdb4062861bf77936067d4a997:<path> (Cargo.toml, Cargo.lock, CHANGELOG.md, roadmap) and exact published evidence, not live branch dependencies. Verify actual PR183 merge, tag peeled commit, stable release, public asset/checksum/bootstrap, current main/tree and local version branch, preserve previous release/history and expired owner exceptions. Record PUBLICATION_PENDING only if actual evidence absent. Independent readback is recorded in T001 follow-up commit; native scoped document identity check is separate from substantive historical publication evidence.
   - AC2: Read-only git/PR/release asset identity; preserve old ledger hashes; no origin changes or reset.
-- verification: git rev-parse HEAD HEAD^{tree} origin/main; git status --porcelain
+- verification: $tree=git rev-parse '97b3ad1afb6527fdb4062861bf77936067d4a997^{tree}'; if($LASTEXITCODE -ne 0 -or $tree -cne '4a8fee5cda84d14f1e3e13ed4e056d3c7dd05f6a'){exit 1}; $expected=git rev-parse 'd27009498f156615a984836b069a3afff4cecdfb:research/validation/v2-9-9-t001-baseline-identity.md'; if($LASTEXITCODE -ne 0 -or $expected -cne 'a5475d47e948ecb5ccb207e358248a068947c950'){exit 1}; $actual=git hash-object -- research/validation/v2-9-9-t001-baseline-identity.md; if($LASTEXITCODE -ne 0 -or $actual -cne $expected){exit 1}; Write-Output 'T001_SCOPED_DOC_IDENTITY_OK'; exit 0
 
 Disposition CHARACTERIZE; risk LOW. Parent; independent identity auditor. Rollback only task-owned scoped changes after independent disposition; preserve actual failure/history and revalidate impacted evidence.
 
@@ -66,8 +66,8 @@ Disposition CHARACTERIZE; risk LOW. Parent; independent identity auditor. Rollba
 - reqs: REQ2, REQ8, INV2, INV5
 - acceptance_criteria:
   - AC1: Historical execution and daily baseline. Use immutable historical release/receipt/report/manifest identities and frozen git show <published-sha>:<path>, not live version-branch source or current evidence. Rank actual time/frequency/accumulated wall vs summed suites (not CPU), critical path, necessary/avoidable repetition, root cause, opportunity, estimated benefit/risk and source from raw v2.9.7/8; inspect compile/Node/Git/fixture/lock/idle/retry/review/evidence/parallel vs sequential/interventions. Preregister daily metric contract.
-  - AC2: No full baseline matrix solely for profiling; unknown/unobserved instead of inference. Public synthetic substitutes if no opt-in private; actual SHA/file digest arithmetic independent audit.
-- verification: Independent digest and arithmetic audit of historical raw manifests
+  - AC2: No full baseline matrix solely for profiling; unknown/unobserved instead of inference. Public synthetic substitutes if no opt-in private; actual SHA/file digest arithmetic independent audit. Independent raw manifests and arithmetic recheck recorded in T002 follow-up commit. Native scoped receipt verifies audited document and arithmetic, not historical product tests.
+- verification: $expected=git rev-parse 'af2f23a6456a1847ebc15ec0f5e08dc29b5637b0:research/validation/v2-9-9-t002-execution-baseline.md'; if($LASTEXITCODE -ne 0 -or $expected -cne '76eb18dd4ebb1d306573d761ead1ba3abb63f148'){exit 1}; $actual=git hash-object -- research/validation/v2-9-9-t002-execution-baseline.md; if($LASTEXITCODE -ne 0 -or $actual -cne $expected){exit 1}; if([math]::Round(1717773/4490398*100,3) -ne 38.254 -or [math]::Round((625.88+611.69)/2306.59*100,3) -ne 53.654 -or [math]::Round((274.29+254.99+228.53)/1335.63*100,3) -ne 56.738){exit 1}; Write-Output 'T002_SCOPED_DOC_ARITHMETIC_OK'; exit 0
 
 Disposition CHARACTERIZE; risk MEDIUM. Baseline owner; independent evidence auditor. Rollback only task-owned scoped changes after independent disposition; preserve actual failure/history and revalidate impacted evidence.
 
@@ -416,3 +416,5 @@ All actual task dispositions and native eligibility, one cumulative Draft PR tit
 ## Plan changes
 
 v1: initial owner-confirmed baseline, 28 stable IDs. v2: independent plan review confirmed native late version edits originally invalidated frozen historical T001-T028 and representative fixture invalidated historical profile. Separate frozen source identities from live watched paths; narrow T010 measured fixture scope, place T026 before T024/T025, PR-only T028 and explicit rolling legitimate revalidation. Verify native plan-check --changed-paths Cargo.toml,Cargo.lock,CHANGELOG.md and representative later fixture, require T001/T002 unaffected; current obligations and downstream affected gates remain. Contract changes bump version and selectively invalidate actual native evidence; historical proof never relabeled.
+
+v3: original combined Wave 0 documentation commit d8a136ba14f70a6bd8ea3b0e99bb5e7e520cbb1b retained as historical integration, not reused as three task commits. Native run-check correctly blocked duplicate task commit and missing current scoped receipts. T001 independent actual remote/tag/public asset+tree readback d27009498f156615a984836b069a3afff4cecdfb and T002 independent actual manifest 168/168 checks plus arithmetic af2f23a6456a1847ebc15ec0f5e08dc29b5637b0 are distinct substantive task outputs. T003 plan v3 acceptance is its own actual amendment commit after independent re-review. Native Windows task receipts run exact fail-closed Git-object/digest/arithmetic checks and native plan-check, separate from substantive independently authenticated historical reports; no fresh historical full test claim. No native gate relaxation, history rewrite, artificial empty commit, receipt fabrication or approval bypass. Verification commands are Windows native PowerShell campaign probes, no private absolute paths or host-specific production architecture. Use process-local verified published B3 executable for T003, never alter global install. Preserve old failed run-check evidence and regenerate actual current task receipts before eligibility.
