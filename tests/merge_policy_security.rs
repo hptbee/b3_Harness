@@ -279,6 +279,42 @@ fn init_independent_ledger(repo: &Path, ledger_rel: &str, base_sha: &str) {
     }
 }
 
+fn complete_fixture_review_obligations(repo: &Path, ledger: &str, base: &str, receipt: &str) {
+    let r = repo.to_str().unwrap();
+    let (rc, scope, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", base]);
+    assert_eq!(rc, 0, "{scope} {err}");
+    let dims = scope
+        .lines()
+        .find_map(|l| l.strip_prefix("required_behavioral_dims="))
+        .expect("native dimensions");
+    let coverage = dims
+        .split(',')
+        .filter(|d| *d != "none")
+        .map(|d| format!("{d}=INSPECTED"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(!coverage.is_empty(), "{scope}");
+    let mut args = vec![
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "update",
+        "--ledger-path",
+        ledger,
+        "--behavioral-coverage",
+        &coverage,
+        "--receipt-path",
+        receipt,
+    ];
+    if scope.lines().any(|l| l == "final_review_required=true") {
+        args.extend(["--final-review-status", "REVIEWED"]);
+    }
+    let (rc, out, err) = run_b3(&args);
+    assert_eq!(rc, 0, "{out} {err}");
+}
+
 fn file_uri(dir: &Path) -> String {
     let s = dir.to_string_lossy().replace('\\', "/");
     if s.starts_with('/') {
@@ -3131,6 +3167,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         .0,
         0
     );
+    complete_fixture_review_obligations(&repo, &high_led, &main_sha, &high_verify);
     let fx_high = tmp.path.join("fx-high");
     write_premerge_fixtures(
         &fx_high,
@@ -3250,6 +3287,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         .0,
         0
     );
+    complete_fixture_review_obligations(&r_high_ok, &high_ok_led, &mh_sha, &high_ok_verify);
     let (cho, outho, errho) = run_b3(&[
         "guard",
         "merge-policy-check",

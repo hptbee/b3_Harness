@@ -3401,15 +3401,14 @@ fn invoke_review_ledger_check_inner(
 
     // Recompute required behavioral dimensions from effective declared/recorded + live scope
     // so omitting ledger keys or down-scoping risk cannot bypass checks once recorded.
-    if ledger.meta.contains_key("reconciled_from_sha256")
-        && (matches!(eff_size, "L" | "XL" | "XXL")
-            || matches!(eff_risk, "HIGH" | "CRITICAL")
-            || eff_guidance.final_review_required)
+    if (matches!(eff_size, "L" | "XL" | "XXL")
+        || matches!(eff_risk, "HIGH" | "CRITICAL")
+        || eff_guidance.final_review_required)
         && eff_guidance.required_behavioral_dims != "none"
         && !ledger.meta.contains_key("behavioral_coverage")
     {
         return Err(fail(
-            "LEDGER_INCOMPLETE: behavioral_coverage required on reconciled candidate",
+            "LEDGER_INCOMPLETE: behavioral_coverage required on effective candidate",
             2,
         ));
     }
@@ -3437,12 +3436,9 @@ fn invoke_review_ledger_check_inner(
         )?;
     }
 
-    if ledger.meta.contains_key("reconciled_from_sha256")
-        && eff_guidance.final_review_required
-        && !ledger.meta.contains_key("final_review_status")
-    {
+    if eff_guidance.final_review_required && !ledger.meta.contains_key("final_review_status") {
         return Err(fail(
-            "LEDGER_INCOMPLETE: final_review required on reconciled candidate",
+            "LEDGER_INCOMPLETE: final_review required on effective candidate",
             2,
         ));
     }
@@ -6746,6 +6742,19 @@ pub fn run(
             let _ = parse_behavioral_coverage_entries(bc_init)
                 .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
             meta.insert("behavioral_coverage".to_string(), bc_init.to_string());
+        } else if (matches!(inv.size_class, "L" | "XL" | "XXL")
+            || matches!(inv.risk_level, "HIGH" | "CRITICAL")
+            || inv.final_review_required)
+            && inv.required_behavioral_dims != "none"
+        {
+            // Materialize outstanding mandatory coverage rather than letting
+            // an absent optional CLI field appear to waive live obligations.
+            let pending = split_csv_list(&inv.required_behavioral_dims)
+                .into_iter()
+                .map(|d| format!("{d}=UNVERIFIED"))
+                .collect::<Vec<_>>()
+                .join(",");
+            meta.insert("behavioral_coverage".to_string(), pending);
         }
         let fr_init = final_review_status.trim().to_ascii_uppercase();
         if !fr_init.is_empty() {
@@ -6756,6 +6765,9 @@ pub fn run(
                 ));
             }
             meta.insert("final_review_status".to_string(), fr_init);
+            meta.insert("final_review_tree_hash".to_string(), "none".to_string());
+        } else if inv.final_review_required {
+            meta.insert("final_review_status".to_string(), "PENDING".to_string());
             meta.insert("final_review_tree_hash".to_string(), "none".to_string());
         }
         if cfg.review.bugbot != ReviewBugbotMode::Off {

@@ -27,7 +27,7 @@ On demand before a flow that already requires a ledger, consult `b3 guard review
 Run `b3 guard review-inventory` (`--base-sha`, optional `--target-ref`, `--max-concurrency`); once L0 runs `review-inventory`, do not re-run full `diff-scope`:
 - **Level 0:** Emits T-shirt `size_class`, files/LOC, `change_types`, `contract_files`, `generated_files`, `test_files`, `noise_files`, decoupled PR & per-unit `risk_level` / `risk_signals` / `recommended_specialists`, `recommended_perspectives`, `required_behavioral_dims`, `final_review_required`, `final_review_triggers`, Level-1 dispatch (`l1_specialists`, `l1_skip_rationale`), `split_recommended`, and cohesive `unit|U01|...` slices (paired tests preserved).
 - Initialize resumable tamper-evident coverage ledger (manual capacity planning above is advisory):
-  `b3 guard review-ledger --action init --ledger-path "{RUN_DIR}/review-loop/<slug>/ledger.md" [--max-concurrency N] [--max-passes M] [--review-independence UNKNOWN|INDEPENDENT|SINGLE_AGENT_LIMIT]`
+  `b3 guard review-ledger --action init --ledger-path "{RUN_DIR}/review-loop/<slug>/ledger.md" --base-sha <merge-base> [--target-ref refs/heads/<authorized-branch>] [--max-concurrency N] [--max-passes M] [--review-independence UNKNOWN|INDEPENDENT|SINGLE_AGENT_LIMIT]`
   (Defaults to `UNKNOWN`; fails closed before creating objects on sensitive untracked files, dirty submodules, or unsafe partitions.)
 - If `split_recommended=true` and units are independently mergeable, advise splitting into stacked/feature PRs; if reviewed here, execute Levels 1–4 across **all** units.
 
