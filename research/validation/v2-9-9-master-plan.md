@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 6
+- version: 7
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -151,13 +151,13 @@ Disposition IMPLEMENT; risk CRITICAL. Evidence producer owner; independent raw-l
 
 ### T009
 - depends_on: [T005@integrated, T007@integrated, T008@integrated, T006@integrated]
-- scope: src/guard/verify.rs, src/cli.rs, src/guard/runs.rs, workflows/references/static-analysis.md, tests/guard_security_and_behavior.rs, tests/run_intelligence.rs, research/validation/v2-9-9-t009-verification-coordination.md
-- read_only_deps: src/guard/freshness.rs, src/guard/paths.rs, src/guard/evidence.rs, src/guard/test_proof.rs, workflows/references/ship-resume.md
-- watched_paths: src/guard/verify.rs, src/cli.rs, src/guard/runs.rs, tests/guard_security_and_behavior.rs
+- scope: src/guard/verify.rs, src/cli.rs, src/guard/runs.rs, src/guard/paths.rs, workflows/references/static-analysis.md, tests/guard_security_and_behavior.rs, tests/run_intelligence.rs, research/validation/v2-9-9-t009-verification-coordination.md
+- read_only_deps: src/guard/freshness.rs, src/guard/evidence.rs, src/guard/test_proof.rs, workflows/references/ship-resume.md
+- watched_paths: src/guard/verify.rs, src/cli.rs, src/guard/runs.rs, src/guard/paths.rs, tests/guard_security_and_behavior.rs
 - reqs: REQ3, REQ5, INV1, INV2, INV4
 - acceptance_criteria:
   - AC1: Verification coordination. Integrate T005 ownership with current native run lifecycle and coordinator, classify RUNNING/COMPLETED_VALID/COMPLETED_FAILED/STALE/CANCELED/INCOMPLETE/INCOMPATIBLE, bounded wait/inspect, reuse only equivalent current result. One owner actual expensive execution, no new scheduler/runtime.
-  - AC2: Actual concurrency/worker loss/interruption/restart, abandoned locks, separate scopes/env/cases, stale and failed results; no contender overriding owner receipt, no stale PID auto removal or arbitrary retry.
+  - AC2: Actual concurrency/worker loss/interruption/restart, abandoned locks, separate scopes/env/cases, stale and failed results; no contender overriding owner receipt, no stale PID auto removal or arbitrary retry. Run-level verification claims must conservatively retain their owner/run through replacement, adoption and pruning; verify held, abandoned, malformed and absent claims without inventing task associations or blocking the legitimate owner’s terminal receipt publication.
 - verification: cargo test --locked --offline --test guard_security_and_behavior <coordination-selector> -- --exact; cargo test --locked --offline --test run_intelligence <resume-selector> -- --exact
 
 Disposition IMPLEMENT; risk HIGH. Verification integration owner; independent concurrency reviewer. Rollback only task-owned scoped changes after independent disposition; preserve actual failure/history and revalidate impacted evidence.
@@ -372,8 +372,8 @@ Disposition EXPERIMENTAL; risk HIGH. Benchmark owner; independent statistics aud
 
 ### T026
 - depends_on: [T010@integrated, T016@integrated, T021@integrated, T022@integrated, T023@integrated]
-- scope: Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, docs/ci-architecture.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, scripts/README.md, research/validation/v2-9-9-t026-version-preparation.md
-- read_only_deps: docs/roadmap.md, scripts/bootstrap-b3.ps1, scripts/bootstrap-b3.sh, .github/workflows/ci.yml, .github/workflows/release.yml
+- scope: Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, docs/ci-architecture.md, docs/roadmap.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, scripts/README.md, research/validation/v2-9-9-t026-version-preparation.md
+- read_only_deps: scripts/bootstrap-b3.ps1, scripts/bootstrap-b3.sh, .github/workflows/ci.yml, .github/workflows/release.yml
 - watched_paths: Cargo.toml, Cargo.lock, CHANGELOG.md, scripts, adapters
 - reqs: REQ9, INV3, INV6
 - acceptance_criteria:
@@ -425,3 +425,6 @@ v5: T007 accepted isolated ef68b673e0382321dd50a1c36172909759a7614e source and t
 
 
 v6: T024 independent frozen cohort at ae523054 identified two linked host installation consumers with stale v2.9.7 assertions after T026 updated the canonical published v2.9.8 pin, and a HIGH precommit workflow/committed-ledger target mismatch: symbolic branch inventory omits dirty task changes (first task may return EMPTY_DIFF). Narrowly expand T026 to the two host README consumers only and T021 to the existing ledger spec and native reconciliation acceptance fixture for exact dirty-first/later-dirty witnesses. Reproduce first, correct guidance/fixtures only, retain exact independent review, working-tree versus committed identities, separate legitimate task/campaign accounting, no retarget, reset, or unproved approval transfer. Existing T008 scope already covers the diagnostic chronology/malformed announcement regression; reproduce and fix only confirmed parser defects, preserve real cross-stream ambiguity and native receipt authority. Existing scoped reports may remove private evidence locators while retaining public hashes and outcomes. T023 observed no corrective rounds in its bounded cohort; recurrence and comparative improvement remain unmeasured, no fabricated outcome. Preserve prior immutable evidence, selectively invalidate affected task contracts and downstream gates; no new task IDs, production scope, budget increase, release or governance waiver.
+
+
+v7: Fresh independent T027 cohort on e2fa289 found a concrete new claim retention/admission integration gap in T009 (run-check observes a canonical claim but idle/owner retention and previous-current replacement do not, risking removal/replacement before legitimate publication), and stale current-release prose in roadmap.md. Halt the full suite before launch; preserve historical debug/metadata/plan and all completed scoped evidence. Narrowly add existing paths.rs ownership predicates to T009 and docs/roadmap.md factual baseline to T026. Independently reproduce actual retained-run/current transition, adoption/pruning and owner publication; smallest conservative shared claim observation, never auto-expire/clear claims, never turn run-level claim into task lease or weaken receipt authorization. Validate targeted RED/GREEN and no-claim existing behavior, independent specialist re-review; correct only factual published v2.9.8 roadmap baseline and historical hotfix language, no changes to future milestones or platform policy. Reconcile T025 ownership benchmark evidence honestly (historical original measurements, fresh targeted affected witness; no unnecessary repeated suite). Preserve all previous reports and owner decisions, revise T027 prefreeze only as needed for genuine refreeze, actual required gates once on final immutable candidate. No new IDs/dependencies/commands/context expansion/waiver or arbitrary budget changes.
