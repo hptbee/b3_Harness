@@ -3656,22 +3656,40 @@ fn v297_live_ide_optional_release_policy_preserves_mandatory_gates() {
             && policy_amendment.contains("mandatory platform validation, including macOS"),
         "AC6 must explicitly supersede historical T011 live-host prerequisite only"
     );
-    let v16_amendment = plan
+    // The current version-specific exception does not rewrite the preceding
+    // canonical conditional-policy row or AC6's historical live-host rule.
+    for clause in [
+        "For v2.9.7 only",
+        "defers actual execution without claiming PASS",
+        "waiving stronger publication requirements",
+        "not an active local owner-readiness blocker",
+    ] {
+        assert!(
+            platform_row.contains(clause),
+            "T013 version-scoped owner exception missing: {clause}"
+        );
+    }
+    let v17_amendment = plan
         .lines()
         .find(|line| {
             line.trim_start()
-                .starts_with("- AC12 (owner v16 amendment):")
+                .starts_with("- AC12 (owner v17 amendment superseding v16):")
         })
         .expect("current T013 policy amendment");
     for clause in [
         "Windows/Linux mandatory",
-        "macOS required if triggered or stronger contract",
-        "unresolved applicability blocks",
-        "NOT_VERIFIED/DEFERRED_WITH_RATIONALE only",
+        "Reassess macOS platform trigger, material filesystem applicability and stronger contracts",
+        "actual macOS execution v2.9.7 only DEFERRED_BY_OWNER/NOT_VERIFIED",
+        "not local owner-readiness blocker",
+        "no future policy or independently enforced publication waiver",
+        "Keep static macOS CI",
+        "representative live IDE optional/DEFERRED_BY_OWNER/NOT_VERIFIED",
+        "hosted Actions deferred",
+        "maintain Draft even if technically ready",
     ] {
         assert!(
-            v16_amendment.contains(clause),
-            "v16 amendment missing: {clause}"
+            v17_amendment.contains(clause),
+            "v17 amendment missing: {clause}"
         );
     }
 }

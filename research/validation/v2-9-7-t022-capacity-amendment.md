@@ -1,8 +1,8 @@
-# v2.9.7 T022 — Review capacity proposal (partial)
+# v2.9.7 T022 - Historical proposal and Adaptive Review Budget
 
 > **Owner policy revision (2026-12-29, v2.9.7):** The owner superseded the per-amendment independently authenticated human approval requirement with an explicit deterministic Adaptive Review Budget transition for verified material scope growth. The [revised native charge contract](../../review-loop/spec.md#ledger-charge-accounting) governs new operations; ordinary updates, reset, arbitrary increases and review/merge waivers remain prohibited. The evidence below is preserved historical v16 proposal-only evidence, not proof of adaptive application or current T013 acceptance.
 
-**Disposition:** PARTIAL — native read-only proposal supported; owner-authorized native amendment application BLOCKED. No capacity increase, waiver, new human approval mechanism, or actual campaign ledger mutation is authorized by this result.
+**Historical v16 disposition:** PARTIAL — native read-only proposal supported; owner-authorized native amendment application BLOCKED. No capacity increase, waiver, new human approval mechanism, or actual campaign ledger mutation is authorized by this result.
 
 ## Source characterization and decision
 
