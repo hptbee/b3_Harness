@@ -137,7 +137,7 @@ b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <di
 
 On `CONFIG_FAIL`, use the reported directory or lock path to identify the blocked layer. A permission failure is not evidence that a dependency is absent; B3 rejects the mutation rather than bypassing validation. `--dry-run` is read-only: it does not acquire mutation locks or guarantee a subsequent write will succeed. For an intentionally global personal-only change, run from a non-repository directory; that change is not validated against a particular project's configuration.
 
-Wait for active writers when a configuration lock is held. For an abandoned marker, independently establish that no B3 writer remains and inspect the target for incomplete writes before manual recovery. Never remove a live or unverified lock; there is no automatic stale-lock removal.
+Wait for active writers when a configuration lock is held. For an abandoned marker, independently establish that no B3 writer remains and inspect the target for incomplete writes before manual recovery. Never remove a live or unverified lock; there is no automatic stale-lock removal. Under a concurrent handoff, a temporary validation-only directory can conservatively remain empty after the waiting writer finishes; this is not a stale lock, and B3 does not delete directories created by other writers.
 
 ```toml
 # Example ~/.b3/config.toml or <project>/.b3/config.toml (Git-ignored)
