@@ -3,7 +3,7 @@
 Zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`), deterministic `b3` native CLI subcommand reference for `/b3-ship`, `/b3-research-ship`, `/b3-review-loop`, and standalone commands, and repository validation helpers (`research/decisions/decision-010-autonomous-development.md`).
 
 > **Native engine:** All deterministic guard, PR, context-budget, sync, and install commands execute directly via the zero-dependency Rust `b3` binary (`b3 guard <subcommand>`, `b3 pr <subcommand>`, `b3 context measure --strict`, `b3 sync`, `b3 install <subcommand>`).
-> **Installation** — check [release availability](../adapters/README.md#release-availability) for your native target. For a matching asset or verified offline bundle, [PowerShell](bootstrap-b3.ps1) and [Bash](bootstrap-b3.sh) installers verify `SHA256SUMS.txt` and support rollback to `.prev`. For Linux and macOS on v2.9.6, [build from a fresh pinned checkout](../adapters/README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`.
+> **Installation** — check [release availability](../adapters/README.md#release-availability) for your native target. For a matching asset or verified offline bundle, [PowerShell](bootstrap-b3.ps1) and [Bash](bootstrap-b3.sh) installers verify `SHA256SUMS.txt` and support rollback to `.prev`. For Linux and macOS on v2.9.7, [build from a fresh pinned checkout](../adapters/README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`.
 
 ## Script & native command inventory
 

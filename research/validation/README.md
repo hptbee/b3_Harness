@@ -41,7 +41,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-6-cache-evidence.md](v2-9-6-cache-evidence.md) | T010 cache reproduction and evidence for deferring the optimization |
 | [v2-9-6-pilot-results.md](v2-9-6-pilot-results.md) | T011 public reviewer comparison and blocked blind trial |
 | [v2-9-6-release-readiness.md](v2-9-6-release-readiness.md) | T013 pre-release checklist. See the [changelog](../../CHANGELOG.md) for the release outcome. |
-| [v2-9-7-master-plan.md](v2-9-7-master-plan.md) | Daily workflows, recurrence prevention, public control and integrated release checks |
+| [v2-9-7-master-plan.md](v2-9-7-master-plan.md) | Historical Master Plan v17: daily workflows, recurrence prevention, public control and integrated release checks; release disposition in [PR #178](https://github.com/hptbee/b3_Harness/pull/178). |
 | [v2-9-7-baseline.md](v2-9-7-baseline.md) | T001 frozen baseline and public controls |
 | [v2-9-7-t002-navigation.md](v2-9-7-t002-navigation.md) | T002 code navigation |
 | [v2-9-7-t003-impact.md](v2-9-7-t003-impact.md) | T003 change impact and test selection |
@@ -63,7 +63,7 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-7-extension-pilot-results.md](v2-9-7-extension-pilot-results.md) | T020 paired public comparison, nonblind proxy and limitations |
 | [v2-9-7-t022-capacity-amendment.md](v2-9-7-t022-capacity-amendment.md) | T022 historical capacity proposal and owner-revised Adaptive Review Budget evidence. |
 | [v2-9-7-t023-platform-policy.md](v2-9-7-t023-platform-policy.md) | T023 conditional platform policy, deterministic controls and provisional applicability. |
-| [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | T013 prevalidation and pending final release-readiness checklist |
+| [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | Historical T013 prevalidation checklist; final exact-candidate and post-release evidence in [PR #178](https://github.com/hptbee/b3_Harness/pull/178) and [v2.9.7 changelog](../../CHANGELOG.md#297---root-cause--recurrence-prevention-2026-12-29). |
 | [v2-9-9-review-observations.md](v2-9-9-review-observations.md) | OBS-01/02: accepted LOW future evaluation investigations from PR #148; no implementation commitment |
 
 ## What was not done
