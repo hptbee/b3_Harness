@@ -9785,7 +9785,9 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
     let (code, msg) = check();
     assert_eq!(code, 2, "unrelated rationale cleared the gate: {msg}");
     assert!(
-        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{msg}"
     );
 
@@ -9855,7 +9857,9 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
     assert!(
-        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{msg}"
     );
     update(&[
@@ -9921,7 +9925,9 @@ fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
     assert!(
-        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{msg}"
     );
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -9987,7 +9993,9 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
         "waiving {scoped} must NOT waive {plain} via '@' boundary: {msg}"
     );
     assert!(
-        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{msg}"
     );
     update(&[
@@ -10050,7 +10058,9 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
         "waiving {lower} must NOT waive distinct Git path {upper}: {out} {err}"
     );
     assert!(
-        format!("{out} {err}").contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        format!("{out} {err}").contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{out} {err}"
     );
     // Exact case match in rationale MUST pass.
@@ -10139,7 +10149,9 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
     let (code, msg) = check();
     assert_eq!(code, 2, "the API bundle still needs coverage: {msg}");
     assert!(
-        msg.contains("LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"),
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
         "{msg}"
     );
     update(&[
