@@ -1,6 +1,6 @@
 # v2.9.8 master plan — Reliability & Correctness Hotfix
 - plan_id: v298-reliability-hotfix
-- version: 4
+- version: 5
 - source: [Roadmap #182](https://github.com/hptbee/b3_Harness/pull/182) at `ae6927fe74deffe57dc6d99993fcf8aa9caa243c`
 
 ## Scope and authority
@@ -97,11 +97,12 @@ Owner F01 implements after own RED; source candidate shared file writes only if 
 - scope: src/git.rs, src/guard/paths.rs, tests/state_home_worktrees.rs, research/validation/v2-9-8-t003-git-topology.md
 - read_only_deps: src/config.rs, src/context.rs, src/guard/verify.rs, src/guard/packets.rs, src/hook/install.rs
 - watched_paths: src/git.rs, src/guard/paths.rs, tests/state_home_worktrees.rs
-- reqs: REQ3, INV1, INV2, INV3, INV4
+- reqs: REQ3, REQ8, INV1, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Reproduce verified bare at requested root nested within real Git checkout/placeholder .git vs standalone. Current nearest .git walk in find_git_top_level_pure_fs precedes validated bare layout; canonical_repo_root then computes common identity for wrong ancestor. Compare actual Git root/common-dir and native state key; distinguish malformed fixtures from product defect.
   - AC2: Give precedence to verified bare root at allowed candidate path using existing pure-FS verification (regular HEAD, objects/refs or supported layouts, no unsafe core.worktree/reparse), retain fail-closed invalid/malformed markers and normalized path boundaries. Do not make ordinary zero-Git callers spawn Git; assert no state written to enclosing repositories. Review config discovery, context resolver/spool and state/verify consumers; narrow src/guard/paths.rs only if required.
   - AC3: Actual native tests for standalone/nested valid bare beneath valid/placeholder parent, ordinary/nested normal, linked worktree, supported Git dir layouts, invalid malformed or unsafe topology, no unintended state writes; compare expected with Git itself, verify current negative controls. RED on bare predecessor, GREEN exact native identity and unchanged controls.
+  - AC4 (independently reproduced F13 related snapshot correctness defect, plan v5): Historical exact native F13 delta sometimes omits a real edited docs path; an 80-run local CLI characterizations witnessed one wrong snapshot blob despite ordinary Git seeing the edit. A same-byte fresh index copy changes its mtime and defeats Git racy-clean recheck; a copy preserving source index mtime restores ordinary diff/add and correct blob. Correct only temporary-index copy semantics in src/git.rs, not performance/cache redesign. Preserve source-handle index mtime or equivalent demonstrated Git correctness, fail closed on copy/metadata errors, no real index/worktree changes, secret exclusion and unborn/staged/untracked/deletion behavior intact. Add discriminating deterministic regression (ordinary Git sees edit, same-second dirty data, prior native wrong snapshot/delta, corrected exact path/blob, source index/other valid controls unchanged), verify actual MSRV1.75 and Windows/Linux behavior. Preserve F13 original assertion, no fixture workaround or stale proof.
 - verification: cargo test --locked --offline --test state_home_worktrees
 
 F02 owner, independently reviewed by non-author filesystem/security reviewer. Additional targeted `cargo test --locked --offline --lib git::`, relevant path/config/context tests, platform path controls. No refactor or generic topology scanner. Rollback only scoped commit, no user state edits; preserve previous failure diagnostics.
