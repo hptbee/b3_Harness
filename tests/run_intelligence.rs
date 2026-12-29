@@ -23238,3 +23238,357 @@ fn v299_t009_active_claim_resume_visibility() {
     );
     assert_eq!(fs::read_to_string(&claim).unwrap(), "malformed");
 }
+
+#[test]
+fn v299_t009_active_claim_retains_current_adoption_and_prune() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let h = RunHarness::new("t009-retention", "ship");
+    let base = h.head_sha();
+    let head = h.commit_file("src/a.rs", "pub fn a() {}\n", "fixture scope");
+    let root = h.repo_str();
+    let plan = ship_plan("Retention", "1", &[("T001", "", "src/a.rs", "a")]);
+    h.write_plan(&plan);
+    let fp = h.task_fp("T001");
+    let mark_pass = |rid: &str, dir: &Path| {
+        write_lf(&dir.join("master-plan.md"), &plan);
+        let receipt = dir.join("evidence/old.verify");
+        let (rc, out, err) = h.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &root,
+            "--verify-cmd",
+            "echo ok",
+            "--scope",
+            "full",
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+        ]);
+        assert_eq!(rc, 0, "{out} {err}");
+        let header = h
+            .progress_header(&base, "1")
+            .replace(&format!("run_id: {}", h.run_id), &format!("run_id: {rid}"))
+            .replace("run_status: running", "run_status: PASS");
+        write_lf(
+            &dir.join("progress.md"),
+            &format!(
+                "{header}{}",
+                progress_row(
+                    "T001",
+                    "completed",
+                    "SHARED_DISJOINT_WRITES",
+                    &root,
+                    &base,
+                    "src/a.rs",
+                    &head,
+                    receipt.to_str().unwrap(),
+                    "PASS",
+                    "integrated",
+                    &fp,
+                    "none",
+                    "none",
+                    "none"
+                )
+            ),
+        );
+    };
+    mark_pass(&h.run_id, &h.run_dir);
+    let (held_id, held_dir) =
+        RunHarness::create_run(&h.repo, &h.state_dir, "ship", "held-retention");
+    mark_pass(&held_id, &held_dir);
+    let peer = h.tmp.path.join("t009-disjoint-peer");
+    git_in(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "t009-disjoint",
+            peer.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let marker = h.tmp.path.join("t009-retention-start");
+    let release = h.tmp.path.join("t009-retention-release");
+    let m = marker.to_string_lossy();
+    let g = release.to_string_lossy();
+    let command = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; echo ok",m.replace('\'', "''"),g.replace('\'', "''"),g.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \\\"$i\\\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok",m.replace('\'', "'\\''"),g.replace('\'', "'\\''"),g.replace('\'', "'\\''")).replace("\\\"", "\"")
+    };
+    let receipt = held_dir.join("evidence/owner.verify");
+    let mut owner = Command::new(common::b3_bin())
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &root,
+            "--verify-cmd",
+            &command,
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--reuse-from",
+            "auto",
+            "--timeout-ms",
+            "90000",
+        ])
+        .env("B3_STATE_DIR", &h.state_dir)
+        .env("B3_HOME", RunHarness::b3_home_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && started.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !marker.exists() || owner.try_wait().unwrap().is_some() {
+        write_lf(&release, "go");
+        panic!(
+            "owner missed barrier: {:?}",
+            owner.wait_with_output().unwrap()
+        );
+    }
+    let pointer = fs::read_dir(held_dir.parent().unwrap().parent().unwrap().join("current"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pointer_before = fs::read(&pointer).unwrap();
+    let same = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &held_id,
+        "--set-current",
+    ]);
+    let same_pointer_unchanged = fs::read(&pointer).unwrap() == pointer_before;
+    let cross = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "cross-held",
+    ]);
+    let replacement = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--slug",
+        "replace-held",
+    ]);
+    let disjoint = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        peer.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "disjoint-held",
+    ]);
+    let adoption = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &h.run_id,
+        "--set-current",
+    ]);
+    let prune = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+    let retained = held_dir.exists();
+    write_lf(&release, "go");
+    let terminal = owner.wait_with_output().unwrap();
+    assert_eq!(
+        same.0, 0,
+        "same current adoption changes no ownership: {same:?}"
+    );
+    assert!(
+        same_pointer_unchanged,
+        "same current adoption changed pointer bytes"
+    );
+    assert_ne!(cross.0, 0, "cross namespace admitted held run: {cross:?}");
+    assert_ne!(replacement.0, 0, "replaced held owner: {replacement:?}");
+    assert_eq!(
+        disjoint.0, 0,
+        "known disjoint peer falsely blocked: {disjoint:?}"
+    );
+    assert_ne!(adoption.0, 0, "adopted other run while held: {adoption:?}");
+    assert_eq!(prune.0, 0, "prune: {prune:?}");
+    assert!(
+        retained && terminal.status.success() && receipt.exists(),
+        "owner must finish: {terminal:?}"
+    );
+    // Valid abandoned reservation is still protected; malformed is fail-closed.
+    let claim = held_dir.join(format!(".verify-active-{}.lock", "a".repeat(64)));
+    // A legacy pointer lacks the explicit owner identity needed for idempotent
+    // same-run adoption of a retained claim. Do not rewrite it as a new owner.
+    let explicit_pointer = fs::read(&pointer).unwrap();
+    write_lf(&claim, "b3-verify-active-v1:1:1.1");
+    write_lf(&pointer, &format!("{held_id}\n"));
+    let legacy_pointer = fs::read(&pointer).unwrap();
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &held_id,
+        "--set-current",
+    ]);
+    assert_ne!(rc, 0, "ambiguous active legacy adoption: {o} {e}");
+    assert_eq!(fs::read(&pointer).unwrap(), legacy_pointer);
+    assert_eq!(
+        fs::read_to_string(&claim).unwrap(),
+        "b3-verify-active-v1:1:1.1"
+    );
+    write_lf(
+        &pointer,
+        &format!("{held_id}\nworktree_root=relative-invalid\n"),
+    );
+    let unsafe_pointer = fs::read(&pointer).unwrap();
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "unsafe-owner",
+    ]);
+    assert_ne!(rc, 0, "unsafe active owner cross admission: {o} {e}");
+    assert_eq!(fs::read(&pointer).unwrap(), unsafe_pointer);
+    assert_eq!(
+        fs::read_to_string(&claim).unwrap(),
+        "b3-verify-active-v1:1:1.1"
+    );
+    fs::write(&pointer, explicit_pointer).unwrap(); // disposable witness restoration.
+                                                    // Two current pointers naming the same claimed run with distinct actual
+                                                    // roots are ambiguous: neither root may be selected by map iteration order.
+    let research_current = held_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("research-ship/current");
+    let peer_pointer = fs::read_dir(research_current)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let duplicate = pointer
+        .parent()
+        .unwrap()
+        .join(peer_pointer.file_name().unwrap());
+    assert!(!duplicate.exists());
+    write_lf(
+        &duplicate,
+        &format!("{held_id}\nworktree_root={}\n", peer.to_string_lossy()),
+    );
+    let duplicate_bytes = fs::read(&duplicate).unwrap();
+    let owner_bytes = fs::read(&pointer).unwrap();
+    for target in [&h.repo, &peer] {
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            target.to_str().unwrap(),
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "duplicate-owner",
+        ]);
+        assert_ne!(rc, 0, "ambiguous duplicate owner admission: {o} {e}");
+        assert_eq!(fs::read(&pointer).unwrap(), owner_bytes);
+        assert_eq!(fs::read(&duplicate).unwrap(), duplicate_bytes);
+        assert_eq!(
+            fs::read_to_string(&claim).unwrap(),
+            "b3-verify-active-v1:1:1.1"
+        );
+    }
+    fs::remove_file(&duplicate).unwrap(); // disposable ambiguity cleanup only.
+    for token in ["b3-verify-active-v1:1:1.1", "malformed"] {
+        write_lf(&claim, token);
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &root,
+            "--slug",
+            "blocked-claim",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &root,
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "cross-claim",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    }
+    fs::remove_file(&claim).unwrap(); // disposable test cleanup only, not recovery.
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--slug",
+        "normal-after",
+    ]);
+    assert_eq!(rc, 0, "no-claim normal replacement: {o} {e}");
+    // Non-current PASS run with abandoned/malformed claim cannot be pruned
+    // or adopted into a new current pointer. Existing owner receipt survives.
+    let new_pointer = fs::read(&pointer).unwrap();
+    let receipt_bytes = fs::read(&receipt).unwrap();
+    for token in ["b3-verify-active-v1:1:1.1", "malformed"] {
+        write_lf(&claim, token);
+        let (rc, o, e) = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+        assert_eq!(rc, 0, "{o} {e}");
+        assert!(held_dir.exists());
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &root,
+            "--run-id",
+            &held_id,
+            "--set-current",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        assert_eq!(fs::read(&pointer).unwrap(), new_pointer);
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+        assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    }
+    fs::remove_file(&claim).unwrap(); // disposable test cleanup only.
+    let (rc, o, e) = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+    assert_eq!(rc, 0, "normal prune: {o} {e}");
+    assert!(
+        !held_dir.exists(),
+        "idle non-current PASS run can be pruned"
+    );
+}

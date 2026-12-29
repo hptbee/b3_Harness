@@ -7169,7 +7169,7 @@ pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, 
 }
 
 /// A fail-closed, per-run execution claim, held through terminal receipt
-/// publication. The short namespace mutation lock is held only for acquisition;
+/// publication. Short lifecycle mutation locks are held only for acquisition;
 /// unrelated verification identities may execute without serializing the run.
 struct VerifyExecutionClaim {
     path: PathBuf,
@@ -7932,12 +7932,17 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             &parsed_required_cases,
             &case_opts,
         )?;
-        let _ns_lock = acquire_verify_mutation_lock()?.ok_or_else(|| {
+        let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?.ok_or_else(|| {
             fail(
                 "VERIFY_RUN_FAIL: coordinated run has no validated namespace lock",
                 1,
             )
         })?;
+        // Serialize only claim acquisition with run replacement/adoption/prune
+        // across namespaces, in their existing repo→namespace lock order.
+        // The actual command and terminal receipt publication hold no repo lock.
+        let (_repo_lock, _ns_lock) =
+            super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
         recheck_write_targets()?;
         (
             Some(VerifyExecutionClaim::acquire(run_dir, &key)?),

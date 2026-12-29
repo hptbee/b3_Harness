@@ -441,6 +441,12 @@ fn ensure_previous_current_replaceable(
             ));
         }
     }
+    if !super::verify::active_verification_claims(&prev_dir)?.is_empty() {
+        return Err(fail(
+            format!("{err_prefix}: cannot replace current run '{prev_id}' while verification claims are running or abandoned; inspect run-check and recover explicitly"),
+            1,
+        ));
+    }
     let prev_dispatches = load_dispatch_records(&prev_dir)?;
     let active: Vec<String> = prev_dispatches
         .iter()
@@ -495,7 +501,7 @@ fn ensure_previous_current_replaceable(
     Ok(())
 }
 
-fn acquire_repo_and_ns_locks(
+pub(crate) fn acquire_repo_and_ns_locks(
     ns_dir: &Path,
     err_prefix: &str,
 ) -> Result<(StateLockGuard, StateLockGuard), B3Error> {
@@ -540,13 +546,22 @@ fn acquire_repo_and_ns_locks(
     Ok((repo_lock, ns_lock))
 }
 
+// Claimed run ownership is authoritative only when the explicit owner root is
+// safe and agrees with the native pointer key. Keep legacy no-claim behavior
+// separate; uncertain metadata cannot establish disjointness for a claim.
+fn claim_owner_identity_matches(pointer_key: &str, root: Option<&str>) -> bool {
+    root.is_some_and(|root| {
+        is_safe_abs_worker_root(root) && worktree_key_for_wt(Path::new(root)) == pointer_key
+    })
+}
+
 fn collect_live_owner_map_for_ns(
     other_cur_dir: &Path,
     other_runs_dir: &Path,
     is_research: bool,
     err_prefix: &str,
 ) -> Result<HashMap<String, String>, B3Error> {
-    let mut live_owner_by_run = HashMap::new();
+    let mut live_owner_by_run: HashMap<String, String> = HashMap::new();
     match fs::symlink_metadata(other_cur_dir) {
         Ok(cm) => {
             if is_reparse_or_symlink_meta(&cm) || !cm.is_dir() {
@@ -611,6 +626,23 @@ fn collect_live_owner_map_for_ns(
                         1,
                     ));
                 }
+                if !claim_owner_identity_matches(fname, ptr_wt_opt.as_deref()) {
+                    let run_dir = other_runs_dir.join(&ptr_rid);
+                    // An absent run cannot hold a claim. Every other uncertain
+                    // claim observation fails closed through the shared reader.
+                    let run_absent = matches!(
+                        fs::symlink_metadata(&run_dir),
+                        Err(e) if e.kind() == ErrorKind::NotFound
+                    );
+                    if !run_absent
+                        && !super::verify::active_verification_claims(&run_dir)?.is_empty()
+                    {
+                        return Err(fail(
+                            format!("{err_prefix}: uncertain current owner identity for run '{ptr_rid}' with verification claims; retain ownership and recover explicitly"),
+                            1,
+                        ));
+                    }
+                }
                 if let Some(ptr_wt) = ptr_wt_opt {
                     let missing = is_worktree_missing(&ptr_wt);
                     if !missing
@@ -620,7 +652,24 @@ fn collect_live_owner_map_for_ns(
                             Some(&ptr_wt),
                         )
                     {
-                        live_owner_by_run.insert(crate::guard::paths::run_id_key(&ptr_rid), ptr_wt);
+                        let key = crate::guard::paths::run_id_key(&ptr_rid);
+                        if let Some(previous_root) = live_owner_by_run.get(&key) {
+                            if !paths_equal_fs(
+                                &exact_worker_root_path(previous_root),
+                                &exact_worker_root_path(&ptr_wt),
+                                cfg!(any(windows, target_os = "macos")),
+                            ) && !super::verify::active_verification_claims(
+                                &other_runs_dir.join(&ptr_rid),
+                            )?
+                            .is_empty()
+                            {
+                                return Err(fail(
+                                    format!("{err_prefix}: ambiguous current owners for run '{ptr_rid}' with verification claims; retain both pointers and recover explicitly"),
+                                    1,
+                                ));
+                            }
+                        }
+                        live_owner_by_run.insert(key, ptr_wt);
                     }
                 }
             }
@@ -715,6 +764,49 @@ fn ensure_worktree_not_reserved_by_active_dispatch(
                     let owner_hint = live_owner_by_run
                         .get(&crate::guard::paths::run_id_key(other_rid))
                         .map(String::as_str);
+                    // Verification claims are run-level reservations, not task
+                    // dispatches. Use the existing owner pointer or validated
+                    // progress root; unknown ownership is not permission to
+                    // replace or admit overlapping work.
+                    if !is_self_run
+                        && !super::verify::active_verification_claims(&other_path)?.is_empty()
+                    {
+                        let recorded_owner = if let Some(owner) = owner_hint {
+                            if is_safe_abs_worker_root(owner) {
+                                exact_worker_root_path(owner)
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            let raw = read_nonlink_file_checked(
+                                &other_path.join("progress.md"),
+                                "progress.md",
+                                err_prefix,
+                            )?;
+                            let progress =
+                                parse_progress_markdown(&raw, other_ns == "research-ship");
+                            if !progress.malformed_reasons.is_empty()
+                                || !is_safe_abs_worker_root(&progress.product_root)
+                            {
+                                String::new()
+                            } else {
+                                exact_worker_root_path(&progress.product_root)
+                            }
+                        };
+                        if recorded_owner.is_empty()
+                            || paths_equal_fs(&recorded_owner, &wt_canon, case_insensitive)
+                            || test_worktree_root_overlap(
+                                &wt_canon,
+                                &recorded_owner,
+                                case_insensitive,
+                            )
+                        {
+                            return Err(fail(
+                                format!("{err_prefix}: worktree admission blocked by running or abandoned verification claims in run '{other_rid}' ({other_ns}); inspect run-check and recover explicitly"),
+                                1,
+                            ));
+                        }
+                    }
                     let state = collect_run_reservation_state(
                         &other_path,
                         other_ns == "research-ship",
@@ -857,6 +949,27 @@ fn adopt_run(
     if !target.is_dir() || is_reparse_or_symlink(target) {
         return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
     }
+    let has_verification_claims = !super::verify::active_verification_claims(target)?.is_empty();
+    // A legacy pointer without its recorded root cannot prove the owner
+    // of a retained claim. Only the explicit existing owner may no-op adopt.
+    let same_current_owner =
+        read_current_pointer(&layout.current_file).is_some_and(|(id, recorded_root)| {
+            crate::guard::paths::run_id_eq(&id, run_id)
+                && recorded_root.is_some_and(|root| {
+                    layout
+                        .current_file
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|key| claim_owner_identity_matches(key, Some(&root)))
+                        && pointer_wt_matches(&root, wt_root)
+                })
+        });
+    if has_verification_claims && !same_current_owner {
+        return Err(fail(
+            format!("RESOLVE_FAIL: cannot adopt run '{run_id}' while verification claims are running or abandoned; retain owner and recover explicitly"),
+            1,
+        ));
+    }
     fs::create_dir_all(&layout.current_dir).map_err(|e| {
         fail(
             format!("RESOLVE_FAIL: failed to create current directory: {e}"),
@@ -883,7 +996,17 @@ fn adopt_run(
                 1,
             ));
         }
+        if has_verification_claims {
+            return Err(fail(
+                format!("RESOLVE_FAIL: run '{run_id}' has verification claims; retain stale owner pointer"),
+                1,
+            ));
+        }
         remove_stale_pointer_file(&stale.pointer_path, "RESOLVE_FAIL")?;
+    }
+    if has_verification_claims && same_current_owner {
+        // Idempotent same-run resolution must not rewrite owner state.
+        return Ok(());
     }
     write_current_pointer(layout, wt_root, run_id)
 }
@@ -8437,6 +8560,17 @@ fn build_verify_next_check_hint(
 mod tests {
     use super::*;
     use crate::guard::test_support::{git_ok, init_test_repo};
+
+    #[test]
+    fn v299_t009_claim_owner_metadata_requires_matching_safe_root() {
+        let (tmp, _state) = init_test_repo("runs-claim-owner-metadata");
+        let root = tmp.to_string_lossy();
+        let key = worktree_key_for_wt(&tmp);
+        assert!(claim_owner_identity_matches(&key, Some(&root)));
+        assert!(!claim_owner_identity_matches(&key, None));
+        assert!(!claim_owner_identity_matches(&key, Some("relative")));
+        assert!(!claim_owner_identity_matches("unrecognized", Some(&root)));
+    }
 
     #[test]
     fn shell_hint_single_quote_prevents_quote_breakout() {
