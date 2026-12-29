@@ -2946,6 +2946,11 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         &xs_auth_sha,
         "--target-ref",
         "HEAD",
+        // Four units, the whole-scope cross review already exercised here,
+        // and the required final review cost six. Set the disposable
+        // fixture's initial cap to that exact known obligation; never raise it.
+        "--max-passes",
+        "6",
         "--review-independence",
         "INDEPENDENT",
     ]);
@@ -2980,6 +2985,13 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         ]);
         assert_eq!(uc, 0, "{uo}");
     }
+    // Preserve the receipt-reuse/independent-review demonstration while
+    // explicitly completing the native mandatory review obligations.
+    let coverage = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("behavioral_coverage="))
+        .expect("native required coverage")
+        .replace("=UNVERIFIED", "=INSPECTED");
     let (cu_c, cu_out, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -2990,6 +3002,10 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "--ledger-path",
         lp,
         "--cross-unit-status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &coverage,
+        "--final-review-status",
         "REVIEWED",
         "--review-independence",
         "INDEPENDENT",
@@ -3011,6 +3027,15 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
     ]);
     assert_eq!(chk_l, 0, "{chk_l_out}");
     assert!(chk_l_out.contains("LEDGER_GATE_PASS"), "{chk_l_out}");
+    let reviewed = fs::read_to_string(lp).unwrap();
+    assert!(
+        reviewed.lines().any(|line| line == "passes_used=6"),
+        "{reviewed}"
+    );
+    assert!(
+        reviewed.lines().any(|line| line == "max_passes=6"),
+        "{reviewed}"
+    );
 }
 
 #[test]

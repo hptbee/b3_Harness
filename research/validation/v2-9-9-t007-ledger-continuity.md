@@ -42,3 +42,25 @@ Cumulative follow-up: source inspection found two analogous old fixture assumpti
 ## Rollback and ownership
 
 One T007-only source/test/docs/report change; revert scoped commit with renewed affected verification. Native existing reconciliation and historic accounting remain unchanged. Prior v2.9.7 and v2.9.8 owner exceptions expire; no policy bypass or release authority. Independent review and integrated release gates remain separate.
+
+## Wave 1 cumulative sibling fixture remediation (plan v5)
+
+Cumulative clean base `3028cbbc1b8f75b306a74f7a5eca74090616efb6` incorporates T005/T006/T007. Both originally suspected sibling fixture failures were independently reproduced on this exact corrected production source before changing either fixture. The new native gate correctly rejected the missing mandatory review evidence. The first setup repairs exposed two further prerequisites within those same selectors: H08 negative controls needed other mandatory review fields completed to reach the intended UNKNOWN/SINGLE_AGENT_LIMIT diagnostics, and f06 needed six charged reviews (four units, existing voluntary cross review, required final review) rather than the default cap five.
+
+Changes are limited to native setup of these two disposable tests: derive required dimensions from native initialized ledger, record actual fixture INSPECTED and final-review states through supported update; H08 preserves the original independence failures and irreversible SINGLE_AGENT_LIMIT controls; f06 initializes the exact six-charge budget and asserts 6/6. No post-initialization cap raise/reset, real ledger modifications, production source changes, receipt weakening or original substantive assertion removal. The actual default-five budget rejection is retained as positive fail-closed evidence.
+
+| Exact selector / phase | Actual result | Raw SHA-256 |
+|---|---|---|
+| `review_ledger_security_tamper_and_independence` clean base RED | RC101; 0/1; 72 filtered; 9.64 s; UNVERIFIED | `009BE8A4C50C2C28D446557457FF5B63204F13C491442346EC0C65B0AD8ED3AF` |
+| `f06_lifecycle_selective_replanning_and_decomposition_scenarios` clean base RED | RC101; 0/1; 33 filtered; 18.27 s; UNVERIFIED | `B9825637D16AA3F37D3ADEB6DE2E4CF38E072F278B41FE59E21D0EE4374DEDBB` |
+| Guard first fixture repair | RC101; 0/1; 28.27 s; H08 unrelated mandatory prerequisites | `3C7A5A616210ACE96E6689D50C2FC4C5E915491F4069A621FEE01683E97BD0EF` |
+| f06 first fixture repair | RC101; 0/1; 17.06 s; actual budget exhausted (6/5) | `DFE80402A79C36C61884D1D6A479911A20D89A56B73707B72D3DBB8901B79D80` |
+| Guard final fixture repair | RC0; 1/1; 72 filtered; 37.31 s | `05903CAC1838329DD586A6167BBC3510A320F97AFC7ABE59EEC1B499774A63B0` |
+| f06 final fixture repair | RC0; 1/1; 33 filtered; 18.13 s; exact 6/6 assertion | `8DF67FCEE40B04D73DA83D4EC2F5803C66F8202C058D55FC3D39256BA11CAD6C` |
+| Cumulative T006 tier selector | RC0; 1/1; 33 filtered; 8.34 s | `1D48EB66C7ED32E68B0A1148ABE7A55CF8BDDBA2D98AB832FDE5B27CFEE88F9B` |
+| Cumulative T007 new selector prefix | RC0; 2/2; 73 filtered; 19.05 s | `C3131A8A5EF9710CC69F2BDAC1A80644473DFF7E152DC631304D9BDC997B7500` |
+| Cumulative T005 ownership barrier selector | RC101; 0/1; 72 filtered; 58.87 s | `2379F7DF81FFC42285AC18354F2FF39632FBB320AE6435181C3CD508CF24BED5` |
+
+The T005 failure is preserved and remains a separate fixture follow-up, not certified by these two sibling fixes. Actual native distinct-scope child returned VERIFY_PASS after 25.289 s while test marker-start assertion was false; source inspection by T005 author identifies its 25 s silent self-release and sequential 10 s marker observations as a concrete fragile barrier, with another compile active. Parent directed a deterministic barrier repair by the T005 author rather than rerunning a known fragile test solely for PASS. T005 production correctness is not adjudicated by this failure alone. No T005 selector edit here, no idle rerun initiated, no cumulative full native PASS claim.
+
+Windows actual Rust 1.100.0 locked/offline, private target, max two build jobs; each RED/GREEN invocation used exact selector (`-- --exact --nocapture`) except T007 prefix selected exactly two with two test threads. Raw logs held external. `git diff --exit-code HEAD -- src Cargo.toml Cargo.lock` RC0 proves production identity retained; T006/T007 actual selector sources unchanged. No full suite rerun.

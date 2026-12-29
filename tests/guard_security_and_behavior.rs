@@ -4396,6 +4396,13 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    // Complete the native mandatory dimensions/final review in the fixture
+    // before asserting the original rationale and ledger acceptance gates.
+    let coverage = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("behavioral_coverage="))
+        .expect("native required coverage")
+        .replace("=UNVERIFIED", "=INSPECTED");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4407,6 +4414,10 @@ fn review_ledger_security_tamper_and_independence() {
             "--ledger-path",
             lp,
             "--cross-unit-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &coverage,
+            "--final-review-status",
             "REVIEWED"
         ])
         .0,
@@ -4856,6 +4867,37 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    // Supply otherwise complete fixture review evidence so the negative
+    // controls below reach the independence check, not unrelated obligations.
+    let complete_h08_obligations = |ledger: &str| {
+        let raw = fs::read_to_string(ledger).unwrap();
+        let coverage = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("behavioral_coverage="))
+            .expect("native required coverage")
+            .replace("=UNVERIFIED", "=INSPECTED");
+        assert_eq!(
+            run_b3(&[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                h08_str,
+                "--action",
+                "update",
+                "--ledger-path",
+                ledger,
+                "--behavioral-coverage",
+                &coverage,
+                "--final-review-status",
+                "REVIEWED",
+                "--receipt-path",
+                &h08_v,
+            ])
+            .0,
+            0
+        );
+    };
+    complete_h08_obligations(&h08_unk_lp);
     let (uh_c, _, uh_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4913,6 +4955,7 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    complete_h08_obligations(&h08_sal_lp);
     let (sh_c, _, sh_err) = run_b3(&[
         "guard",
         "review-ledger",
