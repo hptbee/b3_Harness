@@ -10,7 +10,9 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-The v2.9.7 audit strengthened code navigation, test selection, root-cause remediation and review evidence. Proposed v2.9.8 work measures repeated work before selecting optimizations; v2.9.9 evaluates which guidance to keep. Neither milestone is implemented by this documentation update.
+The next release isolates correctness fixes so that later comparisons start from a reliable baseline. Then measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. These milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+
+[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
 ```mermaid
 flowchart TD
@@ -18,14 +20,15 @@ flowchart TD
     Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
     Tune --> Hosts["v2.9.6 released: Quality, Review Effectiveness & Host Integration"]
     Hosts --> Audit["v2.9.7 released: Root Cause & Recurrence Prevention"]
-    Audit --> Prevent["Prevent recurring defects in everyday changes"]
-    Prevent --> Cost["v2.9.8: Execution efficiency"]
-    Cost --> Evaluate["v2.9.9: Harness self-evaluation"]
-    Evaluate --> RC["v3.0 Release Candidate"]
+    Audit --> Patch["v2.9.8 · Reliability and correctness hotfix"]
+    Patch --> Cost["v2.9.9 · Execution efficiency and token optimization"]
+    Cost --> Evaluate["v2.9.10 · Harness self-evaluation and workflow quality"]
+    Evaluate --> DX["v2.9.11 · Developer experience and product integration"]
+    DX --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
-    Fix --> Audit
+    Fix --> RC
 ```
 
 For each version, intermediate PRs target its release branch. One cumulative release PR targets `main`. The owner retains the final merge, tag and publication decisions.
@@ -140,24 +143,45 @@ Native adapter tests, installation and configuration correctness, skill/command/
 
 ### Proposed follow-up milestones
 
-#### v2.9.8 — Execution Efficiency
+Each milestone applies the [release validation policy](#release-validation-policy) to its own candidate. The macOS deferral and ledger exception for [#178](https://github.com/hptbee/b3_Harness/pull/178) expired with v2.9.7. Task IDs below are local to their release.
 
-- **P1 · PR Readiness Summary.** In `/b3-ship`, combine existing scope, verification, review, branch and provider checks for the exact base and head. Show unresolved findings, deferred CI and missing evidence separately. Recheck after either revision moves. Readiness grants no permission to merge, tag or publish.
-- **P2 · Execution & Context Profiling.** Use opt-in local summaries to identify repeated reads, dispatches and checks. Leave missing usage data `UNKNOWN`. Keep summaries ephemeral.
+#### v2.9.8 — Reliability & Correctness Hotfix
 
-Start with the largest measured source of repeated work. Divide the cost of all attempts, including retries and failures, by the number of independently verified results. If none pass, report the total cost and zero completions. Leave the ratio undefined.
+Limit this patch to reproducible defects, portable tests and accurate release instructions. Keep new features, ledger policy changes, installation redesign, refactors and performance experiments out of the patch.
 
-- Compare matched tasks using the [evaluation protocol](evaluation.md). Separate active work, human intervention and wait time. Count redundant dispatches, repeated context reads, verification reruns and valid evidence reuse. Report billed tokens and cost only when observed.
-- Remove unnecessary work first. Move repeatable checks into existing CLI paths where measurements justify the change. Use filtered events where the host supports them and compact handoffs for fresh reviewers.
-- Test both reuse and invalidation. An unchanged scope with valid evidence can avoid duplicate checks. A changed contract, stale revision or affected dependency must trigger the required reassessment.
+| Task | Work | Evidence for closure |
+| --- | --- | --- |
+| T001 | Reconcile the 15 reported Linux failures with the clean v2.9.7 runs | On the [release SHA](https://github.com/hptbee/b3_Harness/commit/6e0523afe25e037a76e74c4488ae7110a3fdc35f), run with 2 and 4 test threads under each temporary root (isolated, Git checkout, placeholder `.git`). Record exact cases, assertions and environment. Classify each failure as product, fixture, environment or unresolved. |
+| T002 · P0 | Prevent lost concurrent configuration updates (F01) | Synchronize two writers changing distinct keys in one file. Both successful updates must survive the full read, validate and write cycle. A conflict must be explicit. Preserve comments and prior content on invalid input. |
+| T003 · P0 | Resolve a verified bare Git root before searching parents (F02) | Test standalone, beneath a real checkout and beneath a placeholder `.git`. Verify the selected root and state identity. Retain ordinary worktree, invalid topology and zero-Git controls. |
+| T004 · P1 | Align JSON whitespace handling with RFC 8259 (F03) | Exercise both parsers. Accept legal whitespace, reject Unicode padding outside the grammar, preserve text inside strings and keep the existing BOM and duplicate-key policies. |
+| T005 · P1 | Verify paginated GitHub fix commits (F04) | Use a consistent supported page size. Mock later-page paths, renames, early termination, page limits and errors. Incomplete evidence cannot resolve a review thread. |
+| T006 | Isolate test fixtures | Recheck the T001 matrix on the candidate. Keep intentional negative controls for invalid enclosing repositories. Never weaken runtime checks to make a fixture pass. |
+| T007 | Check release and installation instructions | Build on [#180](https://github.com/hptbee/b3_Harness/pull/180). Check version, tag, checksums, bootstrap, upgrade and rollback against actual artifacts. Advertise only published platforms. |
+| T008 | Independent regression review | For each fix, link the original failure to the corrected result and an unaffected control. Review related callers and the integrated diff. Record any remaining uncertainty. |
+| T009 | Release readiness | On the frozen candidate verify Windows, Linux, applicable macOS, MSRV, packaging, context, independent review and native governance. Check the merged release SHA before publication. |
 
-Retain a change only when matched runs show a benefit and preserve defect detection, coverage, evidence freshness, authorization and independent review. In [the v2.9.6 cache experiment](https://github.com/hptbee/b3_Harness/pull/137), the prototype ran faster on stable inputs but accepted stale results under simulated faults. The historical v2.9.5 T004 and T005 optimizations remain deferred.
+**Exit criterion.** Explain discrepancies at the case level. Where reproduction fails, document the controls and residual risk. Keep release blocked for unresolved correctness blockers, false `PASS` results or missing required evidence.
 
-#### v2.9.9 — Harness Self-Evaluation
+#### v2.9.9 — Execution Efficiency & Token Optimization
 
-**P2 · Harness Self-Evaluation.** Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, commands, roles and workflows. Trace conflicting instructions to their canonical sources and check precedence before proposing consolidation.
+Start with the largest measured source of repeated work on the patched baseline. Report total cost per independently verified result, including failed attempts and retries. With zero completions, report total cost and leave the ratio undefined.
 
-- **Future evaluation investigations (LOW):** [OBS-01 experimental-order distribution balance and OBS-02 narrow selector precision](../research/validation/v2-9-9-review-observations.md), identified in independent review of PR #148 and accepted by the owner as non-blocking. Preserve historical v1 replay compatibility; neither is a current production runtime defect or unconditional implementation commitment.
+- **Execution and context profiling.** Use opt-in, ephemeral summaries for repeated reads, redundant dispatches, parent and worker handoffs, review rounds, verification reruns and valid reuse. Separate human intervention, active time and waiting. Runtime tokens and billed cost remain `UNKNOWN` unless observed.
+- **Reduce duplicate work.** Compare one change at a time using the [evaluation protocol](evaluation.md#paired-harness-efficiency-baseline-not-yet-run). Try compact handoffs, filtered events, existing CLI checks and delta review of affected consumers. Reuse evidence only with proven scope and freshness. Exercise contract, dependency, revision and working-tree drift.
+- **PR Readiness Summary.** In `/b3-ship`, combine scope, verification, review, branch and provider checks for the exact base and head. Surface unresolved findings, missing evidence, deferred CI and the next safe action separately. Recheck when either revision moves. Readiness grants no permission to merge, tag or publish.
+- **Review budget assessment.** Reproduce a moving integration base and shared Bugbot accounting separately. Characterize valid reuse, invalidation, charge continuity and remaining obligations before proposing changes. Keep ambiguous cases blocked. No retrospective migration or reset of the #178 ledger.
+- **Earlier experiments.** Revisit v2.9.5 T004 and T005 only under [Decision 028](../research/decisions/decision-028-v2-9-5-research-closure-and-deferred-optimizations.md). Both remain deferred for production. Replay the [stale cache counterexample](https://github.com/hptbee/b3_Harness/pull/137) before accepting any reuse change.
+
+**Exit criterion.** Retain optimizations only when matched runs show a benefit and preserve defect detection, coverage, evidence freshness, authorization and independent review. A valid outcome can be to keep the baseline.
+
+#### v2.9.10 — Harness Self-Evaluation & Workflow Quality
+
+Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluation criteria](evaluation.md#skill-quality-capability-detail) to examine skills, rules, commands, roles and workflows. Trace conflicting instructions to their canonical sources and check precedence before proposing consolidation.
+
+- **Quality comparison.** Use the [matched task pilot](evaluation.md#matched-task-pilot) to compare the native host and B3. Track first-pass acceptance, missed defects, fix-induced regressions, recurrence, review rounds and total cost. Separate deterministic replay from observed agent behavior.
+- **Low-priority investigations.** Carry [OBS-01 and OBS-02](../research/validation/v2-9-9-review-observations.md) from PR #148 into this milestone. Assess experimental order balance and narrow selector precision. Preserve historical v1 replay compatibility. Neither observation commits the project to an implementation.
+- **Maintainability.** Apply [Decision 027](../research/decisions/decision-027-core-maintainability-structural-simplification.md) to concrete review or testing friction in `verify.rs`, `ledger.rs` and `runs.rs`. Require characterization and behavioral parity for a targeted extraction. File length alone does not justify a split.
 
 ##### Comparing proposed simplifications
 
@@ -165,9 +189,23 @@ Retain a change only when matched runs show a benefit and preserve defect detect
 - Recommend `KEEP`, `SIMPLIFY`, `MERGE`, `REMOVE`, `AUTOMATE` or `INVESTIGATE` for each item reviewed. Cite the supporting cases, unique behavior at risk, proposed change and how to reverse it. Sparse usage alone cannot justify removal.
 - Keep recommendations separate from changes. Require human approval before promoting lessons into shared instructions. Recheck adopted changes on fresh cases for recurrence, missed defects, false positives and cost.
 
-Deliver a read-only report with evidence gaps and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
+**Exit criterion.** Deliver a read-only report with evidence gaps, recommendations and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
+
+#### v2.9.11 — Developer Experience & Product Integration
+
+| Area | Pilot or change | Evidence for adoption |
+| --- | --- | --- |
+| Installation (F05) | Separate shared project policy and version pins from machine-local paths. Explain binary and canonical checkout mismatches. | Attach two checkouts at different paths to the same pinned revision. Preserve user files on upgrade and rollback. Give explicit steps for tracked pointers without silently changing the Git index. |
+| CLI and hooks (F06–F08) | Extend the readiness summary with actionable help, examples, exit codes and compatible JSON errors. Distinguish configured, installed, effective and live-verified states. | A new user can run a sample task, explain a missing hook or stale receipt, recover and undo the setup. Check existing scripts and unverified host states. |
+| Spec → Preview → Review | Pilot an optional UI preview or API contract example before vertical slices. Tie decisions to acceptance criteria and revision. | Exercise two preview iterations, an unchanged consumer and a negative state. Replan affected slices on drift. Verify real behavior separately. Keep small unrelated changes on the fast path. |
+| Project-native proof | Reuse the [T007 Vitest experiment](../research/validation/v2-9-7-vitest-evidence.md) with a real producer and consumer and the existing `b3-test-results-v1` format. | Verify the intended failure and repair. Reject ambiguous, stale, skipped, missing and zero-selected evidence. Adopt an adapter only for a demonstrated gap. |
+| Recovery and diagnostics (F09–F10) | Exercise interrupted verification, lost sessions and cancellation. Evaluate shared redaction and bounded process output. | Distinguish requested cancellation from confirmed termination. Reject partial proof, preserve cleanup and surface truncation explicitly. Use synthetic sensitive data only. |
+
+**Exit criterion.** Record which changes reduce confusion, rework or recovery failures. Keep previews conditional and require executed evidence for behavioral claims. Defer unsupported integrations.
 
 ### v3.0 Release Candidate → v3.0 Stable
+
+**Stabilization & Compatibility.** Review workflow snapshots, agent configuration snapshots and revision-bound approvals against actual resume and authorization failures. A material change must invalidate the affected decision. Preserve unrelated valid evidence. Reuse current identity checks before adding stored state.
 
 Review the integrated candidate against the original failing cases, any optional representative host workflows actually observed, and any adopted simplifications. Missing live IDE evidence alone does not block release under the [release validation policy](#release-validation-policy). Distinguish structural checks from observed behavior. Carry forward unresolved limitations and label missing measurements `UNKNOWN`.
 
@@ -194,6 +232,7 @@ The following remain **DEFERRED** outside the v3.0 release sequence unless suppo
   - **Multi-repository execution:** Isolated execution, dependency-aware scheduling, independent verification/recovery and integrated checks; revisit only after verified handoff and a demonstrated coordination gap, with partial failure, cancellation and independent execution for unrelated work proven.
 - **External CLI integration (historical Phase 6, [`decision-021`](../research/decisions/decision-021-v2-4-runtime-portability-defer.md)):** Retain the existing entry gate: an authorized external coding-agent CLI and unmet workflow need. A minimal capability-oriented launch/observe/cancel boundary, optional resume and provider usage could complement deterministic guards; require inspected permission, isolation, lifecycle and failure behavior before implementation. No second scheduler, workflow DSL, daemon, model gateway or standalone runtime without demonstrated need.
 - **Observability platform / persistent telemetry:** Persistent or hosted infrastructure remains deferred. Consider a read-only local viewer of existing runs, tasks/dependencies, verification evidence and review ledger only if repeated operator investigation shows value and a prototype proves correct status, freshness and access boundaries without new state or default context. Keep opt-in summaries ephemeral (`runtime_tokens=UNKNOWN` unless host-provided).
+- **Framework-specific skill packs.** Revisit individual requests only with a demonstrated user need, a gap in the existing skills and evidence that the proposed addition covers that gap.
 
 See [`decision-026`](../research/decisions/decision-026-capability-assessment-validation-and-deferred-work.md) for evidence, trade-offs and conditions for revisiting these opportunities; none is scheduled or required for v3.0 Stable.
 
