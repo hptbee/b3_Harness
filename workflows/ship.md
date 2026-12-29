@@ -4,7 +4,7 @@
 Preflight → Plan → continuous Scope/Build/Verify/Review/Commit → Finalize
 ```
 
-Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [tpl](references/ship-templates.md), [resume](references/ship-resume.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
+Links: [impl](feature-implementation.md), [resume](references/ship-resume.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
 
 ## Roots & hosts
 
@@ -25,7 +25,7 @@ Links: [impl](feature-implementation.md), [loop](../review-loop/strategy.md), [t
 
 ## Execution
 
-- **XS/S Low-Risk Fast Path:** Clear 1-task `XS`/`S`+`LOW`+`inline`, any `review.bugbot`, compatible model/effort, no §Scope.2 promotion, `final_review_required=false`. Skip optional clarification/routing/static-analysis; Scope→Build→Guard→Verify (`FULL` if needed) → 1 `b3-reviewer` (write [ledger](../review-loop/spec.md#ledger-charge-accounting) for reuse if needed) + Bugbot → Commit → Finalize.
+- **XS/S Low-Risk Fast Path:** Clear 1-task `XS`/`S`+`LOW`+`inline`, any `review.bugbot`, compatible model/effort, no §Scope.2 promotion, `final_review_required=false`. Skip optional clarification/routing/static-analysis; Scope→Build→Guard→Verify (`FULL` if needed) → 1 `b3-reviewer` (write [task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed) + Bugbot → Commit → Finalize.
 - **Init:** `progress.md` w/ `plan_id` (`run_base_sha`, else `INCOMPLETE`); `plan-check` (optional `XS`/`S`+`LOW`, [dispatch](references/dispatch-naming.md)); `task_base`=`HEAD`→**Scope**.
 
 ### Scope (Just-in-Time planning + Gate)
@@ -45,13 +45,13 @@ Even with plan: [debugging](../skills/engineering/debugging/SKILL.md) for regres
 ### Review (Guard → Reviewer → Fix) & Commit
 
 1. **Guard:** Reuse `diff-scope` or `review-inventory` for matching base/tree/scope/options. Else run `diff-scope --base-sha {task_base}`. Require `mechanical-check` (`--allowed-paths`, `--worker-bases`, `--protected-paths`, `--obsoletes`) + `symbol-check` (refactors). `exit 2` blocks; pass `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
-2. **Reviewer & Fix:** [Ledger init/reconcile](../review-loop/spec.md#ledger-charge-accounting) if needed; 1L `context_hint:`. `inline`+`XS`/`S`+`LOW` gets one fresh `b3-reviewer.md`; escalate confirmed blockers. Else use [review-loop](../review-loop/strategy.md). `off` skips all Bugbot work. Parent `auto`/`required`: [convergence §5](../review-loop/convergence.md#5-optional-bugbot-integration-dispatch--cross-stage-reuse). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+2. **Reviewer & Fix:** [Task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed; 1L `context_hint:`. `inline`+`XS`/`S`+`LOW` gets one fresh `b3-reviewer.md`; escalate confirmed blockers. Else use [review-loop](../review-loop/strategy.md). `off` skips all Bugbot work. Parent `auto`/`required`: [convergence §5](../review-loop/convergence.md#5-optional-bugbot-integration-dispatch--cross-stage-reuse). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 3. **Commit:** commit verified, reviewed units at earliest safe opportunity (`ISOLATED_WRITES` when independent commits boost throughput; wait in shared WT while peer writers run via `output_ready`+`--verified-dirty-paths`; set `integrated` first in isolated WTs). Needs ACs, 0 blockers, & `precommit --require-verify-receipt ... --expected-cmd <cmd> --relevant-paths <csv>` (+ `--required-case` when set). Commit 1x (no `--no-verify`/amend/reset), record SHA+`completed`, collapse `T00N`, run `check-freshness`; parallel waves run post-integration verify+cross-unit review.
 
 ## Finalize & Outcomes
 
 All required tasks `completed`:
-1. Cumulative `review-loop` (`{run_base_sha}..HEAD`, excl. `initial_dirty_paths`) with fresh anti-anchored final review (`review-quality.md` §7) on `final_review_required=true`, `>=2` tasks/edits, repeated classes, fix edits, or late defects. Require `{RUN_DIR}/review-loop/final/ledger.md` on effective `HIGH`/`CRITICAL`, `L+`, `final_review_required=true`, `bugbot=required`, or existing ledger; require `--behavioral-coverage` (+ `--final-review-status REVIEWED`+`INDEPENDENT` on `final_review_required=true`) on effective `HIGH`/`CRITICAL`, `L+`, or `final_review_required=true`. 1-task ledger: single `INDEPENDENT` review in `final/ledger.md`; reuse on unchanged `HEAD`. Keep `<=M` `LOW`/`MEDIUM` (`final_review_required=false`, `bugbot!=required`) ledger-free; skip unchanged verified work. Fixes need `verify-run`+`precommit`.
+1. Cumulative `review-loop` (`{run_base_sha}..HEAD`, excl. `initial_dirty_paths`) with fresh anti-anchored final review (`review-quality.md` §7) on `final_review_required=true`, `>=2` tasks/edits, repeated classes, fix edits, or late defects. Require [committed ledger](../review-loop/spec.md#ledger-charge-accounting) (`{RUN_DIR}/review-loop/final/ledger.md`) on effective `HIGH`/`CRITICAL`, `L+`, `final_review_required=true`, `bugbot=required`, or existing ledger; require `--behavioral-coverage` (+ `--final-review-status REVIEWED`+`INDEPENDENT` on `final_review_required=true`) on effective `HIGH`/`CRITICAL`, `L+`, or `final_review_required=true`. 1-task required cumulative ledger: fresh `INDEPENDENT` evidence; reuse only proven unchanged `HEAD`. Keep `<=M` `LOW`/`MEDIUM` (`final_review_required=false`, `bugbot!=required`) ledger-free; skip unchanged verified work. Fixes need `verify-run`+`precommit`.
 2. Post-commit, on `auto`/`required` reconcile stale Bugbot on clean `HEAD` (`convergence.md` §5), even 1 task; `required` blocks without fresh full-target evidence.
 3. Verify `AC1..ACn` (`M:N`) via `run-check --include-worktrees`, full checks vs `baseline_status` (`verify-check --relevant-paths ALL --expected-scope full` or `verify-run --scope full --reuse-from <csv>`, `.,.b3/config.toml` if needed), + `git log --oneline {run_base_sha}..HEAD`.
 4. Unignored run-dirty files block `PASS` (`INCOMPLETE`). Set `run_status` (`PASS`|`FAIL`|`INCOMPLETE`|`BLOCKED`); report `last_wave:`, ACs, SHAs, checks, review, gaps, `{RUN_DIR}/pr-body.md` ([pr-template](references/pr-template.md), summary≠authority); PR: `pr-feedback/SKILL.md`.

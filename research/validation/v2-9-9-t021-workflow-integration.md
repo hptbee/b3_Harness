@@ -44,7 +44,7 @@ Final test raw SHA256 `0d1a988eaba5d970d9ebc6033d725260b2b0bfc28d616dccfaee0a186
 
 Native `b3 context measure --strict` on final workflow bytes RC0, always-on13,567 B, warnings0, max skill3998 B. Raw SHA256 `506fe7dc91454e87a45cb318b0a6a18d8545c070de7b7cd0667b1c92f30340fa`. No always-on increase or cap raise; static reference reduced 3,187 B, not a measured runtime context/token saving. No claim of reduced review rounds or time.
 
-Durable raw archive `libfile_60bee4e94e888191a5518b460b78ef72`, SHA256 `472da121d2d709952abaeaa171a0b47a1636e83a47213885244096ddda4a20d8`, internal 23/23 manifest verified. Contains exact tested source patch/blob hashes, identity, commands, all RED/initial GREEN/final affected test raw logs/RC, strict context and link/source audit. Final readiness is not declared; independent adjudication and exact-candidate downstream gates remain mandatory.
+Durable raw archive SHA256 `472da121d2d709952abaeaa171a0b47a1636e83a47213885244096ddda4a20d8`, internal 23/23 manifest verified. Contains exact tested source patch/blob hashes, identity, commands, all RED/initial GREEN/final affected test raw logs/RC, strict context and link/source audit. Final readiness is not declared; independent adjudication and exact-candidate downstream gates remain mandatory.
 
 
 ## Independent review correction — external parser disposition
@@ -57,4 +57,35 @@ Compacted equivalent static-reference prose to add this single link/decision whi
 
 Actual final corrected targeted `cargo test --locked --offline --test eval_contracts -- --exact static_analysis_canonical_contract_and_anti_bloat v299_t021_workflow_activation_and_omission_controls --test-threads=1`: RC0 **2 passed, 0 failed/ignored/measured, 34 filtered**, 0.06s; private incremental eval compile3.96s. Prior first-frozen 8 and final affected6 selector evidence remains historical, not added to these two as distinct current passes. No new Cargo production build or full suite. `cargo fmt --all -- --check` RC0; native strict context RC0, always-on13,567 B/zero warnings, all other caps unchanged from table, static-analysis now **6,499/6,500 B** (3,181 B below actual failing baseline). No runtime token claim.
 
-Current test stdout SHA256 `1fe09f2395cc019fcd273f65240c71d065ddfd899222ce3d97db112d28571c6d`, strict context stdout SHA256 `506fe7dc91454e87a45cb318b0a6a18d8545c070de7b7cd0667b1c92f30340fa`, current link/source audit SHA256 `bc6b706bdc32a279b1dd34cf612ff1f22c5a82c43530d1f7d944cad25993bc75`. Durable correction archive `libfile_49f2fbeac6008191ad6c6f644ad3e52d`, SHA256 `13a4fe27f3f36f8ad3371c0afe150a876a9a780c197ee23fa5e177e63669201b`, 14/14 manifest verified; exact corrected source patch and raw outputs retained. No real ledger/provider mutation or release authority. Independent corrected review pending.
+Current test stdout SHA256 `1fe09f2395cc019fcd273f65240c71d065ddfd899222ce3d97db112d28571c6d`, strict context stdout SHA256 `506fe7dc91454e87a45cb318b0a6a18d8545c070de7b7cd0667b1c92f30340fa`, current link/source audit SHA256 `bc6b706bdc32a279b1dd34cf612ff1f22c5a82c43530d1f7d944cad25993bc75`. Durable correction archive SHA256 `13a4fe27f3f36f8ad3371c0afe150a876a9a780c197ee23fa5e177e63669201b`, 14/14 manifest verified; exact corrected source patch and raw outputs retained. No real ledger/provider mutation or release authority. Independent corrected review pending.
+
+
+## Master Plan v6 reopened HIGH — dirty task vs clean cumulative ledger
+
+Actual independently reviewed cumulative candidate exposed a workflow activation defect: the earlier generic symbolic branch link was reachable before a task commit, so native branch inventory could review only old committed content. Corrected against plan v6 base `b0babc72e75b21985e37d14cd1458b0587d59e1a`, tree `d50454426005159fcdd6253db47552cfd5b68528`, actual corrected tested pre-report tree `315a7bb78d36e268b90600572e810fb8d66cdc20`.
+
+### Native reproduction before editing
+
+Exact existing post-version Linux native binary SHA256 `e50aad15a29e30fc5742b0d57ad78c0910f0d49b429103bb2c4dfb3c9679cd71`, pinned Rust1.100, production source unchanged from T026. Disposable repo only; actual 23 driver commands (Git13 RC0; native7 RC0/3 expected RC2), driver RC0.
+
+- First dirty task with HEAD==base: explicit symbolic branch inventory RC2 EMPTY_DIFF, symbolic ledger init RC2 and no ledger created. Working-tree inventory sees actual src/first.rs; task-specific ledger init RC0 records target_ref=working_tree.
+- After first commit with second dirty task: symbolic cumulative inventory contains first committed path only; working-tree cumulative includes both; task-base working-tree inventory includes only second path. Working tree target reconciliation explicitly requesting symbolic branch RC2 incompatible base/target; original task ledger unchanged SHA256 `eec51525aa9f916db47eea25f0dc3bf6ed3941756fdcb9b618a94ebabe5d1598`.
+- After second actual commit, clean symbolic cumulative ledger independently initialized RC0 SHA256 `6d7da5e82c58107bebfc65515fd785cf77d2a0a0956219cf4a90eac72c7ae4c7`; original task ledger still unchanged. No approval transfer or actual review claim; these are disposable target/lineage checks.
+
+Raw native log SHA256 `1f3b7a02fe9b19a7d4c6182c570137a759e3693ead33f5ffd97e06ea74ffdec8`. No native defect demonstrated; the earlier guidance used the wrong evidence authority.
+
+### Root-cause correction
+
+Canonical review spec distinguishes exact dirty precommit task working-tree snapshot (omit target-ref, use actual task base and owned edits) from clean committed cumulative campaign branch ledger (explicit local symbolic branch and exact integration merge base). Required dirty task ledger is separate, never the cumulative final ledger. Preserve separate task/campaign charges and history; no target switch, relabel, reset, migration or unproved approval transfer. Fresh independent cumulative review where required; exact snapshot-bound updates and exact committed HEAD final policy.
+
+Activate task ledger contract in both Ship fast/normal precommit review and Research Ship G; clean cumulative ledger explicit in Ship Finalize, Research Ship gate links task/cumulative selection. Small and large review strategy init routes use canonical authority; preserve required small-scope preflight and explicit native init/resume command. No mandatory new ledger for eligible ledger-free work. Static analysis/parser diagnostic activation unchanged. Public report now removes two private evidence-file IDs only, preserving historical archive hashes and outcomes.
+
+### Exact targeted evidence
+
+Native structural RED on unchanged workflow after adding route/lineage assertions: RC101 0P/1F, 35 filtered, eleven missing bindings; SHA256 `00be2b405ebeb2fb9753747c6f2a2d12ffde0e5082d4bf480d048355800cdea5`. Existing small required-ledger contract also RC101 on baseline (required preflight/init/resume wording accidentally lost): SHA256 `4ec5318c0ade039fd92d0456043ea964085a13790ff39e7fe07da193673266ae`. Existing test retained, actual route restored.
+
+First corrected pinned eval run 5/6 PASS incl original small required-ledger contract, one failure only because immutable literal target sentence capitalization no longer matched original invariant phrase. Restored exact wording without weakening immutable policy. Raw SHA256 `d6af257fefd48dae0ff6829ef96a255a1a04190602e4aea310ebc85e790ab1e7`. Exact final affected rerun RC0: structural activation 1/1 (35 filtered, 0.02s), native review-convergence 2/2 (73 filtered, 23.90s), both no fail/ignored/measured. Exact selectors v299_t021_workflow_activation_and_omission_controls, v245_review_target_and_snapshot_identity_a01_to_a08, v245_r02_working_tree_evidence_cannot_certify_defective_committed_head. Pinned private max2 target, baseline compile1m06s, incremental final11.80s; no full suite. Structural selector now includes six additional omission controls for dirty scope, working-tree authority, clean cumulative symbolic authority, separate accounting, no unproved approval transfer and committed Finalize binding. Original parser/ownership omission controls retained. Prior unaffected successful selectors not added to final as distinct passes.
+
+Final raw SHA256 `49c21cbc15b6ea93253906fd1c14082161e37abcd2b8f8d234f776ac5d360e0d`. Native strict context RC0 13,567 B, zero warnings (raw `787af8790c37a0423e88964d38ad2a14dd753c02d3651d742c003b59565bdbe7`); formatting RC0; git diff --check clean. Scoped link audit 66 relative links/18 fragments zero invalid, static parser activation unchanged; Ship9482/9500, Research Ship9407/9500, strategy5199/5200, static6499/6500. No cap increase, always-on growth, production or Cargo changes. Raw link audit SHA256 `0a765a1bf8d7b174eda484a8ae2e16ababe724d39729a900a94354d3b031f6a7`.
+
+Durable external archive SHA256 `2d19abf4f9b7043bfb9b67dd5abd5b20e3f31135db06dc0b2c81bc2539c98219`, 31/31 manifest verified, pre-report tree and exact source patch and raw disposable evidence preserved. Independent corrected review pending; no real campaign ledger or release authority.

@@ -7021,16 +7021,16 @@ fn v297_review_cohort_freeze_and_consolidation_contract() {
 fn v299_workflow_activation_missing(docs: &[(&str, &str)]) -> Vec<&'static str> {
     let mut missing = Vec::new();
     let lines: &[(&str, &str, &str, &str)] = &[
-        ("ship", "**XS/S Low-Risk Fast Path:**", "[ledger](../review-loop/spec.md#ledger-charge-accounting)", "ship fast-path ledger"),
-        ("ship", "**Reviewer & Fix:**", "[Ledger init/reconcile](../review-loop/spec.md#ledger-charge-accounting) if needed", "ship review lineage"),
+        ("ship", "**XS/S Low-Risk Fast Path:**", "[task ledger](../review-loop/spec.md#ledger-charge-accounting)", "ship fast-path ledger"),
+        ("ship", "**Reviewer & Fix:**", "[Task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed", "ship review lineage"),
         ("ship", "**Verify (", "[L1-L5](references/static-analysis.md)", "ship lifecycle tiers"),
         ("ship", "**Verify (", "`--expected-scope full` on `recommended_verify_scope=full` independently of size/risk", "ship full override"),
         ("ship", "Unignored run-dirty", "summary≠authority", "ship summary not authority"),
-        ("research", "Apply [Ship gates]", "[moving-branch ledger init/reconcile](../review-loop/spec.md#ledger-charge-accounting) before review", "research review lineage"),
+        ("research", "Apply [Ship gates]", "[task ledger](../review-loop/spec.md#ledger-charge-accounting) before review", "research review lineage"),
         ("research", "**I. Branch/PR readiness:**", "([summary](references/pr-template.md)≠authority)", "research summary not authority"),
         ("research", "**J. Merge eligibility:**", "only `MERGE_AUTHORIZED` (exit 0) advances", "research native merge gate"),
-        ("gates", "**Engineering:**", "[ledger](../../review-loop/spec.md#ledger-charge-accounting) (preflight/init before review; `run-check`)", "research engineering preflight"),
-        ("strategy", "**Reviewer:** Needed ledger:", "[branch init/resume](spec.md#ledger-charge-accounting)", "review strategy lineage"),
+        ("gates", "**Engineering:**", "[task/cumulative ledger](../../review-loop/spec.md#ledger-charge-accounting) (preflight; `run-check`)", "research engineering preflight"),
+        ("strategy", "**Reviewer:** Required ledger:", "[`review-ledger --action init` or resume](spec.md#ledger-charge-accounting)", "review strategy lineage"),
         ("strategy", "**Gate:** If required:", "`LEDGER_GATE_PASS`", "review native gate"),
         ("ship-resume", "`VERIFY_RUNNING`/", "`verification-coordination:RUNNING_OR_ABANDONED`: [ownership](static-analysis.md) before redispatch", "ship resume ownership"),
         ("research-resume", "`VERIFY_RUNNING`/", "`verification-coordination:RUNNING_OR_ABANDONED`: [ownership](static-analysis.md) before redispatch", "research resume ownership"),
@@ -7044,6 +7044,12 @@ fn v299_workflow_activation_missing(docs: &[(&str, &str)]) -> Vec<&'static str> 
         ("static", "`VERIFY_RUNNING` RC2", "actual owner terminal result", "actual owner terminal proof"),
         ("static", "`VERIFY_RUNNING` RC2", "Disappeared claim ≠ retry permission; no PID/age reclaim", "no abandoned claim bypass"),
         ("spec", "**Revision continuity:**", "`--target-ref refs/heads/<authorized-branch>`", "explicit symbolic ref"),
+        ("spec", "**Revision continuity:**", "dirty precommit task", "dirty precommit task scope"),
+        ("spec", "**Revision continuity:**", "exact working-tree snapshot", "working-tree authority"),
+        ("spec", "**Revision continuity:**", "clean committed cumulative", "clean cumulative symbolic authority"),
+        ("spec", "**Revision continuity:**", "separate task/campaign ledgers and charges", "separate lineage accounting"),
+        ("spec", "**Revision continuity:**", "no unproved approval transfer", "no task approval transfer"),
+        ("ship", "Cumulative `review-loop`", "[committed ledger](../review-loop/spec.md#ledger-charge-accounting)", "ship committed cumulative ledger"),
         ("spec", "**Revision continuity:**", "A literal commit remains an immutable review target", "immutable target preserved"),
         ("spec", "**Scope evolution (Parent only):**", "material tree changes invalidate all unit approvals", "conservative delta invalidation"),
         ("spec", "**Adaptive Review Budget (explicit transition):**", "absolute ceiling is `max(current_cap, current_scope_default)`", "native cap authority"),
@@ -7102,29 +7108,131 @@ fn v299_t021_workflow_activation_and_omission_controls() {
     // Omit one specific binding at a time from a disposable text fixture; no
     // live workflow, state, or reviewer is simulated as having passed.
     for (doc, clause, expected) in [
-        ("ship", "[ledger](../review-loop/spec.md#ledger-charge-accounting)", "ship fast-path ledger"),
-        ("ship", "[Ledger init/reconcile](../review-loop/spec.md#ledger-charge-accounting) if needed", "ship review lineage"),
-        ("ship", "[L1-L5](references/static-analysis.md)", "ship lifecycle tiers"),
-        ("ship", "`--expected-scope full` on `recommended_verify_scope=full` independently of size/risk", "ship full override"),
-        ("research", "[moving-branch ledger init/reconcile](../review-loop/spec.md#ledger-charge-accounting) before review", "research review lineage"),
-        ("ship-resume", "[ownership](static-analysis.md) before redispatch", "ship resume ownership"),
-        ("research-resume", "[ownership](static-analysis.md) before redispatch", "research resume ownership"),
-        ("static", "compatible native parser proof or fresh execution/parse", "explicit parser contract"),
-        ("static", "fresh execution/artifact, validated path/lock, no reconstruction", "explicit raw artifact"),
-        ("static", "[diagnostic only](../../scripts/README.md#cargo-log-comparison-diagnostic-only)", "external parser recovery reference"),
-        ("static", "keep original FAIL/actual child RC/raw logs", "external parser original evidence"),
-        ("static", "Not native proof; no valid receipt→rerun minimum required gate", "external parser diagnostic boundary"),
-        ("static", "actual full execution evidence and receipt", "one actual execution owner"),
+        (
+            "ship",
+            "[task ledger](../review-loop/spec.md#ledger-charge-accounting)",
+            "ship fast-path ledger",
+        ),
+        (
+            "ship",
+            "[Task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed",
+            "ship review lineage",
+        ),
+        (
+            "ship",
+            "[L1-L5](references/static-analysis.md)",
+            "ship lifecycle tiers",
+        ),
+        (
+            "ship",
+            "`--expected-scope full` on `recommended_verify_scope=full` independently of size/risk",
+            "ship full override",
+        ),
+        (
+            "research",
+            "[task ledger](../review-loop/spec.md#ledger-charge-accounting) before review",
+            "research review lineage",
+        ),
+        (
+            "ship-resume",
+            "[ownership](static-analysis.md) before redispatch",
+            "ship resume ownership",
+        ),
+        (
+            "research-resume",
+            "[ownership](static-analysis.md) before redispatch",
+            "research resume ownership",
+        ),
+        (
+            "static",
+            "compatible native parser proof or fresh execution/parse",
+            "explicit parser contract",
+        ),
+        (
+            "static",
+            "fresh execution/artifact, validated path/lock, no reconstruction",
+            "explicit raw artifact",
+        ),
+        (
+            "static",
+            "[diagnostic only](../../scripts/README.md#cargo-log-comparison-diagnostic-only)",
+            "external parser recovery reference",
+        ),
+        (
+            "static",
+            "keep original FAIL/actual child RC/raw logs",
+            "external parser original evidence",
+        ),
+        (
+            "static",
+            "Not native proof; no valid receipt→rerun minimum required gate",
+            "external parser diagnostic boundary",
+        ),
+        (
+            "static",
+            "actual full execution evidence and receipt",
+            "one actual execution owner",
+        ),
         ("static", "canceled CANCELED", "canceled result distinction"),
-        ("static", "Disappeared claim ≠ retry permission; no PID/age reclaim", "no abandoned claim bypass"),
-        ("strategy", "[branch init/resume](spec.md#ledger-charge-accounting)", "review strategy lineage"),
-        ("research", "([summary](references/pr-template.md)≠authority)", "research summary not authority"),
-        ("spec", "`--target-ref refs/heads/<authorized-branch>`", "explicit symbolic ref"),
-        ("pr", "`PR_READY` RC2 is not merge authority", "summary native-not-authority"),
+        (
+            "static",
+            "Disappeared claim ≠ retry permission; no PID/age reclaim",
+            "no abandoned claim bypass",
+        ),
+        (
+            "strategy",
+            "[`review-ledger --action init` or resume](spec.md#ledger-charge-accounting)",
+            "review strategy lineage",
+        ),
+        (
+            "research",
+            "([summary](references/pr-template.md)≠authority)",
+            "research summary not authority",
+        ),
+        (
+            "spec",
+            "`--target-ref refs/heads/<authorized-branch>`",
+            "explicit symbolic ref",
+        ),
+        ("spec", "dirty precommit task", "dirty precommit task scope"),
+        (
+            "spec",
+            "exact working-tree snapshot",
+            "working-tree authority",
+        ),
+        (
+            "spec",
+            "clean committed cumulative",
+            "clean cumulative symbolic authority",
+        ),
+        (
+            "spec",
+            "separate task/campaign ledgers and charges",
+            "separate lineage accounting",
+        ),
+        (
+            "spec",
+            "no unproved approval transfer",
+            "no task approval transfer",
+        ),
+        (
+            "ship",
+            "[committed ledger](../review-loop/spec.md#ledger-charge-accounting)",
+            "ship committed cumulative ledger",
+        ),
+        (
+            "pr",
+            "`PR_READY` RC2 is not merge authority",
+            "summary native-not-authority",
+        ),
     ] {
         let mut mutant = docs.clone();
         let body = &mut mutant.iter_mut().find(|(name, _)| *name == doc).unwrap().1;
-        assert_eq!(body.matches(clause).count(), 1, "ambiguous omission: {doc}/{clause}");
+        assert_eq!(
+            body.matches(clause).count(),
+            1,
+            "ambiguous omission: {doc}/{clause}"
+        );
         *body = body.replacen(clause, "", 1);
         let missing = v299_workflow_activation_missing(&read_refs(&mutant));
         assert!(missing.contains(&expected), "{doc}/{clause}: {missing:?}");

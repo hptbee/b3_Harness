@@ -23,14 +23,14 @@
 
 ## 1. XS / S / M - full-PR
 
-1. **Reviewer:** Needed ledger: [preflight](hierarchical.md#manual-capacity-planning); [branch init/resume](spec.md#ledger-charge-accounting). Fresh review: target/OPEN/invariants, `recommended_perspectives`, `required_behavioral_dims`, evidence, `context_hint:`. `S0` full; `delta_files`/pre/post behavior/affected callers/contracts/new defects. Reuse unchanged verified; MCP fail->native.
+1. **Reviewer:** Required ledger: [preflight](hierarchical.md#manual-capacity-planning); [`review-ledger --action init` or resume](spec.md#ledger-charge-accounting). Fresh: target/OPEN/invariants, `recommended_perspectives`, `required_behavioral_dims`, evidence, `context_hint:`. `S0` full; `delta_files`/pre/post behavior/affected callers/contracts/new defects. Reuse proven unchanged; MCP fail->native.
 2. **Gate:** If required: `review-ledger --action update` unit status/receipt/specialists, required coverage; 0-unit risk-bearing noise: applicable ledger cov/final/specialists|valid rationale (`review-quality.md`), no `--unit-id`; benign LOW Bugbot/ledger-only: no extras; fresh anti-anchored `--final-review-status REVIEWED`+`INDEPENDENT` if final req; exact-cap complete OK; no auto-raise/reset. pre-PASS incl reuse `review-ledger --action check`=`LEDGER_GATE_PASS`. `verify-run` 0/no edits skips `verify-check` else `verify-check` (`--expected-scope` CRITICAL/full) or `verify-run --reuse-from auto|<csv>`. `OPEN`=0+`VERIFY_VALID`+risk/coverage/Bugbot full-PR evidence->`PASS`. Red->`FAIL`; bad/stale receipt/tool fail->`INCOMPLETE`; `SINGLE_AGENT_LIMIT`->`INCOMPLETE`, cannot emit `PASS` on `HIGH`/`CRITICAL`->blocks `auto_merge`.
 3. **Breaker (`convergence.md`):** 2x same finding->rewrite/fresh `b3-fixer`; 2x class/late `S0`->root cause/design; loop/cap/oscillation->`STUCK`/`INCOMPLETE` (`FAIL` if blockers).
 4. **Fix+Verify:** pre-Fix `snapshot`; sweep `OPEN` root cause/9 siblings (`check-wave --partition`; Delete->Simplify->Optimize); `LOCAL` `verify-run` (`delta_files`+configs; `FULL` on config/risk; skip dupe lint); loop §0.1 (`--prev-sha`)+fresh review.
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
-1. Reuse §0.1/caller `review-inventory`, else once (L0;`PARTITION_INCOMPLETE` if unsafe)+`review-ledger --action init` (`--max-concurrency`,`passes_used`,def12 L/XL,24 XXL); split if separable; never skip units.
+1. Reuse §0.1/caller inventory or L0 (`PARTITION_INCOMPLETE` if unsafe)+[init](spec.md#ledger-charge-accounting) (`--max-concurrency`,`passes_used`,def12 L/XL,24 XXL); Split separable; no skipped units.
 2. **L1-L3:** L1 if `l1_specialists != none` (else `l1_skip_rationale`); L2 frozen cohorts before edits (`SHARED_READ_ONLY`, adaptive, single-writer ledger, max 3/unit); L3 cross-unit post-integration (max 2)+`verify-run` after code waves.
 3. **L4 Gate:** `review-ledger --action check`=`LEDGER_GATE_PASS`; ref drift/stale receipt/missing/oversize unit/bad CRITICAL waiver/tamper/cap->`INCOMPLETE`/`BLOCKED`.
 
