@@ -1,6 +1,6 @@
 # v2.9.8 master plan — Reliability & Correctness Hotfix
 - plan_id: v298-reliability-hotfix
-- version: 1
+- version: 2
 - source: [Roadmap #182](https://github.com/hptbee/b3_Harness/pull/182) at `ae6927fe74deffe57dc6d99993fcf8aa9caa243c`
 
 ## Scope and authority
@@ -82,11 +82,12 @@ Objective/source: reproduce the external audit at the historical release, not ne
 - scope: src/config.rs, src/fs.rs, src/adapters/common.rs, tests/config_and_routing.rs, tests/adapters_and_hosts.rs, research/validation/v2-9-8-t002-config-concurrency.md
 - read_only_deps: docs/configuration.md, src/adapters/product.rs, src/adapters/global.rs, src/adapters/sync.rs, src/guard/paths.rs
 - watched_paths: Cargo.toml, src/config.rs, src/fs.rs, src/adapters/common.rs
-- reqs: REQ2, INV1, INV2, INV3, INV4
+- reqs: REQ2, REQ3, INV1, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Reproduce lost successful distinct-key updates under synchronized independent CLI writers on disposable personal/project config; audit reported 5/20 pairs all 40 exits successful, not a fixed rate. Source set reads/edits/validates then atomically replaces without serializing entire transaction. Inspect explicit init/force and adapter optional init create/write callers, read dependencies, and same/cross-layer validation. Demonstrate deterministic ordering or explicit conflict.
   - AC2: Smallest reusable existing lock or bounded path-specific transaction guard protects first read/existence check through parsing, comment-preserving edit, semantic validation and persistence. Same-target successful independent updates survive, conflicting same-key operations serialize or explicitly reject; invalid input/rejected operation preserves previous valid bytes. Preserve project-tracked/reparse refusal, personal/project precedence, dry-run read-only, atomic replace and safe init. Handle interrupted writer/lock and cleanup fail closed; do not unlink another owner's lock; analyze cross-layer lock order and validation, no deadlock or silently weakened invariant.
   - AC3: Deterministic barrier-based RED witness on old transaction and GREEN controls, actual independent process, same/different key and target, init/set ordering, rejected malformed/tracked/unsafe paths, comments/LF/CRLF and recovery. Verify preservation and relevant adapter caller behavior; selected exact native cases and full config suite, no timing-only correctness argument.
+  - AC4 (confirmed T003 consumer sibling, plan v2): On implicit --run-id/--namespace route require actual verified Git root; historical exact CLI succeeds on malformed empty .git ancestor although Git rejects it, whereas true outside repo fails and valid parent succeeds. Preserve the explicit --repo-root contract, ordinary non-run/global config routes, explicit --inherit semantics, no Git subprocess and valid bare/linked topology; test neutral/valid/placeholder and explicit-root controls. This correction remains in config writer T002 to avoid overlapping F02 writes. Record separate cause/evidence and revalidate after shared root fix integration.
 - verification: cargo test --locked --offline --test config_and_routing
 
 Owner F01 implements after own RED; source candidate shared file writes only if necessary. Independent reviewer from non-author cohort inspect transaction ownership, path identity aliases, interrupted/rejected and same/cross-layer behavior; run `cargo test --locked --offline --lib config::`, applicable `--test adapters_and_hosts` selectors. Reuse existing primitives where justified, no generic new locking framework. Rollback scoped commit if invariant fails; preserve fixtures/logs, never undo user config. Completion exact RED/GREEN, legitimate alternate, caller review; record explicit limitation if waiting/recovery is bounded.
