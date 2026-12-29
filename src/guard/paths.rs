@@ -13,7 +13,8 @@ use crate::fs::{
     test_contained_repo_path, test_secret_path, valid_timestamp_utc, write_atomic_lf,
 };
 use crate::git::{
-    find_git_top_level_pure_fs, resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
+    find_git_top_level_pure_fs, is_bare_admin_boundary_pure_fs,
+    resolve_verified_git_common_dir_pure_fs, test_repo_case_insensitive,
 };
 use crate::guard::fingerprint::CANONICAL_FINGERPRINT_VERSION;
 use crate::guard::plan::{
@@ -1292,7 +1293,7 @@ pub(crate) fn resolve_repo_name_and_common_key_for_wt(
         return Ok((clean_repo_name(raw_name), common_norm));
     }
 
-    if dot_git_exists {
+    if dot_git_exists || is_bare_admin_boundary_pure_fs(wt_root) {
         return Err(fail(
             "STATE_UNSAFE: invalid or unsupported git repository/worktree topology",
             1,

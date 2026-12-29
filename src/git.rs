@@ -1744,7 +1744,7 @@ fn read_git_core_layout(
 /// A newly discovered bare ancestor needs the standard Git administrative shape
 /// (not only a coincidental HEAD/objects or refs marker). No subprocesses or
 /// environment overrides. Direct existing worktree verification is unchanged.
-fn is_verified_bare_ancestor_pure_fs(dir: &Path) -> bool {
+fn has_bare_admin_shape_pure_fs(dir: &Path) -> bool {
     if !is_valid_git_dir_pure_fs(dir)
         || !["objects", "refs"].into_iter().all(|name| {
             let entry = dir.join(name);
@@ -1757,15 +1757,23 @@ fn is_verified_bare_ancestor_pure_fs(dir: &Path) -> bool {
         return false;
     };
     let head = raw_head.trim_end_matches(['\r', '\n']);
-    let recognizable_head = head
-        .strip_prefix("ref:")
+    head.strip_prefix("ref:")
         .and_then(|rest| {
             rest.trim_start_matches(|c: char| c.is_ascii_whitespace())
                 .strip_prefix("refs/")
         })
         .is_some_and(|name| !name.is_empty() && !has_control_chars(name))
-        || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()));
-    if !recognizable_head {
+        || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_dot_git_admin(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+fn is_verified_bare_ancestor_pure_fs(dir: &Path) -> bool {
+    if !has_bare_admin_shape_pure_fs(dir) {
         return false;
     }
     match read_git_core_layout(dir, dir, true) {
@@ -1773,16 +1781,24 @@ fn is_verified_bare_ancestor_pure_fs(dir: &Path) -> bool {
         // Git recognizes a genuine bare administrative root without core.bare
         // or even without a config. Do not reinterpret an ordinary .git admin
         // directory (where the worktree marker still owns discovery).
-        Some((None, None)) => !dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(".git")),
+        Some((None, None)) => !is_dot_git_admin(dir),
         _ => false,
     }
 }
 
+/// An inner complete administrative shape is a discovery boundary even when its
+/// configuration is unsupported. Ordinary .git directories remain owned by their
+/// enclosing worktree unless they are positively identified as bare.
+pub(crate) fn is_bare_admin_boundary_pure_fs(dir: &Path) -> bool {
+    if is_dot_git_admin(dir) {
+        is_verified_bare_ancestor_pure_fs(dir)
+    } else {
+        has_bare_admin_shape_pure_fs(dir)
+    }
+}
+
 /// Bounded pure-FS upward walk (0 Git subprocesses) to locate the nearest
-/// worktree .git marker or verified bare repository (within 64 parent hops).
+/// worktree .git marker or bare administrative boundary (within 64 parent hops).
 pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok();
     let base = cwd.as_deref().unwrap_or(start);
@@ -1805,9 +1821,9 @@ pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
             // Preserve the marker even when malformed: callers verify/fail closed.
             Ok(_) => return Some(dir.to_path_buf()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // A real bare repository is a boundary before an enclosing
-                // worktree or spoofed ancestor .git, including from subdirectories.
-                if is_verified_bare_ancestor_pure_fs(dir) {
+                // A complete bare administrative shape is a boundary before
+                // an enclosing worktree; verification must reject unsupported layouts.
+                if is_bare_admin_boundary_pure_fs(dir) {
                     return Some(dir.to_path_buf());
                 }
             }
@@ -1841,6 +1857,12 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
             m
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !is_dot_git_admin(&abs_root)
+                && has_bare_admin_shape_pure_fs(&abs_root)
+                && !is_verified_bare_ancestor_pure_fs(&abs_root)
+            {
+                return None;
+            }
             if !is_reparse_or_symlink(&abs_root)
                 && is_valid_git_dir_pure_fs(&abs_root)
                 && matches!(read_git_core_worktree(&abs_root, &abs_root), Some(None))
@@ -2077,7 +2099,11 @@ mod tests {
             std::fs::write(bare.join("config.worktree"), "[core]\nbare = false\n").unwrap();
             assert_eq!(
                 find_git_top_level_pure_fs(&bare),
-                Some(parent.clone()),
+                Some(bare.clone()),
+                "{config}"
+            );
+            assert!(
+                resolve_verified_git_dirs_pure_fs(&bare).is_none(),
                 "{config}"
             );
         }

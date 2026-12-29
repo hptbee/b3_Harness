@@ -4267,3 +4267,84 @@ fn r7_same_run_fresh_receipt_and_log_enforcement() {
     assert_eq!(fs::read(&a_rec).unwrap(), a_rec_bytes);
     assert_eq!(fs::read(&a_log).unwrap(), a_log_bytes);
 }
+
+#[test]
+fn v298_unsupported_nested_admin_never_uses_parent_state() {
+    let tmp = TempDirGuard::new("v298-bare-unsupported");
+    let parent = tmp.path.join("parent");
+    init_fresh_git_repo(&parent);
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let personal = tmp.path.join("personal.toml");
+    let state = tmp.path.join("state");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+        ("B3_CONFIG_PERSONAL", personal.to_str().unwrap()),
+        ("B3_STATE_DIR", state.to_str().unwrap()),
+        ("PATH", ""),
+    ];
+    let bare = parent.join("inner.git");
+    git_in(&parent, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+    let objects = bare.join("objects");
+    for value in ["invalid", "false"] {
+        write_lf(&bare.join("config"), &format!("[core]\nbare = {value}\n"));
+        let (rc, out, _) = common::git_in_status(
+            &bare,
+            &["rev-parse", "--is-bare-repository", "--git-common-dir"],
+        );
+        if value == "invalid" {
+            assert_ne!(rc, 0);
+        } else {
+            assert_eq!(rc, 0);
+            assert_eq!(out.lines().next(), Some("false"));
+            let common = git_in(
+                &bare,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            );
+            assert_eq!(
+                fs::canonicalize(common).unwrap(),
+                fs::canonicalize(&bare).unwrap()
+            );
+        }
+        for start in [&bare, &objects] {
+            let path = start.to_str().unwrap();
+            let (rc, _, err) = run_b3_env(
+                &[
+                    "guard",
+                    "new-run",
+                    "--repo-root",
+                    path,
+                    "--slug",
+                    "f02-negative",
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_eq!(rc, 1, "{value} {path}: {err}");
+            assert!(err.contains("STATE_UNSAFE"), "{value} {path}: {err}");
+            let (rc, _, err) = run_b3_env(
+                &[
+                    "context",
+                    "resolve",
+                    "--repo-root",
+                    path,
+                    "--format",
+                    "json",
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_eq!(rc, 1, "{value} {path}: {err}");
+            assert!(
+                err.contains("CONTEXT_RESOLVE_FAIL"),
+                "{value} {path}: {err}"
+            );
+            assert!(!state.exists() || fs::read_dir(&state).unwrap().next().is_none());
+            assert!(!parent.join(".b3").exists());
+            assert!(!bare.join(".b3").exists());
+        }
+    }
+}

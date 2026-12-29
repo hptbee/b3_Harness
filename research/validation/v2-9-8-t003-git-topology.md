@@ -78,3 +78,24 @@ Raw logs stored outside the repository. Final normalized Git blobs: `src/git.rs`
 | msrv-historical.log | 828477273AE807FC5F61293D4C75AE4A8441769000ACA3D47A84594917FA6D02 | RC0, unchanged warning |
 
 Rollback is the scoped commit reversal followed by affected checks; do not alter any historical or active state ledger. No future milestone implementation, release version mutation, host validation claim or performance claim.
+
+## Independent-review follow-up: unsupported complete inner admin
+
+The original verified-bare correction is retained as historical commit 2cc33c973c9d2ef40892dbb542a30bd4bf33ba6f. Independent review found a related pre-existing boundary mismatch: a complete inner Git admin with explicit core.bare=false is recognized as an inner non-bare admin by actual Git, and core.bare=invalid makes actual Git reject discovery, yet B3 previously fell through to the enclosing valid worktree and created parent state. The owner-approved F02 no-unintended-parent-write contract requires rejection rather than selection of either unsupported identity.
+
+The bounded correction separates complete structural admin detection from bare config verification. A complete non-.git admin is a discovery boundary even if its config is unsupported; direct verified resolution rejects it and guard state resolution cannot fall back to a path-only identity for that boundary. Context already requires verified resolution; the separate T002 implicit invocation route uses the same verification contract. Ordinary .git admin discovery remains unchanged, as does the older direct resolver behavior for incomplete shapes; incomplete shapes do not become newly discovered boundaries. No Git subprocess or unrelated topology support is added. Existing limitations of the bounded HEAD/config parser remain.
+
+New exact native selector: v298_unsupported_nested_admin_never_uses_parent_state. Real Git rejects invalid boolean; explicit false resolves the actual inner common directory and reports false. Both inner root and objects subdirectory now fail B3 guard new-run and context resolve with their domain diagnostics; no state entries or either repository's .b3 are created. The old source with this test alone failed at the intended invalid-config wrong-parent guard RC0 assertion. The full state regression suite includes the prior true bare, valid/placeholder/plain parent and linked-worktree controls; the Git unit matrix maintains ordinary .git admin and partial objects/refs/HEAD controls.
+
+| Artifact | SHA-256 | Result |
+| --- | --- | --- |
+| followup-red.log | 870BBB2079919BC2C92D6A923647066B9D8418B6D7CD4FC4FEAE8EE7CA8F092F | RC101, intended wrong-parent assertion |
+| followup-green.log | 1E3A0EA26F2C614F8025D547FF01AEF08361CB1E0CA5BBDDA1625F441D278B07 | RC0 1/1, 19 filtered |
+| followup-git.log | FF5003E5F784B5B62327E534BE11BA84126B55BAB17B8250939A1A007C6A5F38 | RC0 18/18, 209 filtered |
+| followup-context.log | A7AD2C119856CA92618E8847FF8BCECE612D0D92C7341BD933946AEEBC8389A2 | RC0 15/15, 212 filtered |
+| followup-state.log | BBCCD586558168CF4A6FDCBD738FEBCD0F192B4FB6C5177608EBBEAF09E29FBA | RC0 20/20, none filtered |
+| followup-fmt.log | E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 | RC0 |
+| followup-clippy.log | 896EA342AC0E73C7CA2709B6D7B8F1DBCBE3D6A2D1224ECE568EBAAC85EA2ED6 | RC0 |
+| followup-msrv.log | 61D894E1C2BC43ACE5E00554E738EF0446181B82341FF49A1E8E285CC92CE0C3 | RC0, unchanged historical warning |
+
+Final follow-up source blobs: src/git.rs 8a6d3f6e36db36af1f10e39e44eb9929fb02bb5c, src/guard/paths.rs 73f0ead7b07c16245442c1d24a55899a04ed02ae, tests/state_home_worktrees.rs 4412180128a338e2bdf33f2dd9bbb54e8830bd30. These are Windows author verification results, not a substitute for the integrated T009 evidence or independent follow-up cross-review.
