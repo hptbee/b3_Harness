@@ -3962,8 +3962,7 @@ mod tests {
 
     #[test]
     fn resolves_precedence_and_partial_fallback() {
-        let tmp = std::env::temp_dir().join(format!("b3-cfg-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("cfg-unit");
         let home = tmp.join("home");
         let repo = tmp.join("repo");
         fs::create_dir_all(home.join(".b3")).unwrap();
@@ -4004,7 +4003,6 @@ mod tests {
             Some(&ConfigSource::Invocation)
         );
         assert!(res.files_read <= 2);
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4082,8 +4080,7 @@ mod tests {
 
     #[test]
     fn resolves_context_config_bounds_and_precedence() {
-        let tmp = std::env::temp_dir().join(format!("b3-ctx-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("ctx-unit");
         let home = tmp.join("home");
         let repo = tmp.join("repo");
         fs::create_dir_all(home.join(".b3")).unwrap();
@@ -4139,8 +4136,6 @@ mod tests {
             res_inv.sources.get("context.packet_max_bytes"),
             Some(&ConfigSource::Invocation)
         );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

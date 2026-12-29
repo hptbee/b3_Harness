@@ -3551,6 +3551,7 @@ fn pr_state_safety_locks_worktrees_and_verify() {
     assert_eq!(c_sf, 1);
     assert_eq!(status_str(&j_sf), "PR_INVALID_ARGS");
 
+    let non_git = TempDirGuard::new_non_git("pf-safety-non-git");
     let (c_ng, j_ng, _) = fx.run_pr(
         &st,
         &[
@@ -3560,7 +3561,7 @@ fn pr_state_safety_locks_worktrees_and_verify() {
             "--pr",
             "108",
             "--repo-root",
-            fx.work_dir.to_str().unwrap(),
+            non_git.path.to_str().unwrap(),
             "--expected-head",
             &fx.head_sha,
             "--target-kind",

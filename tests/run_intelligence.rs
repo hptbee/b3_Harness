@@ -15968,12 +15968,8 @@ fn s41_v27_resume_recovery_trimming_priority_decisions_unindexed_findings_and_pa
     );
 
     // 7. Short-task negative control: b3 context resolve creates zero .b3 state/summary/cache artifacts.
-    let short_dir = h
-        .repo
-        .parent()
-        .unwrap()
-        .join("s41-short-task-zero-overhead");
-    let _ = fs::remove_dir_all(&short_dir);
+    let short_fixture = TempDirGuard::new_non_git("s41-short-task-zero-overhead");
+    let short_dir = short_fixture.path.join("short");
     write_lf(&short_dir.join("src/lib.rs"), "pub fn ok() {}\n");
     let short_s = short_dir.to_string_lossy().into_owned();
     let (ctx_c, ctx_o, ctx_e) = h.b3(&[

@@ -18,6 +18,95 @@ static DEFAULT_TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static TEST_STATE_ROOT_CACHE: OnceLock<Mutex<HashMap<StateRootCacheKey, PathBuf>>> =
     OnceLock::new();
 
+/// A fixture that intentionally models a non-repository must not inherit a
+/// real or malformed Git ancestor from the test runner's temporary root.
+fn neutral_fixture_base(candidates: &[PathBuf]) -> Option<PathBuf> {
+    fn absent(path: &Path) -> bool {
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+    let cwd = std::env::current_dir().ok()?;
+    for candidate in candidates {
+        if b3::fs::has_reparse_in_path_steps(&cwd, candidate) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(candidate) else {
+            continue;
+        };
+        #[cfg(windows)]
+        let canonical = PathBuf::from(b3::fs::normalize_abs_path_str(&canonical));
+        if !canonical.is_dir() || b3::fs::has_reparse_in_path_steps(&cwd, &canonical) {
+            continue;
+        }
+        if canonical.ancestors().all(|ancestor| {
+            absent(&ancestor.join(".git"))
+                && (absent(&ancestor.join("HEAD"))
+                    || (absent(&ancestor.join("objects")) && absent(&ancestor.join("refs"))))
+        }) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn neutral_temp_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![std::env::temp_dir()];
+    #[cfg(unix)]
+    candidates.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
+    #[cfg(target_os = "macos")]
+    candidates.extend([
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/tmp"),
+    ]);
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(base).join("Temp"));
+        }
+        if let Some(base) = std::env::var_os("SystemRoot") {
+            candidates.push(PathBuf::from(base).join("Temp"));
+        }
+    }
+    candidates
+}
+pub fn assert_neutral_fixture_allocator() {
+    let root = TempDirGuard::new_non_git("neutral-allocator-control");
+    let configured = root.path.join("configured");
+    let placeholder = configured.join("placeholder");
+    let valid = configured.join("valid");
+    let bare = configured.join("bare");
+    let fallback = root.path.join("fallback");
+    for dir in [&placeholder, &valid, &bare, &fallback] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir(placeholder.join(".git")).unwrap();
+    fs::create_dir_all(valid.join(".git/objects")).unwrap();
+    fs::write(valid.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir(bare.join("objects")).unwrap();
+    fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let want = |p: &Path| {
+        let c = fs::canonicalize(p).unwrap();
+        #[cfg(windows)]
+        let c = PathBuf::from(b3::fs::normalize_abs_path_str(&c));
+        c
+    };
+    assert_eq!(
+        neutral_fixture_base(&[configured.clone(), fallback.clone()]),
+        Some(want(&configured))
+    );
+    for hostile in [placeholder, valid, bare] {
+        let nested = hostile.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert_eq!(
+            neutral_fixture_base(&[nested.clone(), fallback.clone()]),
+            Some(want(&fallback))
+        );
+        assert!(neutral_fixture_base(&[nested]).is_none());
+    }
+    assert!(neutral_fixture_base(&[root.path.join("absent")]).is_none());
+    let linked = root.path.join("linked");
+    create_dir_link(&linked, &fallback);
+    assert!(neutral_fixture_base(&[linked]).is_none());
+}
 fn canonical_temp_base() -> PathBuf {
     let td = std::env::temp_dir();
     #[cfg(windows)]
@@ -178,6 +267,15 @@ pub struct TempDirGuard {
 }
 
 impl TempDirGuard {
+    pub fn new_non_git(prefix: &str) -> Self {
+        let base = neutral_fixture_base(&neutral_temp_candidates())
+            .expect("no verified neutral temporary fixture base");
+        let seq = COMMON_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!("b3-test-{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir(&path).expect("create isolated non-Git fixture");
+        eprintln!("non-Git fixture {prefix}: {}", path.display());
+        Self { path }
+    }
     pub fn new(prefix: &str) -> Self {
         let seq = COMMON_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =

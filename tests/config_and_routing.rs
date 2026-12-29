@@ -3587,7 +3587,7 @@ fn invocation_inherit_cli_validation_and_host_capability_fail_closed_checks() {
 
 #[test]
 fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
-    let tmp = TempDirGuard::new("v241-cfg-c5-c9");
+    let tmp = TempDirGuard::new_non_git("v241-cfg-c5-c9");
     let home = tmp.path.join("home");
     let non_repo = tmp.path.join("not-a-repo");
     fs::create_dir_all(&home).unwrap();
