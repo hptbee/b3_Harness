@@ -1761,3 +1761,32 @@ exec /bin/mv "$@"
         assert!(msg.contains(&leaf), "missing recovery location: {msg}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn v299_t008_diagnostic_cargo_log_parser_controls() {
+    let root = repo_root();
+    let temp = TempDirGuard::new("v299-t008-parser");
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(root.join("tests/fixtures/v299/test-evidence-controls.ps1"))
+        .arg("-Parser")
+        .arg(root.join("scripts/test-evidence.ps1"))
+        .arg("-OutputDir")
+        .arg(&temp.path)
+        .output()
+        .expect("run diagnostic Cargo log controls");
+    let stdout = norm_lf(&out.stdout);
+    let stderr = norm_lf(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("T008_CONTROLS_OK: cases=36"),
+        "{stdout}\n{stderr}"
+    );
+}

@@ -19,6 +19,24 @@ Zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`), deterministic `b3` native CLI 
 | `b3 config` / `b3 hook` / `b3 sync` / `b3 install` | Deterministic config/route resolution (`b3 config get --route ...`), native event hook lifecycle (`b3 hook install\|uninstall\|verify\|status\|run`), host discovery sync (`b3 sync --host ...`), and global/product installers (`b3 install product\|cursor\|antigravity`) | `b3 config get --route ...` / `b3 hook status` / `b3 sync --host ...` |
 | [`../tests/`](../tests/) | Native cross-platform Rust test suites (13 suites: `adapters_and_hosts`, `bootstrap_lifecycle`, `config_and_routing`, `eval_contracts`, `guard_security_and_behavior`, `hook_integration`, `merge_policy_security`, `native_core_behaviors`, `plan_intelligence`, `pr_feedback_lifecycle`, `review_convergence_acceptance`, `run_intelligence`, `state_home_worktrees`) covering CLI contracts, planning/run intelligence, worktree state, merge/PR/filesystem security, installers, eval fixtures (see [`../evals/README.md`](../evals/README.md)), and bootstrap upgrades | `cargo test --locked` |
 
+
+## Cargo log comparison (diagnostic only)
+
+On Windows, [test-evidence.ps1](test-evidence.ps1) compares bounded UTF-8 Cargo discovery and execution logs without executing tests or writing evidence. Capture the actual independent process exit codes and terminal execution state before comparing; retain the original raw logs and their provenance. For the pinned standard, captured `cargo test -- --list` and `cargo test` text format, the helper pairs ordered Cargo suite announcements with ordered libtest terminal footer groups. It tolerates merged stdout/stderr announcement interleaving, not arbitrary reordering within either original stream. If available, preserve the original streams separately as well. No nightly-only structured Cargo/test format is required.
+
+Run from PowerShell (the example is an explicitly scoped two-suite inventory, not a full repository gate):
+
+```powershell
+& .\scripts\test-evidence.ps1 -DiscoveryLog .\list.log -ExecutionLog .\run.log `
+  -DiscoveryExitCode 0 -ExecutionExitCode 0 -ExecutionState Completed `
+  -ExpectedSuites @('src/lib.rs','tests/demo.rs') `
+  -RequiredCases @('tests/demo.rs::case_name')
+```
+
+Supply the actual **expected ordered suite inventory**, not one inferred solely from potentially incomplete logs; use `doctest/<crate>` for doc-test announcements. Required selectors may be suite-qualified (recommended), or unqualified only when exactly one discovered case matches. The helper supports the repository's ordinary Cargo/libtest text format without uncaptured test output, validates complete footer counts, exact case-sensitive suite-qualified identities, zero failures/exclusions/benchmarks and caller-reported terminal success, and returns one JSON diagnostic with input and parser SHA-256 values. Unsupported or ambiguous formats fail closed. A positive diagnostic means compatible **reported** execution, not authentication of caller-provided exit codes or proof of source/environment identity.
+
+Dispositions: `VERIFIED_PASS` (RC0, diagnostic parity only), `PRODUCT_TEST_FAILURE` / `RUNNER_FAILURE` / `EVIDENCE_PARSER_FAILURE` (RC1), or `INCOMPLETE_EVIDENCE` / `CANCELED_EXECUTION` (RC2). Never use this helper as a standalone `verify-run` command or treat its RC0/JSON as a native receipt. Native preflight and `verify-run`/ `verify-check` retain their real command-exit and freshness contracts. Retain the original FAIL receipt; a retrospective successful comparison of authenticated raw logs is only forensic evidence, not a fresh native PASS. If no existing compatible valid native proof satisfies the mandatory gate, run that minimum required gate again; never reconstruct a receipt from text or repeat unrelated completed work.
+
 ## `b3 guard` subcommands (`src/cli.rs`)
 
 `b3 --help` prints the command list; per-subcommand syntax and flags live in [`../src/cli.rs`](../src/cli.rs) (note: `b3 guard --help` is not a standalone help entrypoint).
