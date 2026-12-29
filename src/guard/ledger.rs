@@ -2205,7 +2205,30 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
     let origin = meta.get("adaptive_origin");
     let adaptive_policy = meta.get("adaptive_policy_sha256");
     if origin.is_some() != adaptive_policy.is_some()
-        || origin.is_some() != meta.contains_key("adaptive_policy_values")
+        || [
+            "adaptive_policy_values",
+            "adaptive_origin_head",
+            "adaptive_origin_snapshot",
+            "adaptive_origin_inventory_sha256",
+            "adaptive_origin_repo_identity",
+            "adaptive_origin_base",
+            "adaptive_origin_target",
+        ]
+        .iter()
+        .any(|key| origin.is_some() != meta.contains_key(*key))
+        || [
+            "adaptive_origin_head",
+            "adaptive_origin_snapshot",
+            "adaptive_origin_base",
+        ]
+        .iter()
+        .any(|key| meta.get(*key).is_some_and(|v| !is_hex40(v)))
+        || [
+            "adaptive_origin_inventory_sha256",
+            "adaptive_origin_repo_identity",
+        ]
+        .iter()
+        .any(|key| meta.get(*key).is_some_and(|v| !is_hex64(v)))
         || origin.is_some_and(|s| !matches!(s.as_str(), "default" | "explicit"))
         || adaptive_policy.is_some_and(|s| !is_hex64(s))
         || meta
@@ -4359,6 +4382,12 @@ fn inspect_reconciliation_history(
                 "adaptive_origin",
                 "adaptive_policy_sha256",
                 "adaptive_policy_values",
+                "adaptive_origin_head",
+                "adaptive_origin_snapshot",
+                "adaptive_origin_inventory_sha256",
+                "adaptive_origin_repo_identity",
+                "adaptive_origin_base",
+                "adaptive_origin_target",
             ]
             .iter()
             .any(|key| descendant.meta.get(*key) != prev.meta.get(*key))
@@ -4397,6 +4426,12 @@ fn inspect_reconciliation_history(
             "LEDGER_STALE: interrupted or divergent reconciliation history; resume reconciliation",
             2,
         ));
+    }
+    if edges.iter().any(|(_, prev, next)| {
+        prev.meta["max_passes"].parse::<i64>().unwrap_or(0)
+            < next.meta["max_passes"].parse::<i64>().unwrap_or(0)
+    }) {
+        validate_adaptive_origin(root, &descendant)?;
     }
     let mut accepted = None;
     let mut restricted = descendant.meta.contains_key("adaptive_cap_restricted")
@@ -4698,6 +4733,153 @@ fn adaptive_minimum(
         ))
 }
 
+fn validate_adaptive_accounting(ledger: &ReviewLedger) -> Result<(), B3Error> {
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid passes_used", 1))?;
+    let logged = ledger.pass_entries.iter().try_fold(0i64, |seq, entry| {
+        seq.checked_add(entry.delta).filter(|sum| *sum == entry.seq)
+    });
+    if logged != Some(spent) {
+        return Err(fail(
+            "LEDGER_CORRUPT: adaptive requires complete chronological pass log",
+            1,
+        ));
+    }
+    let recorded_minimum = ledger
+        .units
+        .iter()
+        .filter(|u| u.status == "REVIEWED")
+        .count() as i64
+        + i64::from(ledger.meta["cross_unit_status"] == "REVIEWED")
+        + i64::from(
+            ledger
+                .meta
+                .get("final_review_status")
+                .is_some_and(|s| s == "REVIEWED"),
+        );
+    if spent < recorded_minimum {
+        return Err(fail(
+            "LEDGER_CORRUPT: proposal has undercharged recorded reviews",
+            1,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_adaptive_source_identity(root: &Path, ledger: &ReviewLedger) -> Result<(), B3Error> {
+    let identity = sha256_bytes_hex(normalize_key_case(&canonical_display_path(root)).as_bytes());
+    if ledger.meta.get("reconcile_repo_identity") != Some(&identity)
+        || !ledger
+            .meta
+            .get("reconciled_from_sha256")
+            .is_some_and(|v| is_hex64(v))
+        || !ledger
+            .meta
+            .get("reconcile_candidate_hash")
+            .is_some_and(|v| is_hex40(v))
+        || !ledger
+            .meta
+            .get("reconcile_policy_sha256")
+            .is_some_and(|v| is_hex64(v))
+        || (ledger.meta["target_ref"] != "working_tree"
+            && ledger.meta["target_sha"] != ledger.meta["head_sha"])
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: incompatible adaptive source identity",
+            1,
+        ));
+    }
+    validate_adaptive_accounting(ledger)
+}
+fn adaptive_inventory_sha256(inventory: &crate::guard::inventory::InventoryResult) -> String {
+    let paths = sort_ordinal(inventory.review_files.clone(), false);
+    let mut rows = inventory
+        .units
+        .iter()
+        .map(|u| {
+            (
+                sort_ordinal(u.files.clone(), false),
+                u.files_cnt,
+                u.lines_cnt,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    sha256_bytes_hex(
+        format!(
+            "b3-adaptive-inventory-v1\n{}\n{}\n{}\n{paths:?}\n{rows:?}",
+            inventory.size_class, inventory.files_count, inventory.lines_count
+        )
+        .as_bytes(),
+    )
+}
+
+/// The oldest available archive must still identify the original native
+/// baseline, not a quietly smaller inventory selected before first reconcile.
+fn validate_adaptive_origin(root: &Path, oldest: &ReviewLedger) -> Result<(), B3Error> {
+    if oldest.meta.get("adaptive_origin").map(String::as_str) != Some("default") {
+        return Ok(());
+    }
+    validate_adaptive_accounting(oldest)?;
+    let cfg = historical_adaptive_policy(oldest)?;
+    let origin_head = &oldest.meta["adaptive_origin_head"];
+    let origin_snapshot = &oldest.meta["adaptive_origin_snapshot"];
+    let origin_tree = assert_valid_git_rev(
+        root,
+        origin_head,
+        "tree",
+        "LEDGER_FAIL",
+        "adaptive original HEAD",
+    )?;
+    let compatible = oldest.meta["adaptive_origin_repo_identity"]
+        == sha256_bytes_hex(normalize_key_case(&canonical_display_path(root)).as_bytes())
+        && oldest.meta["adaptive_origin_base"] == oldest.meta["base_sha"]
+        && oldest.meta["adaptive_origin_target"] == oldest.meta["target_ref"]
+        && resolve_effective_merge_base(root, origin_head, &oldest.meta["head_sha"])?
+            == *origin_head
+        && origin_tree
+            == assert_valid_git_rev(
+                root,
+                origin_snapshot,
+                "tree",
+                "LEDGER_FAIL",
+                "adaptive original snapshot",
+            )?
+        && origin_tree
+            == assert_valid_git_rev(
+                root,
+                &oldest.meta["head_sha"],
+                "tree",
+                "LEDGER_FAIL",
+                "adaptive first archive HEAD",
+            )?
+        && origin_tree
+            == assert_valid_git_rev(
+                root,
+                &oldest.meta["snapshot_sha"],
+                "tree",
+                "LEDGER_FAIL",
+                "adaptive first archive snapshot",
+            )?;
+    if !compatible {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: adaptive original inventory baseline is incompatible",
+            2,
+        ));
+    }
+    let inventory = proposal_inventory(root, oldest, origin_head, &cfg)?;
+    if oldest.meta["adaptive_origin_inventory_sha256"] != adaptive_inventory_sha256(&inventory)
+        || oldest.meta["max_passes"].parse::<i64>().ok()
+            != Some(proposal_default_cap(&inventory, &cfg)?)
+    {
+        return Err(fail(
+            "LEDGER_INCOMPLETE: adaptive original inventory/default not proven",
+            2,
+        ));
+    }
+    Ok(())
+}
 fn adaptive_origin_cap(
     root: &Path,
     ledger: &ReviewLedger,
@@ -4835,6 +5017,7 @@ fn validate_adaptive_transition(
     historical_cross: bool,
     historical_final: bool,
 ) -> Result<(), B3Error> {
+    validate_adaptive_source_identity(root, prev)?;
     let frozen_cfg = historical_adaptive_policy(prev)?;
     let cfg = &frozen_cfg;
     let (current, old) = adaptive_origin_cap(root, prev, anchor, cfg)?;
@@ -5005,6 +5188,10 @@ fn capacity_proposal_observation(
     require_reconciled_candidate(root, &ledger, &[], &head, &candidate_hash, &cfg)?;
     let current_inventory = proposal_inventory(root, &ledger, &head, &cfg)?;
     let old_inventory = proposal_inventory(root, oldest, old_head, &cfg)?;
+    if !history.cap_restricted {
+        validate_adaptive_origin(root, &history.oldest)?;
+        validate_adaptive_source_identity(root, &ledger)?;
+    }
     let cap = ledger.meta["max_passes"]
         .parse::<i64>()
         .map_err(|_| fail("LEDGER_CORRUPT: invalid max_passes", 1))?;
@@ -5055,13 +5242,14 @@ fn capacity_proposal_observation(
         minimum,
         prior_scope_changed,
     )?;
-    if history.pending_archive && ledger.meta.contains_key("adaptive_transition") {
+    if history.pending_archive && reason.is_some() {
         return Err(fail(
             "LEDGER_STALE: interrupted post-adaptive transition; resume update or reconcile",
             2,
         ));
     }
-    let unchanged = history.accepted.is_some()
+    let unchanged = reason == Some("NO_MATERIAL_SCOPE_GROWTH")
+        && history.accepted.is_some()
         && ledger.meta["head_sha"] == oldest.meta["head_sha"]
         && cap == historical_cap
         && !history.cap_restricted
@@ -6384,6 +6572,7 @@ pub fn run(
         if let Some(pe) = inv.partition_error {
             return Err(fail(pe, 2));
         }
+        let initial_inventory_sha256 = adaptive_inventory_sha256(&inv);
         let effective_max_passes = max_passes.unwrap_or_else(|| {
             get_default_max_passes_with(
                 inv.size_class,
@@ -6524,6 +6713,23 @@ pub fn run(
             meta.insert(
                 "adaptive_policy_values".to_string(),
                 adaptive_policy_values(&cfg),
+            );
+            meta.insert("adaptive_origin_head".to_string(), meta["head_sha"].clone());
+            meta.insert("adaptive_origin_snapshot".to_string(), snap_sha.clone());
+            meta.insert(
+                "adaptive_origin_inventory_sha256".to_string(),
+                initial_inventory_sha256,
+            );
+            meta.insert(
+                "adaptive_origin_repo_identity".to_string(),
+                sha256_bytes_hex(
+                    normalize_key_case(&canonical_display_path(&repo_root)).as_bytes(),
+                ),
+            );
+            meta.insert("adaptive_origin_base".to_string(), meta["base_sha"].clone());
+            meta.insert(
+                "adaptive_origin_target".to_string(),
+                meta["target_ref"].clone(),
             );
         }
         if explicit_adaptive_restriction {
