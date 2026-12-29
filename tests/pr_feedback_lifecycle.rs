@@ -823,14 +823,14 @@ impl PrFixture {
                             (
                                 "files".into(),
                                 JsonValue::Array(vec![
-                                    JsonValue::obj(vec![(
-                                        "filename".into(),
-                                        JsonValue::str("src/auth.ts"),
-                                    )]),
-                                    JsonValue::obj(vec![(
-                                        "filename".into(),
-                                        JsonValue::str("src/session.ts"),
-                                    )]),
+                                    JsonValue::obj(vec![
+                                        ("filename".into(), JsonValue::str("src/auth.ts")),
+                                        ("status".into(), JsonValue::str("modified")),
+                                    ]),
+                                    JsonValue::obj(vec![
+                                        ("filename".into(), JsonValue::str("src/session.ts")),
+                                        ("status".into(), JsonValue::str("modified")),
+                                    ]),
                                 ]),
                             ),
                         ]),
@@ -841,10 +841,10 @@ impl PrFixture {
                             ("sha".into(), JsonValue::str(&self.fix_sha)),
                             (
                                 "files".into(),
-                                JsonValue::Array(vec![JsonValue::obj(vec![(
-                                    "filename".into(),
-                                    JsonValue::str("src/auth.ts"),
-                                )])]),
+                                JsonValue::Array(vec![JsonValue::obj(vec![
+                                    ("filename".into(), JsonValue::str("src/auth.ts")),
+                                    ("status".into(), JsonValue::str("modified")),
+                                ])]),
                             ),
                         ]),
                     ),
@@ -854,10 +854,10 @@ impl PrFixture {
                             ("sha".into(), JsonValue::str(&self.unrelated_sha)),
                             (
                                 "files".into(),
-                                JsonValue::Array(vec![JsonValue::obj(vec![(
-                                    "filename".into(),
-                                    JsonValue::str("README.md"),
-                                )])]),
+                                JsonValue::Array(vec![JsonValue::obj(vec![
+                                    ("filename".into(), JsonValue::str("README.md")),
+                                    ("status".into(), JsonValue::str("modified")),
+                                ])]),
                             ),
                         ]),
                     ),
@@ -3104,10 +3104,10 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
                 ("sha".into(), JsonValue::str(&del_sha)),
                 (
                     "files".into(),
-                    JsonValue::Array(vec![JsonValue::obj(vec![(
-                        "filename".into(),
-                        JsonValue::str("src/old.ts"),
-                    )])]),
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("filename".into(), JsonValue::str("src/old.ts")),
+                        ("status".into(), JsonValue::str("removed")),
+                    ])]),
                 ),
             ]),
         )]),
@@ -6470,7 +6470,13 @@ fn f3_reconcile_rejects_inconsistent_comment_between_reads() {
 #[test]
 fn v298_fix_commit_file_pagination_is_consistent_and_fail_closed() {
     let fx = PrFixture::new("v298-commit-pages");
-    let file = |name: &str| JsonValue::obj(vec![("filename".into(), JsonValue::str(name))]);
+    let status_file = |name: &str, status: &str| {
+        JsonValue::obj(vec![
+            ("filename".into(), JsonValue::str(name)),
+            ("status".into(), JsonValue::str(status)),
+        ])
+    };
+    let file = |name: &str| status_file(name, "modified");
     let filler = |count: usize| {
         (0..count)
             .map(|i| file(&format!("unrelated/file-{i}.txt")))
@@ -6551,6 +6557,139 @@ fn v298_fix_commit_file_pagination_is_consistent_and_fail_closed() {
             1,
         ),
         ("later-rename", renamed, vec![], 20, true, 2),
+        (
+            "added-status",
+            vec![status_file("src/auth.ts", "added")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "removed-status",
+            vec![status_file("src/auth.ts", "removed")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "changed-status",
+            vec![status_file("src/auth.ts", "changed")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "copied-status",
+            vec![status_file("src/auth.ts", "copied")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "unchanged-sibling",
+            vec![
+                file("src/auth.ts"),
+                status_file("src/other.ts", "unchanged"),
+            ],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "unchanged-only",
+            vec![status_file("src/auth.ts", "unchanged")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "unknown-status",
+            vec![status_file("src/auth.ts", "unknown")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "missing-status",
+            vec![JsonValue::obj(vec![(
+                "filename".into(),
+                JsonValue::str("src/auth.ts"),
+            )])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "malformed-status",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::Bool(false)),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "missing-rename-identity",
+            vec![status_file("src/auth.ts", "renamed")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "same-rename-identity",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("renamed")),
+                ("previous_filename".into(), JsonValue::str("src/auth.ts")),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "copy-destination",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("copied")),
+                ("previous_filename".into(), JsonValue::str("src/other.ts")),
+            ])],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "invalid-status-after-target",
+            vec![file("src/auth.ts"), status_file("src/other.ts", "unknown")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "contradictory-modified-previous",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("modified")),
+                ("previous_filename".into(), JsonValue::str("src/other.ts")),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
         (
             "distributed-required-paths",
             {

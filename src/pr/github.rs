@@ -564,15 +564,39 @@ fn verify_remote_commit_paths(
             if !filenames.insert(name.to_string()) {
                 return Err(incomplete("duplicate filename across file records"));
             }
-            touched.insert(name.to_string());
-            if let Some(previous) = file.get("previous_filename") {
-                if file.get("status").and_then(JsonValue::as_str) != Some("renamed") {
-                    return Err(incomplete("previous_filename without renamed status"));
+            // GitHub's diff-entry schema requires status. Unchanged entries
+            // are valid records but are not evidence that a path changed.
+            let status = file.get("status").and_then(JsonValue::as_str);
+            match status {
+                Some(
+                    "added" | "removed" | "modified" | "renamed" | "copied" | "changed"
+                    | "unchanged",
+                ) => {}
+                _ => return Err(incomplete("missing or invalid change status")),
+            }
+            match (status, file.get("previous_filename")) {
+                (Some("renamed"), None) => {
+                    return Err(incomplete("renamed record lacks previous_filename"));
                 }
-                let Some(previous) = previous.as_str().filter(|s| !s.is_empty()) else {
-                    return Err(incomplete("invalid previous_filename"));
-                };
-                touched.insert(previous.to_string());
+                (Some("renamed" | "copied"), Some(previous)) => {
+                    let Some(previous) = previous.as_str().filter(|s| !s.is_empty() && *s != name)
+                    else {
+                        return Err(incomplete("invalid previous_filename"));
+                    };
+                    // A copy changes its destination, not its source.
+                    if status == Some("renamed") {
+                        touched.insert(previous.to_string());
+                    }
+                }
+                (_, Some(_)) => {
+                    return Err(incomplete(
+                        "previous_filename without rename or copy status",
+                    ))
+                }
+                (_, None) => {}
+            }
+            if status != Some("unchanged") {
+                touched.insert(name.to_string());
             }
         }
         if paths.iter().all(|p| touched.contains(p)) {
