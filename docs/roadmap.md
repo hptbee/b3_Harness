@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-29).** [v2.9.7 — Root Cause & Recurrence Prevention](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7) is stable/latest, at `6e0523afe25e037a76e74c4488ae7110a3fdc35f` ([#178](https://github.com/hptbee/b3_Harness/pull/178)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
+**Current baseline (2026-12-29).** [v2.9.8 — Reliability & Correctness Hotfix](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.8) is stable/latest, at `97b3ad1afb6527fdb4062861bf77936067d4a997` ([#183](https://github.com/hptbee/b3_Harness/pull/183)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -10,7 +10,7 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-The next release isolates correctness fixes so that later comparisons start from a reliable baseline. Then measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. These milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 milestone below is historical; subsequent milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
 
 [v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
@@ -20,7 +20,7 @@ flowchart TD
     Field --> Tune["v2.9.5 released: Adaptive Execution & Context Efficiency"]
     Tune --> Hosts["v2.9.6 released: Quality, Review Effectiveness & Host Integration"]
     Hosts --> Audit["v2.9.7 released: Root Cause & Recurrence Prevention"]
-    Audit --> Patch["v2.9.8 · Reliability and correctness hotfix"]
+    Audit --> Patch["v2.9.8 released: Reliability and correctness hotfix"]
     Patch --> Cost["v2.9.9 · Execution efficiency and token optimization"]
     Cost --> Evaluate["v2.9.10 · Harness self-evaluation and workflow quality"]
     Evaluate --> DX["v2.9.11 · Developer experience and product integration"]
@@ -143,11 +143,11 @@ Native adapter tests, installation and configuration correctness, skill/command/
 
 ### Proposed follow-up milestones
 
-Each milestone applies the [release validation policy](#release-validation-policy) to its own candidate. The macOS deferral and ledger exception for [#178](https://github.com/hptbee/b3_Harness/pull/178) expired with v2.9.7. Task IDs below are local to their release.
+Each milestone applies the [release validation policy](#release-validation-policy) to its own candidate. Historical release-specific macOS deferrals and ledger exceptions for [#178](https://github.com/hptbee/b3_Harness/pull/178) and [#183](https://github.com/hptbee/b3_Harness/pull/183) expired with their respective releases. Task IDs below are local to their release.
 
 #### v2.9.8 — Reliability & Correctness Hotfix
 
-Limit this patch to reproducible defects, portable tests and accurate release instructions. Keep new features, ledger policy changes, installation redesign, refactors and performance experiments out of the patch.
+**Historical milestone — released 2026-12-29.** The approved patch scope was reproducible defects, portable tests and accurate release instructions; new features, ledger policy changes, installation redesign, refactors and performance experiments were out of scope. The original tasks and closure criteria are retained below as historical planning records, not a claim that every planned gate passed. See the [verified release baseline](../research/validation/v2-9-9-t001-baseline-identity.md) for actual outcomes and limitations.
 
 | Task | Work | Evidence for closure |
 | --- | --- | --- |
@@ -239,4 +239,4 @@ See [`decision-026`](../research/decisions/decision-026-capability-assessment-va
 
 ## Historical Baseline & Decisions
 
-Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.7` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.8` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
