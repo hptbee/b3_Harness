@@ -282,7 +282,7 @@ flowchart TD
     L4 -->|"Stale evidence, tamper, open blockers, invalid waiver or exhausted budget"| LBlocked
 ```
 
-**Review capacity:** The resolved initial default for XXL is `max(24, ceil(2.5 * max(unit_count, 1)) + 2)` (1 unit = 24, 9 units = 25). L/XL defaults to 12; an explicit positive cap at initialization may override the default. See [Review capacity](configuration.md) for accounting and configuration semantics.
+**Review capacity:** The resolved initial default for XXL is `max(24, ceil(2.5 * max(unit_count, 1)) + 2)` (1 unit = 24, 9 units = 25). L/XL defaults to 12; an explicit positive cap at initialization may override the default. On legitimate scope evolution Parent reconciles and follows the [Adaptive Review Budget contract](../review-loop/spec.md#ledger-charge-accounting) in the writer lifecycle; standalone review remains read-only. Capacity is not review acceptance. See [Review capacity](configuration.md) for configuration semantics.
 
 ---
 

@@ -5,7 +5,7 @@ Load the hierarchical procedure **only** when `size_class` is `L`, `XL`, or `XXL
 ## Resolved Config, Defaults & Safety Ceilings
 
 - **Resolved config (authoritative):** Consume `size_class`, units, and limits emitted by `b3 guard review-inventory` / `b3 guard review-ledger` (`src/config.rs` / `config.toml` `[review]`, `[review.sizing]`, `[parallel]`; [`../docs/configuration.md`](../docs/configuration.md)) rather than recomputing thresholds manually.
-- **Non-overridable safety ceilings:** `PARTITION_INCOMPLETE` (`exit 2`) fails closed; `passes_used` advances monotonically and `max_passes` cannot increase after initialization (see [charge contract](spec.md#ledger-charge-accounting)); `CRITICAL` allows zero waivers (free-form or `WAIVER:...` -> `LEDGER_BLOCKED`); `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+- **Non-overridable safety ceilings:** `PARTITION_INCOMPLETE` (`exit 2`) fails closed; `passes_used` advances monotonically and `max_passes` cannot increase by ordinary update (only the [explicit adaptive transition](spec.md#ledger-charge-accounting) may recalculate a verified scope-growth ceiling); `CRITICAL` allows zero waivers (free-form or `WAIVER:...` -> `LEDGER_BLOCKED`); `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 
 | Tier | Partitioning | Iter caps | Concurrency | Budget (`max_passes`) |
 | --- | --- | --- | --- | --- |
@@ -19,7 +19,7 @@ On demand before a flow that already requires a ledger, consult `b3 guard review
 
 - Fresh example: S/LOW instruction-contract work (#124) had 5 units, no cross-unit charge and required final review: minimum 6 against default cap 5. Cap 6 leaves zero remediation headroom; cap 7 chosen before init leaves one charge, not necessarily a full review/fix round.
 - Resume example: cap 7, spent 5, one stale unit and outstanding mandatory final review (all other evidence current, no other charges). Remaining capacity `7 - 5 = 2`; minimum remaining `1 + 1 = 2`; planning slack `0`. Re-review those obligations without resetting spent capacity.
-- Planning descriptions (not native statuses): `INSUFFICIENT` (negative slack), `NO_REMEDIATION_HEADROOM` (zero; warn), `FEASIBLE_MINIMUM` (positive, not a convergence guarantee), `UNKNOWN` (unresolved inputs). No new runtime gate or mandatory load; optional ledger-free LOW paths stay optional. Before init, escalate insufficient capacity for an owner-authorized bounded initial cap or genuinely independent split. On resume, preserve fail-closed gates and escalate if mandatory work cannot fit. Never auto-raise, reset/recreate to erase spend, artificially split, waive coverage/independence, or invent evidence.
+- Planning descriptions (not native statuses): `INSUFFICIENT` (negative slack), `NO_REMEDIATION_HEADROOM` (zero; warn), `FEASIBLE_MINIMUM` (positive, not a convergence guarantee), `UNKNOWN` (unresolved inputs). No new runtime gate or mandatory load; optional ledger-free LOW paths stay optional. Before init, escalate insufficient capacity for an owner-authorized bounded initial cap or genuinely independent split. On scope growth, Parent reconciles native inventory first; if mandatory work cannot fit, follow the [explicit adaptive transition](spec.md#ledger-charge-accounting), not an ordinary update. If ineligible or still insufficient, stop or escalate. No arbitrary raise, reset/recreation, artificial split, waiver or invented evidence.
 
 ## Five Hierarchical Levels (`XXL` & Multi-Unit `L`/`XL`)
 

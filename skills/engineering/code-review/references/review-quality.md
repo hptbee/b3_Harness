@@ -4,7 +4,7 @@ Central canonical owner of review quality requirements shared across `/b3-review
 
 Command boundaries stay distinct:
 - `/b3-review`: single-pass, read-only, evidence-based defect discovery (never auto-fixes, creates persistent run state, starts a loop, or posts without authorization).
-- `/b3-review-loop`: iterative independent review, root-cause remediation, verification, and delta+impact re-review within immutable budgets.
+- `/b3-review-loop`: iterative independent review, root-cause remediation, verification, and delta+impact re-review within bounded budgets (explicit verified scope growth only per the [charge contract](../../../../review-loop/spec.md#ledger-charge-accounting)).
 - `/b3-ship`: applies standards from pre-code readiness through Task Review, integration, and fresh independent final review.
 - `/b3-research-ship`: applies standards to implementation/executable stages (`E`/`F`/`G`/`I`); engineering verification never substitutes for research provenance, claim validation, or editorial authority.
 - `/b3-audit`: read-only baseline inspection including unchanged files (empty diff allowed); classifies `BASELINE_DEFECT` separately from PR-introduced regressions.
