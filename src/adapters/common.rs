@@ -546,6 +546,29 @@ pub fn initialize_personal_config_file(
         return Ok(format!("dry-run:{dest_str}"));
     }
 
+    let _locks = match crate::config::acquire_config_mutation_locks(&[dest.as_path()]) {
+        Ok(locks) => locks,
+        Err(err) => {
+            return personal_config_err(
+                &dest_str,
+                &err.message,
+                non_fatal,
+                format!("ADAPTER_FAIL: {}", err.message),
+            );
+        }
+    };
+    if has_reparse_in_path_steps(&cwd, &dest) {
+        return personal_config_err(
+            &dest_str,
+            "refusing symlink or reparse point",
+            non_fatal,
+            format!("ADAPTER_FAIL: refusing symlink or reparse point at {dest_str}"),
+        );
+    }
+    if path_exists_or_link(&dest) {
+        return Ok(format!("kept:{dest_str}"));
+    }
+
     let template_path = b3_home.join("config").join("config.example.toml");
     let template_abs = resolve_unresolved_path(&cwd, &template_path.to_string_lossy());
     let template_text = if template_path.is_file()
@@ -593,7 +616,10 @@ pub fn initialize_personal_config_file(
     {
         Ok(mut f) => {
             use std::io::Write;
-            if let Err(e) = f.write_all(lf_content.as_bytes()) {
+            if let Err(e) = f
+                .write_all(lf_content.as_bytes())
+                .and_then(|_| f.sync_all())
+            {
                 drop(f);
                 let _ = fs::remove_file(&dest);
                 return personal_config_err(

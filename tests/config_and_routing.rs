@@ -4536,3 +4536,325 @@ fn v291_b3_planner_aliases_to_planning_and_checks_materialized_pins() {
         Some("adv-m")
     );
 }
+
+#[test]
+fn v298_f01_config_write_lock_busy_dry_run_and_recovery() {
+    let tmp = TempDirGuard::new("v298-config-lock");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let cfg = home.join(".b3/config.toml");
+    let lock = home.join(".b3/.b3-config.write-lock");
+    let raw = "# preserve me\r\n[models]\r\nrouting = \"adaptive\" # inline\r\n";
+    fs::write(&cfg, raw).unwrap();
+    // A deterministic held-lock challenge: no race or sleep is necessary.
+    // Pre-fix CLI ignores this lock and reports a successful mutation.
+    fs::write(&lock, "fixture-owner-not-this-process\n").unwrap();
+    let get_bytes = || fs::read(&cfg).unwrap();
+    let base = [
+        "config",
+        "set",
+        "--scope",
+        "personal",
+        "--user-home",
+        h,
+        "--repo-root",
+        r,
+        "models.routing",
+        "fixed",
+    ];
+    let mut dry = base.to_vec();
+    dry.push("--dry-run");
+    let (rc, out, err) = run_cfg(&dry, Some(&repo), &[]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    let (rc, out, err) = run_cfg(&base, Some(&repo), &[]);
+    assert_ne!(rc, 0, "writer must reject held lock: {out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("config write lock held"),
+        "{out}\n{err}"
+    );
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    let (rc, out, err) = run_cfg(
+        &[
+            "config",
+            "init",
+            "--scope",
+            "personal",
+            "--user-home",
+            h,
+            "--force",
+        ],
+        Some(&repo),
+        &[],
+    );
+    assert_ne!(rc, 0, "forced init must reject held lock: {out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("config write lock held"),
+        "{out}\n{err}"
+    );
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    // The fixture owns this lock and explicitly releases it; ordinary B3 writers
+    // never remove another owner's lock, even if it looks old or abandoned.
+    fs::remove_file(&lock).unwrap();
+    let (rc, out, err) = run_cfg(&base, Some(&repo), &[]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        text,
+        "# preserve me\n[models]\nrouting = \"fixed\" # inline\n"
+    );
+    assert!(!lock.exists());
+    assert!(!repo.join(".b3/.b3-config.write-lock").exists());
+    assert!(
+        !repo.join(".b3").exists(),
+        "absent project validation layer must not leave a discovery marker"
+    );
+}
+
+#[test]
+fn v298_f01_concurrent_cli_updates_and_cross_layer_validation() {
+    use std::sync::Barrier;
+    let tmp = TempDirGuard::new("v298-config-pairs");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let personal = home.join(".b3/config.toml");
+    let project = repo.join(".b3/config.toml");
+    let seed = "# retained note\n[models]\nrouting = \"adaptive\" # inline\nmax_escalations = 2\n[planning]\nclarification_gate = true\n";
+    let invoke = |scope: &str, key: &str, value: &str| {
+        run_cfg(
+            &[
+                "config",
+                "set",
+                "--scope",
+                scope,
+                "--user-home",
+                h,
+                "--repo-root",
+                r,
+                key,
+                value,
+            ],
+            Some(&repo),
+            &[],
+        )
+    };
+    // A barrier starts independent CLI processes together, and each result
+    // is assessed; success cannot hide the loss of another successful update.
+    let pair = |left: (&str, &str, &str), right: (&str, &str, &str)| {
+        let start = Barrier::new(3);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                start.wait();
+                invoke(left.0, left.1, left.2)
+            });
+            let b = s.spawn(|| {
+                start.wait();
+                invoke(right.0, right.1, right.2)
+            });
+            start.wait();
+            (a.join().unwrap(), b.join().unwrap())
+        })
+    };
+    for scope in ["personal", "project"] {
+        let dest = if scope == "personal" {
+            &personal
+        } else {
+            &project
+        };
+        for _ in 0..4 {
+            fs::write(dest, seed).unwrap();
+            let (a, b) = pair(
+                (scope, "models.routing", "fixed"),
+                (scope, "planning.clarification_gate", "false"),
+            );
+            assert_eq!(a.0, 0, "{a:?}");
+            assert_eq!(b.0, 0, "{b:?}");
+            let text = fs::read_to_string(dest).unwrap();
+            assert!(text.contains("routing = \"fixed\" # inline"));
+            assert!(text.contains("clarification_gate = false"));
+            assert!(text.contains("# retained note"));
+        }
+        let (a, b) = pair(
+            (scope, "models.max_escalations", "1"),
+            (scope, "models.max_escalations", "0"),
+        );
+        assert_eq!(a.0, 0, "{a:?}");
+        assert_eq!(b.0, 0, "{b:?}");
+        let text = fs::read_to_string(dest).unwrap();
+        assert!(
+            text.contains("max_escalations = 1") ^ text.contains("max_escalations = 0"),
+            "same key must have exactly one final serial value: {text}"
+        );
+    }
+    // Different targets (personal/project) can each contribute successful
+    // independent changes. No target's bytes may overwrite the other.
+    fs::write(&personal, seed).unwrap();
+    fs::write(&project, seed).unwrap();
+    let (a, b) = pair(
+        ("personal", "models.routing", "fixed"),
+        ("project", "planning.clarification_gate", "false"),
+    );
+    assert_eq!(a.0, 0, "{a:?}");
+    assert_eq!(b.0, 0, "{b:?}");
+    assert!(fs::read_to_string(&personal)
+        .unwrap()
+        .contains("routing = \"fixed\""));
+    assert!(fs::read_to_string(&project)
+        .unwrap()
+        .contains("clarification_gate = false"));
+
+    // Both candidates separately validate against the old other layer,
+    // but together violate xs_max_loc <= s_max_loc. Locking both directories
+    // across semantic validation makes one success and one rejection inevitable.
+    for _ in 0..3 {
+        let old_personal = "[review.sizing]\nxs_max_loc = 50\n";
+        let old_project = "[review.sizing]\ns_max_loc = 300\n";
+        fs::write(&personal, old_personal).unwrap();
+        fs::write(&project, old_project).unwrap();
+        let (a, b) = pair(
+            ("personal", "review.sizing.xs_max_loc", "250"),
+            ("project", "review.sizing.s_max_loc", "200"),
+        );
+        assert_eq!((a.0 == 0) as u8 + (b.0 == 0) as u8, 1, "{a:?} {b:?}");
+        if a.0 != 0 {
+            assert_eq!(fs::read_to_string(&personal).unwrap(), old_personal);
+        } else {
+            assert_eq!(fs::read_to_string(&project).unwrap(), old_project);
+        }
+        let (rc, out, err) = run_cfg(
+            &["config", "validate", "--user-home", h, "--repo-root", r],
+            Some(&repo),
+            &[],
+        );
+        assert_eq!(rc, 0, "{a:?}\n{b:?}\n{out}\n{err}");
+    }
+    assert!(!home.join(".b3/.b3-config.write-lock").exists());
+    assert!(!repo.join(".b3/.b3-config.write-lock").exists());
+}
+
+#[test]
+fn v298_f01_nonforce_init_and_set_share_transaction() {
+    use std::sync::Barrier;
+    let tmp = TempDirGuard::new("v298-config-init");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let cfg = home.join(".b3/config.toml");
+    let start = Barrier::new(3);
+    let (init, set) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            start.wait();
+            run_cfg(&["config", "init", "--user-home", h], Some(&repo), &[])
+        });
+        let b = s.spawn(|| {
+            start.wait();
+            run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--user-home",
+                    h,
+                    "--repo-root",
+                    r,
+                    "models.routing",
+                    "fixed",
+                ],
+                Some(&repo),
+                &[],
+            )
+        });
+        start.wait();
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(init.0, 0, "{init:?}");
+    assert_eq!(set.0, 0, "{set:?}");
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("routing = \"fixed\""), "{text}");
+    assert!(!home.join(".b3/.b3-config.write-lock").exists());
+}
+
+#[test]
+fn v298_config_implicit_run_context_requires_verified_git_topology() {
+    let tmp = TempDirGuard::new("v298-config-run-context");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let valid = tmp.path.join("valid");
+    clone_seeded_git_repo(&valid);
+    let nested = valid.join("nested");
+    fs::create_dir_all(nested.join(".b3")).unwrap();
+    let malformed = valid.join("malformed");
+    fs::create_dir_all(malformed.join(".git")).unwrap();
+    let deep = malformed.join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    let h = home.to_str().unwrap();
+    let args = [
+        "config",
+        "get",
+        "--route",
+        "b3-reviewer",
+        "--run-id",
+        "20261216-0800-test",
+        "--namespace",
+        "ship",
+        "--user-home",
+        h,
+    ];
+    let (rc, out, err) = run_cfg(&args, Some(&deep), &[]);
+    assert_ne!(
+        rc, 0,
+        "malformed nearest marker must not fall through: {out}\n{err}"
+    );
+    assert!(format!("{out}\n{err}").contains("requires a Git repository or explicit --repo-root"));
+    let (rc, out, err) = run_cfg(&args, Some(&nested), &[]);
+    assert_eq!(
+        rc, 0,
+        "verified enclosing Git root must work despite local .b3: {out}\n{err}"
+    );
+    let mut explicit = args.to_vec();
+    explicit.extend(["--repo-root", deep.to_str().unwrap()]);
+    let (rc, out, err) = run_cfg(&explicit, Some(&deep), &[]);
+    assert_eq!(
+        rc, 0,
+        "explicit non-Git fallback must be preserved: {out}\n{err}"
+    );
+    let mut inherit = args.to_vec();
+    inherit.push("--inherit");
+    let (rc, out, err) = run_cfg(&inherit, Some(&deep), &[]);
+    assert_eq!(
+        rc, 0,
+        "explicit inherit bypass must be preserved: {out}\n{err}"
+    );
+    let (rc, out, err) = run_cfg(
+        &["config", "get", "--route", "b3-reviewer", "--user-home", h],
+        Some(&deep),
+        &[],
+    );
+    assert_eq!(
+        rc, 0,
+        "ordinary non-run route must remain independent of topology: {out}\n{err}"
+    );
+}

@@ -6672,3 +6672,46 @@ fn ia07_all_five_readonly_agents_declare_claude_and_antigravity_readonly_tools()
     let agy_fixer = fs::read_to_string(agy_out.join("agents/b3-fixer.md")).unwrap();
     assert!(agy_fixer.contains("edit_file") && agy_fixer.contains("write_file"));
 }
+
+#[test]
+fn v298_f01_optional_adapter_init_obeys_config_transaction_lock() {
+    let tmp = TempDirGuard::new("v298-adapter-config-lock");
+    let sync_fx = tmp.path.join("sync");
+    copy_b3_snapshot(&sync_fx, true);
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let cfg = home.join("config.toml");
+    let lock = home.join(".b3-config.write-lock");
+    fs::write(&lock, "interrupted-fixture-owner\n").unwrap();
+    let args = [
+        "sync",
+        "--repo-root",
+        sync_fx.to_str().unwrap(),
+        "--host",
+        "cursor",
+    ];
+    let env = [("B3_CONFIG_PERSONAL", cfg.to_str().unwrap())];
+    let remove = ["B3_SKIP_CONFIG_INIT", "B3_CONFIG_PERSONAL"];
+    let (rc, out, err) = run_b3_env(&args, None, &env, &remove);
+    assert_eq!(
+        rc, 0,
+        "optional config initialization is nonfatal: {out}\n{err}"
+    );
+    assert!(
+        format!("{out}\n{err}").contains("config write lock held"),
+        "{out}\n{err}"
+    );
+    assert!(
+        !cfg.exists(),
+        "optional initializer must not bypass a held transaction lock"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "interrupted-fixture-owner\n"
+    );
+    fs::remove_file(&lock).unwrap();
+    let (rc, out, err) = run_b3_env(&args, None, &env, &remove);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(fs::read_to_string(&cfg).unwrap().contains("[models]"));
+    assert!(!lock.exists());
+}

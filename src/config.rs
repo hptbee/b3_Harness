@@ -2839,11 +2839,235 @@ fn load_project_config_template(repo_root: &Path) -> String {
     out
 }
 
+// Serialize all B3 configuration mutations in a canonical destination directory.
+// A directory-scoped sidecar is conservative (distinct custom filenames in the
+// same directory also serialize) and avoids case/short-name aliases of config
+// filenames. Never reclaim an existing sidecar: an interrupted writer is an
+// explicit, bounded failure until the owner has confirmed it is safe to remove.
+const CONFIG_WRITE_LOCK: &str = ".b3-config.write-lock";
+
+struct ConfigLockPath {
+    path: PathBuf,
+    created_parent: bool,
+}
+
+impl Drop for ConfigLockPath {
+    fn drop(&mut self) {
+        // Creating a directory solely to guard an absent validation layer
+        // must not leave an empty .b3 discovery marker on ordinary completion.
+        // This is non-recursive and only attempts a directory we created.
+        if self.created_parent {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+pub(crate) struct ConfigMutationGuard {
+    location: ConfigLockPath,
+    token: String,
+}
+
+impl Drop for ConfigMutationGuard {
+    fn drop(&mut self) {
+        if crate::fs::read_small_nonlink_file(&self.location.path).as_deref() == Some(&self.token) {
+            let _ = fs::remove_file(&self.location.path);
+        }
+    }
+}
+
+fn config_mutation_lock_path(dest: &Path) -> Result<ConfigLockPath, B3Error> {
+    if dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(CONFIG_WRITE_LOCK))
+    {
+        return Err(fail(
+            "CONFIG_FAIL: config path is reserved for the write lock",
+            1,
+        ));
+    }
+    if path_has_reparse(dest) {
+        return Err(fail(
+            format!(
+                "CONFIG_FAIL: refusing symlink/reparse config path at {}",
+                dest.display()
+            ),
+            1,
+        ));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| fail("CONFIG_FAIL: configuration has no parent directory", 1))?;
+    let mut created_parent = false;
+    if !parent.is_dir() {
+        match fs::create_dir(parent) {
+            Ok(()) => created_parent = true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && parent.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // For a custom config under a not-yet-existing directory tree,
+                // retain the same parent creation behavior as ordinary writes.
+                fs::create_dir_all(parent).map_err(|e| {
+                    fail(
+                        format!("CONFIG_FAIL: cannot create {}: {e}", parent.display()),
+                        1,
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(fail(
+                    format!("CONFIG_FAIL: cannot create {}: {e}", parent.display()),
+                    1,
+                ));
+            }
+        }
+    }
+    let mut location = ConfigLockPath {
+        path: parent.join(CONFIG_WRITE_LOCK),
+        created_parent,
+    };
+    if path_has_reparse(dest) {
+        return Err(fail(
+            format!(
+                "CONFIG_FAIL: refusing symlink/reparse config path at {}",
+                dest.display()
+            ),
+            1,
+        ));
+    }
+    let canonical = fs::canonicalize(parent).map_err(|e| {
+        fail(
+            format!(
+                "CONFIG_FAIL: cannot resolve config directory {}: {e}",
+                parent.display()
+            ),
+            1,
+        )
+    })?;
+    #[cfg(windows)]
+    let canonical = PathBuf::from(crate::fs::normalize_abs_path_str(&canonical));
+    location.path = canonical.join(CONFIG_WRITE_LOCK);
+    Ok(location)
+}
+
+impl ConfigMutationGuard {
+    fn acquire(location: ConfigLockPath) -> Result<Self, B3Error> {
+        let path = &location.path;
+        let token = format!(
+            "{}-{}\n",
+            crate::fs::next_tmp_suffix(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        for _ in 0..200 {
+            match fs::symlink_metadata(path) {
+                Ok(m) if !m.is_file() || is_reparse_or_symlink_meta(&m) => {
+                    return Err(fail(
+                        format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
+                        1,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                #[cfg(windows)]
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    // A removed lock may still be DELETE_PENDING on Windows.
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) => {
+                    return Err(fail(
+                        format!(
+                            "CONFIG_FAIL: cannot inspect config write lock {}: {e}",
+                            path.display()
+                        ),
+                        1,
+                    ));
+                }
+            }
+            if path_has_reparse(path) {
+                return Err(fail(
+                    format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
+                    1,
+                ));
+            }
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(token.as_bytes()) {
+                        drop(f);
+                        let _ = fs::remove_file(path);
+                        return Err(fail(
+                            format!(
+                                "CONFIG_FAIL: cannot write config lock {}: {e}",
+                                path.display()
+                            ),
+                            1,
+                        ));
+                    }
+                    return Ok(Self { location, token });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                #[cfg(windows)]
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(fail(
+                        format!(
+                            "CONFIG_FAIL: cannot acquire config lock {}: {e}",
+                            path.display()
+                        ),
+                        1,
+                    ));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        Err(fail(
+            format!(
+                "CONFIG_FAIL: config write lock held at {}; wait for the active command or remove it manually only after confirming no B3 writer is running",
+                path.display()
+            ),
+            1,
+        ))
+    }
+}
+
+/// Acquire all involved configuration directory locks in one canonical order.
+/// Return guards to the caller so they span existence/read, validation, edit
+/// and the final write. Dry-run callers never acquire these locks.
+pub(crate) fn acquire_config_mutation_locks(
+    targets: &[&Path],
+) -> Result<Vec<ConfigMutationGuard>, B3Error> {
+    let mut paths = targets
+        .iter()
+        .map(|path| config_mutation_lock_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort_by(|a, b| a.path.cmp(&b.path));
+    // A duplicate path can carry the only proof that we created its parent;
+    // move that ownership into the retained path rather than dropping it.
+    let mut unique: Vec<ConfigLockPath> = Vec::with_capacity(paths.len());
+    for mut path in paths {
+        if let Some(last) = unique.last_mut().filter(|last| last.path == path.path) {
+            last.created_parent |= path.created_parent;
+            path.created_parent = false;
+        } else {
+            unique.push(path);
+        }
+    }
+    unique
+        .into_iter()
+        .map(ConfigMutationGuard::acquire)
+        .collect()
+}
+
 fn write_config_new_safe<F>(
     dest: &Path,
     load_body: F,
     force: bool,
     dry_run: bool,
+    project: bool,
 ) -> Result<(String, i32), B3Error>
 where
     F: FnOnce() -> String,
@@ -2857,11 +3081,28 @@ where
             1,
         ));
     }
+    if dry_run {
+        if dest.exists() && !force {
+            return Ok((format!("kept: {} (already exists)", dest.display()), 0));
+        }
+        return Ok((format!("dry-run: would initialize {}", dest.display()), 0));
+    }
+    let _locks = acquire_config_mutation_locks(&[dest])?;
+    if project {
+        check_project_config_not_git_tracked(dest, "project config")
+            .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+    }
+    if path_has_reparse(dest) {
+        return Err(fail(
+            format!(
+                "CONFIG_FAIL: refusing symlink/reparse path at {}",
+                dest.display()
+            ),
+            1,
+        ));
+    }
     if dest.exists() && !force {
         return Ok((format!("kept: {} (already exists)", dest.display()), 0));
-    }
-    if dry_run {
-        return Ok((format!("dry-run: would initialize {}", dest.display()), 0));
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -2886,18 +3127,17 @@ where
                 1,
             )
         })?;
-    file.write_all(lf.as_bytes()).map_err(|e| {
-        fail(
-            format!("CONFIG_FAIL: write failed for {}: {e}", dest.display()),
+    if let Err(e) = file.write_all(lf.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(fail(
+            format!(
+                "CONFIG_FAIL: write or flush failed for {}: {e}",
+                dest.display()
+            ),
             1,
-        )
-    })?;
-    file.sync_all().map_err(|e| {
-        fail(
-            format!("CONFIG_FAIL: flush failed for {}: {e}", dest.display()),
-            1,
-        )
-    })?;
+        ));
+    }
     Ok((format!("initialized: {}", dest.display()), 0))
 }
 
@@ -3057,7 +3297,26 @@ pub fn run_config_cli(
                                 1,
                             ));
                         }
-                        let rr = repo_root.as_deref().ok_or_else(|| {
+                        let explicit_root = repo_root_raw.is_some_and(|raw| !raw.trim().is_empty());
+                        // In ordinary config mode, local .b3/AGENTS markers are
+                        // valid preference scopes. A run-context route instead
+                        // needs verified implicit Git topology, not just a
+                        // marker (nor a fall-through past a malformed marker).
+                        let verified_implicit_root = if explicit_root {
+                            None
+                        } else {
+                            std::env::current_dir().ok().and_then(|cwd| {
+                                let candidate =
+                                    crate::git::find_git_top_level_pure_fs(&cwd).unwrap_or(cwd);
+                                crate::git::resolve_verified_git_common_dir_pure_fs(&candidate)
+                                    .map(|_| candidate)
+                            })
+                        };
+                        let rr = if explicit_root {
+                            repo_root.as_deref()
+                        } else {
+                            verified_implicit_root.as_deref()
+                        }.ok_or_else(|| {
                             fail(
                                 "CONFIG_FAIL: --run-id/--namespace requires a Git repository or explicit --repo-root",
                                 1,
@@ -3355,6 +3614,39 @@ pub fn run_config_cli(
                 check_project_config_not_git_tracked(&target_path, "project config")
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
             }
+            // Lock both the mutation target and the other safe config layer
+            // consulted by semantic validation. Acquiring in canonical order
+            // prevents personal/project cross-validation from deadlocking or
+            // accepting a combination that neither writer actually checked.
+            let dependency = if target_scope == "personal" {
+                repo_root
+                    .as_deref()
+                    .map(|root| root.join(".b3").join("config.toml"))
+            } else {
+                resolve_personal_config_path_with_fallback(user_home_ref, &mut Vec::new())
+            };
+            let _locks = if dry_run {
+                Vec::new()
+            } else {
+                let mut targets = vec![target_path.as_path()];
+                if let Some(p) = dependency.as_deref().filter(|p| !path_has_reparse(p)) {
+                    targets.push(p);
+                }
+                acquire_config_mutation_locks(&targets)?
+            };
+            if path_has_reparse(&target_path) {
+                return Err(fail(
+                    format!(
+                        "CONFIG_FAIL: refusing symlink/reparse config path at {}",
+                        target_path.display()
+                    ),
+                    1,
+                ));
+            }
+            if target_scope == "project" {
+                check_project_config_not_git_tracked(&target_path, "project config")
+                    .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
+            }
             let existing = if target_path.is_file() {
                 read_file_bounded(&target_path, MAX_TOML_BYTES, "config file")
                     .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?
@@ -3569,7 +3861,13 @@ pub fn run_config_cli(
                 "personal" => {
                     let dest = resolve_personal_config_path(user_home_ref)
                         .map_err(|e| fail(format!("CONFIG_FAIL: {e}"), 1))?;
-                    write_config_new_safe(&dest, load_personal_config_template, force, dry_run)
+                    write_config_new_safe(
+                        &dest,
+                        load_personal_config_template,
+                        force,
+                        dry_run,
+                        false,
+                    )
                 }
                 "project" => {
                     let root = repo_root.as_deref().ok_or_else(|| {
@@ -3586,6 +3884,7 @@ pub fn run_config_cli(
                         || load_project_config_template(root),
                         force,
                         dry_run,
+                        true,
                     )
                 }
                 other => Err(fail(
@@ -3604,6 +3903,41 @@ pub fn run_config_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v298_config_mutation_guard_owns_only_its_token_and_deduplicates_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "b3-v298-config-lock-owner-{}",
+            crate::fs::next_tmp_suffix()
+        ));
+        let nested = root.join(".b3");
+        fs::create_dir_all(&root).unwrap();
+        let first = nested.join("config.toml");
+        let second = nested.join("other.toml");
+        // Aliased directory paths and different destination filenames in one
+        // directory must not cause self-deadlock or more than one lock.
+        let alias = root.join(".").join(".b3").join("config.toml");
+        let locks = acquire_config_mutation_locks(&[&first, &second, &alias]).unwrap();
+        assert_eq!(locks.len(), 1);
+        let lock = nested.join(CONFIG_WRITE_LOCK);
+        let own = fs::read_to_string(&lock).unwrap();
+        assert!(!own.is_empty());
+        // Simulate an externally replaced marker in a disposable fixture.
+        // The old guard must not delete another owner's token.
+        fs::write(&lock, "another-owner\n").unwrap();
+        drop(locks);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "another-owner\n");
+        fs::remove_file(&lock).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        let locks = acquire_config_mutation_locks(&[&first]).unwrap();
+        assert!(lock.exists());
+        drop(locks);
+        assert!(
+            !nested.exists(),
+            "empty directory created only for the lock must be removed"
+        );
+        fs::remove_dir(&root).unwrap();
+    }
 
     #[test]
     fn resolves_precedence_and_partial_fallback() {
