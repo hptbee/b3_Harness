@@ -1,16 +1,16 @@
 # Ship resume procedure (Scenario C)
 
-Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
+[Ship](../ship.md) vs Git (non-proof).
 
 ## 1. Checkpoint & Git identity
 
-1. Run `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only: plan, `progress`, `findings`, `approach`, `dispatches`, receipts/ledger, `B3_HOME`, common dir, `branch`, `run_base_sha`, `check-worktree --health`); mismatch/peer→`BLOCKED` (`current/*` untouched). `--resume-packet` (sans `PreCompact`) for recovery (`plan_fp`, reqs, invariants, decisions, criteria, `unproven_work`, workers, `eligible`, `logs_dir`; trims `log_excerpts→completed_ids→evidence_attention→open_findings`; `--include-logs`).
+1. `b3 guard run-check [--run-id <id>] --include-worktrees` (read-only plan/progress/findings/approach/dispatches/receipts/ledger, B3_HOME/common dir/branch/run_base_sha, `check-worktree --health`); mismatch/peer→BLOCKED; current/* untouched. `--resume-packet` (sans `PreCompact`): plan_fp/reqs/invariants/decisions/criteria/unproven_work/workers/eligible/logs_dir; trims log_excerpts→completed_ids→evidence_attention→open_findings; `--include-logs`.
 
 ## 2. Completed & in-progress tasks
 
-1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, unique, descends `task_base`/`run_base_sha`, passes `verify-check`, & matches `plan_version` (non-proof).
-2. If `--run-id <id>`, run `resolve-run --run-id <id> --set-current` only after verify passes.
-3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`)+`run_id`/`attempt_id`; forward `B3_RUN_ID=<id>`+`--attempt-id <id>`→`verify-run`, `run-check --run-id <id> --host-workers <csv> --accept-result <kv>`, `run-dispatch --run-id <id> --action exit --attempt-id <id> --host-confirmed` (**block redispatch via `--active-specs` while old workers write**, even `pending`). Verify `mode`,`worker_root` (`check-worktree --require-isolated`/`--expected-base-sha`),`task_base` (`mechanical-check --worker-bases`),`scope`,`integration`.
+1. `completed` **only** if commit passes `git merge-base --is-ancestor <sha> HEAD`, unique, descends `task_base`/`run_base_sha`, `verify-check` passes, matches `plan_version` (non-proof).
+2. Run: `resolve-run --run-id <id> --set-current` only after verify passes.
+3. Active: `(impl_agent, dispatch_plan_version, dispatch_fingerprint)` (`dispatches/*.dispatch`, ≠`task_spec_fingerprint`)+`run_id`/`attempt_id`; forward `B3_RUN_ID=<id>`+`--attempt-id <id>`→`verify-run`, `run-check --run-id <id> --host-workers <csv> --accept-result <kv>`, `run-dispatch --run-id <id> --action exit --attempt-id <id> --host-confirmed` (**block redispatch via `--active-specs` while old workers write**, even `pending`). `mode`,`worker_root` (`check-worktree --require-isolated`/`--expected-base-sha`),`task_base` (`mechanical-check --worker-bases`),`scope`,`integration`.
 
 ## 3. Effective-Contract Reconciliation & Freshness
 
@@ -20,4 +20,6 @@ Reconcile [`../ship.md`](../ship.md) vs Git (non-proof).
 
 ## 4. Continue ready work
 
-Use `run-check` `eligible`/`active_specs`/`active_reads` (`depends_on` `output_ready`/`integrated`; keep `blocked`) & `--packet <T00N>`; on ready/active run `check-wave --partition` w/ `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.
+`VERIFY_RUNNING`/`verification-coordination:RUNNING_OR_ABANDONED`: [ownership](static-analysis.md) before redispatch.
+
+`run-check` `eligible`/`active_specs`/`active_reads` (`depends_on` `output_ready`/`integrated`; keep `blocked`)+`--packet <T00N>`; ready/active: `check-wave --partition` `--active-specs`, `--active-reads`, `--verified-dirty-paths`, `--check-dirty-scope`.
