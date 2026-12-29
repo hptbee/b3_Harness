@@ -20,6 +20,19 @@ Zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`), deterministic `b3` native CLI 
 | [`../tests/`](../tests/) | Native cross-platform Rust test suites (13 suites: `adapters_and_hosts`, `bootstrap_lifecycle`, `config_and_routing`, `eval_contracts`, `guard_security_and_behavior`, `hook_integration`, `merge_policy_security`, `native_core_behaviors`, `plan_intelligence`, `pr_feedback_lifecycle`, `review_convergence_acceptance`, `run_intelligence`, `state_home_worktrees`) covering CLI contracts, planning/run intelligence, worktree state, merge/PR/filesystem security, installers, eval fixtures (see [`../evals/README.md`](../evals/README.md)), and bootstrap upgrades | `cargo test --locked` |
 
 
+## Bounded development test concurrency
+
+On an isolated Windows developer fixture, the six `run_intelligence` cases prefixed `pr104r3` were measured with 2/4/6 threads; six threads reduced median **warm selected-group** elapsed from 21.778 s to 17.368 s (two trials per setting, 36/36 baseline executions passed). A separate current-source six-thread compatibility run passed 6/6. See the [T010 measured evidence](../research/validation/v2-9-9-t010-fixture-optimization.md); this is not a full-suite or cross-platform benchmark.
+
+Use this optional L1/L2 invocation only for that exact six-case group on a comparable Windows host with an isolated process-local HOME/TEMP profile under a verified neutral temporary root, stable source checkout, compatible pinned toolchain/target, and no competing compiler/test work:
+
+```text
+cargo +1.100.0 test --offline --locked --test run_intelligence pr104r3 -- --list
+cargo +1.100.0 test --offline --locked --test run_intelligence pr104r3 -- --test-threads=6
+```
+
+Reuse an already authenticated fresh discovery inventory for the exact compatible identity instead of repeating discovery; otherwise run the list command once. Compare the actual listed/executed six identities against the evidence report, require RC0 with exact parity and no failures/ignored/measured cases, and treat intentionally filtered tests as unverified. The measured timing excludes compile time; never reuse a binary whose embedded source root or fixture executable has expired. Fall back to normal configured concurrency when scope, host, root, identity or isolation differs; investigate any failure rather than suppressing it. This changes no global/default concurrency, test assertions, release proof, mandatory platform/ancestry coverage or full-gate obligations.
+
 ## Cargo log comparison (diagnostic only)
 
 On Windows, [test-evidence.ps1](test-evidence.ps1) compares bounded UTF-8 Cargo discovery and execution logs without executing tests or writing evidence. Capture the actual independent process exit codes and terminal execution state before comparing; retain the original raw logs and their provenance. For the pinned standard, captured `cargo test -- --list` and `cargo test` text format, the helper pairs ordered Cargo suite announcements with ordered libtest terminal footer groups. It tolerates merged stdout/stderr announcement interleaving, not arbitrary reordering within either original stream. If available, preserve the original streams separately as well. No nightly-only structured Cargo/test format is required.
