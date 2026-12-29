@@ -30,10 +30,10 @@ The [release validation policy](roadmap.md#release-validation-policy) makes repr
 ```mermaid
 flowchart TD
     subgraph CI["CI (.github/workflows/ci.yml)"]
-        CITrig["Triggers: push main, pull_request, workflow_dispatch"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo build --locked --bin b3, b3 context measure --strict, cargo test --locked --lib --test eval_contracts"]
+        CITrig["Open, non-draft pull requests targeting main"] --> FastGate["fast-gate (ubuntu-latest, timeout-minutes: 10): cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo build --locked --bin b3, b3 context measure --strict, cargo test --locked --lib --test eval_contracts"]
         CITrig --> Msrv["msrv (ubuntu-latest, Rust 1.75.0, timeout-minutes: 15): cargo check --locked --all-targets, cargo test --locked --lib"]
         CITrig --> Verify["verify matrix (ubuntu-latest, macos-latest, windows-latest [core + security shards]; timeout-minutes: 25): platform clippy on macos/windows, cargo test --locked (unit + 13 integration suites), ./target/debug/b3 CLI smoke"]
-        FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, if: always): requires fast-gate == success, msrv == success, and verify == success"]
+        FastGate --> CIGate["ci-gate (ubuntu-latest, timeout-minutes: 5, runs even after upstream failure on eligible PRs): requires fast-gate == success, msrv == success, and verify == success"]
         Msrv --> CIGate
         Verify --> CIGate
     end
@@ -58,7 +58,9 @@ flowchart TD
 ```
 
 ### Controls
-- `concurrency`: cancels superseded PR/branch runs immediately (`ci.yml`); `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
+- `ci.yml` runs checks on open, non-draft PRs targeting `main` when opened, reopened, updated with new commits, or marked ready for review. Draft events can show skipped jobs. Pushes and manual dispatches do not trigger CI.
+- `release.yml` still requires exact-SHA verification. PR checks do not qualify for reuse, so expect the release verification matrix unless an eligible historical CI run exists.
+- `concurrency` cancels superseded CI runs for the same PR. `release.yml` preserves tag builds (`cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}`).
 - `actions/*` & `dtolnay/rust-toolchain`: all GitHub Actions in `ci.yml` and `release.yml` are pinned to verified immutable 40-char commit SHAs (`checkout`, `cache`, `upload-artifact`, `download-artifact`, `rust-toolchain`).
 - `timeout-minutes`: explicit per-job timeouts (`ci.yml`: `fast-gate: 10`, `msrv: 15`, `verify: 25`, `ci-gate: 5`; `release.yml`: `verify-version: 5`, `verify-release-check: 5`, `verify-release-matrix: 25`, `verify-release: 5`, `build: 15`, `package: 10`, `publish: 10`).
 - `release.yml` runs on pushes of `v*.*.*` tags and on `workflow_dispatch`. The `verify-release` job requires either a passing push or manual CI run on the exact `GITHUB_SHA`, or a successful fallback matrix across Linux, macOS, Windows and the Rust 1.75.0 MSRV. Only a tag push can publish, after both `verify-release` and `package` succeed. A manual dispatch can verify and package artifacts without publishing a release.
