@@ -16794,6 +16794,8 @@ fn v297_adaptive_capacity_preserves_explicit_budget_limits() {
     let lower = format!("{rd}/review-loop/explicit/ledger.md");
     let higher = format!("{rd}/review-loop/higher/ledger.md");
     let legacy = format!("{rd}/review-loop/legacy/ledger.md");
+    let unproven = format!("{rd}/review-loop/unproven/ledger.md");
+    let wrong_repo = format!("{rd}/review-loop/wrong-repo/ledger.md");
     init_review_ledger(&repo, &lower, &base, "12");
     init_review_ledger(&repo, &higher, &base, "100");
     init_review_ledger(&repo, &legacy, &base, "");
@@ -16806,6 +16808,20 @@ fn v297_adaptive_capacity_preserves_explicit_budget_limits() {
         .collect::<String>();
     assert_ne!(raw, legacy_raw);
     write_lf(Path::new(&legacy), &legacy_raw);
+    for (path, key) in [
+        (&unproven, "adaptive_origin_inventory_sha256"),
+        (&wrong_repo, "adaptive_origin_repo_identity"),
+    ] {
+        init_review_ledger(&repo, path, &base, "");
+        let original = std::fs::read_to_string(path).unwrap();
+        let digest = ledger_kv_value(path, key);
+        let changed = original.replace(
+            &format!("{key}={digest}\n"),
+            &format!("{key}={}\n", "0".repeat(64)),
+        );
+        assert_ne!(original, changed);
+        write_lf(Path::new(path), &changed);
+    }
     assert_eq!(ledger_kv_value(&lower, "size_class"), "L");
     for module in [
         "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
@@ -16831,6 +16847,28 @@ fn v297_adaptive_capacity_preserves_explicit_budget_limits() {
         assert!(!msg.contains("LEDGER_CAPACITY_ADAPTED"), "{msg}");
         assert_eq!(std::fs::read(path).unwrap(), before);
         assert_eq!(ledger_kv_value(path, "max_passes"), cap);
+    }
+    for (path, diagnostic) in [
+        (&unproven, "adaptive original inventory/default not proven"),
+        (
+            &wrong_repo,
+            "adaptive original inventory baseline is incompatible",
+        ),
+    ] {
+        let before = std::fs::read(path).unwrap();
+        let (rc, msg) = reconcile_native(&repo, path, &base, &[]);
+        if msg.contains("LEDGER_RECONCILED") {
+            let reconciled = std::fs::read(path).unwrap();
+            let (rc, msg) = capacity_operation(&repo, path, &base, "adapt-capacity", &[]);
+            assert_eq!(rc, 2, "{msg}");
+            assert!(msg.contains(diagnostic), "{msg}");
+            assert_eq!(std::fs::read(path).unwrap(), reconciled);
+        } else {
+            assert_eq!(rc, 2, "{msg}");
+            assert!(msg.contains(diagnostic), "{msg}");
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        assert_eq!(ledger_kv_value(path, "max_passes"), "12");
     }
 }
 
@@ -16906,4 +16944,22 @@ fn v297_adaptive_capacity_disconnected_growth_and_frozen_policy() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(ledger_kv_value(&path, "max_passes"), cap);
     assert_eq!(reconcile_pass_log(&path), history);
+    let body = (0..600)
+        .map(|i| format!("// further scope {i}\n"))
+        .collect::<String>();
+    write_lf(&repo.join("src/nu/nu.rs"), &body);
+    capacity_extend_anchor(&repo, "src/alpha/alpha.rs", "further_scope", 13);
+    git_in(&repo, &["add", "src"]);
+    git_in(
+        &repo,
+        &["commit", "-m", "further scope with changed policy"],
+    );
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(matches!(rc, 0 | 2), "{msg}");
+    assert!(!msg.contains("LEDGER_CORRUPT"), "{msg}");
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = capacity_operation(&repo, &path, &base, "adapt-capacity", &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("CLASSIFICATION_POLICY_CHANGED"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
