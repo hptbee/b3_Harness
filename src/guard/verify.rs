@@ -11743,12 +11743,10 @@ mod tests {
     #[test]
     fn prefilter_reuse_candidate_filters_cheap_metadata_without_git() {
         use super::{command_sha256, compute_verify_env_hash, prefilter_reuse_candidate};
-        let base =
-            std::env::temp_dir().join(format!("b3_prefilter_f06_{}", crate::fs::next_tmp_suffix()));
+        let base = crate::guard::test_support::TempDirGuard::new_non_git("prefilter-f06");
         let repo = base.join("repo");
-        let state = base.join("state");
         std::fs::create_dir_all(&repo).unwrap();
-        let _state_guard = crate::guard::paths::swap_test_state_dir_override(Some(state));
+        let _state_guard = crate::guard::test_support::StateDirGuard::new("prefilter-f06");
         let state_root = crate::guard::paths::resolve_repo_state_root(&repo).unwrap();
         let ev_dir = state_root.join("ship/runs/20261215-1820-f06/evidence");
         std::fs::create_dir_all(&ev_dir).unwrap();
@@ -11839,8 +11837,6 @@ mod tests {
             prefilter_reuse_candidate(&repo, &full_ok, &cmd_sha, &env_h, "src/a.rs", "scoped", &[]),
             Some(Vec::new())
         );
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

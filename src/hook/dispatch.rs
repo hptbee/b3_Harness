@@ -1726,7 +1726,9 @@ mod tests {
             dispatch_event(&make_write_event(None, &["src/lib.rs"]), &cfg),
             HookOutcome::Deny { .. }
         ));
-        let root = temp_dir("write_rules");
+        let fixture = crate::guard::test_support::TempDirGuard::new_non_git("write-rules");
+        let root = fixture.join("root");
+        fs::create_dir(&root).unwrap();
         let root_str = root.to_string_lossy().into_owned();
         assert!(matches!(
             dispatch_event(&make_write_event(Some(&root_str), &[]), &cfg),
@@ -1741,7 +1743,8 @@ mod tests {
             HookOutcome::Advisory { .. }
         ));
 
-        let outside = temp_dir("outside");
+        let outside = fixture.join("outside");
+        fs::create_dir(&outside).unwrap();
         let outside_file = outside.join("escape.txt").to_string_lossy().into_owned();
         assert_eq!(
             dispatch_event(&make_write_event(Some(&root_str), &["src/main.rs"]), &cfg),
@@ -1789,8 +1792,10 @@ mod tests {
 
         // Sibling linked worktree validation (0 Git subprocesses, requires bidirectional gitdir link)
         let wt_meta = root.join(".git/worktrees/wt1");
-        let wt_sibling = temp_dir("wt_sibling");
-        let wt_spoof = temp_dir("wt_spoof");
+        let wt_sibling = fixture.join("wt_sibling");
+        fs::create_dir(&wt_sibling).unwrap();
+        let wt_spoof = fixture.join("wt_spoof");
+        fs::create_dir(&wt_spoof).unwrap();
         fs::create_dir_all(&wt_meta).unwrap();
         fs::create_dir_all(root.join(".git/objects")).unwrap();
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();

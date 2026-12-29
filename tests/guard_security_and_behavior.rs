@@ -2017,6 +2017,151 @@ fn receipt_submodule_gitlink_and_nested_repo_invariants() {
     );
 }
 
+fn checked_prune_run_path(
+    repo_state_root: &Path,
+    result: (i32, String, String),
+    expected: &str,
+) -> Result<std::path::PathBuf, String> {
+    let (code, out, err) = result;
+    if code != 0 {
+        return Err(format!("resolve-run failed: {code}: {out}\n{err}"));
+    }
+    let path = Path::new(out.trim());
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    if !path.is_absolute() || !path.is_dir() || b3::fs::has_reparse_in_path_steps(&cwd, path) {
+        return Err(format!("invalid run directory: {out}"));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(repo_state_root).map_err(|e| e.to_string())?;
+    let relative = canonical.strip_prefix(&root).map_err(|e| e.to_string())?;
+    let components: Vec<_> = relative.components().collect();
+    if components.len() != 3
+        || components[0].as_os_str() != "ship"
+        || components[1].as_os_str() != "runs"
+        || components[2].as_os_str() != expected
+    {
+        return Err(format!("unexpected run path topology: {out}"));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn prune_state_base(repo: &Path) -> std::path::PathBuf {
+    let name = repo.file_name().unwrap().to_str().unwrap();
+    repo.with_file_name(format!("{name}-state"))
+}
+
+fn prune_repo_command(repo: &Path, args: &[&str]) -> (i32, String, String) {
+    // All prune lifecycle commands for this disposable repo use the same
+    // dedicated state base. No mutation of process-global settings.
+    run_b3_env(
+        args,
+        None,
+        &[("B3_STATE_DIR", prune_state_base(repo).to_str().unwrap())],
+        &[],
+    )
+}
+
+fn new_checked_prune_run(repo_path: &Path, timestamp: &str, slug: &str) -> std::path::PathBuf {
+    let state_base = prune_state_base(repo_path);
+    if !state_base.exists() {
+        fs::create_dir(&state_base).unwrap();
+    }
+    let cwd = std::env::current_dir().unwrap();
+    assert!(
+        state_base.is_absolute()
+            && state_base.is_dir()
+            && !b3::fs::has_reparse_in_path_steps(&cwd, &state_base)
+    );
+    let canonical_base = fs::canonicalize(&state_base).unwrap();
+    let repo = repo_path.to_str().unwrap();
+    let expected = format!("{timestamp}-{slug}");
+    let (rc, id, err) = prune_repo_command(
+        repo_path,
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            repo,
+            "--slug",
+            slug,
+            "--timestamp",
+            timestamp,
+        ],
+    );
+    assert_eq!(rc, 0, "{id}\n{err}");
+    assert_eq!(id.trim(), expected, "unexpected new-run identity");
+    // Derive the actual repository state directory from the dedicated base
+    // independently of resolve-run's output. A sibling repo-key is not valid.
+    let dirs: Vec<_> = fs::read_dir(&state_base)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "unexpected state base contents: {dirs:?}");
+    let actual = &dirs[0];
+    assert!(actual.is_dir() && !b3::fs::has_reparse_in_path_steps(&cwd, actual));
+    assert_eq!(
+        fs::canonicalize(actual).unwrap().parent(),
+        Some(canonical_base.as_path())
+    );
+    let repo_name = repo_path.file_name().unwrap().to_str().unwrap();
+    let key = actual.file_name().unwrap().to_str().unwrap();
+    let suffix = key
+        .strip_prefix(&format!("{repo_name}-"))
+        .expect("expected repository key prefix");
+    assert!(
+        suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unexpected repo key: {key}"
+    );
+    checked_prune_run_path(
+        actual,
+        prune_repo_command(
+            repo_path,
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                repo,
+                "--run-id",
+                &expected,
+            ],
+        ),
+        &expected,
+    )
+    .expect("validated prune fixture run directory")
+}
+
+#[test]
+fn v298_prune_fixture_paths_reject_invalid_command_output() {
+    let tmp = TempDirGuard::new_non_git("prune-path-control");
+    let state = tmp.path.join("state");
+    let root = state.join("repo-key");
+    let run = root.join("ship/runs/20261122-0001-test");
+    let wrong_repo = state.join("wrong-repo-key/ship/runs/20261122-0001-test");
+    let outside = tmp.path.join("outside");
+    fs::create_dir_all(&run).unwrap();
+    fs::create_dir_all(&wrong_repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let id = "20261122-0001-test";
+    let response = |p: &Path| (0, p.to_string_lossy().into_owned(), String::new());
+    assert_eq!(
+        checked_prune_run_path(&root, response(&run), id).unwrap(),
+        run
+    );
+    assert!(checked_prune_run_path(&root, (1, "STATE_UNSAFE".into(), String::new()), id).is_err());
+    assert!(checked_prune_run_path(&root, (0, "STATE_UNSAFE".into(), String::new()), id).is_err());
+    assert!(checked_prune_run_path(&root, response(&outside), id).is_err());
+    assert!(checked_prune_run_path(&root, response(&run), "wrong-id").is_err());
+    // Same run identity under a sibling repository key must not be accepted.
+    assert!(checked_prune_run_path(&root, response(&wrong_repo), id).is_err());
+    let linked = root.join("ship/runs/20261122-0002-linked");
+    create_dir_link(&linked, &run);
+    assert!(checked_prune_run_path(&root, response(&linked), "20261122-0002-linked").is_err());
+    remove_dir_link_only(&linked);
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&wrong_repo).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
 #[test]
 fn mechanical_symbol_and_prune_safety() {
     let tmp = TempDirGuard::new("guard-mech-sym-prune");
@@ -2226,66 +2371,33 @@ fn mechanical_symbol_and_prune_safety() {
     assert!(fi_err.contains("DIFF_SCOPE_FAIL"), "{fi_err}");
 
     // 4. Prune safety: nested junction + runs-dir junction + default keep=10 PASS
-    let decoy_nested = tmp.path.join("decoy-nested");
-    let decoy_top = tmp.path.join("decoy-top");
-    let decoy_runs = tmp.path.join("decoy-runs");
+    let prune_tmp = TempDirGuard::new_non_git("guard-prune");
+    let decoy_nested = prune_tmp.path.join("decoy-nested");
+    let decoy_top = prune_tmp.path.join("decoy-top");
+    let decoy_runs = prune_tmp.path.join("decoy-runs");
     write_lf(&decoy_nested.join("keep1.txt"), "keep1\n");
     write_lf(&decoy_top.join("keep2.txt"), "keep2\n");
     write_lf(&decoy_top.join("progress.md"), "- run_status: PASS\n");
     write_lf(&decoy_runs.join("keep3.txt"), "keep3\n");
 
-    let pr_repo = tmp.path.join("prune-repo");
+    let pr_repo = prune_tmp.path.join("prune-repo");
     fs::create_dir_all(&pr_repo).unwrap();
     let pr_str = pr_repo.to_str().unwrap();
-    let (_, p_nest, _) = run_b3(&[
-        "guard",
-        "new-run",
-        "--repo-root",
-        pr_str,
-        "--slug",
-        "nested-pass",
-        "--timestamp",
-        "20261122-0001",
-    ]);
-    let (_, p_nest_dir_s, _) = run_b3(&[
-        "guard",
-        "resolve-run",
-        "--repo-root",
-        pr_str,
-        "--run-id",
-        p_nest.trim(),
-    ]);
-    let p_nest_dir = std::path::PathBuf::from(p_nest_dir_s.trim());
+    let p_nest_dir = new_checked_prune_run(&pr_repo, "20261122-0001", "nested-pass");
     let pr_runs_dir = p_nest_dir.parent().unwrap().to_path_buf();
-    let (_, p_cur, _) = run_b3(&[
-        "guard",
-        "new-run",
-        "--repo-root",
-        pr_str,
-        "--slug",
-        "current-active",
-        "--timestamp",
-        "20261122-0003",
-    ]);
-    let (_, p_cur_dir_s, _) = run_b3(&[
-        "guard",
-        "resolve-run",
-        "--repo-root",
-        pr_str,
-        "--run-id",
-        p_cur.trim(),
-    ]);
+    let p_cur_dir = new_checked_prune_run(&pr_repo, "20261122-0003", "current-active");
+    assert_eq!(p_cur_dir.parent(), Some(pr_runs_dir.as_path()));
     write_lf(&p_nest_dir.join("progress.md"), "- run_status: PASS\n");
-    write_lf(
-        &std::path::PathBuf::from(p_cur_dir_s.trim()).join("progress.md"),
-        "- run_status: running\n",
-    );
+    write_lf(&p_cur_dir.join("progress.md"), "- run_status: running\n");
     let nest_junc = p_nest_dir.join("nested-junc");
     let top_junc = pr_runs_dir.join("20261122-0002-top-junc");
     create_dir_link(&nest_junc, &decoy_nested);
     create_dir_link(&top_junc, &decoy_top);
 
-    let (pr_c, pr_out, pr_err) = run_b3(&["guard", "prune", "--repo-root", pr_str, "--keep", "0"]);
+    let (pr_c, pr_out, pr_err) = prune_repo_command(
+        &pr_repo,
+        &["guard", "prune", "--repo-root", pr_str, "--keep", "0"],
+    );
     assert_eq!(pr_c, 0, "{pr_out}\n{pr_err}");
     assert!(pr_out.contains("PRUNE_OK: 1 removed"), "{pr_out}");
     assert!(decoy_nested.join("keep1.txt").is_file());
@@ -2293,20 +2405,23 @@ fn mechanical_symbol_and_prune_safety() {
     remove_dir_link_only(&top_junc);
 
     // runs dir itself is a junction -> PRUNE_FAIL
-    let pr_link_repo = tmp.path.join("prune-runs-link");
+    let pr_link_repo = prune_tmp.path.join("prune-runs-link");
     fs::create_dir_all(&pr_link_repo).unwrap();
-    let seed_run_dir = ensure_test_run_dir(&pr_link_repo, None, "ship");
+    let seed_run_dir = new_checked_prune_run(&pr_link_repo, "20261122-0001", "seed");
     let runs_junc = seed_run_dir.parent().unwrap().to_path_buf();
     b3::fs::remove_dir_tree_safely(&runs_junc).unwrap();
     create_dir_link(&runs_junc, &decoy_runs);
-    let (pl_c, _, pl_err) = run_b3(&[
-        "guard",
-        "prune",
-        "--repo-root",
-        pr_link_repo.to_str().unwrap(),
-        "--keep",
-        "0",
-    ]);
+    let (pl_c, _, pl_err) = prune_repo_command(
+        &pr_link_repo,
+        &[
+            "guard",
+            "prune",
+            "--repo-root",
+            pr_link_repo.to_str().unwrap(),
+            "--keep",
+            "0",
+        ],
+    );
     assert_eq!(pl_c, 1);
     assert!(
         pl_err.contains("PRUNE_FAIL: runs directory is a link"),
@@ -2316,56 +2431,28 @@ fn mechanical_symbol_and_prune_safety() {
     remove_dir_link_only(&runs_junc);
 
     // Default keep 10 PASS: create 12 PASS runs + 1 running; oldest 2 PASS pruned, newest 10 kept
-    let k10_repo = tmp.path.join("keep10-repo");
+    let k10_repo = prune_tmp.path.join("keep10-repo");
     fs::create_dir_all(&k10_repo).unwrap();
     let k10_str = k10_repo.to_str().unwrap();
     let mut k10_runs_dir = None;
     for i in 1..=12 {
         let ts = format!("20261122-{i:04}");
-        let (_, rid, _) = run_b3(&[
-            "guard",
-            "new-run",
-            "--repo-root",
-            k10_str,
-            "--slug",
-            "p",
-            "--timestamp",
-            &ts,
-        ]);
-        let (_, rdir_s, _) = run_b3(&[
-            "guard",
-            "resolve-run",
-            "--repo-root",
-            k10_str,
-            "--run-id",
-            rid.trim(),
-        ]);
-        let rdir = std::path::PathBuf::from(rdir_s.trim());
+        let rdir = new_checked_prune_run(&k10_repo, &ts, "p");
         k10_runs_dir = Some(rdir.parent().unwrap().to_path_buf());
         write_lf(&rdir.join("progress.md"), "- run_status: PASS\n");
     }
     let k10_runs_dir = k10_runs_dir.unwrap();
-    let (_, active_id, _) = run_b3(&[
-        "guard",
-        "new-run",
-        "--repo-root",
-        k10_str,
-        "--slug",
-        "active",
-        "--timestamp",
-        "20261122-0099",
-    ]);
-    write_lf(
-        &k10_runs_dir.join(active_id.trim()).join("progress.md"),
-        "- run_status: running\n",
-    );
-    let (k10_c, k10_out, _) = run_b3(&["guard", "prune", "--repo-root", k10_str]);
+    let active_dir = new_checked_prune_run(&k10_repo, "20261122-0099", "active");
+    assert_eq!(active_dir.parent(), Some(k10_runs_dir.as_path()));
+    write_lf(&active_dir.join("progress.md"), "- run_status: running\n");
+    let (k10_c, k10_out, _) =
+        prune_repo_command(&k10_repo, &["guard", "prune", "--repo-root", k10_str]);
     assert_eq!(k10_c, 0);
     assert!(k10_out.contains("PRUNE_OK: 2 removed"), "{k10_out}");
     assert!(!k10_runs_dir.join("20261122-0001-p").exists());
     assert!(!k10_runs_dir.join("20261122-0002-p").exists());
     assert!(k10_runs_dir.join("20261122-0003-p").is_dir());
-    assert!(k10_runs_dir.join(active_id.trim()).is_dir());
+    assert!(active_dir.is_dir());
 }
 
 #[test]
@@ -8334,7 +8421,7 @@ fn verify_run_reuse_interruption_write_failure_and_env_provenance() {
 
 #[test]
 fn verify_run_pre_exec_invalidation_without_post_exec_unchecked_delete() {
-    let tmp = TempDirGuard::new("verify-pre-exec-only");
+    let tmp = TempDirGuard::new_non_git("verify-pre-exec-only");
     let repo = tmp.path.join("repo");
     clone_seeded_git_repo(&repo);
     let r_str = repo.to_str().unwrap();

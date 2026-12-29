@@ -478,7 +478,11 @@ impl<'a> Parser<'a> {
 }
 
 fn parse_json_inner(raw: &str, reject_duplicate_keys: bool) -> Result<JsonValue, String> {
-    let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
+    // RFC 8259 permits only space, tab, CR and LF as JSON whitespace.
+    // Preserve the existing leading BOM compatibility, not Unicode trimming.
+    let trimmed = raw
+        .trim_start_matches('\u{FEFF}')
+        .trim_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
     if trimmed.is_empty() {
         return Err("empty JSON".to_string());
     }
@@ -509,6 +513,91 @@ pub fn parse_json_strict(raw: &str) -> Result<JsonValue, String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_json, parse_json_strict};
+
+    type ParseFn = fn(&str) -> Result<super::JsonValue, String>;
+    const PARSERS: [ParseFn; 2] = [parse_json, parse_json_strict];
+
+    #[test]
+    fn both_json_parsers_follow_rfc8259_whitespace_grammar() {
+        let legal = [' ', '\t', '\r', '\n'];
+        // Every other Unicode White_Space codepoint, plus two format characters.
+        let illegal = [
+            '\u{000b}', '\u{000c}', '\u{0085}', '\u{00a0}', '\u{1680}', '\u{2000}', '\u{2001}',
+            '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+            '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+            '\u{200b}', '\u{200e}',
+        ];
+        let value = r#"{"a":[1,true,null,{"b":"ok"}]}"#;
+        for (index, parse) in PARSERS.into_iter().enumerate() {
+            let expected = parse(value).unwrap();
+            for ch in legal {
+                for raw in [
+                    format!("{ch}{value}"),
+                    format!("{value}{ch}"),
+                    format!(" \t{ch}{value}{ch}\r\n"),
+                ] {
+                    assert_eq!(
+                        parse(&raw).unwrap(),
+                        expected,
+                        "parser={index}, U+{:04X}",
+                        ch as u32
+                    );
+                }
+                assert!(parse(&format!("[1,{ch}2{ch}]")).is_ok());
+            }
+            for ch in illegal {
+                for raw in [
+                    format!("{ch}{value}"),
+                    format!("{value}{ch}"),
+                    format!(" \t{ch}{value}{ch}\r\n"),
+                    format!("\u{feff}{ch}{value}"),
+                    format!("[1,{ch}2]"),
+                ] {
+                    assert!(
+                        parse(&raw).is_err(),
+                        "parser={index}, U+{:04X}, accepted {raw:?}",
+                        ch as u32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_json_parsers_preserve_bom_strings_and_other_grammar() {
+        for parse in PARSERS {
+            let unicode = "\u{00a0}\u{1680}\u{2000}\u{200b}\u{2028}\u{2029}\u{3000}\u{feff}";
+            let raw = format!(" \r\n{{\"nested\":[\"{unicode}\",\"\\u000b\\u000c\"]}}\t");
+            let parsed = parse(&raw).unwrap();
+            let nested = parsed.get("nested").unwrap().as_array().unwrap();
+            assert_eq!(nested[0].as_str(), Some(unicode));
+            assert_eq!(nested[1].as_str(), Some("\u{000b}\u{000c}"));
+
+            let value = parse(r#"{"a":1}"#).unwrap();
+            assert_eq!(parse("\u{feff}{\"a\":1}").unwrap(), value);
+            assert_eq!(parse("\u{feff}\u{feff}\r\n{\"a\":1} ").unwrap(), value);
+            for empty in ["", " \t\r\n", "\u{feff} \r\n"] {
+                assert_eq!(parse(empty).unwrap_err(), "empty JSON");
+            }
+            for bad in [
+                "\u{00a0}",
+                " \u{feff}{}",
+                "{}\u{feff}",
+                "[\u{feff}1]",
+                "{\"a\":}",
+                "true false",
+                "\"\u{000b}\"",
+                "01",
+            ] {
+                assert!(parse(bad).is_err(), "accepted {bad:?}");
+            }
+        }
+        let dup = "\u{feff}\t{\"a\":1,\r\n\"a\":2} ";
+        assert_eq!(parse_json(dup).unwrap().get("a").unwrap().as_i64(), Some(2));
+        assert!(parse_json_strict(dup)
+            .unwrap_err()
+            .contains("duplicate key"));
+    }
 
     #[test]
     fn rejects_excessive_json_nesting_depth() {

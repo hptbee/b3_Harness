@@ -423,7 +423,26 @@ if (commitMatch && method === 'GET') {
     process.stderr.write('HTTP 404\n');
     process.exit(1);
   }
-  out(entry);
+  // Get a commit's default JSON can include 300 files, but an explicit per_page
+  // accepts at most 100; mirror that distinction instead of returning every page.
+  const commitPageSize = params.has('per_page') ? perPage : 300;
+  if (!Number.isInteger(page) || page < 1 || commitPageSize < 1 ||
+      (params.has('per_page') && commitPageSize > 100)) {
+    process.stderr.write('HTTP 422 invalid commit pagination\n');
+    process.exit(1);
+  }
+  const override = (state.commitPageOverrides || {})[String(page)];
+  if (override) {
+    if (override.httpError) {
+      process.stderr.write('HTTP ' + override.httpError + '\n');
+      process.exit(1);
+    }
+    if (override.emptyBody) process.exit(0);
+    out(override);
+  }
+  if (!Array.isArray(entry.files)) out(entry);
+  const capped = entry.files.slice(0, 3000);
+  out({...entry, files: capped.slice((page - 1) * commitPageSize, page * commitPageSize)});
 }
 
 const singleCommentMatch = pathPart.match(/^repos\/[^/]+\/[^/]+\/issues\/comments\/([^/]+)$/);
@@ -804,14 +823,14 @@ impl PrFixture {
                             (
                                 "files".into(),
                                 JsonValue::Array(vec![
-                                    JsonValue::obj(vec![(
-                                        "filename".into(),
-                                        JsonValue::str("src/auth.ts"),
-                                    )]),
-                                    JsonValue::obj(vec![(
-                                        "filename".into(),
-                                        JsonValue::str("src/session.ts"),
-                                    )]),
+                                    JsonValue::obj(vec![
+                                        ("filename".into(), JsonValue::str("src/auth.ts")),
+                                        ("status".into(), JsonValue::str("modified")),
+                                    ]),
+                                    JsonValue::obj(vec![
+                                        ("filename".into(), JsonValue::str("src/session.ts")),
+                                        ("status".into(), JsonValue::str("modified")),
+                                    ]),
                                 ]),
                             ),
                         ]),
@@ -822,10 +841,10 @@ impl PrFixture {
                             ("sha".into(), JsonValue::str(&self.fix_sha)),
                             (
                                 "files".into(),
-                                JsonValue::Array(vec![JsonValue::obj(vec![(
-                                    "filename".into(),
-                                    JsonValue::str("src/auth.ts"),
-                                )])]),
+                                JsonValue::Array(vec![JsonValue::obj(vec![
+                                    ("filename".into(), JsonValue::str("src/auth.ts")),
+                                    ("status".into(), JsonValue::str("modified")),
+                                ])]),
                             ),
                         ]),
                     ),
@@ -835,10 +854,10 @@ impl PrFixture {
                             ("sha".into(), JsonValue::str(&self.unrelated_sha)),
                             (
                                 "files".into(),
-                                JsonValue::Array(vec![JsonValue::obj(vec![(
-                                    "filename".into(),
-                                    JsonValue::str("README.md"),
-                                )])]),
+                                JsonValue::Array(vec![JsonValue::obj(vec![
+                                    ("filename".into(), JsonValue::str("README.md")),
+                                    ("status".into(), JsonValue::str("modified")),
+                                ])]),
                             ),
                         ]),
                     ),
@@ -3085,10 +3104,10 @@ fn pr_resolve_verification_forged_deleted_dismiss_r007_and_reconcile() {
                 ("sha".into(), JsonValue::str(&del_sha)),
                 (
                     "files".into(),
-                    JsonValue::Array(vec![JsonValue::obj(vec![(
-                        "filename".into(),
-                        JsonValue::str("src/old.ts"),
-                    )])]),
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("filename".into(), JsonValue::str("src/old.ts")),
+                        ("status".into(), JsonValue::str("removed")),
+                    ])]),
                 ),
             ]),
         )]),
@@ -3532,6 +3551,7 @@ fn pr_state_safety_locks_worktrees_and_verify() {
     assert_eq!(c_sf, 1);
     assert_eq!(status_str(&j_sf), "PR_INVALID_ARGS");
 
+    let non_git = TempDirGuard::new_non_git("pf-safety-non-git");
     let (c_ng, j_ng, _) = fx.run_pr(
         &st,
         &[
@@ -3541,7 +3561,7 @@ fn pr_state_safety_locks_worktrees_and_verify() {
             "--pr",
             "108",
             "--repo-root",
-            fx.work_dir.to_str().unwrap(),
+            non_git.path.to_str().unwrap(),
             "--expected-head",
             &fx.head_sha,
             "--target-kind",
@@ -6444,5 +6464,497 @@ fn f3_reconcile_rejects_inconsistent_comment_between_reads() {
             0,
             "{label} must not repost"
         );
+    }
+}
+
+#[test]
+fn v298_fix_commit_file_pagination_is_consistent_and_fail_closed() {
+    let fx = PrFixture::new("v298-commit-pages");
+    let status_file = |name: &str, status: &str| {
+        JsonValue::obj(vec![
+            ("filename".into(), JsonValue::str(name)),
+            ("status".into(), JsonValue::str(status)),
+        ])
+    };
+    let file = |name: &str| status_file(name, "modified");
+    let filler = |count: usize| {
+        (0..count)
+            .map(|i| file(&format!("unrelated/file-{i}.txt")))
+            .collect::<Vec<_>>()
+    };
+    let with_target = |count: usize| {
+        let mut files = filler(count);
+        files.push(file("src/auth.ts"));
+        files
+    };
+    let page = |files: Vec<JsonValue>| {
+        JsonValue::obj(vec![
+            ("sha".into(), JsonValue::str(&fx.fix_sha)),
+            ("files".into(), JsonValue::Array(files)),
+        ])
+    };
+    let renamer = JsonValue::obj(vec![
+        ("filename".into(), JsonValue::str("src/renamed.ts")),
+        ("previous_filename".into(), JsonValue::str("src/auth.ts")),
+        ("status".into(), JsonValue::str("renamed")),
+    ]);
+    let mut renamed = filler(100);
+    renamed.push(renamer);
+    let mut malformed_after_target = with_target(0);
+    malformed_after_target.push(JsonValue::obj(vec![(
+        "previous_filename".into(),
+        JsonValue::str("invalid.ts"),
+    )]));
+    let malformed_prev = JsonValue::obj(vec![
+        ("filename".into(), JsonValue::str("src/auth.ts")),
+        ("previous_filename".into(), JsonValue::Bool(false)),
+        ("status".into(), JsonValue::str("renamed")),
+    ]);
+    let duplicate = vec![file("src/auth.ts"), file("src/auth.ts")];
+    let mut repeat_target = vec![file("unrelated/file-0.txt")];
+    repeat_target.push(file("src/auth.ts"));
+    let wrong_sha = JsonValue::obj(vec![
+        ("sha".into(), JsonValue::str(&fx.unrelated_sha)),
+        ("files".into(), JsonValue::Array(vec![file("src/auth.ts")])),
+    ]);
+    let no_sha = JsonValue::obj(vec![(
+        "files".into(),
+        JsonValue::Array(vec![file("src/auth.ts")]),
+    )]);
+    let no_files = JsonValue::obj(vec![("sha".into(), JsonValue::str(&fx.fix_sha))]);
+    let malformed_files = JsonValue::obj(vec![
+        ("sha".into(), JsonValue::str(&fx.fix_sha)),
+        ("files".into(), JsonValue::Bool(true)),
+    ]);
+    let err_page = |code: u64| JsonValue::obj(vec![("httpError".into(), JsonValue::num_u64(code))]);
+    let override_page = |n: &str, payload: JsonValue| vec![(n.to_string(), payload)];
+
+    // A required path beyond the old 300-file default threshold forces the baseline's
+    // unsupported per_page=300 request to fail under the documented endpoint mock.
+    // Each case uses a separate PR state/evidence identity; none calls a real provider.
+    let cases = vec![
+        (
+            "multi-page-beyond-default",
+            with_target(300),
+            vec![],
+            20,
+            true,
+            4,
+        ),
+        ("single-short", with_target(0), vec![], 20, true, 1),
+        ("exact-full-boundary", with_target(99), vec![], 20, true, 1),
+        ("first-row-next-page", with_target(100), vec![], 20, true, 2),
+        (
+            "early-positive-proof",
+            {
+                let mut files = with_target(0);
+                files.extend(filler(150));
+                files
+            },
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        ("later-rename", renamed, vec![], 20, true, 2),
+        (
+            "added-status",
+            vec![status_file("src/auth.ts", "added")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "removed-status",
+            vec![status_file("src/auth.ts", "removed")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "changed-status",
+            vec![status_file("src/auth.ts", "changed")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "copied-status",
+            vec![status_file("src/auth.ts", "copied")],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "unchanged-sibling",
+            vec![
+                file("src/auth.ts"),
+                status_file("src/other.ts", "unchanged"),
+            ],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "unchanged-only",
+            vec![status_file("src/auth.ts", "unchanged")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "unknown-status",
+            vec![status_file("src/auth.ts", "unknown")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "missing-status",
+            vec![JsonValue::obj(vec![(
+                "filename".into(),
+                JsonValue::str("src/auth.ts"),
+            )])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "malformed-status",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::Bool(false)),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "missing-rename-identity",
+            vec![status_file("src/auth.ts", "renamed")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "same-rename-identity",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("renamed")),
+                ("previous_filename".into(), JsonValue::str("src/auth.ts")),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "copy-destination",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("copied")),
+                ("previous_filename".into(), JsonValue::str("src/other.ts")),
+            ])],
+            vec![],
+            20,
+            true,
+            1,
+        ),
+        (
+            "invalid-status-after-target",
+            vec![file("src/auth.ts"), status_file("src/other.ts", "unknown")],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "contradictory-modified-previous",
+            vec![JsonValue::obj(vec![
+                ("filename".into(), JsonValue::str("src/auth.ts")),
+                ("status".into(), JsonValue::str("modified")),
+                ("previous_filename".into(), JsonValue::str("src/other.ts")),
+            ])],
+            vec![],
+            20,
+            false,
+            1,
+        ),
+        (
+            "distributed-required-paths",
+            {
+                let mut files = with_target(99);
+                files.push(file("src/session.ts"));
+                files
+            },
+            vec![],
+            20,
+            true,
+            2,
+        ),
+        (
+            "missing-secondary-path",
+            with_target(99),
+            vec![],
+            20,
+            false,
+            2,
+        ),
+        (
+            "provider-3000-limit",
+            with_target(3000),
+            vec![],
+            100,
+            false,
+            30,
+        ),
+        ("missing-short-page", filler(101), vec![], 20, false, 2),
+        (
+            "missing-exact-full-then-empty",
+            filler(100),
+            vec![],
+            20,
+            false,
+            2,
+        ),
+        ("empty-first-page", vec![], vec![], 20, false, 1),
+        (
+            "page-budget-exhausted",
+            with_target(100),
+            vec![],
+            1,
+            false,
+            1,
+        ),
+        (
+            "premature-short-page",
+            with_target(150),
+            override_page("1", page(filler(99))),
+            20,
+            false,
+            1,
+        ),
+        (
+            "404-after-full",
+            with_target(100),
+            override_page("2", err_page(404)),
+            20,
+            false,
+            2,
+        ),
+        (
+            "503-after-full",
+            with_target(100),
+            override_page("2", err_page(503)),
+            20,
+            false,
+            2,
+        ),
+        (
+            "empty-body-after-full",
+            with_target(100),
+            override_page(
+                "2",
+                JsonValue::obj(vec![("emptyBody".into(), JsonValue::Bool(true))]),
+            ),
+            20,
+            false,
+            2,
+        ),
+        (
+            "missing-files-after-full",
+            with_target(100),
+            override_page("2", no_files),
+            20,
+            false,
+            2,
+        ),
+        (
+            "malformed-files",
+            with_target(0),
+            override_page("1", malformed_files),
+            20,
+            false,
+            1,
+        ),
+        (
+            "wrong-sha-with-target",
+            with_target(100),
+            override_page("2", wrong_sha),
+            20,
+            false,
+            2,
+        ),
+        (
+            "missing-sha-with-target",
+            with_target(0),
+            override_page("1", no_sha),
+            20,
+            false,
+            1,
+        ),
+        (
+            "malformed-item-after-target",
+            with_target(0),
+            override_page("1", page(malformed_after_target)),
+            20,
+            false,
+            1,
+        ),
+        (
+            "contradictory-rename-status",
+            with_target(0),
+            override_page(
+                "1",
+                page(vec![JsonValue::obj(vec![
+                    ("filename".into(), JsonValue::str("src/renamed.ts")),
+                    ("previous_filename".into(), JsonValue::str("src/auth.ts")),
+                    ("status".into(), JsonValue::str("copied")),
+                ])]),
+            ),
+            20,
+            false,
+            1,
+        ),
+        (
+            "invalid-rename-field",
+            with_target(0),
+            override_page("1", page(vec![malformed_prev])),
+            20,
+            false,
+            1,
+        ),
+        (
+            "oversized-page-with-target",
+            with_target(0),
+            override_page("1", page(with_target(100))),
+            20,
+            false,
+            1,
+        ),
+        (
+            "duplicate-current-path",
+            with_target(0),
+            override_page("1", page(duplicate)),
+            20,
+            false,
+            1,
+        ),
+        (
+            "overlapping-second-page-with-target",
+            with_target(100),
+            override_page("2", page(repeat_target)),
+            20,
+            false,
+            2,
+        ),
+    ];
+    let endpoint = format!("repos/acme/demo/commits/{}", fx.fix_sha);
+    for (index, (label, files, overrides, budget, success, pages)) in cases.into_iter().enumerate()
+    {
+        let pr = 2980 + index as u64;
+        let mut remote = fx.base_state(pr);
+        set_obj_field(
+            &mut remote,
+            "commits",
+            JsonValue::obj(vec![(fx.fix_sha.clone(), page(files))]),
+        );
+        set_obj_field(
+            &mut remote,
+            "commitPageOverrides",
+            JsonValue::Object(overrides),
+        );
+        let state = fx.write_state(&format!("{label}.json"), &remote);
+        let fixed = [(
+            "fixed_paths",
+            JsonValue::Array(vec![JsonValue::str("src/session.ts")]),
+        )];
+        let extra = if matches!(
+            label,
+            "distributed-required-paths" | "missing-secondary-path"
+        ) {
+            &fixed[..]
+        } else {
+            &[]
+        };
+        let ev = fx.write_ev(&format!("{label}-ev.json"), pr, extra);
+        let (rc, j, out) = fx.run_pr(
+            &state,
+            &[
+                "resolve",
+                "--repo",
+                "acme/demo",
+                "--pr",
+                &pr.to_string(),
+                "--repo-root",
+                fx.repo.to_str().unwrap(),
+                "--expected-head",
+                &fx.head_sha,
+                "--thread-id",
+                "PRRT_t1",
+                "--fix-commit",
+                &fx.fix_sha,
+                "--evidence-file",
+                ev.to_str().unwrap(),
+                "--authorize-resolve",
+                "--max-pages",
+                &budget.to_string(),
+            ],
+            None,
+            &[],
+        );
+        let saved = fx.read_state(&state);
+        let calls = saved.get("calls").and_then(JsonValue::as_array).unwrap();
+        let requested = calls
+            .iter()
+            .filter_map(|c| c.get("target").and_then(JsonValue::as_str))
+            .filter(|target| target.starts_with(&endpoint))
+            .collect::<Vec<_>>();
+        println!(
+            "{label}: rc={rc} status={} pages={} mutations={}",
+            status_str(&j),
+            requested.len(),
+            saved
+                .get("resolveMutations")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0)
+        );
+        if success {
+            assert_eq!(rc, 0, "{label}: {j:?}\n{out}");
+            assert_eq!(status_str(&j), "PR_RESOLVE_OK", "{label}");
+        } else {
+            assert_ne!(rc, 0, "{label}: {j:?}\n{out}");
+            assert!(
+                matches!(status_str(&j), "PR_VERIFY_REQUIRED" | "PR_API_ERROR"),
+                "{label}: {j:?}"
+            );
+        }
+        assert_eq!(
+            saved
+                .get("resolveMutations")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0),
+            i64::from(success),
+            "{label}: mutation count"
+        );
+        let thread_resolved = saved.get("threads").and_then(JsonValue::as_array).unwrap()[0]
+            .get("isResolved")
+            .and_then(JsonValue::as_bool)
+            .unwrap();
+        assert_eq!(thread_resolved, success, "{label}: remote resolution");
+        let expected = (1..=pages)
+            .map(|page| format!("{endpoint}?per_page=100&page={page}"))
+            .collect::<Vec<_>>();
+        assert_eq!(requested, expected, "{label}: page requests");
     }
 }

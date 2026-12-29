@@ -3587,7 +3587,7 @@ fn invocation_inherit_cli_validation_and_host_capability_fail_closed_checks() {
 
 #[test]
 fn v241_config_run_context_fail_closed_capability_prefix_and_help() {
-    let tmp = TempDirGuard::new("v241-cfg-c5-c9");
+    let tmp = TempDirGuard::new_non_git("v241-cfg-c5-c9");
     let home = tmp.path.join("home");
     let non_repo = tmp.path.join("not-a-repo");
     fs::create_dir_all(&home).unwrap();
@@ -4534,5 +4534,715 @@ fn v291_b3_planner_aliases_to_planning_and_checks_materialized_pins() {
         b3::adapters::common::resolve_host_agent_model(&loaded.config, "b3-planner.md", "cursor")
             .as_deref(),
         Some("adv-m")
+    );
+}
+
+#[test]
+fn v298_f01_config_write_lock_busy_dry_run_and_recovery() {
+    let tmp = TempDirGuard::new("v298-config-lock");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let cfg = home.join(".b3/config.toml");
+    let lock = home.join(".b3/.b3-config.write-lock");
+    let raw = "# preserve me\r\n[models]\r\nrouting = \"adaptive\" # inline\r\n";
+    fs::write(&cfg, raw).unwrap();
+    // A deterministic held-lock challenge: no race or sleep is necessary.
+    // Pre-fix CLI ignores this lock and reports a successful mutation.
+    fs::write(&lock, "fixture-owner-not-this-process\n").unwrap();
+    let get_bytes = || fs::read(&cfg).unwrap();
+    let base = [
+        "config",
+        "set",
+        "--scope",
+        "personal",
+        "--user-home",
+        h,
+        "--repo-root",
+        r,
+        "models.routing",
+        "fixed",
+    ];
+    let mut dry = base.to_vec();
+    dry.push("--dry-run");
+    let (rc, out, err) = run_cfg(&dry, Some(&repo), &[]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    let (rc, out, err) = run_cfg(&base, Some(&repo), &[]);
+    assert_ne!(rc, 0, "writer must reject held lock: {out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("config write lock held"),
+        "{out}\n{err}"
+    );
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    let (rc, out, err) = run_cfg(
+        &[
+            "config",
+            "init",
+            "--scope",
+            "personal",
+            "--user-home",
+            h,
+            "--force",
+        ],
+        Some(&repo),
+        &[],
+    );
+    assert_ne!(rc, 0, "forced init must reject held lock: {out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("config write lock held"),
+        "{out}\n{err}"
+    );
+    assert_eq!(get_bytes(), raw.as_bytes());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "fixture-owner-not-this-process\n"
+    );
+    // The fixture owns this lock and explicitly releases it; ordinary B3 writers
+    // never remove another owner's lock, even if it looks old or abandoned.
+    fs::remove_file(&lock).unwrap();
+    let (rc, out, err) = run_cfg(&base, Some(&repo), &[]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        text,
+        "# preserve me\n[models]\nrouting = \"fixed\" # inline\n"
+    );
+    assert!(!lock.exists());
+    assert!(!repo.join(".b3/.b3-config.write-lock").exists());
+    assert!(
+        !repo.join(".b3").exists(),
+        "absent project validation layer must not leave a discovery marker"
+    );
+}
+
+#[test]
+fn v298_f01_regular_file_ancestor_blocks_only_optional_layer() {
+    let tmp = TempDirGuard::new("v298-config-obstructed-layer");
+    let mut success = Vec::new();
+    for scope in ["personal", "project"] {
+        let home = tmp.path.join(format!("{scope}-home"));
+        let repo = tmp.path.join(format!("{scope}-repo"));
+        fs::create_dir_all(&home).unwrap();
+        clone_seeded_git_repo(&repo);
+        let (target, obstruction, other_scope) = if scope == "personal" {
+            (home.join(".b3/config.toml"), repo.join(".b3"), "project")
+        } else {
+            (repo.join(".b3/config.toml"), home.join(".b3"), "personal")
+        };
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "[models]\nrouting = \"adaptive\"\n").unwrap();
+        fs::write(&obstruction, "plain-file-obstruction\n").unwrap();
+        let invoke = |target_scope: &str| {
+            run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--scope",
+                    target_scope,
+                    "--user-home",
+                    home.to_str().unwrap(),
+                    "--repo-root",
+                    repo.to_str().unwrap(),
+                    "models.routing",
+                    "fixed",
+                ],
+                Some(&repo),
+                &[],
+            )
+        };
+        let (rc, out, err) = invoke(scope);
+        success.push((scope, rc, out, err, fs::read_to_string(&target).unwrap()));
+        assert_eq!(
+            fs::read_to_string(&obstruction).unwrap(),
+            "plain-file-obstruction\n"
+        );
+        let (rc, out, err) = invoke(other_scope);
+        assert_ne!(rc, 0, "obstructed target itself must reject: {out}\n{err}");
+        assert_eq!(
+            fs::read_to_string(&obstruction).unwrap(),
+            "plain-file-obstruction\n"
+        );
+        assert!(!target
+            .parent()
+            .unwrap()
+            .join(".b3-config.write-lock")
+            .exists());
+    }
+    assert!(
+        success
+            .iter()
+            .all(|(_, rc, _, _, contents)| *rc == 0 && contents.contains("fixed")),
+        "{success:?}"
+    );
+}
+
+#[test]
+fn v298_f01_nested_absent_validation_directories_are_not_left_behind() {
+    let tmp = TempDirGuard::new("v298-config-nested-lock");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    let missing_repo = tmp.path.join("missing-repo/deep");
+    let missing_home = tmp.path.join("missing-home/deep");
+    let personal = home.join(".b3/config.toml");
+    let project = repo.join(".b3/config.toml");
+
+    for (scope, h, r, absent) in [
+        (
+            "personal",
+            &home,
+            &missing_repo,
+            tmp.path.join("missing-repo"),
+        ),
+        (
+            "project",
+            &missing_home,
+            &repo,
+            tmp.path.join("missing-home"),
+        ),
+    ] {
+        for (key, value, expected_rc) in [
+            ("models.routing", "fixed", 0),
+            ("review.sizing.xs_max_loc", "500", 1),
+        ] {
+            let target = if scope == "personal" {
+                &personal
+            } else {
+                &project
+            };
+            let before = fs::read(target).ok();
+            let (rc, out, err) = run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--scope",
+                    scope,
+                    "--user-home",
+                    h.to_str().unwrap(),
+                    "--repo-root",
+                    r.to_str().unwrap(),
+                    key,
+                    value,
+                ],
+                Some(&repo),
+                &[],
+            );
+            assert_eq!(rc, expected_rc, "{out}\n{err}");
+            if expected_rc != 0 {
+                assert_eq!(fs::read(target).ok(), before);
+                assert!(format!("{out}\n{err}").contains("sizing"), "{out}\n{err}");
+            }
+            assert!(
+                !absent.exists(),
+                "validation-only tree leaked: {}",
+                absent.display()
+            );
+        }
+    }
+    for target in [&personal, &project] {
+        assert!(fs::read_to_string(target).unwrap().contains("fixed"));
+        assert!(!target
+            .parent()
+            .unwrap()
+            .join(".b3-config.write-lock")
+            .exists());
+    }
+}
+
+#[test]
+fn v298_r02_concurrent_cli_waiter_survives_optional_directory_cleanup() {
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new("v298-r02-waiter");
+    for scope in ["personal", "project"] {
+        for preexisting in [false, true] {
+            let root = tmp.path.join(format!("{scope}-{preexisting}"));
+            let (home, repo, target, dep) = if scope == "personal" {
+                let h = root.join("z-home");
+                let r = root.join("a-repo/deep");
+                (h.clone(), r.clone(), h.join(".b3"), r.join(".b3"))
+            } else {
+                let h = root.join("a-home/deep");
+                let r = root.join("z-repo");
+                (h.clone(), r.clone(), r.join(".b3"), h.join(".b3"))
+            };
+            if scope == "project" {
+                clone_seeded_git_repo(&repo);
+            }
+            fs::create_dir_all(&target).unwrap();
+            if preexisting {
+                fs::create_dir_all(&dep).unwrap();
+            }
+            let config = target.join("config.toml");
+            fs::write(
+                &config,
+                "[models]\nrouting = \"adaptive\"\n[planning]\nclarification_gate = true\n",
+            )
+            .unwrap();
+            let held = target.join(".b3-config.write-lock");
+            let dependency_lock = dep.join(".b3-config.write-lock");
+            fs::write(&held, "fixture-held").unwrap();
+            let invoke = |key: &str, value: &str| {
+                run_cfg(
+                    &[
+                        "config",
+                        "set",
+                        "--scope",
+                        scope,
+                        "--user-home",
+                        home.to_str().unwrap(),
+                        "--repo-root",
+                        repo.to_str().unwrap(),
+                        key,
+                        value,
+                    ],
+                    Some(&root),
+                    &[],
+                )
+            };
+            let started = Barrier::new(2);
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| invoke("models.routing", "fixed"));
+                // A has acquired the validation dependency and is blocked
+                // by the fixture-held target lock. Observe the real lock,
+                // not merely the passage of time.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dependency_lock.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    dependency_lock.is_file(),
+                    "creator did not prepare dependency"
+                );
+                let b = s.spawn(|| {
+                    started.wait();
+                    invoke("planning.clarification_gate", "false")
+                });
+                started.wait();
+                // Give the CLI waiter an opportunity to observe the lock.
+                // The private unit witness fixes the exact interleaving;
+                // this is the actual process-level preservation control.
+                std::thread::sleep(Duration::from_millis(200));
+                fs::remove_file(&held).unwrap();
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a.0, 0, "{a:?}");
+            assert_eq!(b.0, 0, "{b:?}");
+            let content = fs::read_to_string(config).unwrap();
+            assert!(content.contains("routing = \"fixed\""), "{content}");
+            assert!(content.contains("clarification_gate = false"), "{content}");
+            assert!(!held.exists() && !dependency_lock.exists());
+            if preexisting {
+                assert!(dep.is_dir());
+            } else if dep.exists() {
+                // If the waiter acquired the marker before creator cleanup,
+                // only an empty, unowned directory can safely remain.
+                assert_eq!(fs::read_dir(&dep).unwrap().count(), 0);
+            }
+        }
+    }
+}
+#[test]
+fn v298_f01_concurrent_cli_updates_and_cross_layer_validation() {
+    use std::sync::Barrier;
+    let tmp = TempDirGuard::new("v298-config-pairs");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let personal = home.join(".b3/config.toml");
+    let project = repo.join(".b3/config.toml");
+    let seed = "# retained note\n[models]\nrouting = \"adaptive\" # inline\nmax_escalations = 2\n[planning]\nclarification_gate = true\n";
+    let invoke = |scope: &str, key: &str, value: &str| {
+        run_cfg(
+            &[
+                "config",
+                "set",
+                "--scope",
+                scope,
+                "--user-home",
+                h,
+                "--repo-root",
+                r,
+                key,
+                value,
+            ],
+            Some(&repo),
+            &[],
+        )
+    };
+    // A barrier starts independent CLI processes together, and each result
+    // is assessed; success cannot hide the loss of another successful update.
+    let pair = |left: (&str, &str, &str), right: (&str, &str, &str)| {
+        let start = Barrier::new(3);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                start.wait();
+                invoke(left.0, left.1, left.2)
+            });
+            let b = s.spawn(|| {
+                start.wait();
+                invoke(right.0, right.1, right.2)
+            });
+            start.wait();
+            (a.join().unwrap(), b.join().unwrap())
+        })
+    };
+    for scope in ["personal", "project"] {
+        let dest = if scope == "personal" {
+            &personal
+        } else {
+            &project
+        };
+        for _ in 0..4 {
+            fs::write(dest, seed).unwrap();
+            let (a, b) = pair(
+                (scope, "models.routing", "fixed"),
+                (scope, "planning.clarification_gate", "false"),
+            );
+            assert_eq!(a.0, 0, "{a:?}");
+            assert_eq!(b.0, 0, "{b:?}");
+            let text = fs::read_to_string(dest).unwrap();
+            assert!(text.contains("routing = \"fixed\" # inline"));
+            assert!(text.contains("clarification_gate = false"));
+            assert!(text.contains("# retained note"));
+        }
+        let (a, b) = pair(
+            (scope, "models.max_escalations", "1"),
+            (scope, "models.max_escalations", "0"),
+        );
+        assert_eq!(a.0, 0, "{a:?}");
+        assert_eq!(b.0, 0, "{b:?}");
+        let text = fs::read_to_string(dest).unwrap();
+        assert!(
+            text.contains("max_escalations = 1") ^ text.contains("max_escalations = 0"),
+            "same key must have exactly one final serial value: {text}"
+        );
+    }
+    // Different targets (personal/project) can each contribute successful
+    // independent changes. No target's bytes may overwrite the other.
+    fs::write(&personal, seed).unwrap();
+    fs::write(&project, seed).unwrap();
+    let (a, b) = pair(
+        ("personal", "models.routing", "fixed"),
+        ("project", "planning.clarification_gate", "false"),
+    );
+    assert_eq!(a.0, 0, "{a:?}");
+    assert_eq!(b.0, 0, "{b:?}");
+    assert!(fs::read_to_string(&personal)
+        .unwrap()
+        .contains("routing = \"fixed\""));
+    assert!(fs::read_to_string(&project)
+        .unwrap()
+        .contains("clarification_gate = false"));
+
+    // Both candidates separately validate against the old other layer,
+    // but together violate xs_max_loc <= s_max_loc. Locking both directories
+    // across semantic validation makes one success and one rejection inevitable.
+    for _ in 0..3 {
+        let old_personal = "[review.sizing]\nxs_max_loc = 50\n";
+        let old_project = "[review.sizing]\ns_max_loc = 300\n";
+        fs::write(&personal, old_personal).unwrap();
+        fs::write(&project, old_project).unwrap();
+        let (a, b) = pair(
+            ("personal", "review.sizing.xs_max_loc", "250"),
+            ("project", "review.sizing.s_max_loc", "200"),
+        );
+        assert_eq!((a.0 == 0) as u8 + (b.0 == 0) as u8, 1, "{a:?} {b:?}");
+        if a.0 != 0 {
+            assert_eq!(fs::read_to_string(&personal).unwrap(), old_personal);
+        } else {
+            assert_eq!(fs::read_to_string(&project).unwrap(), old_project);
+        }
+        let (rc, out, err) = run_cfg(
+            &["config", "validate", "--user-home", h, "--repo-root", r],
+            Some(&repo),
+            &[],
+        );
+        assert_eq!(rc, 0, "{a:?}\n{b:?}\n{out}\n{err}");
+    }
+    assert!(!home.join(".b3/.b3-config.write-lock").exists());
+    assert!(!repo.join(".b3/.b3-config.write-lock").exists());
+}
+
+#[test]
+fn v298_f01_nonforce_init_and_set_share_transaction() {
+    use std::sync::Barrier;
+    let tmp = TempDirGuard::new("v298-config-init");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    clone_seeded_git_repo(&repo);
+    let h = home.to_str().unwrap();
+    let r = repo.to_str().unwrap();
+    let cfg = home.join(".b3/config.toml");
+    let start = Barrier::new(3);
+    let (init, set) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            start.wait();
+            run_cfg(&["config", "init", "--user-home", h], Some(&repo), &[])
+        });
+        let b = s.spawn(|| {
+            start.wait();
+            run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--user-home",
+                    h,
+                    "--repo-root",
+                    r,
+                    "models.routing",
+                    "fixed",
+                ],
+                Some(&repo),
+                &[],
+            )
+        });
+        start.wait();
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(init.0, 0, "{init:?}");
+    assert_eq!(set.0, 0, "{set:?}");
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("routing = \"fixed\""), "{text}");
+    assert!(!home.join(".b3/.b3-config.write-lock").exists());
+}
+
+#[test]
+fn v298_r02_empty_dependency_marker_preserves_verified_enclosing_config() {
+    let tmp = TempDirGuard::new("v298-r02-empty-marker");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    let child = repo.join("child");
+    let local = child.join(".b3");
+    let local_config = local.join("config.toml");
+    let parent_config = repo.join(".b3/config.toml");
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(&child).unwrap();
+    write_lf(
+        &home.join(".b3/config.toml"),
+        "[review]\nmax_iterations = 3\n",
+    );
+    write_lf(&parent_config, "[review]\nmax_iterations = 7\n");
+
+    let show = |cwd: &Path,
+                root: Option<&Path>,
+                expected_path: &Path,
+                expected_value: i64,
+                expected_source: &str| {
+        let mut args = vec![
+            "config",
+            "show",
+            "--user-home",
+            home.to_str().unwrap(),
+            "--sources",
+            "--json",
+        ];
+        if let Some(root) = root {
+            args.extend(["--repo-root", root.to_str().unwrap()]);
+        }
+        let (rc, out, err) = run_cfg(&args, Some(cwd), &[]);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        let json = parse_json_output(&out);
+        assert_eq!(
+            json.get("values")
+                .and_then(|v| v.get("review.max_iterations"))
+                .and_then(JsonValue::as_i64),
+            Some(expected_value),
+            "{out}"
+        );
+        assert_eq!(
+            json.get("sources")
+                .and_then(|v| v.get("review.max_iterations"))
+                .and_then(JsonValue::as_str),
+            Some(expected_source),
+            "{out}"
+        );
+        assert_eq!(
+            Path::new(
+                json.get("project_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+            ),
+            expected_path,
+            "{out}"
+        );
+        json
+    };
+    show(&child, None, &parent_config, 7, "project");
+    fs::create_dir(&local).unwrap();
+    show(&child, None, &parent_config, 7, "project");
+    // Empty validation-only metadata must not change the implicit write
+    // target either; an explicit nested root remains authoritative.
+    let (rc, out, err) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "project",
+            "--user-home",
+            home.to_str().unwrap(),
+            "review.max_iterations",
+            "8",
+        ],
+        Some(&child),
+        &[],
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    show(&child, None, &parent_config, 8, "project");
+    assert!(!local_config.exists());
+    write_lf(&parent_config, "[review]\nmax_iterations = 7\n");
+    show(&child, Some(&child), &local_config, 3, "personal");
+    show(&child, Some(&repo), &parent_config, 7, "project");
+
+    // Never reinterpret actual marker contents, including an active
+    // transaction marker, as proof that the directory is merely empty.
+    let lock = local.join(".b3-config.write-lock");
+    fs::write(&lock, "fixture-owned").unwrap();
+    show(&child, None, &local_config, 3, "personal");
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "fixture-owned");
+    fs::remove_file(lock).unwrap();
+    let marker = local.join("policy.toml");
+    fs::write(&marker, "fixture-marker = true").unwrap();
+    show(&child, None, &local_config, 3, "personal");
+    fs::remove_file(marker).unwrap();
+
+    write_lf(&local_config, "[review]\nmax_iterations = 9\n");
+    show(&child, None, &local_config, 9, "project");
+    write_lf(&local_config, "[review\n");
+    let malformed = show(&child, None, &local_config, 3, "personal");
+    assert!(format!("{malformed:?}").contains("invalid TOML"));
+    write_lf(&local_config, "[review]\nmax_iterations = 9\n");
+    git_in(&repo, &["add", "-f", "child/.b3/config.toml"]);
+    let tracked = show(&child, None, &local_config, 3, "personal");
+    assert!(format!("{tracked:?}").contains("tracked"));
+
+    let unsafe_child = repo.join("unsafe-child");
+    let decoy = tmp.path.join("empty-decoy");
+    fs::create_dir_all(&decoy).unwrap();
+    create_dir_link(&unsafe_child.join(".b3"), &decoy);
+    show(
+        &unsafe_child,
+        None,
+        &unsafe_child.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+
+    // This subsection requires genuinely non-Git ancestry even when
+    // the containing test matrix deliberately places TMPDIR inside Git.
+    let standalone_fixture = TempDirGuard::new_non_git("v298-r02-standalone");
+    let standalone = standalone_fixture.path.join("standalone");
+    fs::create_dir_all(standalone.join(".b3")).unwrap();
+    assert!(b3::git::find_git_top_level_pure_fs(&standalone).is_none());
+    show(
+        &standalone,
+        None,
+        &standalone.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+    // A Git root's own empty marker remains the same root.
+    let empty_root = tmp.path.join("empty-root");
+    clone_seeded_git_repo(&empty_root);
+    fs::create_dir(empty_root.join(".b3")).unwrap();
+    show(
+        &empty_root,
+        None,
+        &empty_root.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+    // An unverified enclosing .git marker does not override the local scope.
+    let malformed_root = tmp.path.join("malformed-root");
+    let malformed_child = malformed_root.join("child");
+    fs::create_dir_all(malformed_root.join(".git")).unwrap();
+    fs::create_dir_all(malformed_child.join(".b3")).unwrap();
+    show(
+        &malformed_child,
+        None,
+        &malformed_child.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+}
+#[test]
+fn v298_config_implicit_run_context_requires_verified_git_topology() {
+    let tmp = TempDirGuard::new("v298-config-run-context");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let valid = tmp.path.join("valid");
+    clone_seeded_git_repo(&valid);
+    let nested = valid.join("nested");
+    fs::create_dir_all(nested.join(".b3")).unwrap();
+    let malformed = valid.join("malformed");
+    fs::create_dir_all(malformed.join(".git")).unwrap();
+    let deep = malformed.join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    let h = home.to_str().unwrap();
+    let args = [
+        "config",
+        "get",
+        "--route",
+        "b3-reviewer",
+        "--run-id",
+        "20261216-0800-test",
+        "--namespace",
+        "ship",
+        "--user-home",
+        h,
+    ];
+    let (rc, out, err) = run_cfg(&args, Some(&deep), &[]);
+    assert_ne!(
+        rc, 0,
+        "malformed nearest marker must not fall through: {out}\n{err}"
+    );
+    assert!(format!("{out}\n{err}").contains("requires a Git repository or explicit --repo-root"));
+    let (rc, out, err) = run_cfg(&args, Some(&nested), &[]);
+    assert_eq!(
+        rc, 0,
+        "verified enclosing Git root must work despite local .b3: {out}\n{err}"
+    );
+    let mut explicit = args.to_vec();
+    explicit.extend(["--repo-root", deep.to_str().unwrap()]);
+    let (rc, out, err) = run_cfg(&explicit, Some(&deep), &[]);
+    assert_eq!(
+        rc, 0,
+        "explicit non-Git fallback must be preserved: {out}\n{err}"
+    );
+    let mut inherit = args.to_vec();
+    inherit.push("--inherit");
+    let (rc, out, err) = run_cfg(&inherit, Some(&deep), &[]);
+    assert_eq!(
+        rc, 0,
+        "explicit inherit bypass must be preserved: {out}\n{err}"
+    );
+    let (rc, out, err) = run_cfg(
+        &["config", "get", "--route", "b3-reviewer", "--user-home", h],
+        Some(&deep),
+        &[],
+    );
+    assert_eq!(
+        rc, 0,
+        "ordinary non-run route must remain independent of topology: {out}\n{err}"
     );
 }

@@ -4026,8 +4026,10 @@ fn core_review_ledger_rejects_reviewed_with_unresolved_findings() {
 
 #[test]
 fn core_context_resolve_zero_git_and_noise_boundaries() {
+    common::assert_neutral_fixture_allocator();
     let tmp = TempDirGuard::new("ctx-resolve-noise");
-    let repo = tmp.path.join("monorepo");
+    let non_git = TempDirGuard::new_non_git("ctx-resolve-non-git");
+    let repo = non_git.path.join("monorepo");
     fs::create_dir_all(repo.join("apps/web/src")).unwrap();
     fs::create_dir_all(repo.join("libs/core/src")).unwrap();
     fs::create_dir_all(repo.join("apps/mobile/src")).unwrap();

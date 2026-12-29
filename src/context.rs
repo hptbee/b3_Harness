@@ -1828,7 +1828,7 @@ mod tests {
 
     #[test]
     fn hierarchical_context_discovers_ancestors_excludes_siblings_and_tags_scopes() {
-        let tmp = TempDir::new("hier-monorepo");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("hier-monorepo");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
         write_file(&tmp.path, "CLAUDE.md", "@AGENTS.md\n");
         write_file(&tmp.path, "services/AGENTS.md", "# services\n");
@@ -1907,7 +1907,7 @@ mod tests {
 
     #[test]
     fn hierarchical_context_rejects_escape_and_keeps_unrelated_docs_skill_free() {
-        let tmp = TempDir::new("hier-escape");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("hier-escape");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
         write_file(&tmp.path, "docs/guide.md", "# guide\n");
 
@@ -1970,7 +1970,7 @@ mod tests {
 
     #[test]
     fn hierarchical_context_supports_trailing_slash_dirs_bracket_routes_and_nested_target_src() {
-        let tmp = TempDir::new("hier-routes-r001-r003");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("hier-routes-r001-r003");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
         write_file(&tmp.path, "services/payments/AGENTS.md", "# payments\n");
         write_file(&tmp.path, "apps/web/AGENTS.md", "# web\n");
@@ -2142,7 +2142,7 @@ mod tests {
 
     #[test]
     fn f09_explicit_paths_under_discovery_noise_dirs_retain_ancestor_instructions() {
-        let tmp = TempDir::new("f09-explicit-authority");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("f09-explicit-authority");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
         write_file(&tmp.path, "target/AGENTS.md", "# target root\n");
         write_file(&tmp.path, "target/custom/AGENTS.md", "# target custom\n");
@@ -2207,7 +2207,7 @@ mod tests {
 
     #[test]
     fn f10_bridge_dedup_only_unambiguous_and_preserves_substantive_instructions() {
-        let tmp = TempDir::new("f10-bridge-dedup");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("f10-bridge-dedup");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
         // Unambiguous B3 canonical root bridge (heading + exact delegation + exact activation note)
         write_file(
@@ -2281,7 +2281,7 @@ mod tests {
 
     #[test]
     fn f12_bridge_dedup_requires_exact_selected_instruction_target() {
-        let tmp = TempDir::new("f12-bridge-target");
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("f12-bridge-target");
         write_file(&tmp.path, "AGENTS.md", "# root\n");
 
         // 1. Both AGENTS.md + AGENTS.override.md present -> resolver selects AGENTS.override.md;

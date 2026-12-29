@@ -514,6 +514,108 @@ fn fetch_rest_paginated(endpoint_base: &str, max_pages: u64) -> Result<Vec<JsonV
     ))
 }
 
+/// Get a commit has a separate default 300-file threshold; explicit per_page
+/// supports at most 100 and GitHub exposes at most 3000 changed files in total.
+/// We need positive evidence of every requested path, not the entire diff.
+/// Validate each observed page before accepting that evidence and never infer
+/// omitted paths from a short, empty, inconsistent or capped response.
+fn verify_remote_commit_paths(
+    repo_full: &str,
+    fix_commit: &str,
+    paths: &[String],
+    max_pages: u64,
+) -> Result<(), PrExit> {
+    const FILES_PER_PAGE: usize = 100;
+    const MAX_COMMIT_PAGES: u64 = 30;
+    let incomplete = |reason: &str| {
+        err_blocked_before_write(
+            "PR_VERIFY_REQUIRED",
+            format!("Remote fix commit {fix_commit} has incomplete or inconsistent file evidence: {reason}"),
+            Vec::new(),
+        )
+    };
+    let mut filenames = BTreeSet::new();
+    let mut touched = BTreeSet::new();
+    for page in 1..=max_pages.min(MAX_COMMIT_PAGES) {
+        let endpoint =
+            format!("repos/{repo_full}/commits/{fix_commit}?per_page={FILES_PER_PAGE}&page={page}");
+        let GhResponse::Data(Some(data)) = gh_rest_get(&endpoint, true)? else {
+            break;
+        };
+        if data.get("sha").and_then(JsonValue::as_str) != Some(fix_commit) {
+            return Err(incomplete("commit SHA mismatch"));
+        }
+        let Some(files) = data.get("files").and_then(JsonValue::as_array) else {
+            return Err(incomplete("missing or invalid files array"));
+        };
+        if files.len() > FILES_PER_PAGE {
+            return Err(incomplete("oversized page"));
+        }
+        for file in files {
+            let Some(name) = file
+                .get("filename")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(incomplete("missing or invalid filename"));
+            };
+            // A current filename is unique across the commit's paginated diff.
+            // Previous names can overlap current names (e.g. rename chains).
+            if !filenames.insert(name.to_string()) {
+                return Err(incomplete("duplicate filename across file records"));
+            }
+            // GitHub's diff-entry schema requires status. Unchanged entries
+            // are valid records but are not evidence that a path changed.
+            let status = file.get("status").and_then(JsonValue::as_str);
+            match status {
+                Some(
+                    "added" | "removed" | "modified" | "renamed" | "copied" | "changed"
+                    | "unchanged",
+                ) => {}
+                _ => return Err(incomplete("missing or invalid change status")),
+            }
+            match (status, file.get("previous_filename")) {
+                (Some("renamed"), None) => {
+                    return Err(incomplete("renamed record lacks previous_filename"));
+                }
+                (Some("renamed" | "copied"), Some(previous)) => {
+                    let Some(previous) = previous.as_str().filter(|s| !s.is_empty() && *s != name)
+                    else {
+                        return Err(incomplete("invalid previous_filename"));
+                    };
+                    // A copy changes its destination, not its source.
+                    if status == Some("renamed") {
+                        touched.insert(previous.to_string());
+                    }
+                }
+                (_, Some(_)) => {
+                    return Err(incomplete(
+                        "previous_filename without rename or copy status",
+                    ))
+                }
+                (_, None) => {}
+            }
+            if status != Some("unchanged") {
+                touched.insert(name.to_string());
+            }
+        }
+        if paths.iter().all(|p| touched.contains(p)) {
+            return Ok(());
+        }
+        if files.len() < FILES_PER_PAGE {
+            break;
+        }
+    }
+    Err(err_blocked_before_write(
+        "PR_VERIFY_REQUIRED",
+        format!(
+            "Could not verify that remote fix commit {fix_commit} modifies all required paths ({})",
+            paths.join(", ")
+        ),
+        Vec::new(),
+    ))
+}
+
 #[derive(Debug, Clone)]
 struct PrHeader {
     viewer: String,
@@ -4224,57 +4326,7 @@ fn handle_resolve(flags: &PrGithubFlags, ops: &PrGuardOps) -> Result<PrExit, PrE
                 ));
             }
 
-            // E3: GitHub REST `/commits/{sha}` returns at most 300 files per page; paginate
-            // bounded by `max_pages` when page 1 hits 300 files and target paths are still missing.
-            let mut touched = BTreeSet::new();
-            let mut commit_found = false;
-            for page in 1..=max_pages.max(1) {
-                let endpoint = if page == 1 {
-                    format!("repos/{}/commits/{fix_commit}", repo.full)
-                } else {
-                    format!(
-                        "repos/{}/commits/{fix_commit}?per_page=300&page={page}",
-                        repo.full
-                    )
-                };
-                let commit_res = gh_rest_get(&endpoint, true)?;
-                match commit_res {
-                    GhResponse::Data(Some(d)) => {
-                        commit_found = true;
-                        let page_count = if let Some(files) =
-                            d.get("files").and_then(JsonValue::as_array)
-                        {
-                            for f in files {
-                                if let Some(fnm) = f.get("filename").and_then(JsonValue::as_str) {
-                                    touched.insert(fnm.to_string());
-                                }
-                                if let Some(pnm) =
-                                    f.get("previous_filename").and_then(JsonValue::as_str)
-                                {
-                                    touched.insert(pnm.to_string());
-                                }
-                            }
-                            files.len()
-                        } else {
-                            0
-                        };
-                        if paths_to_verify.iter().all(|p| touched.contains(p)) || page_count < 300 {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if !commit_found || !paths_to_verify.iter().all(|p| touched.contains(p)) {
-                return Err(err_blocked_before_write(
-                    "PR_VERIFY_REQUIRED",
-                    format!(
-                        "Remote fix commit {fix_commit} does not modify all verified paths ({})",
-                        paths_to_verify.join(", ")
-                    ),
-                    Vec::new(),
-                ));
-            }
+            verify_remote_commit_paths(&repo.full, &fix_commit, &paths_to_verify, max_pages)?;
 
             if th.is_resolved {
                 return Ok(PrepareResult::EarlyEmit {

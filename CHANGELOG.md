@@ -3,6 +3,16 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [Unreleased] — v2.9.8 Reliability & Correctness Hotfix
+
+Candidate package version 2.9.8; not a published release. This scope addresses reproducible correctness defects and portable test fixtures. Existing published installation pins remain v2.9.7 until publication.
+
+- **Configuration mutation:** Serialize cooperating native configuration writers across read/validate/modify/publication, including applicable personal/project dependencies and explicit/optional initialization. Distinct-key concurrent writes no longer silently lose successful updates in the tested fixtures; held locks fail closed, historical comments survive, and normal dry-run remains read-only. Abandoned locks require explicit safe recovery. Optional layers blocked by a verified plain-file ancestor retain independent target writes; ambiguous permissions and held locks still fail closed. Implicit run-context routing verifies actual Git topology while preserving explicit root and inherit alternatives. See [T002 evidence](research/validation/v2-9-8-t002-config-concurrency.md).
+- **Git topology and snapshots:** Prefer verified bare roots over enclosing checkouts; malformed or unsupported administrative boundaries do not silently select an enclosing identity. Preserve index modification time when taking working-tree snapshots so Git can detect same-size/racy changes correctly. See [T003 evidence](research/validation/v2-9-8-t003-git-topology.md).
+- **JSON and PR evidence:** Restrict raw JSON boundary whitespace to the JSON grammar, retaining existing contiguous leading BOM and duplicate-key policy. Harden complete paginated PR feedback evidence and fail closed on malformed or incomplete pagination rather than treating incomplete observations as complete. See [T004](research/validation/v2-9-8-t004-json-grammar.md) and [T005](research/validation/v2-9-8-t005-pagination.md).
+- **Portable validation:** Reconstruct historical Linux ancestry-dependent failures and isolate fixtures intended to be outside Git; strengthen actual prune/state identity assertions. Historical RED and unavailable source audit identities remain explicit. See [T001](research/validation/v2-9-8-t001-linux-discrepancy.md) and [T006](research/validation/v2-9-8-t006-fixture-isolation.md).
+- No new Cargo dependencies, commands, roles, protocol schemas or default context expansion. Rust MSRV remains 1.75. Final candidate platform, packaging and formal review verification remain separate gates; no new performance or review-effectiveness claim.
+
 ## [2.9.7] - Root Cause & Recurrence Prevention (`2026-12-29`)
 
 Audits daily development workflows using existing capabilities first. Retains 14 slash commands, zero Cargo dependencies and Rust 1.75 MSRV. Static always-on context remains 13,567 B, zero warnings; runtime tokens UNKNOWN.

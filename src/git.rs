@@ -814,8 +814,39 @@ pub(crate) fn new_working_tree_oid_with_head(
             .create_new(true)
             .open(&tmp_guard.path)
             .map_err(|e| fail(format!("{fail_prefix}: failed to copy git index: {e}"), 1))?;
+        let source_mtime = src.metadata().and_then(|m| m.modified()).map_err(|e| {
+            fail(
+                format!("{fail_prefix}: failed to read git index mtime: {e}"),
+                1,
+            )
+        })?;
         std::io::copy(&mut src, &mut dst)
             .map_err(|e| fail(format!("{fail_prefix}: failed to copy git index: {e}"), 1))?;
+        // Git uses the index timestamp to detect racy-clean stat entries. A fresh
+        // timestamp on the copy can make an edited file look clean. Preserve the
+        // source timestamp exactly, or fail rather than producing an incorrect tree.
+        dst.set_times(std::fs::FileTimes::new().set_modified(source_mtime))
+            .map_err(|e| {
+                fail(
+                    format!("{fail_prefix}: failed to preserve git index mtime: {e}"),
+                    1,
+                )
+            })?;
+        drop(dst);
+        let copied_mtime = std::fs::metadata(&tmp_guard.path)
+            .and_then(|m| m.modified())
+            .map_err(|e| {
+                fail(
+                    format!("{fail_prefix}: failed to verify copied git index mtime: {e}"),
+                    1,
+                )
+            })?;
+        if copied_mtime != source_mtime {
+            return Err(fail(
+                format!("{fail_prefix}: copied git index mtime differs from source"),
+                1,
+            ));
+        }
     }
 
     let env_map = [(
@@ -1580,9 +1611,20 @@ fn parse_git_config_value(raw: &str) -> Option<String> {
 /// section header, malformed quoted value, uninterpretable boolean, or read/UTF-8 error
 /// (fail-closed), `Some(None)` when absent or unset, and `Some(Some(val))` when set.
 fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<String>> {
+    read_git_core_layout(git_dir, common_dir, false).map(|(worktree, _)| worktree)
+}
+
+// Bare ancestor discovery additionally inspects core.bare. Keep the pre-existing
+// direct verifier's worktree-only parsing contract for ordinary callers.
+fn read_git_core_layout(
+    git_dir: &Path,
+    common_dir: &Path,
+    detect_bare: bool,
+) -> Option<(Option<String>, Option<bool>)> {
     use std::io::Read;
     let parse_cfg = |cfg: &Path,
                      worktree: &mut Option<String>,
+                     bare: &mut Option<bool>,
                      wt_cfg_enabled: Option<&mut bool>|
      -> Option<()> {
         let meta = match std::fs::symlink_metadata(cfg) {
@@ -1682,6 +1724,9 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                 if section == "core" && k_trim.eq_ignore_ascii_case("worktree") {
                     let v_clean = parse_git_config_value(v)?;
                     *worktree = Some(v_clean);
+                } else if detect_bare && section == "core" && k_trim.eq_ignore_ascii_case("bare") {
+                    let v_clean = parse_git_config_value(v)?;
+                    *bare = Some(parse_git_config_bool(&v_clean)?);
                 } else if section == "extensions" && k_trim.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
                         let v_clean = parse_git_config_value(v)?;
@@ -1694,6 +1739,9 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
                     // Git rejects a valueless `core.worktree` (exit 128: missing value).
                     return None;
                 }
+                if detect_bare && section == "core" && k_only.eq_ignore_ascii_case("bare") {
+                    *bare = Some(true);
+                }
                 if section == "extensions" && k_only.eq_ignore_ascii_case("worktreeconfig") {
                     if let Some(flag) = wt_flag.as_deref_mut() {
                         // Git treats a valueless boolean key as true.
@@ -1705,20 +1753,112 @@ fn read_git_core_worktree(git_dir: &Path, common_dir: &Path) -> Option<Option<St
         Some(())
     };
     let mut worktree: Option<String> = None;
+    let mut bare: Option<bool> = None;
     let mut wt_cfg_enabled = false;
     parse_cfg(
         &common_dir.join("config"),
         &mut worktree,
+        &mut bare,
         Some(&mut wt_cfg_enabled),
     )?;
     if wt_cfg_enabled {
-        parse_cfg(&git_dir.join("config.worktree"), &mut worktree, None)?;
+        parse_cfg(
+            &git_dir.join("config.worktree"),
+            &mut worktree,
+            &mut bare,
+            None,
+        )?;
     }
-    Some(worktree)
+    Some((worktree, bare))
 }
 
-/// Bounded pure-FS upward walk (0 Git subprocesses) to locate the enclosing worktree/repo root
-/// containing a `.git` entry (within 64 parent hops).
+/// A newly discovered bare ancestor needs the standard Git administrative shape
+/// (not only a coincidental HEAD/objects or refs marker). No subprocesses or
+/// environment overrides. Direct existing worktree verification is unchanged.
+fn has_bare_admin_shape_pure_fs(dir: &Path) -> bool {
+    if !is_valid_git_dir_pure_fs(dir)
+        || !["objects", "refs"].into_iter().all(|name| {
+            let entry = dir.join(name);
+            entry.is_dir() && !is_reparse_or_symlink(&entry)
+        })
+    {
+        return false;
+    }
+    let Some(raw_head) = crate::fs::read_small_nonlink_file(&dir.join("HEAD")) else {
+        return false;
+    };
+    let head = raw_head.trim_end_matches(['\r', '\n']);
+    head.strip_prefix("ref:")
+        .and_then(|rest| {
+            rest.trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .strip_prefix("refs/")
+        })
+        .is_some_and(|name| !name.is_empty() && !has_control_chars(name))
+        || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// Structural recognition is intentionally broader than supported verification.
+// A complete administrative shape with opaque or unsafe marker representations
+// must stop ancestor discovery rather than redirecting state to another repo.
+fn has_bare_admin_boundary_shape_pure_fs(dir: &Path) -> bool {
+    let marker = |name: &str, directory: bool| {
+        std::fs::symlink_metadata(dir.join(name))
+            .ok()
+            .is_some_and(|meta| {
+                is_reparse_or_symlink_meta(&meta)
+                    || if directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    }
+            })
+    };
+    if !marker("HEAD", false) || !marker("objects", true) || !marker("refs", true) {
+        return false;
+    }
+    let Some(raw_head) = crate::fs::read_small_nonlink_file(&dir.join("HEAD")) else {
+        // Includes non-UTF-8 and link-backed HEAD: verification still rejects.
+        return true;
+    };
+    let head = raw_head.trim_end_matches(['\r', '\n']);
+    head.strip_prefix("ref:").is_some_and(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_whitespace())
+            .starts_with("refs/")
+    }) || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+fn is_dot_git_admin(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+fn is_verified_bare_ancestor_pure_fs(dir: &Path) -> bool {
+    if !has_bare_admin_shape_pure_fs(dir) {
+        return false;
+    }
+    match read_git_core_layout(dir, dir, true) {
+        Some((None, Some(true))) => true,
+        // Git recognizes a genuine bare administrative root without core.bare
+        // or even without a config. Do not reinterpret an ordinary .git admin
+        // directory (where the worktree marker still owns discovery).
+        Some((None, None)) => !is_dot_git_admin(dir),
+        _ => false,
+    }
+}
+
+/// An inner complete administrative shape is a discovery boundary even when its
+/// configuration is unsupported. Ordinary .git directories remain owned by their
+/// enclosing worktree unless they are positively identified as bare.
+pub(crate) fn is_bare_admin_boundary_pure_fs(dir: &Path) -> bool {
+    if is_dot_git_admin(dir) {
+        is_verified_bare_ancestor_pure_fs(dir)
+    } else {
+        has_bare_admin_boundary_shape_pure_fs(dir)
+    }
+}
+
+/// Bounded pure-FS upward walk (0 Git subprocesses) to locate the nearest
+/// worktree .git marker or bare administrative boundary (within 64 parent hops).
 pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok();
     let base = cwd.as_deref().unwrap_or(start);
@@ -1737,8 +1877,17 @@ pub fn find_git_top_level_pure_fs(start: &Path) -> Option<PathBuf> {
             return None;
         }
         let dot_git = dir.join(".git");
-        if std::fs::symlink_metadata(&dot_git).is_ok() {
-            return Some(dir.to_path_buf());
+        match std::fs::symlink_metadata(&dot_git) {
+            // Preserve the marker even when malformed: callers verify/fail closed.
+            Ok(_) => return Some(dir.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A complete bare administrative shape is a boundary before
+                // an enclosing worktree; verification must reject unsupported layouts.
+                if is_bare_admin_boundary_pure_fs(dir) {
+                    return Some(dir.to_path_buf());
+                }
+            }
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -1768,6 +1917,12 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
             m
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !is_dot_git_admin(&abs_root)
+                && has_bare_admin_boundary_shape_pure_fs(&abs_root)
+                && !is_verified_bare_ancestor_pure_fs(&abs_root)
+            {
+                return None;
+            }
             if !is_reparse_or_symlink(&abs_root)
                 && is_valid_git_dir_pure_fs(&abs_root)
                 && matches!(read_git_core_worktree(&abs_root, &abs_root), Some(None))
@@ -1932,6 +2087,276 @@ mod tests {
             "secret leaked into tree: {listed}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v298_snapshot_preserves_racy_index_mtime() {
+        use std::fs::{self, File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let tmp = crate::guard::test_support::TempDirGuard::new("v298-racy-index");
+        let no_env: [(&str, &str); 0] = [];
+        let git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "b3"]);
+        git(&["config", "user.email", "b3@example.com"]);
+        git(&["config", "core.trustctime", "false"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "core.checkStat", "minimal"]);
+        let file = tmp.join("racy.txt");
+        let index = tmp.join(".git/index");
+        let t = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let file_time = t + Duration::from_millis(750);
+        let index_time = t + Duration::from_millis(100);
+        let set_mtime = |path: &Path, time| {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time);
+        };
+        fs::write(&file, "old\n").unwrap();
+        set_mtime(&file, file_time);
+        git(&["add", "racy.txt"]);
+        git(&["commit", "-qm", "init"]);
+        let head_blob = git(&["rev-parse", "HEAD:racy.txt"]);
+        // The cached stat still matches, but Git must content-check same-second
+        // index entries whose mtime is newer than the index's mtime.
+        fs::write(&file, "new\n").unwrap();
+        set_mtime(&file, file_time);
+        set_mtime(&index, index_time);
+        let bytes = fs::read(&index).unwrap();
+        let actual = git(&["hash-object", "racy.txt"]);
+        assert_ne!(head_blob, actual);
+        assert_eq!(git(&["diff", "--name-only", "HEAD", "--"]), "racy.txt");
+        let naive = tmp.join("naive.index");
+        fs::write(&naive, &bytes).unwrap();
+        assert!(fs::metadata(&naive).unwrap().modified().unwrap() > file_time);
+        let naive_env = [(
+            OsString::from("GIT_INDEX_FILE"),
+            naive.as_os_str().to_os_string(),
+        )];
+        let naive_git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &naive_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        naive_git(&["add", "-u"]);
+        let naive_tree = naive_git(&["write-tree"]);
+        assert_eq!(
+            git(&["rev-parse", &format!("{naive_tree}:racy.txt")]),
+            head_blob
+        );
+        fs::remove_file(naive).unwrap();
+        for excluded in [false, true] {
+            let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", excluded).unwrap();
+            assert_eq!(git(&["rev-parse", &format!("{tree}:racy.txt")]), actual);
+            assert_eq!(
+                git(&["diff", "--name-only", "HEAD", &tree, "--"]),
+                "racy.txt"
+            );
+            assert_eq!(fs::read(&index).unwrap(), bytes);
+            assert_eq!(
+                fs::metadata(&index).unwrap().modified().unwrap(),
+                index_time
+            );
+        }
+    }
+
+    #[test]
+    fn v298_snapshot_copy_preserves_normal_and_unborn_index_behavior() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("v298-index-controls");
+        let no_env: [(&str, &str); 0] = [];
+        let git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "b3"]);
+        git(&["config", "user.email", "b3@example.com"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let index = tmp.join(".git/index");
+        let assert_index = |bytes: &[u8], mtime| {
+            assert_eq!(std::fs::read(&index).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&index).unwrap().modified().unwrap(),
+                mtime
+            );
+        };
+        std::fs::write(tmp.join("unborn.txt"), "unborn\n").unwrap();
+        assert!(!index.exists());
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(git(&["ls-tree", "-r", "--name-only", &tree]), "unborn.txt");
+        assert!(!index.exists());
+        std::fs::write(tmp.join(".env"), "test-secret\n").unwrap();
+        git(&["add", "unborn.txt", ".env"]);
+        let bytes = std::fs::read(&index).unwrap();
+        let mtime = std::fs::metadata(&index).unwrap().modified().unwrap();
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(git(&["ls-tree", "-r", "--name-only", &tree]), "unborn.txt");
+        assert_index(&bytes, mtime);
+        git(&["rm", "--cached", ".env"]);
+        std::fs::remove_file(tmp.join(".env")).unwrap();
+        std::fs::write(tmp.join("deleted.txt"), "delete\n").unwrap();
+        git(&["add", "deleted.txt"]);
+        git(&["commit", "-qm", "initial"]);
+        let head_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        assert_eq!(
+            new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", false).unwrap(),
+            head_tree
+        );
+        std::fs::write(tmp.join("staged.txt"), "staged\n").unwrap();
+        git(&["add", "staged.txt"]);
+        std::fs::write(tmp.join("untracked.txt"), "untracked\n").unwrap();
+        std::fs::remove_file(tmp.join("deleted.txt")).unwrap();
+        std::fs::create_dir_all(tmp.join(".b3/ship")).unwrap();
+        std::fs::write(tmp.join(".b3/ship/control.md"), "checkpoint\n").unwrap();
+        git(&["add", "-f", ".b3/ship/control.md"]);
+        let bytes = std::fs::read(&index).unwrap();
+        let mtime = std::fs::metadata(&index).unwrap().modified().unwrap();
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(
+            git(&["ls-tree", "-r", "--name-only", &tree]),
+            "staged.txt\nunborn.txt\nuntracked.txt"
+        );
+        for file in ["staged.txt", "unborn.txt", "untracked.txt"] {
+            assert_eq!(
+                git(&["rev-parse", &format!("{tree}:{file}")]),
+                git(&["hash-object", file])
+            );
+        }
+        assert_index(&bytes, mtime);
+        std::fs::write(tmp.join(".env"), "different-test-secret\n").unwrap();
+        assert!(new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", false).is_err());
+        assert_index(&bytes, mtime);
+    }
+
+    #[test]
+    fn v298_bare_discovery_preserves_normal_admin_and_invalid_markers() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("v298-bare-discovery");
+        let parent = tmp.join("parent");
+        let parent_git = parent.join(".git");
+        let make_git_dir = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("objects")).unwrap();
+            std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+            std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+        make_git_dir(&parent_git);
+        std::fs::write(parent_git.join("config"), "[core]\nbare = false\n").unwrap();
+
+        // The ordinary administrative directory must not itself become a bare root.
+        assert_eq!(
+            find_git_top_level_pure_fs(&parent_git),
+            Some(parent.clone())
+        );
+        std::fs::remove_file(parent_git.join("config")).unwrap();
+        assert_eq!(
+            find_git_top_level_pure_fs(&parent_git),
+            Some(parent.clone())
+        );
+        std::fs::write(parent_git.join("config"), "[core]\nbare = invalid\n").unwrap();
+        assert_eq!(
+            find_git_top_level_pure_fs(&parent_git),
+            Some(parent.clone())
+        );
+        std::fs::write(parent_git.join("config"), "[core]\nbare = false\n").unwrap();
+
+        let bare = parent.join("bare.git");
+        make_git_dir(&bare);
+        for config in [
+            None,
+            Some("[core]\nrepositoryformatversion = 0\n"),
+            Some("[core]\nbare = true\n"),
+            Some("[CORE] bare = \"yes\" # boolean\n"),
+            Some("[core]\n bare\n"),
+            Some("[core]\nbare = false\nbare = true\n"),
+        ] {
+            let cfg = bare.join("config");
+            if let Some(content) = config {
+                std::fs::write(&cfg, content).unwrap();
+            } else if cfg.exists() {
+                std::fs::remove_file(&cfg).unwrap();
+            }
+            assert_eq!(
+                find_git_top_level_pure_fs(&bare),
+                Some(bare.clone()),
+                "{config:?}"
+            );
+            assert_eq!(
+                find_git_top_level_pure_fs(&bare.join("objects")),
+                Some(bare.clone()),
+                "{config:?}"
+            );
+        }
+        for config in [
+            "[core]\nbare = false\n",
+            "[core]\nbare = true\nbare = false\n",
+            "[core]\nbare = invalid\n",
+            "[core]\nbare = true\nworktree = ../elsewhere\n",
+            "[core]\nbare = true\n[include]\npath = external\n",
+            "[core]\nbare = true\n[extensions]\nworktreeConfig = true\n",
+        ] {
+            std::fs::write(bare.join("config"), config).unwrap();
+            // A per-worktree override must be honored when enabled.
+            std::fs::write(bare.join("config.worktree"), "[core]\nbare = false\n").unwrap();
+            assert_eq!(
+                find_git_top_level_pure_fs(&bare),
+                Some(bare.clone()),
+                "{config}"
+            );
+            assert!(
+                resolve_verified_git_dirs_pure_fs(&bare).is_none(),
+                "{config}"
+            );
+        }
+
+        // Git does not discover these partial administrative shapes as bare repos.
+        let partial = parent.join("partial.git");
+        make_git_dir(&partial);
+        std::fs::remove_dir(partial.join("refs/heads")).unwrap();
+        std::fs::remove_dir(partial.join("refs")).unwrap();
+        assert_eq!(find_git_top_level_pure_fs(&partial), Some(parent.clone()));
+        std::fs::create_dir_all(partial.join("refs/heads")).unwrap();
+        std::fs::remove_dir(partial.join("objects")).unwrap();
+        assert_eq!(find_git_top_level_pure_fs(&partial), Some(parent.clone()));
+        std::fs::create_dir(partial.join("objects")).unwrap();
+        for bad_head in ["not a ref", "ref: other"] {
+            std::fs::write(partial.join("HEAD"), bad_head).unwrap();
+            assert_eq!(find_git_top_level_pure_fs(&partial), Some(parent.clone()));
+        }
+        // Git recognizes the empty refs/ prefix as an administrative boundary,
+        // but B3 does not verify its unsupported symbolic HEAD.
+        std::fs::write(partial.join("HEAD"), "ref: refs/\n").unwrap();
+        assert_eq!(find_git_top_level_pure_fs(&partial), Some(partial.clone()));
+        assert!(resolve_verified_git_dirs_pure_fs(&partial).is_none());
+        for head in [
+            "ref:refs/heads/main",
+            "ref:\trefs/heads/main",
+            "ref:  refs/heads/main",
+        ] {
+            std::fs::write(partial.join("HEAD"), head).unwrap();
+            assert_eq!(find_git_top_level_pure_fs(&partial), Some(partial.clone()));
+        }
+        std::fs::write(partial.join("HEAD"), "a".repeat(40)).unwrap();
+        assert_eq!(find_git_top_level_pure_fs(&partial), Some(partial));
+
+        // A nearer .git marker remains the fail-closed boundary, even when malformed.
+        std::fs::write(bare.join("config"), "[core]\nbare = true\n").unwrap();
+        let malformed = bare.join("malformed");
+        std::fs::create_dir_all(&malformed).unwrap();
+        std::fs::write(malformed.join(".git"), "not a Git pointer\n").unwrap();
+        assert_eq!(
+            find_git_top_level_pure_fs(&malformed),
+            Some(malformed.clone())
+        );
+        assert!(resolve_verified_git_dirs_pure_fs(&malformed).is_none());
     }
 
     #[test]
