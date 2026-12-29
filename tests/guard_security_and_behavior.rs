@@ -13427,3 +13427,508 @@ fn v292_r2_sibling_controls_ignore_paths_live_empty_directives_and_multifile_sum
         "skipped non-file nesting=0 test must never be tagged synthetic_file_pass"
     );
 }
+/// A native process, not a mocked receipt, holds the verification command at a signal
+/// barrier while an equivalent auto-reuse request arrives. The barrier is bounded so
+/// the RED baseline cannot hang if it launches the second command.
+#[test]
+fn v299_t005_equivalent_execution_ownership_signal_barrier() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new("v299-t005-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/a.txt"), "seed\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed"]);
+
+    let r = repo.to_string_lossy().replace('\\', "/");
+    let state_s = state.to_string_lossy().replace('\\', "/");
+    let env = [("B3_STATE_DIR", state_s.as_str())];
+    let (nc, nout, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r,
+            "--slug",
+            "v299-owner",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nout}\n{nerr}");
+    let (rc, rout, rerr) = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc, 0, "{rout}\n{rerr}");
+    let run_dir = rout.trim();
+    let owner_receipt = format!("{run_dir}/evidence/owner.verify");
+    let contender_receipt = format!("{run_dir}/evidence/contender.verify");
+
+    // Prior unrelated, valid contender evidence must not be overwritten or deleted
+    // merely because a new request finds an equivalent execution already in progress.
+    let (pc, pout, perr) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--verify-cmd",
+            "echo prior",
+            "--receipt-path",
+            &contender_receipt,
+            "--scope",
+            "full",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pc, 0, "{pout}\n{perr}");
+    let prior = fs::read(&contender_receipt).expect("prior contender receipt");
+
+    let marker = tmp.path.join("executions.txt");
+    let release = tmp.path.join("release");
+    let mark = marker.to_string_lossy().replace('\\', "/");
+    let gate = release.to_string_lossy().replace('\\', "/");
+    let cmd = if cfg!(windows) {
+        let m = mark.replace('\'', "''");
+        let g = gate.replace('\'', "''");
+        format!("Add-Content -LiteralPath '{m}' 'ran'; $deadline = [DateTime]::UtcNow.AddSeconds(25); while (!(Test-Path -LiteralPath '{g}') -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 20 }}; Write-Output 'owner-probe'")
+    } else {
+        let m = mark.replace('\'', "'\\''");
+        let g = gate.replace('\'', "'\\''");
+        format!("printf 'ran\\n' >> '{m}'; i=0; while [ ! -e '{g}' ] && [ \"$i\" -lt 1250 ]; do sleep 0.02; i=$((i+1)); done; printf 'owner-probe\\n'")
+    };
+    let count = || {
+        fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let spawn = |receipt: &str| {
+        Command::new(env!("CARGO_BIN_EXE_b3"))
+            .args([
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r,
+                "--scope",
+                "full",
+                "--verify-cmd",
+                &cmd,
+                "--receipt-path",
+                receipt,
+                "--reuse-from",
+                "auto",
+                "--timeout-ms",
+                "30000",
+            ])
+            .env("B3_STATE_DIR", &state_s)
+            .env_remove("B3_T005_FIXTURE_ENV")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start native verification")
+    };
+
+    let mut owner = spawn(&owner_receipt);
+    let start = Instant::now();
+    while count() == 0
+        && owner.try_wait().expect("owner poll").is_none()
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if count() == 0 {
+        write_lf(&release, "go");
+        let out = owner.wait_with_output().expect("wait owner startup");
+        panic!(
+            "owner never entered command: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut contender = spawn(&contender_receipt);
+    let wait = Instant::now();
+    while count() < 2
+        && contender.try_wait().expect("contender poll").is_none()
+        && wait.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let observed = count();
+    let prior_while_active = fs::read(&contender_receipt).ok();
+    write_lf(&release, "go");
+    let owner_out = owner.wait_with_output().expect("wait owner");
+    let contender_out = contender.wait_with_output().expect("wait contender");
+    let owner_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&owner_out.stdout),
+        String::from_utf8_lossy(&owner_out.stderr)
+    );
+    let contender_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&contender_out.stdout),
+        String::from_utf8_lossy(&contender_out.stderr)
+    );
+    assert!(
+        owner_out.status.success() && owner_text.contains("VERIFY_PASS:"),
+        "{owner_text}"
+    );
+    assert_eq!(
+        observed, 1,
+        "equivalent request executed twice: {contender_text}"
+    );
+    assert_eq!(
+        count(),
+        1,
+        "equivalent command executed after owner release"
+    );
+    assert!(
+        !contender_out.status.success() && contender_text.contains("VERIFY_RUNNING"),
+        "{contender_text}"
+    );
+    assert_eq!(prior_while_active.as_deref(), Some(prior.as_slice()));
+    assert_eq!(fs::read(&contender_receipt).unwrap(), prior);
+
+    let retry = spawn(&contender_receipt).wait_with_output().expect("retry");
+    let retry_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(
+        retry.status.success() && retry_text.contains("VERIFY_REUSED"),
+        "{retry_text}"
+    );
+    assert_eq!(
+        count(),
+        1,
+        "validated completed reuse must not rerun command"
+    );
+
+    // Overlap non-equivalent requests with a second active owner; each must
+    // execute, not merely decline completed reuse after owner publication.
+    fs::remove_file(&release).expect("reset private barrier");
+    let alt = format!("{cmd}; echo second-identity");
+    let request = |name: &str,
+                   command: &str,
+                   scope: &str,
+                   timeout: &str,
+                   extra: &[&str],
+                   different_env: bool| {
+        let receipt = format!("{run_dir}/evidence/{name}.verify");
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_b3"));
+        proc.args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--scope",
+            scope,
+            "--verify-cmd",
+            command,
+            "--receipt-path",
+            &receipt,
+            "--reuse-from",
+            "auto",
+            "--timeout-ms",
+            timeout,
+        ])
+        .args(extra)
+        .env("B3_STATE_DIR", &state_s)
+        .env_remove("B3_T005_FIXTURE_ENV");
+        if different_env {
+            proc.env("B3_T005_FIXTURE_ENV", "different");
+        }
+        proc.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start native identity control")
+    };
+    let wait_marker = |child: &mut std::process::Child, expected: usize| {
+        let start = Instant::now();
+        while count() < expected
+            && child.try_wait().expect("control poll").is_none()
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        count() == expected
+    };
+    let describe = |o: &std::process::Output| {
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let mut main = request("identity-main", &alt, "full", "30000", &[], false);
+    let mut expected = 2;
+    let main_started = wait_marker(&mut main, expected);
+    let claims = fs::read_dir(run_dir)
+        .expect("verified run directory")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".verify-active-")
+        })
+        .collect::<Vec<_>>();
+    let claim_count = claims.len();
+    // Capture the owner-created claim, not a guessed identity, for simulated
+    // abandoned/malformed controls after the actual owner finishes.
+    let (claim_path, claim_token) = if claims.len() == 1 {
+        let path = claims[0].path();
+        (path.clone(), fs::read(&path).unwrap_or_default())
+    } else {
+        (tmp.path.join("missing-claim"), Vec::new())
+    };
+    let altered_cmd = format!("{alt}; echo distinct-command");
+    let result_a = tmp
+        .path
+        .join("identity-results-a.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let result_b = tmp
+        .path
+        .join("identity-results-b.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let controls = [
+        (
+            "identity-command",
+            altered_cmd.as_str(),
+            "full",
+            "30000",
+            &[][..],
+            false,
+        ),
+        ("identity-env", alt.as_str(), "full", "30000", &[][..], true),
+        (
+            "identity-scope",
+            alt.as_str(),
+            "scoped",
+            "30000",
+            &["--relevant-paths", "src/a.txt"][..],
+            false,
+        ),
+        (
+            "identity-case",
+            alt.as_str(),
+            "full",
+            "30000",
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-format",
+            alt.as_str(),
+            "full",
+            "30000",
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "node-test-events",
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-results-a",
+            alt.as_str(),
+            "full",
+            "30000",
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                result_a.as_str(),
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-results-b",
+            alt.as_str(),
+            "full",
+            "30000",
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                result_b.as_str(),
+            ][..],
+            false,
+        ),
+        (
+            "identity-timeout",
+            alt.as_str(),
+            "full",
+            "31000",
+            &[][..],
+            false,
+        ),
+    ];
+    let mut children = Vec::new();
+    for (name, command, scope, timeout, opts, env_delta) in controls {
+        let mut child = request(name, command, scope, timeout, opts, env_delta);
+        expected += 1;
+        let started = wait_marker(&mut child, expected);
+        children.push((name, child, started));
+    }
+    write_lf(&release, "go");
+    let main_out = main.wait_with_output().expect("wait identity-main");
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|(name, child, started)| {
+            (
+                name,
+                child.wait_with_output().expect("wait control"),
+                started,
+            )
+        })
+        .collect();
+    assert!(
+        main_started && main_out.status.success(),
+        "{}",
+        describe(&main_out)
+    );
+    assert_eq!(claim_count, 1, "one initial claim");
+    assert!(!claim_token.is_empty());
+    for (name, output, started) in outputs {
+        assert!(
+            started,
+            "distinct {name} did not execute: {}",
+            describe(&output)
+        );
+        if name.starts_with("identity-case") {
+            assert!(
+                !output.status.success() && describe(&output).contains("VERIFY_CASE_UNPROVEN"),
+                "{}",
+                describe(&output)
+            );
+        } else {
+            assert!(
+                output.status.success() && describe(&output).contains("VERIFY_PASS:"),
+                "{}",
+                describe(&output)
+            );
+        }
+    }
+    assert_eq!(count(), expected);
+    assert!(
+        !claim_path.exists(),
+        "owner must release its claim after publication"
+    );
+
+    // A crash-stranded claim is simulated using the exact owner-created bytes
+    // inside this fixture. Its presence does not certify completed evidence.
+    fs::write(&claim_path, &claim_token).expect("simulate abandoned owner claim");
+    let abandoned = request("identity-abandoned", &alt, "full", "30000", &[], false)
+        .wait_with_output()
+        .expect("wait abandoned");
+    assert!(
+        !abandoned.status.success() && describe(&abandoned).contains("VERIFY_RUNNING"),
+        "{}",
+        describe(&abandoned)
+    );
+    assert_eq!(fs::read(&claim_path).unwrap(), claim_token);
+    assert_eq!(count(), expected);
+    assert!(!Path::new(&format!("{run_dir}/evidence/identity-abandoned.verify")).exists());
+    fs::write(&claim_path, b"malformed").expect("simulate malformed claim");
+    let malformed = request("identity-malformed", &alt, "full", "30000", &[], false)
+        .wait_with_output()
+        .expect("wait malformed");
+    assert!(
+        !malformed.status.success() && describe(&malformed).contains("VERIFY_RUN_FAIL"),
+        "{}",
+        describe(&malformed)
+    );
+    assert_eq!(fs::read(&claim_path).unwrap(), b"malformed");
+    assert_eq!(count(), expected);
+    fs::remove_file(&claim_path).expect("remove simulated claim from private fixture");
+    let outside = tmp.path.join("claim-link-target");
+    fs::create_dir(&outside).unwrap();
+    write_lf(&outside.join("untouched"), "preserve");
+    create_dir_link(&claim_path, &outside);
+    let linked = request("identity-linked", &alt, "full", "30000", &[], false)
+        .wait_with_output()
+        .expect("wait linked");
+    assert!(
+        !linked.status.success() && describe(&linked).contains("VERIFY_RUN_FAIL"),
+        "{}",
+        describe(&linked)
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("untouched"))
+            .unwrap()
+            .trim(),
+        "preserve"
+    );
+    assert_eq!(count(), expected);
+    remove_dir_link_only(&claim_path);
+
+    // A failed command releases its claim, but never becomes reusable PASS.
+    let failure_cmd = format!("{alt}; exit 7");
+    for name in ["identity-fail-a", "identity-fail-b"] {
+        let failed = request(name, &failure_cmd, "full", "30000", &[], false)
+            .wait_with_output()
+            .expect("wait failed control");
+        expected += 1;
+        assert!(
+            !failed.status.success() && describe(&failed).contains("VERIFY_FAIL:"),
+            "{}",
+            describe(&failed)
+        );
+        assert_eq!(count(), expected);
+    }
+
+    // A changed effective tree is distinct. The overlapping old execution must
+    // fail on drift rather than certify the fresh revision.
+    fs::remove_file(&release).expect("reset private tree barrier");
+    let tree_cmd = format!("{alt}; echo tree-control");
+    let mut old_tree = request("identity-tree-old", &tree_cmd, "full", "30000", &[], false);
+    expected += 1;
+    let old_started = wait_marker(&mut old_tree, expected);
+    write_lf(&repo.join("src/a.txt"), "changed\n");
+    let mut new_tree = request("identity-tree-new", &tree_cmd, "full", "30000", &[], false);
+    expected += 1;
+    let new_started = wait_marker(&mut new_tree, expected);
+    write_lf(&release, "go");
+    let old_out = old_tree.wait_with_output().expect("wait old tree");
+    let new_out = new_tree.wait_with_output().expect("wait new tree");
+    assert!(
+        old_started && new_started,
+        "{}\n{}",
+        describe(&old_out),
+        describe(&new_out)
+    );
+    assert!(
+        !old_out.status.success() && describe(&old_out).contains("INPUT_MUTATED"),
+        "{}",
+        describe(&old_out)
+    );
+    assert!(
+        new_out.status.success() && describe(&new_out).contains("VERIFY_PASS:"),
+        "{}",
+        describe(&new_out)
+    );
+    assert_eq!(count(), expected);
+}
