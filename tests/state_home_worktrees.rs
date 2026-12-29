@@ -4348,3 +4348,134 @@ fn v298_unsupported_nested_admin_never_uses_parent_state() {
         }
     }
 }
+
+#[test]
+fn v298_r01_opaque_inner_admin_blocks_parent_identity() {
+    let tmp = TempDirGuard::new("v298-r01-boundary");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let personal = tmp.path.join("personal.toml");
+    let cases = ["empty-ref", "opaque-head", "head-link", "objects-link"];
+    for kind in cases {
+        #[cfg(not(unix))]
+        if kind != "empty-ref" && kind != "opaque-head" {
+            continue;
+        }
+        let parent = tmp.path.join(kind);
+        init_fresh_git_repo(&parent);
+        let inner = parent.join("inner.git");
+        git_in(&parent, &["init", "--bare", "-q", inner.to_str().unwrap()]);
+        write_lf(&parent.join("AGENTS.md"), "parent control\n");
+        write_lf(&inner.join("AGENTS.md"), "inner control\n");
+        match kind {
+            "empty-ref" => write_lf(&inner.join("HEAD"), "ref: refs/\n"),
+            "opaque-head" => fs::write(inner.join("HEAD"), b"ref: refs/heads/\xff\n").unwrap(),
+            #[cfg(unix)]
+            "head-link" => {
+                fs::remove_file(inner.join("HEAD")).unwrap();
+                std::os::unix::fs::symlink("refs/heads/main", inner.join("HEAD")).unwrap();
+            }
+            #[cfg(unix)]
+            "objects-link" => {
+                let other = tmp.path.join("linked-objects");
+                fs::rename(inner.join("objects"), &other).unwrap();
+                std::os::unix::fs::symlink(other, inner.join("objects")).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        // These are Git administrative boundaries; unsupported representations
+        // must be rejected without consulting the enclosing repository.
+        #[cfg(unix)]
+        let must_discover = true;
+        #[cfg(not(unix))]
+        let must_discover = kind == "empty-ref";
+        if must_discover {
+            let common = git_in(
+                &inner,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            );
+            assert_eq!(
+                fs::canonicalize(common).unwrap(),
+                fs::canonicalize(&inner).unwrap()
+            );
+        }
+        let state = tmp.path.join(format!("state-{kind}"));
+        let env = [
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("B3_CONFIG_PERSONAL", personal.to_str().unwrap()),
+            ("B3_STATE_DIR", state.to_str().unwrap()),
+            ("PATH", ""),
+        ];
+        let refs = inner.join("refs");
+        for start in [&inner, &refs] {
+            let root = start.to_str().unwrap();
+            let (rc, _, err) = run_b3_env(
+                &["guard", "new-run", "--repo-root", root, "--slug", "r01"],
+                None,
+                &env,
+                &[],
+            );
+            assert_eq!(rc, 1, "{kind} {root}: {err}");
+            assert!(err.contains("STATE_UNSAFE"), "{kind} {root}: {err}");
+            let (rc, _, err) = run_b3_env(
+                &[
+                    "context",
+                    "resolve",
+                    "--repo-root",
+                    root,
+                    "--paths",
+                    "AGENTS.md",
+                    "--format",
+                    "json",
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_eq!(rc, 1, "{kind} {root}: {err}");
+            assert!(err.contains("CONTEXT_RESOLVE_FAIL"), "{kind} {root}: {err}");
+            // Ordinary preference discovery allows non-Git scopes, but must
+            // never redirect this inner preference path to its parent.
+            let (rc, out, err) = run_b3_env(&["config", "show", "--json"], Some(start), &env, &[]);
+            assert_eq!(rc, 0, "{kind} {root}: {err}");
+            let cfg = b3::json::parse_json(&out).unwrap();
+            let project = cfg.get("project_path").and_then(|v| v.as_str()).unwrap();
+            assert!(
+                b3::fs::paths_equal_fs(
+                    &project.replace('\\', "/"),
+                    &inner
+                        .join(".b3/config.toml")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    cfg!(windows),
+                ),
+                "{kind} {root}: {project}"
+            );
+            // Implicit run-context routing requires verified Git topology.
+            let (rc, out, err) = run_b3_env(
+                &[
+                    "config",
+                    "get",
+                    "--route",
+                    "b3-reviewer",
+                    "--run-id",
+                    "20261216-0800-test",
+                    "--namespace",
+                    "ship",
+                    "--user-home",
+                    home.to_str().unwrap(),
+                ],
+                Some(start),
+                &env,
+                &[],
+            );
+            assert_ne!(rc, 0, "{kind} {root}: {out}\n{err}");
+            assert!(format!("{out}\n{err}")
+                .contains("requires a Git repository or explicit --repo-root"));
+            assert!(!state.exists() || fs::read_dir(&state).unwrap().next().is_none());
+            assert!(!parent.join(".b3").exists());
+            assert!(!inner.join(".b3").exists());
+        }
+    }
+}

@@ -1797,6 +1797,35 @@ fn has_bare_admin_shape_pure_fs(dir: &Path) -> bool {
         || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+// Structural recognition is intentionally broader than supported verification.
+// A complete administrative shape with opaque or unsafe marker representations
+// must stop ancestor discovery rather than redirecting state to another repo.
+fn has_bare_admin_boundary_shape_pure_fs(dir: &Path) -> bool {
+    let marker = |name: &str, directory: bool| {
+        std::fs::symlink_metadata(dir.join(name))
+            .ok()
+            .is_some_and(|meta| {
+                is_reparse_or_symlink_meta(&meta)
+                    || if directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    }
+            })
+    };
+    if !marker("HEAD", false) || !marker("objects", true) || !marker("refs", true) {
+        return false;
+    }
+    let Some(raw_head) = crate::fs::read_small_nonlink_file(&dir.join("HEAD")) else {
+        // Includes non-UTF-8 and link-backed HEAD: verification still rejects.
+        return true;
+    };
+    let head = raw_head.trim_end_matches(['\r', '\n']);
+    head.strip_prefix("ref:").is_some_and(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_whitespace())
+            .starts_with("refs/")
+    }) || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 fn is_dot_git_admin(dir: &Path) -> bool {
     dir.file_name()
         .and_then(|name| name.to_str())
@@ -1824,7 +1853,7 @@ pub(crate) fn is_bare_admin_boundary_pure_fs(dir: &Path) -> bool {
     if is_dot_git_admin(dir) {
         is_verified_bare_ancestor_pure_fs(dir)
     } else {
-        has_bare_admin_shape_pure_fs(dir)
+        has_bare_admin_boundary_shape_pure_fs(dir)
     }
 }
 
@@ -1889,7 +1918,7 @@ pub fn resolve_verified_git_dirs_pure_fs(repo_root: &Path) -> Option<(PathBuf, P
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !is_dot_git_admin(&abs_root)
-                && has_bare_admin_shape_pure_fs(&abs_root)
+                && has_bare_admin_boundary_shape_pure_fs(&abs_root)
                 && !is_verified_bare_ancestor_pure_fs(&abs_root)
             {
                 return None;
@@ -2298,10 +2327,15 @@ mod tests {
         std::fs::remove_dir(partial.join("objects")).unwrap();
         assert_eq!(find_git_top_level_pure_fs(&partial), Some(parent.clone()));
         std::fs::create_dir(partial.join("objects")).unwrap();
-        for bad_head in ["not a ref", "ref: other", "ref: refs/"] {
+        for bad_head in ["not a ref", "ref: other"] {
             std::fs::write(partial.join("HEAD"), bad_head).unwrap();
             assert_eq!(find_git_top_level_pure_fs(&partial), Some(parent.clone()));
         }
+        // Git recognizes the empty refs/ prefix as an administrative boundary,
+        // but B3 does not verify its unsupported symbolic HEAD.
+        std::fs::write(partial.join("HEAD"), "ref: refs/\n").unwrap();
+        assert_eq!(find_git_top_level_pure_fs(&partial), Some(partial.clone()));
+        assert!(resolve_verified_git_dirs_pure_fs(&partial).is_none());
         for head in [
             "ref:refs/heads/main",
             "ref:\trefs/heads/main",
