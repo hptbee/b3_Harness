@@ -1786,7 +1786,7 @@ fn v299_t008_diagnostic_cargo_log_parser_controls() {
     let stderr = norm_lf(&out.stderr);
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("T008_CONTROLS_OK: cases=36"),
+        stdout.contains("T008_CONTROLS_OK: cases=41"),
         "{stdout}\n{stderr}"
     );
 }

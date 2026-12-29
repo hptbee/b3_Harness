@@ -62,13 +62,14 @@ function Parse-Log([string]$raw, [bool]$discovery) {
     # libtest stdout block after stream merging. Pair ORDERED announcements
     # with ORDERED groups delimited by authoritative terminal footer counts;
     # never use the latest seen announcement as the test's suite.
-    $headerPattern = '(?m)^[ \t]*Running[ \t\r\n]+(?:unittests[ \t\r\n]+)?((?:src|tests)[\\/][^\r\n ()]+\.rs)[ \t\r\n]+\(|^[ \t]*Doc-tests[ \t\r\n]+([A-Za-z0-9_-]+)[ \t]*\r?$'
+    $headerPattern = '(?m)^[ \t]*Running[ \t\r\n]+(?:unittests[ \t\r\n]+)?((?:src|tests)[\\/][^\r\n ()]+\.rs)[ \t\r\n]+\([ \t]*[^\s)][^\r\n]*\)[ \t]*\r?$|^[ \t]*Doc-tests[ \t\r\n]+([A-Za-z0-9_-]+)[ \t]*\r?$'
     $headers = @([regex]::Matches($raw,$headerPattern) | ForEach-Object {
         if ($_.Groups[1].Success) { $_.Groups[1].Value.Replace('\','/') }
         else { 'doctest/' + $_.Groups[2].Value }
     })
+    if ([regex]::Matches($raw,'(?m)^[ \t]*(?:Running|Doc-tests)\b').Count -ne $headers.Count) { throw 'Malformed or additional suite announcements' }
     if ($headers.Count -lt $ExpectedSuites.Count) { throw 'INCOMPLETE: suite announcements' }
-    if ($headers.Count -ne $ExpectedSuites.Count -or [regex]::Matches($raw,'(?m)^[ \t]*(?:Running|Doc-tests)\b').Count -ne $headers.Count) { throw 'Malformed or additional suite announcements' }
+    if ($headers.Count -ne $ExpectedSuites.Count) { throw 'Malformed or additional suite announcements' }
     for ($i=0; $i -lt $headers.Count; $i++) {
         if ($headers[$i] -cne $ExpectedSuites[$i]) { throw 'Unexpected or reordered suite announcements' }
     }
@@ -104,10 +105,19 @@ function Parse-Log([string]$raw, [bool]$discovery) {
             $progress = [regex]::Matches($group,$progressPattern)
             if ($running.Count -ne 1 -or [int]$running[0].Groups[1].Value -ne $names.Count) { throw 'Execution start/footer/name count mismatch' }
             if (($names.Count -gt 0 -and $running[0].Index -gt $names[0].Index) -or ($progress.Count -gt 0 -and $running[0].Index -gt $progress[0].Index)) { throw 'Execution event precedes suite start' }
-            $groupNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-            foreach ($name in $names) { [void]$groupNames.Add($name.Groups[1].Value) }
+            # Both progress and terminal records originate in the same libtest
+            # stdout stream. Preserve interleaving of distinct cases, but each
+            # case must report progress before its own terminal record.
+            $terminalIndices = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+            foreach ($name in $names) {
+                $identity = $name.Groups[1].Value
+                if ($terminalIndices.ContainsKey($identity)) { throw 'Duplicate suite-qualified identity' }
+                $terminalIndices.Add($identity,$name.Index)
+            }
             foreach ($event in $progress) {
-                if (!$groupNames.Contains($event.Groups[1].Value)) { throw 'Progress event missing terminal identity in its suite' }
+                $identity = $event.Groups[1].Value
+                if (!$terminalIndices.ContainsKey($identity)) { throw 'Progress event missing terminal identity in its suite' }
+                if ($event.Index -gt $terminalIndices[$identity]) { throw 'Progress event after terminal identity in its suite' }
             }
             $progressCount += $progress.Count
         }

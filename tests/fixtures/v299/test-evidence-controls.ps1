@@ -67,6 +67,14 @@ function Check-Case(
     Write-Output "$name RC=$actualRc $classification"
 }
 Check-Case interleaved $discovery $execution VERIFIED_PASS 0
+# Keep valid per-case interleaving, including repeat progress for an unfinished
+# case after another case has already terminated, and wrapped announcement/footer.
+Check-Case progress-other-case-after-terminal $discovery ($execution.Replace('test alpha ... ok',('test alpha has been running for over 60 seconds'+[Environment]::NewLine+'test alpha has been running for over 90 seconds'+[Environment]::NewLine+'test alpha ... ok'))) VERIFIED_PASS 0
+$wrappedHeader='     Running unittests'+[Environment]::NewLine+'src\lib.rs'+[Environment]::NewLine+'(target/Program Files (x86)/lib.exe)'
+Check-Case wrapped-header-footer ($discovery.Replace('     Running unittests src\lib.rs (target/lib.exe)',$wrappedHeader)) ($execution.Replace('     Running unittests src\lib.rs (target/lib.exe)',$wrappedHeader).Replace($footer2,$footer2.Replace('; 0 measured;',(';' + [Environment]::NewLine + '0 measured;')))) VERIFIED_PASS 0
+Check-Case incomplete-header-open ($discovery.Replace('(target/lib.exe)','(')) $execution EVIDENCE_PARSER_FAILURE 1
+Check-Case incomplete-header-close $discovery ($execution.Replace('(target/lib.exe)','(target/lib.exe')) EVIDENCE_PARSER_FAILURE 1
+Check-Case progress-after-own-terminal $discovery ($execution.Replace('test alpha ... ok',('test same has been running for over 90 seconds'+[Environment]::NewLine+'test alpha ... ok'))) EVIDENCE_PARSER_FAILURE 1
 Check-Case ambiguous-required $discovery $execution EVIDENCE_PARSER_FAILURE 1 -required @('same')
 Check-Case missing-required $discovery $execution INCOMPLETE_EVIDENCE 2 -required @('not-discovered')
 Check-Case duplicate-required $discovery $execution EVIDENCE_PARSER_FAILURE 1 -required @('alpha','alpha')
@@ -102,5 +110,5 @@ Check-Case runner-failed $discovery $execution RUNNER_FAILURE 1 -state RunnerFai
 Check-Case canceled $discovery $execution CANCELED_EXECUTION 2 -state Canceled
 Check-Case interrupted $discovery $execution INCOMPLETE_EVIDENCE 2 -state Interrupted
 Check-Case empty-log $discovery '' INCOMPLETE_EVIDENCE 2
-if ($count -ne 36) { throw "Expected 36 cases, got $count" }
+if ($count -ne 41) { throw "Expected 41 cases, got $count" }
 Write-Output "T008_CONTROLS_OK: cases=$count"
