@@ -13536,24 +13536,50 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     assert_eq!(pc, 0, "{pout}\n{perr}");
     let prior = fs::read(&contender_receipt).expect("prior contender receipt");
 
-    let marker = tmp.path.join("executions.txt");
+    // Each actual shell creates one unique PID-labelled marker. Shared
+    // append-only lines could race when the distinct controls start together.
+    // The per-fixture safety bounds are deliberately separate from production
+    // defaults. A missed release is an explicit failure, never a silent PASS.
+    const OWNER_TIMEOUT_MS: &str = "120000";
+    const DISTINCT_TIMEOUT_MS: &str = "121000";
+    let observe_limit = Duration::from_secs(60);
+    let marker = tmp.path.join("executions");
+    fs::create_dir(&marker).expect("private execution marker directory");
     let release = tmp.path.join("release");
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"go");
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(&release);
     let mark = marker.to_string_lossy().replace('\\', "/");
     let gate = release.to_string_lossy().replace('\\', "/");
     let cmd = if cfg!(windows) {
         let m = mark.replace('\'', "''");
         let g = gate.replace('\'', "''");
-        format!("Add-Content -LiteralPath '{m}' 'ran'; $deadline = [DateTime]::UtcNow.AddSeconds(25); while (!(Test-Path -LiteralPath '{g}') -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 20 }}; Write-Output 'owner-probe'")
+        format!("$m = Join-Path '{m}' (\"$PID.marker.\" + [DateTime]::UtcNow.Ticks); try {{ $f = [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $f.Dispose() }} catch {{ Write-Output 'fixture marker creation failed'; exit 91 }}; $deadline = [DateTime]::UtcNow.AddSeconds(90); while (!(Test-Path -LiteralPath '{g}') -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{g}')) {{ Write-Output 'fixture release not observed'; exit 91 }}; Write-Output 'owner-probe'")
     } else {
         let m = mark.replace('\'', "'\\''");
         let g = gate.replace('\'', "'\\''");
-        format!("printf 'ran\\n' >> '{m}'; i=0; while [ ! -e '{g}' ] && [ \"$i\" -lt 1250 ]; do sleep 0.02; i=$((i+1)); done; printf 'owner-probe\\n'")
+        format!("mktemp '{m}/'\"$$\"'.marker.XXXXXXXX' >/dev/null || exit 91; i=0; while [ ! -e '{g}' ] && [ \"$i\" -lt 4500 ]; do sleep 0.02; i=$((i+1)); done; if [ ! -e '{g}' ]; then printf 'fixture release not observed\\n' >&2; exit 91; fi; printf 'owner-probe\\n'")
     };
     let count = || {
-        fs::read_to_string(&marker)
-            .unwrap_or_default()
-            .lines()
+        fs::read_dir(&marker)
+            .expect("execution markers")
+            .map(|entry| entry.expect("marker entry"))
+            .filter(|entry| entry.file_type().expect("marker type").is_file())
             .count()
+    };
+    let wait_marker = |child: &mut std::process::Child, expected: usize| {
+        let start = Instant::now();
+        while count() < expected
+            && child.try_wait().expect("control poll").is_none()
+            && start.elapsed() < observe_limit
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        count() == expected && child.try_wait().expect("held control poll").is_none()
     };
     let spawn = |receipt: &str| {
         Command::new(env!("CARGO_BIN_EXE_b3"))
@@ -13571,7 +13597,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
                 "--reuse-from",
                 "auto",
                 "--timeout-ms",
-                "30000",
+                OWNER_TIMEOUT_MS,
             ])
             .env("B3_STATE_DIR", &state_s)
             .env_remove("B3_T005_FIXTURE_ENV")
@@ -13582,14 +13608,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     };
 
     let mut owner = spawn(&owner_receipt);
-    let start = Instant::now();
-    while count() == 0
-        && owner.try_wait().expect("owner poll").is_none()
-        && start.elapsed() < Duration::from_secs(10)
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if count() == 0 {
+    if !wait_marker(&mut owner, 1) {
         write_lf(&release, "go");
         let out = owner.wait_with_output().expect("wait owner startup");
         panic!(
@@ -13603,11 +13622,17 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     let wait = Instant::now();
     while count() < 2
         && contender.try_wait().expect("contender poll").is_none()
-        && wait.elapsed() < Duration::from_secs(10)
+        && owner.try_wait().expect("owner held poll").is_none()
+        && wait.elapsed() < observe_limit
     {
         std::thread::sleep(Duration::from_millis(10));
     }
     let observed = count();
+    let owner_held = owner.try_wait().expect("owner pre-release poll").is_none();
+    let contender_exited = contender
+        .try_wait()
+        .expect("contender pre-release poll")
+        .is_some();
     let prior_while_active = fs::read(&contender_receipt).ok();
     write_lf(&release, "go");
     let owner_out = owner.wait_with_output().expect("wait owner");
@@ -13638,6 +13663,11 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     assert!(
         !contender_out.status.success() && contender_text.contains("VERIFY_RUNNING"),
         "{contender_text}"
+    );
+    assert!(
+        owner_held && contender_exited,
+        "equivalent contender must decline while owner remains held: {owner_text}
+{contender_text}"
     );
     assert_eq!(prior_while_active.as_deref(), Some(prior.as_slice()));
     assert_eq!(fs::read(&contender_receipt).unwrap(), prior);
@@ -13697,16 +13727,6 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             .spawn()
             .expect("start native identity control")
     };
-    let wait_marker = |child: &mut std::process::Child, expected: usize| {
-        let start = Instant::now();
-        while count() < expected
-            && child.try_wait().expect("control poll").is_none()
-            && start.elapsed() < Duration::from_secs(10)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        count() == expected
-    };
     let describe = |o: &std::process::Output| {
         format!(
             "{}\n{}",
@@ -13714,7 +13734,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             String::from_utf8_lossy(&o.stderr)
         )
     };
-    let mut main = request("identity-main", &alt, "full", "30000", &[], false);
+    let mut main = request("identity-main", &alt, "full", OWNER_TIMEOUT_MS, &[], false);
     let mut expected = 2;
     let main_started = wait_marker(&mut main, expected);
     let claims = fs::read_dir(run_dir)
@@ -13751,16 +13771,23 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-command",
             altered_cmd.as_str(),
             "full",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &[][..],
             false,
         ),
-        ("identity-env", alt.as_str(), "full", "30000", &[][..], true),
+        (
+            "identity-env",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[][..],
+            true,
+        ),
         (
             "identity-scope",
             alt.as_str(),
             "scoped",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &["--relevant-paths", "src/a.txt"][..],
             false,
         ),
@@ -13768,7 +13795,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-case",
             alt.as_str(),
             "full",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &[
                 "--required-case",
                 "file=src/a.txt|case=unproven",
@@ -13781,7 +13808,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-case-format",
             alt.as_str(),
             "full",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &[
                 "--required-case",
                 "file=src/a.txt|case=unproven",
@@ -13794,7 +13821,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-case-results-a",
             alt.as_str(),
             "full",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &[
                 "--required-case",
                 "file=src/a.txt|case=unproven",
@@ -13809,7 +13836,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-case-results-b",
             alt.as_str(),
             "full",
-            "30000",
+            OWNER_TIMEOUT_MS,
             &[
                 "--required-case",
                 "file=src/a.txt|case=unproven",
@@ -13824,29 +13851,47 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
             "identity-timeout",
             alt.as_str(),
             "full",
-            "31000",
+            DISTINCT_TIMEOUT_MS,
             &[][..],
             false,
         ),
     ];
     let mut children = Vec::new();
     for (name, command, scope, timeout, opts, env_delta) in controls {
-        let mut child = request(name, command, scope, timeout, opts, env_delta);
-        expected += 1;
-        let started = wait_marker(&mut child, expected);
-        children.push((name, child, started));
+        children.push((
+            name,
+            request(name, command, scope, timeout, opts, env_delta),
+        ));
     }
+    // One shared observation deadline for the cohort, rather than independent
+    // per-child cutoffs that can misattribute late aggregate markers.
+    expected += children.len();
+    let start = Instant::now();
+    while count() < expected
+        && main.try_wait().expect("main held poll").is_none()
+        && children
+            .iter_mut()
+            .all(|(_, child)| child.try_wait().expect("cohort held poll").is_none())
+        && start.elapsed() < observe_limit
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let observed_before_release = count();
+    let cohort_held = main.try_wait().expect("main pre-release poll").is_none()
+        && children.iter_mut().all(|(_, child)| {
+            child
+                .try_wait()
+                .expect("control pre-release poll")
+                .is_none()
+        });
+    // Every marker was created by an actual unique shell, exactly once, and
+    // every requested control must still be held when the parent releases it.
+    // Always release and join before asserting, including failed observation.
     write_lf(&release, "go");
     let main_out = main.wait_with_output().expect("wait identity-main");
     let outputs: Vec<_> = children
         .into_iter()
-        .map(|(name, child, started)| {
-            (
-                name,
-                child.wait_with_output().expect("wait control"),
-                started,
-            )
-        })
+        .map(|(name, child)| (name, child.wait_with_output().expect("wait control")))
         .collect();
     assert!(
         main_started && main_out.status.success(),
@@ -13855,12 +13900,24 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     );
     assert_eq!(claim_count, 1, "one initial claim");
     assert!(!claim_token.is_empty());
-    for (name, output, started) in outputs {
-        assert!(
-            started,
-            "distinct {name} did not execute: {}",
-            describe(&output)
-        );
+    assert_eq!(
+        observed_before_release,
+        expected,
+        "all distinct command markers must be observed before release: {:?}",
+        outputs
+            .iter()
+            .map(|(name, output)| (*name, describe(output)))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        cohort_held,
+        "the owner and every distinct control must remain held until release: {:?}",
+        outputs
+            .iter()
+            .map(|(name, output)| (*name, describe(output)))
+            .collect::<Vec<_>>()
+    );
+    for (name, output) in outputs {
         if name.starts_with("identity-case") {
             assert!(
                 !output.status.success() && describe(&output).contains("VERIFY_CASE_UNPROVEN"),
@@ -13884,9 +13941,16 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     // A crash-stranded claim is simulated using the exact owner-created bytes
     // inside this fixture. Its presence does not certify completed evidence.
     fs::write(&claim_path, &claim_token).expect("simulate abandoned owner claim");
-    let abandoned = request("identity-abandoned", &alt, "full", "30000", &[], false)
-        .wait_with_output()
-        .expect("wait abandoned");
+    let abandoned = request(
+        "identity-abandoned",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait abandoned");
     assert!(
         !abandoned.status.success() && describe(&abandoned).contains("VERIFY_RUNNING"),
         "{}",
@@ -13896,9 +13960,16 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     assert_eq!(count(), expected);
     assert!(!Path::new(&format!("{run_dir}/evidence/identity-abandoned.verify")).exists());
     fs::write(&claim_path, b"malformed").expect("simulate malformed claim");
-    let malformed = request("identity-malformed", &alt, "full", "30000", &[], false)
-        .wait_with_output()
-        .expect("wait malformed");
+    let malformed = request(
+        "identity-malformed",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait malformed");
     assert!(
         !malformed.status.success() && describe(&malformed).contains("VERIFY_RUN_FAIL"),
         "{}",
@@ -13911,9 +13982,16 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     fs::create_dir(&outside).unwrap();
     write_lf(&outside.join("untouched"), "preserve");
     create_dir_link(&claim_path, &outside);
-    let linked = request("identity-linked", &alt, "full", "30000", &[], false)
-        .wait_with_output()
-        .expect("wait linked");
+    let linked = request(
+        "identity-linked",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait linked");
     assert!(
         !linked.status.success() && describe(&linked).contains("VERIFY_RUN_FAIL"),
         "{}",
@@ -13931,7 +14009,7 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     // A failed command releases its claim, but never becomes reusable PASS.
     let failure_cmd = format!("{alt}; exit 7");
     for name in ["identity-fail-a", "identity-fail-b"] {
-        let failed = request(name, &failure_cmd, "full", "30000", &[], false)
+        let failed = request(name, &failure_cmd, "full", OWNER_TIMEOUT_MS, &[], false)
             .wait_with_output()
             .expect("wait failed control");
         expected += 1;
@@ -13947,18 +14025,36 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     // fail on drift rather than certify the fresh revision.
     fs::remove_file(&release).expect("reset private tree barrier");
     let tree_cmd = format!("{alt}; echo tree-control");
-    let mut old_tree = request("identity-tree-old", &tree_cmd, "full", "30000", &[], false);
+    let mut old_tree = request(
+        "identity-tree-old",
+        &tree_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    );
     expected += 1;
     let old_started = wait_marker(&mut old_tree, expected);
     write_lf(&repo.join("src/a.txt"), "changed\n");
-    let mut new_tree = request("identity-tree-new", &tree_cmd, "full", "30000", &[], false);
+    let mut new_tree = request(
+        "identity-tree-new",
+        &tree_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    );
     expected += 1;
     let new_started = wait_marker(&mut new_tree, expected);
+    let old_held = old_tree
+        .try_wait()
+        .expect("old tree pre-release poll")
+        .is_none();
     write_lf(&release, "go");
     let old_out = old_tree.wait_with_output().expect("wait old tree");
     let new_out = new_tree.wait_with_output().expect("wait new tree");
     assert!(
-        old_started && new_started,
+        old_started && new_started && old_held,
         "{}\n{}",
         describe(&old_out),
         describe(&new_out)
@@ -13974,4 +14070,37 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
         describe(&new_out)
     );
     assert_eq!(count(), expected);
+
+    // Exercise the missed-release branch without a real safety-deadline wait.
+    // It must produce actual failed verification, never a false completed PASS.
+    fs::remove_file(&release).expect("reset private missed-release barrier");
+    let missed_release_cmd = if cfg!(windows) {
+        cmd.replace("AddSeconds(90)", "AddSeconds(0)")
+    } else {
+        cmd.replace("-lt 4500", "-lt 0")
+    };
+    assert_ne!(missed_release_cmd, cmd);
+    let missed = request(
+        "identity-missed-release",
+        &missed_release_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait missed release control");
+    expected += 1;
+    assert!(
+        !missed.status.success() && describe(&missed).contains("VERIFY_FAIL:"),
+        "{}",
+        describe(&missed)
+    );
+    let missed_receipt =
+        fs::read_to_string(format!("{run_dir}/evidence/identity-missed-release.verify"))
+            .expect("missed-release terminal receipt");
+    assert_eq!(extract_kv(&missed_receipt, "status"), Some("FAIL"));
+    assert_eq!(extract_kv(&missed_receipt, "exit_code"), Some("91"));
+    assert_eq!(count(), expected);
+    write_lf(&release, "go");
 }
