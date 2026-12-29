@@ -2949,6 +2949,7 @@ fn collect_dir_stamps_depth(
 struct RunSnapshotStamp {
     live_head: String,
     stamps: Vec<FileStamp>,
+    active_verify_claims: Vec<(String, String)>,
 }
 
 fn read_head_sha_pure_fs(git_dir: &Path, common_dir: &Path) -> Option<String> {
@@ -3023,7 +3024,11 @@ fn capture_run_snapshot_stamp_with_head(
     for dir in ["dispatches", "evidence", "approach"] {
         collect_dir_stamps(&run_dir.join(dir), dir, &mut stamps)?;
     }
-    Ok(RunSnapshotStamp { live_head, stamps })
+    Ok(RunSnapshotStamp {
+        live_head,
+        stamps,
+        active_verify_claims: super::verify::active_verification_claims(run_dir)?,
+    })
 }
 
 fn collect_review_ledgers(
@@ -7759,6 +7764,12 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         ev: EvidenceSets::default(),
     };
 
+    if !stamp_before.active_verify_claims.is_empty() {
+        eval.ev
+            .unproven
+            .push("verification-coordination:RUNNING_OR_ABANDONED".to_string());
+    }
+
     // Stage 2: Validate resume identity, research manifests, context/ledger evidence, and task proofs.
     eval.validate_identity();
     let changed_source_ids = eval.validate_research_sources();
@@ -8501,6 +8512,39 @@ mod tests {
         assert_eq!(r.watched_paths, vec!["src/a.rs", "src/b.rs"]);
         assert_eq!(r.read_only_deps, vec!["src/lib.rs"]);
         assert_eq!(r.readiness, "ready");
+    }
+
+    #[test]
+    fn v299_t009_claim_snapshot_detects_creation_change_and_removal() {
+        let (tmp, _state) = init_test_repo("runs-verify-claim-stamp");
+        let run_dir = tmp.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(tmp.join("a.txt"), "hello").unwrap();
+        git_ok(&tmp, &["add", "a.txt"]);
+        git_ok(&tmp, &["commit", "-m", "init"]);
+        let plan = run_dir.join("master-plan.md");
+        let ev = run_dir.join("evidence-index.md");
+        let path = run_dir.join(format!(".verify-active-{}.lock", "a".repeat(64)));
+        let snapshot = || capture_run_snapshot_stamp(&tmp, &run_dir, &plan, &ev);
+        let empty = snapshot().unwrap();
+        fs::write(&path, "b3-verify-active-v1:1:1.1").unwrap();
+        let first = snapshot().unwrap();
+        assert_ne!(empty, first);
+        assert_eq!(first, snapshot().unwrap());
+        fs::write(&path, "b3-verify-active-v1:1:1.2").unwrap();
+        let changed = snapshot().unwrap();
+        assert_ne!(
+            first, changed,
+            "same-length replacement must invalidate snapshot"
+        );
+        fs::write(&path, "malformed").unwrap();
+        assert!(snapshot().is_err());
+        fs::remove_file(&path).unwrap();
+        let invalid_name = run_dir.join(".verify-active-invalid.lock");
+        fs::write(&invalid_name, "b3-verify-active-v1:1:1.1").unwrap();
+        assert!(snapshot().is_err());
+        fs::remove_file(invalid_name).unwrap();
+        assert_eq!(empty, snapshot().unwrap());
     }
 
     #[test]
