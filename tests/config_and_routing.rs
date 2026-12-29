@@ -5148,8 +5148,12 @@ fn v298_r02_empty_dependency_marker_preserves_verified_enclosing_config() {
         "personal",
     );
 
-    let standalone = tmp.path.join("standalone");
+    // This subsection requires genuinely non-Git ancestry even when
+    // the containing test matrix deliberately places TMPDIR inside Git.
+    let standalone_fixture = TempDirGuard::new_non_git("v298-r02-standalone");
+    let standalone = standalone_fixture.path.join("standalone");
     fs::create_dir_all(standalone.join(".b3")).unwrap();
+    assert!(b3::git::find_git_top_level_pure_fs(&standalone).is_none());
     show(
         &standalone,
         None,
