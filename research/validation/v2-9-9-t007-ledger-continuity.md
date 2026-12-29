@@ -1,0 +1,44 @@
+# v2.9.9 T007 — Review ledger revision continuity
+
+## Baseline and disposition
+
+- Campaign baseline `97b3ad1afb6527fdb4062861bf77936067d4a997`; plan v3 worktree base `98837b5b9bf77a2e2c6c16be89c06029e492ef30`. Published Windows v2.9.8 executable SHA-256 `4775632A29A0EAAEF2D5AEC6A38C91289F968FFE0354FE8DFE7B89E7D32EBE6C` (`b3 2.9.8`). All characterization used isolated disposable Git repositories and state; no prior real ledger was changed.
+- **Normal same-base continuity: existing capability sufficient.** Explicit local branch ref stays stable while the committed snapshot advances. Small XS/LOW fixture: initial unit approval 1/5, descendant reconciliation invalidates U01, explicit fresh independent review and valid full fixture receipt restore native ledger PASS and exact-target local `PR_READY: auto_merge=disabled`, charges 2/5. A literal predecessor target refuses retargeting and exact new target merge-policy rejects the mismatch.
+- Four-unit L/MEDIUM fixture (1800 lines): initial reviewed U01–U04 + cross-unit + final=6/12. One descendant edit invalidated all four units and original full receipt; reconciliation preserved 6/12, remaining minimum=6. Fresh receipt and actual fixture review statements restored native `LEDGER_GATE_PASS` and local `PR_READY` with exact cap 12/12, chronological pass log retained (bundled cross/final cost two). Native ledger acceptance is not merge authority.
+- Historical v2.9.7-like scope/capacity/base control: advancing the independent integration base failed closed without changing ledger bytes; same-base L→XL scope growth after exact-cap completion preserved 12/12, remaining 0/minimum 6/deficit 6. Native proposal rejected growth as ineligible (same standard cap 12/4 units). Moving integration bases (T014), Bugbot budget (T015), and early capacity forecast (T016) remain separate.
+- **Fresh mandatory review defect: confirmed.** A fresh XS/CRITICAL ledger with unit review and full fixture receipt, but no required behavioral/final-review fields, incorrectly returned both standalone `LEDGER_GATE_PASS` and target-aware local `PR_READY` on baseline. Reconciled path correctly required both; standalone checker tested absence only on reconciled lineage. The formerly accepted evidence was insufficient, not an authority waiver.
+
+## Minimal implementation
+
+Use existing explicit `refs/heads/<authorized-branch>` for evolving committed campaigns; keep exact reviewed `snapshot_sha` in approval updates, immutable committed SHA for final target and fresh receipt. No new retarget operation, no automatic approval, no migration/reset. Canonical specification, hierarchical init example and research-ship reference describe this distinction.
+
+Fresh applicable init writes outstanding required behavioral dimensions as UNVERIFIED and required final review PENDING using existing native inventory guidance when no explicit values are provided. Current shared ledger checker rejects absence of mandatory fields regardless of reconciliation history. Existing validation of explicit statuses, receipt freshness, independence, specialist coverage, charging, archive identity, ancestry, reconciliation and exact-target merge-policy remains unchanged. The merge-policy consumer already uses the same ledger gate; no divergent new implementation was added. Historical complete legitimate evidence remains usable unchanged; an incomplete historical record cannot certify current readiness merely because fields are absent.
+
+## Controlled verification
+
+New native regressions use disposable real Git/CLI entry points and real small fixture receipts; no live provider, actual campaign ledger or merge mutation. Baseline RED against unchanged production: exact `v299_t007_fresh_required_review_obligations_fail_closed`, RC101, 0/1 passed, 74 filtered, actual assertion expected RC2 but received RC0 `LEDGER_GATE_PASS`. Raw SHA-256 `4426D24877EC19064A3505AA219A442109D7A8FEE24346C3D5DE79382090D1E9`. Two earlier setup attempts failed before compilation because Professional vcvars64 pointed at absent vcvarsall; corrected by using installed BuildTools, no product change. Corrected-source selector prefix `v299_t007_`: RC0, 2/2 (73 filtered), 27.41 s, raw hash `F25A4ECDB05B73456FFBD0D3CCB75BC00BDC58B42FD6B611330199E7A6EDAE07`. Direct native coverage includes missing mandatory fields, insufficient final approval despite complete coverage, committed merge-policy parity, legacy missing fields byte preservation, explicit branch exact-cap continuity, literal mismatch, stale approvals/receipts, complete history preservation.
+
+Characterization artifact digests (disposable, not project ledgers): low predecessor archive `D68457C3B6BF569D0C11A46BF0FE40CDA7E4AA7FEF8F1D925EE18FB5A8DB9E29`; CRITICAL incomplete control ledger `0F7B4970AD6CA127EDC694CC47686678DC867AF6D9C96A7B1BA59338979A89C1`; four-unit initial 6/12 archive `EA5DED4589568D934D615D4CED8CEBFF34686DBFD654E37730ACD4FDD9B0286B`; later 12/12 archive `7C9F49A349519BB13CB64A28D3FF09CF8862770C45242612CE12C9707640C4D2`. Native old/new fixture receipt identities `713FD45E04EF0B2DAFE342EB7361E6E4EAA85870024A0DF908F1FBBC51CDD976` and `6DF355EF4DB0A082A8B36550EA8F76C1E1778A692BE7E9814D7502CA7103A774`.
+
+Windows pinned Rust 1.100.0, locked/offline, two build jobs, separate target and state; raw logs are external. Strict context recheck after reducing redundant workflow wording RC0 (13,567 B always-on; 0 warnings). No causal throughput or billed-token improvement claimed by T007.
+
+
+Additional final witness and unchanged regression coverage (all RC0, 0 failed/ignored):
+
+| Selector | Outcome | Raw SHA-256 |
+|---|---|---|
+| `v299_t007_` after adding independence and incompatible-target controls | 2/2; 73 filtered; 26.25 s | `51829090F70B2B65767C8AB12EAFFBE3B029B05FB541F43EC3BD4564FC3A520E` |
+| `v297_reconcile_` | 8/8; 67 filtered; 126.30 s | `855D9BB9C6029666E3BD19D6B3C6BE91692C06303CE8D50CCB2BD34B5EF2C886` |
+| `v29_guidance_behavioral_coverage_and_final_review_gates` exact | 1/1; 74 filtered; 16.13 s | `E6D81F4DFF47156DC86429EFF2C37ECE3D1E401EAD77EB8492823B7CF2AAFD9E` |
+| `v297_capacity_proposal_preserves_ledger_and_adapt_requires_verified_growth` exact | 1/1; 74 filtered; 74.58 s | `3E86A6C735A54F63BB2FC59DCE21655BA7C83ECE88CE3703EF3DB3D4CDE7CA6B` |
+
+Existing selected preservation suites exercise same tree, stale receipt/global evidence, L→XL deficits, structural add/remove/rename/blocker lineage, interrupted/concurrent reconciliation, incompatible base/divergence, exact-cap and exhausted ledgers, partition split/merge, shared contract drift and active Bugbot preservation (not a new Bugbot mechanism). New controls additionally reject UNKNOWN or SINGLE_AGENT_LIMIT after otherwise complete fresh evidence and verify that direct merge-policy rejects both a literal old SHA and incomplete current coverage. Historical evidence remains separate.
+
+
+The complete affected `merge_policy_security` suite was executed once (30 identities): RC101, 29 passed, 1 failed, zero ignored/filtered, 350.20 s, hash `11DD5639A5D962E15C14F5074AE925F969293AB398C0408EF03C94FE53956DEE`. The existing risk-ceiling fixture relied on the corrected omission, so it could not reach its intended policy assertion. Only its two HIGH-risk fixture setups now record native required coverage and final review; the original risk-ceiling assertions are unchanged. Exact repaired selector `policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards`: RC0, 1/1, 29 filtered, 54.23 s, hash `8A4C3508875F44229021EE1B0047E6D2D8D02D929600EA905718D8E902A3A14D`. This is 29 unchanged passing cases plus one separately corrected passing case, not a fresh 30/30 run on the final test tree. No repeated full suite.
+
+Cumulative follow-up: source inspection found two analogous old fixture assumptions outside T007's initial allowed paths (`review_ledger_security_tamper_and_independence` and `f06_lifecycle_selective_replanning_and_decomposition_scenarios`). They are disclosed to Parent for narrow plan amendment, native characterization and fixture-only remediation; not silently modified or certified by task-local checks.
+
+## Rollback and ownership
+
+One T007-only source/test/docs/report change; revert scoped commit with renewed affected verification. Native existing reconciliation and historic accounting remain unchanged. Prior v2.9.7 and v2.9.8 owner exceptions expire; no policy bypass or release authority. Independent review and integrated release gates remain separate.
