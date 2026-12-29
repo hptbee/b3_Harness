@@ -99,3 +99,30 @@ New exact native selector: v298_unsupported_nested_admin_never_uses_parent_state
 | followup-msrv.log | 61D894E1C2BC43ACE5E00554E738EF0446181B82341FF49A1E8E285CC92CE0C3 | RC0, unchanged historical warning |
 
 Final follow-up source blobs: src/git.rs 8a6d3f6e36db36af1f10e39e44eb9929fb02bb5c, src/guard/paths.rs 73f0ead7b07c16245442c1d24a55899a04ed02ae, tests/state_home_worktrees.rs 4412180128a338e2bdf33f2dd9bbb54e8830bd30. These are Windows author verification results, not a substitute for the integrated T009 evidence or independent follow-up cross-review.
+
+## T003 AC4 — F13: temporary Git index racy-clean omission
+
+Plan v5 (independently reviewed, plan commit 3b094d3a7c82e52f7f59fa335eac403574894af1) adds the actual T001 Linux-discovered snapshot defect to this task. Raw T001 Linux characterization archive SHA-256 e7d057ec0196ea646da3fd4acb4e0114c71f60371aa2c73dd98bd6abf887e95b remains historical independent evidence. That natural fixture did not require custom Git stat configuration: real index sees edited content; fresh temporary-index mtime causes omission; preserving mtime restores expected blob. No performance or cache redesign is undertaken.
+
+A Git index stores per-entry stat data; Git also uses the index file's modification timestamp to decide if a seemingly unchanged entry needs a content check. Copying only index bytes into a fresh file may suppress that check, losing edits from snapshots and their derived review delta. The narrow production correction acquires the source modification time from the already-open index file, copies as before, uses Rust 1.75 FileTimes/set_times to preserve the timestamp, closes the destination, and verifies exact destination timestamp before passing it to Git. Metadata/set-time errors and timestamp rounding fail with the existing failure prefix; no silent fallback. Real index bytes and mtime are never written. Existing concurrency/atomicity semantics for mutable worktree observations are unchanged; this is not a general concurrent snapshot atomicity guarantee. Cross-filesystem timestamp precision mismatch intentionally fails closed.
+
+Deterministic Windows fixture on Git 2.47.0.windows.1 uses local-only core.trustctime=false/core.checkStat=minimal and a fixed same-second file/index timestamp pair. The file is edited with equal size and restored file mtime. Actual Git reports racy.txt as dirty, current blob 3e757656cf36eca53338e520d134963a44f793f8; old blob 3367afdbbf91e638efe983616377c60477cc6612. A deliberately naive fresh copy's add -u and write-tree retain the old blob. Exact test with unmodified predecessor 3a34d7e fails at the intended snapshot blob assertion. Corrected test passes both sensitive-exclusion modes, exact tree-to-HEAD delta path and unchanged real index. Additional native test covers missing-index unborn, staged unborn secret exclusion, clean tree parity, staged/untracked/deleted entries, forced checkpoint isolation, secret rejection and real-index identity.
+
+Actual Windows CLI witness on corrected debug binary SHA-256 A42F2E2E920CA9B2EC2BEB1666F6C683C9EB0297161800F34C1D8D80964BEC9F: guard snapshot RC0 with current blob, guard diff-scope RC0 with review_files=racy.txt and delta_files=racy.txt, real index SHA-256 8685FA8F8B2CE0913EFA5BE9A1466CFA599A598FB07028E02B5D47EF0F270576 and exact mtime unchanged. No stale result is claimed as integrated candidate evidence. Linux exact integrated execution remains with independent T001/T006/T009 platform validation.
+
+| Artifact | SHA-256 | Result |
+| --- | --- | --- |
+| snapshot-red.log | 02E93C14D901A6049A86B64B5C913A136C4816B2E6BD8B0C50448536655AD42C | RC101, intended wrong blob |
+| snapshot-green.log | 7CAD372037259F903F36C5A8A0FA6242DFF6D066C0253CF347DCB0D6A14EB063 | RC0 1/1 exact racy selector, 227 filtered |
+| snapshot-controls.log | D81C981CA7B8456D59A26388EA2FBAC102747F695327F83786B7B07CBE741F7F | RC0 2/2 new selectors, 227 filtered |
+| snapshot-git.log | 2C42B156BB60A752CFFDA585C13A556DFD0273F665DA2F2A53497C325553BAEB | RC0 20/20 git::tests, 209 filtered |
+| snapshot-cli.log | 0240BBCF46BB50554CC2CCE15C66EA7239F9DC97674DD3465A9C3FE3CDBBE3CF | actual native snapshot/delta/index identity PASS |
+| snapshot-safety.log | DB0CC9458DD19207007DA2799D7DF37968B18A751941D88E722211D793C61318 | RC0 1/1 snapshot_safety_and_ignored_b3_isolation |
+| snapshot-delta.log | 002ABA5E5579368D6EEE8AC7F61411C45A4A563DCBBA2EFC77E3DF3B927F8838 | RC0 1/1 v245_review_target_and_snapshot_identity_a01_to_a08 |
+| snapshot-blockers.log | 98A85B25CA7C703B526BBEC3E51492DD1858791CDD21A09065C412161C1C525D | RC0 1/1 pr103_r3_01_snapshot_blocker_isolation_matrix |
+| snapshot-fmt.log | E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 | RC0 |
+| snapshot-clippy.log | CD7EAC56DE5FDFDD8A3D0E34D7D20550280AD933AEDE28D04F05F9E4EF7E72D4 | RC0, library warnings denied |
+| snapshot-msrv.log | F73AEDE6F16CE039D3E3EDF2087C7A5BB2348CAD5F991EB3B7F51CE7D90CB7C3 | RC0 Rust 1.75.0 check --offline --locked --lib |
+| snapshot-msrv-tests.log | 391D521ABFD8564835223B66DFEB068C7F7A11B79DCB7531CBADC0C4AC398FBB | RC0 Rust 1.75.0 2/2 new selectors |
+
+Tests executed with Rust 1.100.0 unless explicitly marked MSRV; all selected green tests zero failed/ignored. Exact library selectors git::tests::v298_snapshot_preserves_racy_index_mtime and git::tests::v298_snapshot_copy_preserves_normal_and_unborn_index_behavior. Normalized final source blob src/git.rs 6889c882a25253954ee42b1c9995a158d27d0e73. Existing historical topology commits and evidence retained. Rollback scoped to this correction only; no real state or index mutation, no release/merge authority implied.

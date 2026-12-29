@@ -814,8 +814,39 @@ pub(crate) fn new_working_tree_oid_with_head(
             .create_new(true)
             .open(&tmp_guard.path)
             .map_err(|e| fail(format!("{fail_prefix}: failed to copy git index: {e}"), 1))?;
+        let source_mtime = src.metadata().and_then(|m| m.modified()).map_err(|e| {
+            fail(
+                format!("{fail_prefix}: failed to read git index mtime: {e}"),
+                1,
+            )
+        })?;
         std::io::copy(&mut src, &mut dst)
             .map_err(|e| fail(format!("{fail_prefix}: failed to copy git index: {e}"), 1))?;
+        // Git uses the index timestamp to detect racy-clean stat entries. A fresh
+        // timestamp on the copy can make an edited file look clean. Preserve the
+        // source timestamp exactly, or fail rather than producing an incorrect tree.
+        dst.set_times(std::fs::FileTimes::new().set_modified(source_mtime))
+            .map_err(|e| {
+                fail(
+                    format!("{fail_prefix}: failed to preserve git index mtime: {e}"),
+                    1,
+                )
+            })?;
+        drop(dst);
+        let copied_mtime = std::fs::metadata(&tmp_guard.path)
+            .and_then(|m| m.modified())
+            .map_err(|e| {
+                fail(
+                    format!("{fail_prefix}: failed to verify copied git index mtime: {e}"),
+                    1,
+                )
+            })?;
+        if copied_mtime != source_mtime {
+            return Err(fail(
+                format!("{fail_prefix}: copied git index mtime differs from source"),
+                1,
+            ));
+        }
     }
 
     let env_map = [(
@@ -2027,6 +2058,155 @@ mod tests {
             "secret leaked into tree: {listed}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v298_snapshot_preserves_racy_index_mtime() {
+        use std::fs::{self, File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let tmp = crate::guard::test_support::TempDirGuard::new("v298-racy-index");
+        let no_env: [(&str, &str); 0] = [];
+        let git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "b3"]);
+        git(&["config", "user.email", "b3@example.com"]);
+        git(&["config", "core.trustctime", "false"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "core.checkStat", "minimal"]);
+        let file = tmp.join("racy.txt");
+        let index = tmp.join(".git/index");
+        let t = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let file_time = t + Duration::from_millis(750);
+        let index_time = t + Duration::from_millis(100);
+        let set_mtime = |path: &Path, time| {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time);
+        };
+        fs::write(&file, "old\n").unwrap();
+        set_mtime(&file, file_time);
+        git(&["add", "racy.txt"]);
+        git(&["commit", "-qm", "init"]);
+        let head_blob = git(&["rev-parse", "HEAD:racy.txt"]);
+        // The cached stat still matches, but Git must content-check same-second
+        // index entries whose mtime is newer than the index's mtime.
+        fs::write(&file, "new\n").unwrap();
+        set_mtime(&file, file_time);
+        set_mtime(&index, index_time);
+        let bytes = fs::read(&index).unwrap();
+        let actual = git(&["hash-object", "racy.txt"]);
+        assert_ne!(head_blob, actual);
+        assert_eq!(git(&["diff", "--name-only", "HEAD", "--"]), "racy.txt");
+        let naive = tmp.join("naive.index");
+        fs::write(&naive, &bytes).unwrap();
+        assert!(fs::metadata(&naive).unwrap().modified().unwrap() > file_time);
+        let naive_env = [(
+            OsString::from("GIT_INDEX_FILE"),
+            naive.as_os_str().to_os_string(),
+        )];
+        let naive_git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &naive_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        naive_git(&["add", "-u"]);
+        let naive_tree = naive_git(&["write-tree"]);
+        assert_eq!(
+            git(&["rev-parse", &format!("{naive_tree}:racy.txt")]),
+            head_blob
+        );
+        fs::remove_file(naive).unwrap();
+        for excluded in [false, true] {
+            let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", excluded).unwrap();
+            assert_eq!(git(&["rev-parse", &format!("{tree}:racy.txt")]), actual);
+            assert_eq!(
+                git(&["diff", "--name-only", "HEAD", &tree, "--"]),
+                "racy.txt"
+            );
+            assert_eq!(fs::read(&index).unwrap(), bytes);
+            assert_eq!(
+                fs::metadata(&index).unwrap().modified().unwrap(),
+                index_time
+            );
+        }
+    }
+
+    #[test]
+    fn v298_snapshot_copy_preserves_normal_and_unborn_index_behavior() {
+        let tmp = crate::guard::test_support::TempDirGuard::new("v298-index-controls");
+        let no_env: [(&str, &str); 0] = [];
+        let git = |args: &[&str]| {
+            let out = run_git(&tmp, args, &no_env, None).unwrap();
+            assert_eq!(out.exit_code, 0, "{args:?}: {}", git_err_detail(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "b3"]);
+        git(&["config", "user.email", "b3@example.com"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let index = tmp.join(".git/index");
+        let assert_index = |bytes: &[u8], mtime| {
+            assert_eq!(std::fs::read(&index).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&index).unwrap().modified().unwrap(),
+                mtime
+            );
+        };
+        std::fs::write(tmp.join("unborn.txt"), "unborn\n").unwrap();
+        assert!(!index.exists());
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(git(&["ls-tree", "-r", "--name-only", &tree]), "unborn.txt");
+        assert!(!index.exists());
+        std::fs::write(tmp.join(".env"), "test-secret\n").unwrap();
+        git(&["add", "unborn.txt", ".env"]);
+        let bytes = std::fs::read(&index).unwrap();
+        let mtime = std::fs::metadata(&index).unwrap().modified().unwrap();
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(git(&["ls-tree", "-r", "--name-only", &tree]), "unborn.txt");
+        assert_index(&bytes, mtime);
+        git(&["rm", "--cached", ".env"]);
+        std::fs::remove_file(tmp.join(".env")).unwrap();
+        std::fs::write(tmp.join("deleted.txt"), "delete\n").unwrap();
+        git(&["add", "deleted.txt"]);
+        git(&["commit", "-qm", "initial"]);
+        let head_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        assert_eq!(
+            new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", false).unwrap(),
+            head_tree
+        );
+        std::fs::write(tmp.join("staged.txt"), "staged\n").unwrap();
+        git(&["add", "staged.txt"]);
+        std::fs::write(tmp.join("untracked.txt"), "untracked\n").unwrap();
+        std::fs::remove_file(tmp.join("deleted.txt")).unwrap();
+        std::fs::create_dir_all(tmp.join(".b3/ship")).unwrap();
+        std::fs::write(tmp.join(".b3/ship/control.md"), "checkpoint\n").unwrap();
+        git(&["add", "-f", ".b3/ship/control.md"]);
+        let bytes = std::fs::read(&index).unwrap();
+        let mtime = std::fs::metadata(&index).unwrap().modified().unwrap();
+        let tree = new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", true).unwrap();
+        assert_eq!(
+            git(&["ls-tree", "-r", "--name-only", &tree]),
+            "staged.txt\nunborn.txt\nuntracked.txt"
+        );
+        for file in ["staged.txt", "unborn.txt", "untracked.txt"] {
+            assert_eq!(
+                git(&["rev-parse", &format!("{tree}:{file}")]),
+                git(&["hash-object", file])
+            );
+        }
+        assert_index(&bytes, mtime);
+        std::fs::write(tmp.join(".env"), "different-test-secret\n").unwrap();
+        assert!(new_working_tree_oid(&tmp, "SNAPSHOT_FAIL", false).is_err());
+        assert_index(&bytes, mtime);
     }
 
     #[test]
