@@ -7074,6 +7074,78 @@ fn verify_execution_claim_key(
     Ok(hasher.finalize_hex())
 }
 
+const ACTIVE_CLAIM_PREFIX: &str = ".verify-active-";
+
+fn valid_active_claim_token(s: &str) -> bool {
+    let Some((nanos, suffix)) = s
+        .strip_prefix("b3-verify-active-v1:")
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    nanos.parse::<u128>().is_ok()
+        && suffix
+            .split_once('.')
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+}
+
+/// Read-only run-local observations, not evidence of PID liveness or task
+/// completion. The token digest participates in snapshot consistency only.
+pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, String)>, B3Error> {
+    const MAX_CLAIMS: usize = 4096;
+    if !is_safe_existing_nonlink_dir(run_dir) {
+        return Err(fail(
+            "RUN_CHECK_FAIL: unsafe active verification claim directory",
+            2,
+        ));
+    }
+    let invalid = || {
+        fail(
+            "RUN_CHECK_FAIL: unsafe or malformed active verification claim",
+            2,
+        )
+    };
+    let entries = std::fs::read_dir(run_dir).map_err(|_| {
+        fail(
+            "RUN_CHECK_FAIL: cannot inspect active verification claims",
+            2,
+        )
+    })?;
+    let mut claims = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| invalid())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.to_ascii_lowercase().starts_with(ACTIVE_CLAIM_PREFIX) {
+            continue;
+        }
+        let key = name
+            .strip_prefix(ACTIVE_CLAIM_PREFIX)
+            .and_then(|s| s.strip_suffix(".lock"))
+            .filter(|s| is_hex64_lower(s))
+            .ok_or_else(invalid)?;
+        if claims.len() >= MAX_CLAIMS {
+            return Err(fail(
+                "RUN_CHECK_FAIL: active verification claim limit exceeded",
+                2,
+            ));
+        }
+        let path = entry.path();
+        if crate::fs::has_reparse_in_path_steps(run_dir, &path) {
+            return Err(invalid());
+        }
+        let token = crate::fs::read_small_nonlink_file(&path)
+            .filter(|s| valid_active_claim_token(s))
+            .ok_or_else(invalid)?;
+        claims.push((
+            key.to_string(),
+            crate::fs::sha256_bytes_hex(token.as_bytes()),
+        ));
+    }
+    claims.sort_unstable();
+    Ok(claims)
+}
+
 /// A fail-closed, per-run execution claim, held through terminal receipt
 /// publication. The short namespace mutation lock is held only for acquisition;
 /// unrelated verification identities may execute without serializing the run.
@@ -7084,7 +7156,7 @@ struct VerifyExecutionClaim {
 
 impl VerifyExecutionClaim {
     fn acquire(run_dir: &Path, key: &str) -> Result<Self, B3Error> {
-        let path = run_dir.join(format!(".verify-active-{key}.lock"));
+        let path = run_dir.join(format!("{ACTIVE_CLAIM_PREFIX}{key}.lock"));
         if !is_safe_existing_nonlink_dir(run_dir)
             || crate::fs::has_reparse_in_path_steps(run_dir, &path)
         {
@@ -7121,18 +7193,9 @@ impl VerifyExecutionClaim {
                 Ok(Self { path, token })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if crate::fs::read_small_nonlink_file(&path).is_some_and(|s| {
-                    let Some((nanos, suffix)) = s
-                        .strip_prefix("b3-verify-active-v1:")
-                        .and_then(|s| s.split_once(':'))
-                    else {
-                        return false;
-                    };
-                    nanos.parse::<u128>().is_ok()
-                        && suffix.split_once('.').is_some_and(|(pid, seq)| {
-                            pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
-                        })
-                }) {
+                if crate::fs::read_small_nonlink_file(&path)
+                    .is_some_and(|s| valid_active_claim_token(&s))
+                {
                     Err(fail(
                         "VERIFY_RUNNING: equivalent execution is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery",
                         2,

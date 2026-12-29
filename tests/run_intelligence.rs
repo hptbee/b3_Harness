@@ -23103,3 +23103,138 @@ fn pr102_r5_sibling_lifecycle_research_reuse_paths_and_peer_worktree_spool() {
         "expected VERIFY_INPUT_MUTATED: {out} {err}"
     );
 }
+
+#[test]
+fn v299_t009_active_claim_resume_visibility() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let h = RunHarness::new("ri-t009", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Verification coordination",
+        "1",
+        &[("T001", "", "src/t1.rs", "t1")],
+    ));
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&base, "1"),
+        pending_row(
+            "T001",
+            &h.repo_str(),
+            &base,
+            "src/t1.rs",
+            &h.task_fp("T001")
+        )
+    ));
+    const ATTENTION: &str = "verification-coordination:RUNNING_OR_ABANDONED";
+    let claim = h
+        .run_dir
+        .join(format!(".verify-active-{}.lock", "a".repeat(64)));
+    let token = "b3-verify-active-v1:1:1.1";
+    let inspect = || {
+        let (rc, out, err) = h.run_check_extra(&h.repo, &[]);
+        assert_eq!(rc, 2, "{out}\n{err}");
+        assert!(out.contains(ATTENTION), "{out}\n{err}");
+        let (rc, _, out) = h.run_check_json(&[]);
+        assert_eq!(rc, 2, "{out}");
+        assert!(out.contains(ATTENTION), "{out}");
+        for args in [&[][..], &["--format", "json"][..]] {
+            let (rc, out, err) = h.run_resume(args);
+            assert_eq!(rc, 2, "{out}\n{err}");
+            assert!(out.contains(ATTENTION), "{out}\n{err}");
+            assert!(!out.contains("b3-verify-active-v1:"), "{out}");
+        }
+    };
+    write_lf(&claim, token);
+    inspect();
+    assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    inspect();
+    fs::remove_file(&claim).unwrap();
+    let (_, out, _) = h.run_check_extra(&h.repo, &[]);
+    assert!(!out.contains(ATTENTION), "{out}");
+
+    // A real owner waits on an explicit release marker. No timing-only overlap.
+    let marker = h.tmp.path.join("verify-start");
+    let release = h.tmp.path.join("verify-release");
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"go");
+        }
+    }
+    let _release = ReleaseOnDrop(&release);
+    let m = marker.to_string_lossy().replace('\\', "/");
+    let g = release.to_string_lossy().replace('\\', "/");
+    let cmd = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(90); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; Write-Output 'ok'", m.replace('\'', "''"), g.replace('\'', "''"), g.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 4500 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok", m.replace('\'', "'\\''"), g.replace('\'', "'\\''"), g.replace('\'', "'\\''"))
+    };
+    let receipt = h.run_dir.join("evidence/owner.verify");
+    let spawn = |receipt: &Path| {
+        Command::new(common::b3_bin())
+            .args([
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &h.repo_str(),
+                "--verify-cmd",
+                &cmd,
+                "--receipt-path",
+                receipt.to_str().unwrap(),
+                "--scope",
+                "full",
+                "--reuse-from",
+                "auto",
+                "--timeout-ms",
+                "120000",
+            ])
+            .env("B3_STATE_DIR", &h.state_dir)
+            .env("B3_HOME", RunHarness::b3_home_str())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut owner = spawn(&receipt);
+    let start = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && start.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.exists() && owner.try_wait().unwrap().is_none(),
+        "owner did not reach barrier"
+    );
+    assert!(!receipt.exists(), "active work cannot create PASS receipt");
+    inspect();
+    assert!(
+        owner.try_wait().unwrap().is_none(),
+        "owner exited before release"
+    );
+    write_lf(&release, "go");
+    let output = owner.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let (_, out, _) = h.run_check_extra(&h.repo, &[]);
+    assert!(!out.contains(ATTENTION), "{out}");
+    let reused = spawn(&h.run_dir.join("evidence/reused.verify"))
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        reused.status.success()
+            && String::from_utf8_lossy(&reused.stdout).contains("VERIFY_REUSED"),
+        "{reused:?}"
+    );
+
+    write_lf(&claim, "malformed");
+    let (rc, out, err) = h.run_check_extra(&h.repo, &[]);
+    assert_ne!(rc, 0, "{out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("malformed active verification claim"),
+        "{out}\n{err}"
+    );
+    assert_eq!(fs::read_to_string(&claim).unwrap(), "malformed");
+}
