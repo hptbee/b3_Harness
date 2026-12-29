@@ -66,12 +66,12 @@
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "AI Coding Agent Harness",
         "operatingSystem": "Windows, Linux, macOS",
-        "softwareVersion": "2.9.4",
-        "datePublished": "2026-12-24",
+        "softwareVersion": "2.9.7",
+        "datePublished": "2026-12-29",
         "description": "Host-neutral AI coding agent meta-harness bringing structured engineering workflows, adaptive orchestration, deterministic verification, and intelligent context management to Cursor, Codex, Claude Code, and Antigravity.",
         "url": "https://hptbee.github.io/b3_Harness/",
         "codeRepository": "https://github.com/hptbee/b3_Harness",
-        "downloadUrl": "https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4",
+        "downloadUrl": "https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7",
         "releaseNotes": "https://github.com/hptbee/b3_Harness/blob/main/CHANGELOG.md",
         "license": "https://opensource.org/licenses/MIT",
         "image": "https://hptbee.github.io/b3_Harness/assets/og-image.png",
@@ -159,7 +159,7 @@
       <div class="hero-grid-bg" aria-hidden="true"></div>
       <div class="container">
         <div class="hero-top">
-          <p class="hero-meta-line">AI Coding Agent Meta-Harness &middot; <span>v2.9.4</span> &middot; Zero-Dependency Rust Core</p>
+          <p class="hero-meta-line">AI Coding Agent Meta-Harness &middot; <span>v2.9.7</span> &middot; Zero-Dependency Rust Core</p>
           <h1>Intelligence in Execution.<span class="h1-accent">Determinism in Engineering.</span></h1>
           <p class="hero-desc">
             B3 Harness brings structured engineering workflows, adaptive orchestration, deterministic verification, and intelligent context management to AI coding agents.
@@ -1850,7 +1850,7 @@ b3 context measure --strict"><span class="t-p">&gt;</span> /b3-audit inspect src
         <div class="bench-block">
           <div class="bench-head">
             <h3>Measured deterministic baseline</h3>
-            <span class="badge badge-emerald">Measured &middot; v2.9.4</span>
+            <span class="badge badge-emerald">Measured &middot; v2.9.7</span>
           </div>
           <div class="metric-strip">
             <div class="metric">
@@ -1919,7 +1919,7 @@ b3 context measure --strict"><span class="t-p">&gt;</span> /b3-audit inspect src
             <span class="badge badge-muted">Unmeasured &middot; NOT claimed results</span>
           </div>
           <p class="bench-desc">
-            Tracked in <a href="https://github.com/hptbee/b3_Harness/blob/main/docs/roadmap.md" rel="noopener"><code>docs/roadmap.md</code></a> (proposed <code>v2.9.7</code> milestone) awaiting matched multi-module measurement. None are claimed as achieved results.
+            Tracked in <a href="https://github.com/hptbee/b3_Harness/blob/main/docs/roadmap.md" rel="noopener"><code>docs/roadmap.md</code></a> (original <code>v2.9.7</code> hypotheses). The <a href="https://github.com/hptbee/b3_Harness/blob/main/research/validation/v2-9-7-extension-pilot-results.md" rel="noopener">v2.9.7 public comparison</a> tied at 4/4 accepted per arm; matched multi-module lifecycle measurement remains outstanding. None of these targets are claimed as achieved results.
           </p>
           <div class="target-grid">
             <div class="target-item"><strong>&ge; 85%</strong><span>First-pass acceptance target</span></div>
@@ -1948,53 +1948,81 @@ b3 context measure --strict"><span class="t-p">&gt;</span> /b3-audit inspect src
               <h3>1. Install the native <code>b3</code> binary</h3>
               <span class="qs-step-meta">SHA-256 verified bootstrapper or source build</span>
             </div>
-            <p>Build from source on any platform supporting Rust 1.75+, or use the zero-Rust bootstrapper with release checksum verification.</p>
+            <p>Install the <a href="https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7" rel="noopener">v2.9.7 release</a> from the matching pinned checkout. Windows x64 has a checksum-verified prebuilt executable; Linux and macOS must build from source. Use the following commands in the same shell as activation; restore <code>B3_HOME</code> and the selected binary directory on PATH in new shells. See <a href="https://github.com/hptbee/b3_Harness/blob/main/adapters/README.md#release-availability" rel="noopener">canonical installation and upgrade guidance</a>.</p>
 
             <div class="tab-list" role="tablist" aria-label="Install method">
-              <button class="tab-btn" type="button" role="tab" id="tab-src" aria-controls="panel-src" aria-selected="true">Build from source</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-src" aria-controls="panel-src" aria-selected="true">Windows (source)</button>
               <button class="tab-btn" type="button" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="false">Windows (prebuilt)</button>
-              <button class="tab-btn" type="button" role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="false">Linux / macOS</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="false">Linux / macOS (source)</button>
             </div>
 
             <div id="panel-src" class="tab-panel" role="tabpanel" aria-labelledby="tab-src">
-              <p class="nojs-label">Build from source (Linux, macOS, Windows &mdash; Rust 1.75+):</p>
+              <p class="nojs-label">Build from source on Windows (PowerShell, trusted Rust 1.75+ toolchain):</p>
               <div class="terminal">
                 <div class="terminal-bar">
-                  <span class="terminal-title">shell &mdash; clone &amp; build</span>
+                  <span class="terminal-title">powershell &mdash; pinned clone &amp; build</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-install-src" aria-label="Copy source build commands">Copy</button>
                 </div>
-                <pre id="cmd-install-src">git clone https://github.com/hptbee/b3_Harness.git
-cd b3_Harness
-cargo build --release --locked
-./target/release/b3 --version</pre>
+                <pre id="cmd-install-src">git clone --depth 1 --branch v2.9.7 https://github.com/hptbee/b3_Harness.git b3_Harness-v2.9.7
+if ($LASTEXITCODE) { throw 'Clone failed' }
+Set-Location b3_Harness-v2.9.7
+$expected = '6e0523afe25e037a76e74c4488ae7110a3fdc35f'
+if ((git rev-parse HEAD) -ne $expected -or (git rev-parse 'refs/tags/v2.9.7^{commit}') -ne $expected -or (git status --porcelain --untracked-files=all --ignored)) { throw 'Expected clean pinned release' }
+$env:B3_HOME = (Get-Location).Path
+$hostTriple = ((rustc -vV | Select-String '^host: ').Line -replace '^host: ', '')
+if (-not $hostTriple) { throw 'Rust host unavailable' }
+$buildDir = Join-Path $env:TEMP ('b3-build-v2.9.7-' + [Guid]::NewGuid().ToString('N'))
+cargo build --release --locked --target $hostTriple --target-dir $buildDir
+if ($LASTEXITCODE) { throw 'Build failed' }
+$binDir = Join-Path $buildDir "$hostTriple\release"
+$env:PATH = "$binDir;$env:PATH"
+if ((&amp; (Join-Path $binDir 'b3.exe') --version) -ne 'b3 2.9.7') { throw 'Unexpected b3 version' }</pre>
               </div>
             </div>
 
             <div id="panel-win" class="tab-panel" role="tabpanel" aria-labelledby="tab-win">
-              <p class="nojs-label">Windows PowerShell (verified v2.9.4 prebuilt):</p>
+              <p class="nojs-label">Windows x64 PowerShell (verified v2.9.7 prebuilt):</p>
               <div class="terminal">
                 <div class="terminal-bar">
                   <span class="terminal-title">powershell &mdash; scripts/bootstrap-b3.ps1</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-install-win" aria-label="Copy Windows bootstrap command">Copy</button>
                 </div>
-                <pre id="cmd-install-win">git clone https://github.com/hptbee/b3_Harness.git
-cd b3_Harness
-.\scripts\bootstrap-b3.ps1 -Version v2.9.4
-.\target\release\b3.exe --version</pre>
+                <pre id="cmd-install-win">git clone --depth 1 --branch v2.9.7 https://github.com/hptbee/b3_Harness.git b3_Harness-v2.9.7
+if ($LASTEXITCODE) { throw 'Clone failed' }
+Set-Location b3_Harness-v2.9.7
+$expected = '6e0523afe25e037a76e74c4488ae7110a3fdc35f'
+if ((git rev-parse HEAD) -ne $expected -or (git rev-parse 'refs/tags/v2.9.7^{commit}') -ne $expected -or (git status --porcelain --untracked-files=all --ignored)) { throw 'Expected clean pinned release' }
+$env:B3_HOME = (Get-Location).Path
+.\scripts\bootstrap-b3.ps1 -Version v2.9.7
+if ($LASTEXITCODE) { throw 'Bootstrap failed' }
+$binDir = Join-Path $env:B3_HOME 'target\release'
+$env:PATH = "$binDir;$env:PATH"
+if ((&amp; (Join-Path $binDir 'b3.exe') --version) -ne 'b3 2.9.7') { throw 'Unexpected b3 version' }</pre>
               </div>
             </div>
 
             <div id="panel-unix" class="tab-panel" role="tabpanel" aria-labelledby="tab-unix">
-              <p class="nojs-label">Linux / macOS Bash bootstrapper (supports offline --release-dir):</p>
+              <p class="nojs-label">Linux / macOS Bash source build (no prebuilt binary; macOS native NOT_VERIFIED):</p>
               <div class="terminal">
                 <div class="terminal-bar">
-                  <span class="terminal-title">bash &mdash; scripts/bootstrap-b3.sh</span>
-                  <button class="copy-btn" type="button" data-copy-target="cmd-install-unix" aria-label="Copy Bash bootstrap command">Copy</button>
+                  <span class="terminal-title">bash &mdash; pinned clone &amp; build</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-install-unix" aria-label="Copy Linux/macOS source build commands">Copy</button>
                 </div>
-                <pre id="cmd-install-unix"># Download matching release triple (or pass --release-dir DIR)
-./scripts/bootstrap-b3.sh --version latest --dry-run
-./scripts/bootstrap-b3.sh --version latest
-./target/release/b3 --version</pre>
+                <pre id="cmd-install-unix">set -euo pipefail
+export B3_HOME="$HOME/.local/share/b3_Harness-v2.9.7"
+mkdir -p "$(dirname "$B3_HOME")"
+git clone --depth 1 --branch v2.9.7 https://github.com/hptbee/b3_Harness.git "$B3_HOME"
+expected=6e0523afe25e037a76e74c4488ae7110a3fdc35f
+[[ "$(git -C "$B3_HOME" rev-parse HEAD)" == "$expected" ]]
+[[ "$(git -C "$B3_HOME" rev-parse 'refs/tags/v2.9.7^{commit}')" == "$expected" ]]
+[[ -z "$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)" ]]
+host=$(rustc -vV | awk '/^host: / { print $2 }')
+[[ -n "$host" ]]
+build_dir=$(mktemp -d "$HOME/.local/share/b3-build-v2.9.7.XXXXXXXX")
+(cd "$B3_HOME" &amp;&amp; cargo build --release --locked --target "$host" --target-dir "$build_dir")
+bin="$build_dir/$host/release/b3"
+[[ "$("$bin" --version)" == 'b3 2.9.7' ]]
+export PATH="$build_dir/$host/release:$PATH"</pre>
               </div>
             </div>
           </article>
@@ -2116,7 +2144,7 @@ b3 guard check-worktree --health</pre>
             <span class="doc-path">docs/evaluation.md &rarr;</span>
           </a>
           <a class="doc-link" href="https://github.com/hptbee/b3_Harness/blob/main/docs/roadmap.md" rel="noopener">
-            <div><h3>Roadmap &amp; Governance</h3><p>Post-v2.9.4 milestones toward v3.0 Stable and guardrails.</p></div>
+            <div><h3>Roadmap &amp; Governance</h3><p>Completed v2.9.7, proposed milestones toward v3.0 Stable, and guardrails.</p></div>
             <span class="doc-path">docs/roadmap.md &rarr;</span>
           </a>
         </div>
@@ -2124,19 +2152,19 @@ b3 guard check-worktree --health</pre>
         <article id="releases" class="release-band">
           <div>
             <div class="release-title-row">
-              <h3>B3 Native CLI v2.9.4</h3>
+              <h3>B3 Native CLI v2.9.7</h3>
               <span class="badge badge-emerald">Latest Stable</span>
             </div>
-            <p class="release-meta">Published 2026-12-24 &middot; Commit a6447eb &middot; Rust 1.75 MSRV</p>
+            <p class="release-meta">Published 2026-12-29 &middot; Commit 6e0523af &middot; Rust 1.75 MSRV</p>
             <ul class="release-list">
-              <li>Consolidates the v2.9.3 reliability line (<code>#108</code>&ndash;<code>#114</code>): reliability test foundation, unified evidence lifecycle and dispatch attempt identity, typed lifecycle transitions, canonical serialization, and parse-once hot paths.</li>
-              <li>Pre-v3.0 integration hardening (<code>#115</code>): first-hop reuse read freshness, wave admission, context resolution, cache reuse, ledger state, and hook installation boundaries.</li>
-              <li>Verified on Windows (<code>x86_64-pc-windows-msvc</code>) with <code>cargo fmt</code>, strict <code>clippy</code>, full test suite, and <code>b3 context measure --strict</code> (<code>13,567 B</code>, <code>0</code> warnings).</li>
+              <li>Root Cause &amp; Recurrence Prevention: intent-first risk promotion, lexical JS/TS navigation and conservative impact closure, semantic sibling checks and per-finding regression evidence.</li>
+              <li>Frozen independent review cohorts, native review ledger reconciliation and bounded Adaptive Review Budget for verified scope growth. Existing review, accounting and authorization safeguards remain; see the <a href="https://github.com/hptbee/b3_Harness/pull/178" rel="noopener">release audit</a>.</li>
+              <li>Exact release SHA: Windows 846/846 and Linux 861/861 native tests and SHA-bound release proofs passed, context 13,567 B / 0 warnings; 61/61 post-publication and 6/6 anonymous download checks passed. macOS native NOT_VERIFIED (v2.9.7-only owner deferral), optional live IDE workflows NOT_VERIFIED and hosted Actions deferred. No causal quality, recurrence or efficiency gain demonstrated.</li>
             </ul>
           </div>
 
           <div class="release-actions">
-            <a class="btn btn-primary" href="https://github.com/hptbee/b3_Harness/releases/tag/v2.9.4" rel="noopener">View v2.9.4 Release</a>
+            <a class="btn btn-primary" href="https://github.com/hptbee/b3_Harness/releases/tag/v2.9.7" rel="noopener">View v2.9.7 Release</a>
             <a class="btn btn-secondary" href="https://github.com/hptbee/b3_Harness/releases" rel="noopener">All GitHub Releases</a>
             <a class="btn btn-secondary" href="https://github.com/hptbee/b3_Harness/blob/main/CHANGELOG.md" rel="noopener">Read CHANGELOG.md</a>
             <p>Prebuilt binary attached for Windows x86_64 with <code>SHA256SUMS.txt</code>. Linux and macOS build from source with <code>cargo build --release --locked</code>.</p>
