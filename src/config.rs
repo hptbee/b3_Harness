@@ -2846,38 +2846,37 @@ fn load_project_config_template(repo_root: &Path) -> String {
 // explicit, bounded failure until the owner has confirmed it is safe to remove.
 const CONFIG_WRITE_LOCK: &str = ".b3-config.write-lock";
 
-struct ConfigLockPath {
-    path: PathBuf,
-    created_parent: bool,
-}
+#[derive(Default)]
+struct CreatedConfigDirs(Vec<PathBuf>);
 
-impl Drop for ConfigLockPath {
+impl Drop for CreatedConfigDirs {
     fn drop(&mut self) {
-        // Creating a directory solely to guard an absent validation layer
-        // must not leave an empty .b3 discovery marker on ordinary completion.
-        // This is non-recursive and only attempts a directory we created.
-        if self.created_parent {
-            if let Some(parent) = self.path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+        // Only remove directories we actually created, after every lock in
+        // this transaction has been released. Never remove contents.
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir(dir);
         }
     }
 }
 
 pub(crate) struct ConfigMutationGuard {
-    location: ConfigLockPath,
+    path: PathBuf,
     token: String,
+    _created_dirs: std::sync::Arc<CreatedConfigDirs>,
 }
 
 impl Drop for ConfigMutationGuard {
     fn drop(&mut self) {
-        if crate::fs::read_small_nonlink_file(&self.location.path).as_deref() == Some(&self.token) {
-            let _ = fs::remove_file(&self.location.path);
+        if crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token) {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn config_mutation_lock_path(dest: &Path) -> Result<ConfigLockPath, B3Error> {
+fn config_mutation_lock_path(
+    dest: &Path,
+    created: &mut CreatedConfigDirs,
+) -> Result<PathBuf, B3Error> {
     if dest
         .file_name()
         .and_then(|name| name.to_str())
@@ -2900,33 +2899,30 @@ fn config_mutation_lock_path(dest: &Path) -> Result<ConfigLockPath, B3Error> {
     let parent = dest
         .parent()
         .ok_or_else(|| fail("CONFIG_FAIL: configuration has no parent directory", 1))?;
-    let mut created_parent = false;
-    if !parent.is_dir() {
-        match fs::create_dir(parent) {
-            Ok(()) => created_parent = true,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && parent.is_dir() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // For a custom config under a not-yet-existing directory tree,
-                // retain the same parent creation behavior as ordinary writes.
-                fs::create_dir_all(parent).map_err(|e| {
-                    fail(
-                        format!("CONFIG_FAIL: cannot create {}: {e}", parent.display()),
-                        1,
-                    )
-                })?;
-            }
+    // Track each successful directory creation individually. Existing
+    // directories and other writers' concurrent creations are not ours.
+    let missing: Vec<_> = parent.ancestors().take_while(|p| !p.is_dir()).collect();
+    for dir in missing.into_iter().rev() {
+        if path_has_reparse(dir) {
+            return Err(fail(
+                format!(
+                    "CONFIG_FAIL: refusing symlink/reparse config directory {}",
+                    dir.display()
+                ),
+                1,
+            ));
+        }
+        match fs::create_dir(dir) {
+            Ok(()) => created.0.push(dir.to_path_buf()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
             Err(e) => {
                 return Err(fail(
-                    format!("CONFIG_FAIL: cannot create {}: {e}", parent.display()),
+                    format!("CONFIG_FAIL: cannot create {}: {e}", dir.display()),
                     1,
                 ));
             }
         }
     }
-    let mut location = ConfigLockPath {
-        path: parent.join(CONFIG_WRITE_LOCK),
-        created_parent,
-    };
     if path_has_reparse(dest) {
         return Err(fail(
             format!(
@@ -2947,13 +2943,15 @@ fn config_mutation_lock_path(dest: &Path) -> Result<ConfigLockPath, B3Error> {
     })?;
     #[cfg(windows)]
     let canonical = PathBuf::from(crate::fs::normalize_abs_path_str(&canonical));
-    location.path = canonical.join(CONFIG_WRITE_LOCK);
-    Ok(location)
+    Ok(canonical.join(CONFIG_WRITE_LOCK))
 }
 
 impl ConfigMutationGuard {
-    fn acquire(location: ConfigLockPath) -> Result<Self, B3Error> {
-        let path = &location.path;
+    fn acquire(
+        path: PathBuf,
+        created_dirs: std::sync::Arc<CreatedConfigDirs>,
+    ) -> Result<Self, B3Error> {
+        let path_ref = &path;
         let token = format!(
             "{}-{}\n",
             crate::fs::next_tmp_suffix(),
@@ -2963,7 +2961,7 @@ impl ConfigMutationGuard {
                 .unwrap_or(0)
         );
         for _ in 0..200 {
-            match fs::symlink_metadata(path) {
+            match fs::symlink_metadata(path_ref) {
                 Ok(m) if !m.is_file() || is_reparse_or_symlink_meta(&m) => {
                     return Err(fail(
                         format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
@@ -2988,17 +2986,21 @@ impl ConfigMutationGuard {
                     ));
                 }
             }
-            if path_has_reparse(path) {
+            if path_has_reparse(path_ref) {
                 return Err(fail(
                     format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
                     1,
                 ));
             }
-            match OpenOptions::new().write(true).create_new(true).open(path) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path_ref)
+            {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(token.as_bytes()) {
                         drop(f);
-                        let _ = fs::remove_file(path);
+                        let _ = fs::remove_file(path_ref);
                         return Err(fail(
                             format!(
                                 "CONFIG_FAIL: cannot write config lock {}: {e}",
@@ -3007,7 +3009,11 @@ impl ConfigMutationGuard {
                             1,
                         ));
                     }
-                    return Ok(Self { location, token });
+                    return Ok(Self {
+                        path,
+                        token,
+                        _created_dirs: created_dirs,
+                    });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 #[cfg(windows)]
@@ -3040,25 +3046,17 @@ impl ConfigMutationGuard {
 pub(crate) fn acquire_config_mutation_locks(
     targets: &[&Path],
 ) -> Result<Vec<ConfigMutationGuard>, B3Error> {
+    let mut created = CreatedConfigDirs::default();
     let mut paths = targets
         .iter()
-        .map(|path| config_mutation_lock_path(path))
+        .map(|path| config_mutation_lock_path(path, &mut created))
         .collect::<Result<Vec<_>, _>>()?;
-    paths.sort_by(|a, b| a.path.cmp(&b.path));
-    // A duplicate path can carry the only proof that we created its parent;
-    // move that ownership into the retained path rather than dropping it.
-    let mut unique: Vec<ConfigLockPath> = Vec::with_capacity(paths.len());
-    for mut path in paths {
-        if let Some(last) = unique.last_mut().filter(|last| last.path == path.path) {
-            last.created_parent |= path.created_parent;
-            path.created_parent = false;
-        } else {
-            unique.push(path);
-        }
-    }
-    unique
+    paths.sort();
+    paths.dedup();
+    let created = std::sync::Arc::new(created);
+    paths
         .into_iter()
-        .map(ConfigMutationGuard::acquire)
+        .map(|path| ConfigMutationGuard::acquire(path, created.clone()))
         .collect()
 }
 
@@ -3936,6 +3934,29 @@ mod tests {
             !nested.exists(),
             "empty directory created only for the lock must be removed"
         );
+        // Cleanup is transaction-scoped, not per lock: a shared ancestor
+        // must be removed only after its descendant lock has been dropped.
+        let deep = nested.join("deep").join("config.toml");
+        let locks = acquire_config_mutation_locks(&[&first, &deep]).unwrap();
+        assert_eq!(locks.len(), 2);
+        drop(locks);
+        assert!(!nested.exists());
+
+        // An invalid later target fails the whole acquisition and cleans
+        // every directory created before the failure.
+        let invalid = root.join(CONFIG_WRITE_LOCK);
+        assert!(acquire_config_mutation_locks(&[&deep, &invalid]).is_err());
+        assert!(!nested.exists());
+
+        // A successful write (or foreign content) protects its containing
+        // directory and ancestors from nonrecursive cleanup.
+        let locks = acquire_config_mutation_locks(&[&deep]).unwrap();
+        fs::write(&deep, "keep").unwrap();
+        drop(locks);
+        assert_eq!(fs::read_to_string(&deep).unwrap(), "keep");
+        fs::remove_file(&deep).unwrap();
+        fs::remove_dir(deep.parent().unwrap()).unwrap();
+        fs::remove_dir(&nested).unwrap();
         fs::remove_dir(&root).unwrap();
     }
 

@@ -4628,6 +4628,81 @@ fn v298_f01_config_write_lock_busy_dry_run_and_recovery() {
 }
 
 #[test]
+fn v298_f01_nested_absent_validation_directories_are_not_left_behind() {
+    let tmp = TempDirGuard::new("v298-config-nested-lock");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(home.join(".b3")).unwrap();
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(repo.join(".b3")).unwrap();
+    let missing_repo = tmp.path.join("missing-repo/deep");
+    let missing_home = tmp.path.join("missing-home/deep");
+    let personal = home.join(".b3/config.toml");
+    let project = repo.join(".b3/config.toml");
+
+    for (scope, h, r, absent) in [
+        (
+            "personal",
+            &home,
+            &missing_repo,
+            tmp.path.join("missing-repo"),
+        ),
+        (
+            "project",
+            &missing_home,
+            &repo,
+            tmp.path.join("missing-home"),
+        ),
+    ] {
+        for (key, value, expected_rc) in [
+            ("models.routing", "fixed", 0),
+            ("review.sizing.xs_max_loc", "500", 1),
+        ] {
+            let target = if scope == "personal" {
+                &personal
+            } else {
+                &project
+            };
+            let before = fs::read(target).ok();
+            let (rc, out, err) = run_cfg(
+                &[
+                    "config",
+                    "set",
+                    "--scope",
+                    scope,
+                    "--user-home",
+                    h.to_str().unwrap(),
+                    "--repo-root",
+                    r.to_str().unwrap(),
+                    key,
+                    value,
+                ],
+                Some(&repo),
+                &[],
+            );
+            assert_eq!(rc, expected_rc, "{out}\n{err}");
+            if expected_rc != 0 {
+                assert_eq!(fs::read(target).ok(), before);
+                assert!(format!("{out}\n{err}").contains("sizing"), "{out}\n{err}");
+            }
+            assert!(
+                !absent.exists(),
+                "validation-only tree leaked: {}",
+                absent.display()
+            );
+        }
+    }
+    for target in [&personal, &project] {
+        assert!(fs::read_to_string(target).unwrap().contains("fixed"));
+        assert!(!target
+            .parent()
+            .unwrap()
+            .join(".b3-config.write-lock")
+            .exists());
+    }
+}
+
+#[test]
 fn v298_f01_concurrent_cli_updates_and_cross_layer_validation() {
     use std::sync::Barrier;
     let tmp = TempDirGuard::new("v298-config-pairs");
