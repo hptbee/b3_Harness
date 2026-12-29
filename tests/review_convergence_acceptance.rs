@@ -15741,6 +15741,10 @@ fn v297_reconcile_history_recovery_concurrent_and_invalid_state() {
     // Controlled interrupted-publication witness in the disposable fixture only:
     // archive has been persisted, active ledger has not yet been replaced.
     std::fs::write(&path, &old).unwrap();
+    let (rc, msg) = capacity_operation(&repo, &path, &base, "adapt-capacity", &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("no reconciled scope-growth history"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), old);
     let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
     assert_eq!(rc, 0, "recover from persisted predecessor: {msg}");
     assert_eq!(std::fs::read(&path).unwrap(), live);
@@ -15961,6 +15965,14 @@ fn v297_reconcile_active_bugbot_dispatch_preserved() {
     assert_eq!(std::fs::read(&coord).unwrap(), original_coord);
 }
 
+fn capacity_extend_anchor(repo: &Path, file: &str, symbol: &str, total: usize) {
+    let path = repo.join(file);
+    let old = std::fs::read_to_string(&path).unwrap();
+    write_lf(
+        &path,
+        &format!("{old}\npub fn {symbol}() -> usize {{ {total} }}\n"),
+    );
+}
 fn capacity_operation(
     repo: &Path,
     path: &str,
@@ -16049,6 +16061,7 @@ fn v297_capacity_proposal_preserves_ledger_and_adapt_requires_verified_growth() 
             .collect::<String>();
         write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
     }
+    capacity_extend_anchor(&repo, "src/alpha/alpha.rs", "expanded_scope", 12);
     git_in(&repo, &["add", "src"]);
     git_in(&repo, &["commit", "-m", "expanded native inventory"]);
     let (rc, msg) = proposal(&[]);
@@ -16359,6 +16372,17 @@ fn v297_capacity_proposal_preserves_ledger_and_adapt_requires_verified_growth() 
 
     // Unsupported descendant cap mutation still fails historical validation.
     let active = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, &applied).unwrap();
+    let (rc, msg) = adapt(&[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("interrupted post-adaptive transition; resume update or reconcile"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), applied);
+    let (rc, msg) = reconcile_update(&repo, &path, &["--unit-id", &unit, "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), active);
     let mutant = active.replace(
         &format!("max_passes={cap}\n"),
         &format!("max_passes={}\n", cap + 1),
@@ -16418,6 +16442,7 @@ fn v297_capacity_proposal_rejects_non_growth_exhaustion_and_shared_constraints()
             .collect::<String>();
         write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
     }
+    capacity_extend_anchor(&repo, "src/alpha/alpha.rs", "expanded_scope", 12);
     git_in(&repo, &["add", "src"]);
     git_in(&repo, &["commit", "-m", "expanded inventory"]);
     let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
@@ -16530,6 +16555,7 @@ fn v297_capacity_proposal_rejects_non_growth_exhaustion_and_shared_constraints()
             .collect::<String>();
         write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
     }
+    capacity_extend_anchor(&repo, "src/alpha/alpha.rs", "second_expansion", 14);
     git_in(&repo, &["add", "src"]);
     git_in(
         &repo,
@@ -16593,6 +16619,7 @@ fn v297_capacity_proposal_same_class_native_unit_growth() {
             .collect::<String>();
         write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
     }
+    capacity_extend_anchor(&repo, "src/group_00/group_00.rs", "expanded_scope", 28);
     git_in(&repo, &["add", "src"]);
     git_in(&repo, &["commit", "-m", "XXL additional review units"]);
     let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
@@ -16697,6 +16724,7 @@ fn v297_adaptive_capacity_rejects_deficit_without_growth_and_growth_without_defi
             .collect::<String>();
         write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
     }
+    capacity_extend_anchor(&repo, "src/group_00/group_00.rs", "moderate_scope", 13);
     git_in(&repo, &["add", "src"]);
     git_in(&repo, &["commit", "-m", "moderate native scope growth"]);
     let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
@@ -16773,9 +16801,7 @@ fn v297_adaptive_capacity_preserves_explicit_budget_limits() {
     assert!(raw.contains("adaptive_origin=default"), "{raw}");
     let legacy_raw = raw
         .lines()
-        .filter(|line| {
-            !line.starts_with("adaptive_origin=") && !line.starts_with("adaptive_policy_sha256=")
-        })
+        .filter(|line| !line.starts_with("adaptive_"))
         .map(|line| format!("{line}\n"))
         .collect::<String>();
     assert_ne!(raw, legacy_raw);
@@ -16806,4 +16832,78 @@ fn v297_adaptive_capacity_preserves_explicit_budget_limits() {
         assert_eq!(std::fs::read(path).unwrap(), before);
         assert_eq!(ledger_kv_value(path, "max_passes"), cap);
     }
+}
+
+#[test]
+fn v297_adaptive_capacity_disconnected_growth_and_frozen_policy() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v297-adapt-disconnected", "off", "");
+    for module in ["alpha", "beta", "gamma", "delta"] {
+        let body = (0..450)
+            .map(|i| format!("// {module} {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "initial material scope"]);
+    let path = format!("{rd}/review-loop/capacity/ledger.md");
+    init_review_ledger(&repo, &path, &base, "");
+    let (rc, msg) =
+        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let history = reconcile_pass_log(&path);
+    for module in [
+        "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    ] {
+        let body = (0..600)
+            .map(|i| format!("// {module} {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "disconnected native growth"]);
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("size=L->XXL"), "{msg}");
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = capacity_operation(&repo, &path, &base, "adapt-capacity", &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("DISCONNECTED_SCOPE_GROWTH"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Genuine new behavior on a prior review path supplies the missing
+    // native relation with otherwise unchanged classification.
+    capacity_extend_anchor(&repo, "src/alpha/alpha.rs", "expanded_scope", 12);
+    git_in(&repo, &["add", "src"]);
+    git_in(
+        &repo,
+        &["commit", "-m", "extend existing reviewable behavior"],
+    );
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 2, "{msg}");
+    let (rc, msg) = capacity_operation(&repo, &path, &base, "adapt-capacity", &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(msg.contains("LEDGER_CAPACITY_ADAPTED"), "{msg}");
+    assert_eq!(reconcile_pass_log(&path), history);
+    let cap = ledger_kv_value(&path, "max_passes");
+
+    // A valid changed preference cannot retroactively corrupt the historical
+    // adaptive edge under frozen policy or authorize another grant.
+    let personal = repo
+        .parent()
+        .unwrap()
+        .join("fake-home/missing-personal-config.toml");
+    write_lf(
+        &personal,
+        "[review]\nbugbot = \"off\"\nmax_iterations = 6\n",
+    );
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert!(matches!(rc, 0 | 2), "valid current config drift: {msg}");
+    assert!(!msg.contains("LEDGER_CORRUPT"), "{msg}");
+    let before = std::fs::read(&path).unwrap();
+    let (rc, msg) = capacity_operation(&repo, &path, &base, "adapt-capacity", &[]);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("CLASSIFICATION_POLICY_CHANGED"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(ledger_kv_value(&path, "max_passes"), cap);
+    assert_eq!(reconcile_pass_log(&path), history);
 }
