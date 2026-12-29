@@ -5028,6 +5028,160 @@ fn v298_f01_nonforce_init_and_set_share_transaction() {
 }
 
 #[test]
+fn v298_r02_empty_dependency_marker_preserves_verified_enclosing_config() {
+    let tmp = TempDirGuard::new("v298-r02-empty-marker");
+    let home = tmp.path.join("home");
+    let repo = tmp.path.join("repo");
+    let child = repo.join("child");
+    let local = child.join(".b3");
+    let local_config = local.join("config.toml");
+    let parent_config = repo.join(".b3/config.toml");
+    clone_seeded_git_repo(&repo);
+    fs::create_dir_all(&child).unwrap();
+    write_lf(
+        &home.join(".b3/config.toml"),
+        "[review]\nmax_iterations = 3\n",
+    );
+    write_lf(&parent_config, "[review]\nmax_iterations = 7\n");
+
+    let show = |cwd: &Path,
+                root: Option<&Path>,
+                expected_path: &Path,
+                expected_value: i64,
+                expected_source: &str| {
+        let mut args = vec![
+            "config",
+            "show",
+            "--user-home",
+            home.to_str().unwrap(),
+            "--sources",
+            "--json",
+        ];
+        if let Some(root) = root {
+            args.extend(["--repo-root", root.to_str().unwrap()]);
+        }
+        let (rc, out, err) = run_cfg(&args, Some(cwd), &[]);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        let json = parse_json_output(&out);
+        assert_eq!(
+            json.get("values")
+                .and_then(|v| v.get("review.max_iterations"))
+                .and_then(JsonValue::as_i64),
+            Some(expected_value),
+            "{out}"
+        );
+        assert_eq!(
+            json.get("sources")
+                .and_then(|v| v.get("review.max_iterations"))
+                .and_then(JsonValue::as_str),
+            Some(expected_source),
+            "{out}"
+        );
+        assert_eq!(
+            Path::new(
+                json.get("project_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+            ),
+            expected_path,
+            "{out}"
+        );
+        json
+    };
+    show(&child, None, &parent_config, 7, "project");
+    fs::create_dir(&local).unwrap();
+    show(&child, None, &parent_config, 7, "project");
+    // Empty validation-only metadata must not change the implicit write
+    // target either; an explicit nested root remains authoritative.
+    let (rc, out, err) = run_cfg(
+        &[
+            "config",
+            "set",
+            "--scope",
+            "project",
+            "--user-home",
+            home.to_str().unwrap(),
+            "review.max_iterations",
+            "8",
+        ],
+        Some(&child),
+        &[],
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    show(&child, None, &parent_config, 8, "project");
+    assert!(!local_config.exists());
+    write_lf(&parent_config, "[review]\nmax_iterations = 7\n");
+    show(&child, Some(&child), &local_config, 3, "personal");
+    show(&child, Some(&repo), &parent_config, 7, "project");
+
+    // Never reinterpret actual marker contents, including an active
+    // transaction marker, as proof that the directory is merely empty.
+    let lock = local.join(".b3-config.write-lock");
+    fs::write(&lock, "fixture-owned").unwrap();
+    show(&child, None, &local_config, 3, "personal");
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "fixture-owned");
+    fs::remove_file(lock).unwrap();
+    let marker = local.join("policy.toml");
+    fs::write(&marker, "fixture-marker = true").unwrap();
+    show(&child, None, &local_config, 3, "personal");
+    fs::remove_file(marker).unwrap();
+
+    write_lf(&local_config, "[review]\nmax_iterations = 9\n");
+    show(&child, None, &local_config, 9, "project");
+    write_lf(&local_config, "[review\n");
+    let malformed = show(&child, None, &local_config, 3, "personal");
+    assert!(format!("{malformed:?}").contains("invalid TOML"));
+    write_lf(&local_config, "[review]\nmax_iterations = 9\n");
+    git_in(&repo, &["add", "-f", "child/.b3/config.toml"]);
+    let tracked = show(&child, None, &local_config, 3, "personal");
+    assert!(format!("{tracked:?}").contains("tracked"));
+
+    let unsafe_child = repo.join("unsafe-child");
+    let decoy = tmp.path.join("empty-decoy");
+    fs::create_dir_all(&decoy).unwrap();
+    create_dir_link(&unsafe_child.join(".b3"), &decoy);
+    show(
+        &unsafe_child,
+        None,
+        &unsafe_child.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+
+    let standalone = tmp.path.join("standalone");
+    fs::create_dir_all(standalone.join(".b3")).unwrap();
+    show(
+        &standalone,
+        None,
+        &standalone.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+    // A Git root's own empty marker remains the same root.
+    let empty_root = tmp.path.join("empty-root");
+    clone_seeded_git_repo(&empty_root);
+    fs::create_dir(empty_root.join(".b3")).unwrap();
+    show(
+        &empty_root,
+        None,
+        &empty_root.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+    // An unverified enclosing .git marker does not override the local scope.
+    let malformed_root = tmp.path.join("malformed-root");
+    let malformed_child = malformed_root.join("child");
+    fs::create_dir_all(malformed_root.join(".git")).unwrap();
+    fs::create_dir_all(malformed_child.join(".b3")).unwrap();
+    show(
+        &malformed_child,
+        None,
+        &malformed_child.join(".b3/config.toml"),
+        3,
+        "personal",
+    );
+}
+#[test]
 fn v298_config_implicit_run_context_requires_verified_git_topology() {
     let tmp = TempDirGuard::new("v298-config-run-context");
     let home = tmp.path.join("home");

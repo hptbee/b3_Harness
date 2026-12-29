@@ -3265,7 +3265,31 @@ pub fn run_config_cli(
             .and_then(|d| {
                 // R4: Check `.b3`/`.git` and enclosing Git top-level BEFORE `AGENTS.md` so
                 // monorepo subdirs containing directory-local `AGENTS.md` resolve `<repo>/.b3/config.toml`.
-                if d.join(".b3").is_dir() || d.join(".git").exists() {
+                if d.join(".git").exists() {
+                    Some(d)
+                } else if d.join(".b3").is_dir() {
+                    let marker = d.join(".b3");
+                    // Validation-only directories can remain empty after
+                    // cooperative lock handoff. An empty, safe marker alone
+                    // must not shadow a distinct verified enclosing Git root.
+                    // Preserve nonempty or ambiguous markers and standalone
+                    // scopes; explicit --repo-root never enters this branch.
+                    let plain_empty = !path_has_reparse(&marker)
+                        && fs::symlink_metadata(&marker)
+                            .is_ok_and(|meta| meta.is_dir() && !is_reparse_or_symlink_meta(&meta))
+                        && fs::read_dir(&marker).is_ok_and(|mut entries| entries.next().is_none());
+                    if plain_empty {
+                        if let Some(enclosing) =
+                            crate::git::find_git_top_level_pure_fs(&d).filter(|root| {
+                                root != &d
+                                    && d.starts_with(root)
+                                    && crate::git::resolve_verified_git_common_dir_pure_fs(root)
+                                        .is_some()
+                            })
+                        {
+                            return Some(enclosing);
+                        }
+                    }
                     Some(d)
                 } else {
                     crate::git::find_git_top_level_pure_fs(&d)
