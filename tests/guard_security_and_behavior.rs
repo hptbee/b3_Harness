@@ -14104,3 +14104,183 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     assert_eq!(count(), expected);
     write_lf(&release, "go");
 }
+
+#[test]
+fn v299_t011_extensionless_cargo_config_invalidates_native_receipts() {
+    use std::process::Command;
+
+    let tmp = TempDirGuard::new("v299-t011-cargo-config");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"t011-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_lf(&repo.join("src/lib.rs"), "pub fn untouched() {}\n");
+    write_lf(
+        &repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"t011-probe\"\nversion = \"0.1.0\"\n",
+    );
+    let cfg = repo.join(".cargo/config");
+    let valid = "[net]\noffline = true\n";
+    let invalid = "[net\n";
+    write_lf(&cfg, valid);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed cargo fixture"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+    let cmd = "cargo metadata --locked --offline --no-deps --format-version 1";
+    let direct = || {
+        Command::new("cargo")
+            .args([
+                "metadata",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let initial = direct();
+    assert!(
+        initial.status.success(),
+        "valid legacy Cargo config: {:?}",
+        initial
+    );
+
+    let run = |name: &str, reuse: Option<&str>| {
+        let receipt = canonical_test_artifact(&repo, &format!("evidence/{name}.verify"));
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            cmd,
+            "--receipt-path",
+            &receipt,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "src/lib.rs",
+        ];
+        if let Some(prior) = reuse {
+            args.extend(["--reuse-from", prior]);
+        }
+        let (rc, out, err) = run_b3(&args);
+        (receipt, rc, format!("{out}\n{err}"))
+    };
+    let check = |receipt: &str| {
+        run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            receipt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            "scoped",
+            "--relevant-paths",
+            "src/lib.rs",
+        ])
+    };
+    let scope = |base: &str| {
+        let (rc, out, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", base]);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        out
+    };
+    let stale = |receipt: &str| {
+        let (rc, out, err) = check(receipt);
+        assert_eq!(rc, 2, "expected stale legacy config receipt: {out}\n{err}");
+        assert!(out.contains("VERIFY_STALE:"), "{out}\n{err}");
+    };
+    let fresh = |receipt: &str| {
+        let (rc, out, err) = check(receipt);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        assert!(out.contains("VERIFY_VALID:"), "{out}");
+    };
+
+    let (receipt, rc, out) = run("valid", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&receipt);
+
+    // This is a real command semantic change, not only a simulated path.
+    write_lf(&cfg, invalid);
+    let raw = direct();
+    assert!(
+        !raw.status.success(),
+        "Cargo ignored invalid extensionless config: {:?}",
+        raw
+    );
+    assert!(
+        String::from_utf8_lossy(&raw.stderr).contains("config"),
+        "{raw:?}"
+    );
+    stale(&receipt);
+    let (_, fail_rc, fail_out) = run("bad-config", Some(&receipt));
+    assert_ne!(fail_rc, 0, "{fail_out}");
+    assert!(
+        fail_out.contains("VERIFY_FAIL:") && !fail_out.contains("VERIFY_REUSED:"),
+        "{fail_out}"
+    );
+    let diff = scope(&base);
+    assert!(
+        diff.contains("recommended_verify_scope=full")
+            && diff.contains("verify_scope_reason=manifest_or_config_change"),
+        "{diff}"
+    );
+
+    write_lf(&cfg, valid);
+    let (restored, rc, out) = run("restored", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&restored);
+
+    // Conservative manifest inventory includes nested config and index/WT sides.
+    let nested = repo.join("nested/.cargo/config");
+    write_lf(&nested, valid);
+    stale(&restored);
+    assert!(scope(&base).contains("recommended_verify_scope=full"));
+    git_in(&repo, &["add", "nested/.cargo/config"]);
+    let (staged, rc, out) = run("staged", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&staged);
+    write_lf(&nested, "[net]\noffline = false\n");
+    stale(&staged);
+    git_in(&repo, &["add", "nested/.cargo/config"]);
+    git_in(&repo, &["commit", "-qm", "nested legacy config"]);
+    stale(&restored);
+    let nested_base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (tracked, rc, out) = run("tracked", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&tracked);
+
+    fs::rename(&nested, repo.join("nested/.cargo/config.toml")).unwrap();
+    stale(&tracked);
+    assert!(scope(&nested_base).contains("recommended_verify_scope=full"));
+    let (renamed, rc, out) = run("renamed", None);
+    assert_eq!(rc, 0, "{out}");
+    fs::remove_file(repo.join("nested/.cargo/config.toml")).unwrap();
+    stale(&renamed);
+    assert!(scope(&nested_base).contains("recommended_verify_scope=full"));
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "remove nested config"]);
+
+    let (unrelated, rc, out) = run("unrelated", None);
+    assert_eq!(rc, 0, "{out}");
+    let unrelated_base = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(&repo.join("src/other/config"), "unrelated text\n");
+    fresh(&unrelated);
+    let unrelated_scope = scope(&unrelated_base);
+    assert!(
+        !unrelated_scope.contains("verify_scope_reason=manifest_or_config_change"),
+        "{unrelated_scope}"
+    );
+    let (_, rc, out) = run("unrelated-reuse", Some(&unrelated));
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+}
