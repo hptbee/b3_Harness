@@ -6963,6 +6963,205 @@ impl Drop for ExplicitResultsFileLock {
     }
 }
 
+/// Identity of an opt-in coordinated execution, not a receipt fingerprint. No
+/// raw command, environment value, or path is persisted in the claim.
+#[allow(clippy::too_many_arguments)]
+fn verify_execution_claim_key(
+    repo_root: &Path,
+    snapshot: &PreVerifySnapshot,
+    verify_cmd: &str,
+    scope: &str,
+    ignored: &[String],
+    timeout_ms: Option<u64>,
+    required: &[RequiredTestCase],
+    case_opts: &VerifyCaseOptions<'_>,
+) -> Result<String, B3Error> {
+    let mut hasher = crate::fs::Sha256Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    // Length-framed ordered fields avoid separator ambiguities, including
+    // non-Unicode environment values. The key is only comparable on this host.
+    part(b"b3-verify-active-v1");
+    let root = std::fs::canonicalize(repo_root).map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot identify execution worktree: {e}"),
+            1,
+        )
+    })?;
+    part(root.as_os_str().as_encoded_bytes());
+    part(snapshot.fp.head_sha.as_bytes());
+    part(snapshot.fp.tree_hash.as_bytes());
+    part(snapshot.fp.paths_csv.as_bytes());
+    part(&[u8::from(snapshot.is_clean), u8::from(snapshot.cfg_tracked)]);
+    part(&[match snapshot.cfg_mode {
+        IgnoredB3ConfigMode::NonOrchestrationCanonical => 0,
+        IgnoredB3ConfigMode::ExactBytes => 1,
+    }]);
+    if let Some((path, entry)) = &snapshot.ignored_cfg {
+        part(&[1]);
+        part(path.as_bytes());
+        part(entry.as_bytes());
+    } else {
+        part(&[0]);
+    }
+    part(&(snapshot.cached_all.len() as u64).to_le_bytes());
+    for (path, entry) in &snapshot.cached_all {
+        part(path.as_bytes());
+        part(entry.as_bytes());
+    }
+    for paths in [
+        &snapshot.fp.unstaged_in_scope,
+        &snapshot.fp.unstaged_manifests,
+    ] {
+        part(&(paths.len() as u64).to_le_bytes());
+        for path in paths {
+            part(path.as_bytes());
+        }
+    }
+    part(verify_cmd.as_bytes());
+    part(scope.as_bytes());
+    part(&(ignored.len() as u64).to_le_bytes());
+    for path in ignored {
+        part(path.as_bytes());
+    }
+    part(&[u8::from(timeout_ms.is_some())]);
+    part(&timeout_ms.unwrap_or_default().to_le_bytes());
+    part(&(required.len() as u64).to_le_bytes());
+    for case in required {
+        part(case.canonical_id().as_bytes());
+    }
+    part(case_opts.test_results_format.trim().as_bytes());
+    part(case_opts.test_results_file.trim().as_bytes());
+    part(compute_verify_env_hash().as_bytes());
+    // The receipt's selected environment keys remain unchanged. Active
+    // coordination is narrower: distinguish every inherited environment value,
+    // not just the keys which native receipt freshness understands.
+    let mut env: Vec<_> = std::env::vars_os().collect();
+    env.sort();
+    part(&(env.len() as u64).to_le_bytes());
+    for (key, value) in env {
+        part(key.as_os_str().as_encoded_bytes());
+        part(value.as_os_str().as_encoded_bytes());
+    }
+    // Identify the actual native runner location/build metadata. This is not
+    // authentication of arbitrary subprocesses or external mutable inputs.
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| {
+            fail(
+                format!("VERIFY_RUN_FAIL: cannot identify execution runner: {e}"),
+                1,
+            )
+        })?;
+    let meta = std::fs::metadata(&exe).map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot inspect execution runner: {e}"),
+            1,
+        )
+    })?;
+    let modified = meta.modified().map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot inspect execution runner time: {e}"),
+            1,
+        )
+    })?;
+    part(exe.as_os_str().as_encoded_bytes());
+    part(env!("CARGO_PKG_VERSION").as_bytes());
+    part(&meta.len().to_le_bytes());
+    part(format!("{modified:?}").as_bytes());
+    Ok(hasher.finalize_hex())
+}
+
+/// A fail-closed, per-run execution claim, held through terminal receipt
+/// publication. The short namespace mutation lock is held only for acquisition;
+/// unrelated verification identities may execute without serializing the run.
+struct VerifyExecutionClaim {
+    path: PathBuf,
+    token: String,
+}
+
+impl VerifyExecutionClaim {
+    fn acquire(run_dir: &Path, key: &str) -> Result<Self, B3Error> {
+        let path = run_dir.join(format!(".verify-active-{key}.lock"));
+        if !is_safe_existing_nonlink_dir(run_dir)
+            || crate::fs::has_reparse_in_path_steps(run_dir, &path)
+        {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: unsafe active verification claim path",
+                1,
+            ));
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let token = format!(
+            "b3-verify-active-v1:{nanos}:{}",
+            crate::fs::next_tmp_suffix()
+        );
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut f) => {
+                // On interrupted/failed publication, a partial claim remains
+                // fail-closed. Never delete a claim we cannot authenticate.
+                f.write_all(token.as_bytes()).map_err(|e| {
+                    fail(
+                        format!("VERIFY_RUN_FAIL: cannot write active verification claim: {e}"),
+                        1,
+                    )
+                })?;
+                Ok(Self { path, token })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if crate::fs::read_small_nonlink_file(&path).is_some_and(|s| {
+                    let Some((nanos, suffix)) = s
+                        .strip_prefix("b3-verify-active-v1:")
+                        .and_then(|s| s.split_once(':'))
+                    else {
+                        return false;
+                    };
+                    nanos.parse::<u128>().is_ok()
+                        && suffix.split_once('.').is_some_and(|(pid, seq)| {
+                            pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                        })
+                }) {
+                    Err(fail(
+                        "VERIFY_RUNNING: equivalent execution is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery",
+                        2,
+                    ))
+                } else {
+                    Err(fail(
+                        "VERIFY_RUN_FAIL: unsafe or malformed active verification claim",
+                        1,
+                    ))
+                }
+            }
+            Err(e) => Err(fail(
+                format!("VERIFY_RUN_FAIL: cannot acquire active verification claim: {e}"),
+                1,
+            )),
+        }
+    }
+}
+
+impl Drop for VerifyExecutionClaim {
+    fn drop(&mut self) {
+        if !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
+            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
     path_is_same_or_descendant(cand, base, case_ins)
         && !path_is_same_or_descendant(base, cand, case_ins)
@@ -7627,6 +7826,43 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     if has_reuse {
         check_case_collision(&full_receipt, "receipt")?;
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+
+    // Only explicit auto-reuse in a validated run opts into active execution
+    // coordination. Claim BEFORE scanning receipts to close the completed-reuse
+    // scan / new execution race without changing completed receipt semantics.
+    let (_execution_claim, coordinated_key) = if let Some(run_dir) = receipt_run
+        .as_deref()
+        .filter(|_| reuse_from.trim() == "auto")
+    {
+        let snapshot =
+            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+        let key = verify_execution_claim_key(
+            &repo_root,
+            &snapshot,
+            verify_cmd,
+            &eff_scope,
+            &ignored,
+            eff_timeout_ms,
+            &parsed_required_cases,
+            &case_opts,
+        )?;
+        let _ns_lock = acquire_verify_mutation_lock()?.ok_or_else(|| {
+            fail(
+                "VERIFY_RUN_FAIL: coordinated run has no validated namespace lock",
+                1,
+            )
+        })?;
+        recheck_write_targets()?;
+        (
+            Some(VerifyExecutionClaim::acquire(run_dir, &key)?),
+            Some(key),
+        )
+    } else {
+        (None, None)
+    };
+
+    if has_reuse {
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
         } else {
@@ -8306,6 +8542,29 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         (enforce_dest_owner, pre_existing_own_receipt)
     };
 
+    let pre_snapshot =
+        get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+    // The claim observation is not the pre-execution freshness boundary.
+    // Auto-reuse discovery and destination invalidation may have taken time.
+    // Never run under a claim whose effective inputs have already changed.
+    if let Some(expected) = coordinated_key {
+        let actual = verify_execution_claim_key(
+            &repo_root,
+            &pre_snapshot,
+            verify_cmd,
+            &eff_scope,
+            &ignored,
+            eff_timeout_ms,
+            &parsed_required_cases,
+            &case_opts,
+        )?;
+        if actual != expected {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: coordinated execution inputs changed before command; retry with fresh inputs",
+                1,
+            ));
+        }
+    }
     let PreVerifySnapshot {
         fp: pre_fp,
         cached_all: pre_cached_all,
@@ -8313,7 +8572,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         cfg_tracked: pre_cfg_tracked,
         cfg_mode: pre_cfg_mode,
         ignored_cfg: pre_ign_cfg,
-    } = get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+    } = pre_snapshot;
     let pre_env_hash = compute_verify_env_hash();
 
     let spool_source = SpillDirSource::Lazy {
@@ -10320,6 +10579,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err_huge.message.contains(secret_marker));
+    }
+
+    #[test]
+    fn v299_t005_claim_snapshot_drift_before_spawn_fails_closed() {
+        use super::{
+            read_ignored_b3_config_entry_with_mode, verify_run_with_options,
+            verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("v299-t005-claim-drift");
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n.b3/spawned\n").unwrap();
+        write_atomic_lf(&tmp.join("source.txt"), "seed\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "source.txt"]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        fs::write(tmp.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+
+        let root = tmp.as_str();
+        let id =
+            crate::guard::runs::new_run(&root, "v299-t005-drift", "20261230-0100", "ship").unwrap();
+        let run = crate::guard::runs::resolve_run(&root, &id, "ship", false).unwrap();
+        let receipt = format!("{run}/evidence/v299-t005.verify");
+        let command = if cfg!(windows) {
+            "Set-Content -LiteralPath '.b3/spawned' 'ran'"
+        } else {
+            "printf ran > .b3/spawned"
+        };
+        let mut reads = 0;
+        let mut reader = |root: &Path, ignored: &[String], mode: IgnoredB3ConfigMode| {
+            reads += 1;
+            let observed = read_ignored_b3_config_entry_with_mode(root, ignored, mode);
+            if reads == 1 {
+                fs::write(
+                    root.join(".b3/config.toml"),
+                    "[review]\nbugbot = \"required\"\n",
+                )
+                .unwrap();
+            }
+            observed
+        };
+        let err = verify_run_with_options_with_cfg_reader(
+            &root,
+            command,
+            &receipt,
+            "T005",
+            "full",
+            "",
+            "",
+            "",
+            "auto",
+            None,
+            &mut reader,
+        )
+        .unwrap_err();
+        assert_ne!(err.code, 0);
+        assert!(
+            err.message
+                .contains("coordinated execution inputs changed before command"),
+            "{}",
+            err.message
+        );
+        assert_eq!(reads, 2, "separate claim and pre-exec observations");
+        assert!(
+            !tmp.join(".b3/spawned").exists(),
+            "drifted command must never execute"
+        );
+        assert!(
+            !Path::new(&receipt).exists(),
+            "claim cannot publish evidence"
+        );
+        assert!(!fs::read_dir(&run).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".verify-active-")));
+
+        let (msg, code) = verify_run_with_options(
+            &root, command, &receipt, "T005", "full", "", "", "", "auto", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(msg.contains("VERIFY_PASS:"), "{msg}");
+        assert!(tmp.join(".b3/spawned").exists(), "stable retry executes");
     }
 
     #[test]
