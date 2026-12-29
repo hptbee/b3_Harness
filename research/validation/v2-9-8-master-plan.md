@@ -1,6 +1,6 @@
 # v2.9.8 master plan — Reliability & Correctness Hotfix
 - plan_id: v298-reliability-hotfix
-- version: 2
+- version: 3
 - source: [Roadmap #182](https://github.com/hptbee/b3_Harness/pull/182) at `ae6927fe74deffe57dc6d99993fcf8aa9caa243c`
 
 ## Scope and authority
@@ -136,7 +136,7 @@ F04 writer with independent PR/security review, inspect receipt scope, path norm
 
 ### T006
 - depends_on: [T001@integrated, T002@integrated, T003@integrated, T004@integrated, T005@integrated]
-- scope: src/config.rs, src/context.rs, src/guard/mod.rs, src/guard/paths.rs, src/guard/verify.rs, src/hook/dispatch.rs, tests/config_and_routing.rs, tests/guard_security_and_behavior.rs, tests/native_core_behaviors.rs, tests/run_intelligence.rs, tests/state_home_worktrees.rs, research/validation/v2-9-8-t006-fixture-isolation.md
+- scope: src/config.rs, src/context.rs, src/guard/mod.rs, src/guard/paths.rs, src/guard/verify.rs, src/hook/dispatch.rs, tests/common/mod.rs, tests/config_and_routing.rs, tests/guard_security_and_behavior.rs, tests/native_core_behaviors.rs, tests/run_intelligence.rs, tests/state_home_worktrees.rs, research/validation/v2-9-8-t006-fixture-isolation.md
 - read_only_deps: src/git.rs, src/fs.rs, src/json.rs, src/pr/github.rs, research/validation/v2-9-8-t001-linux-discrepancy.md
 - watched_paths: src, tests, Cargo.toml, Cargo.lock
 - reqs: REQ1, REQ6, INV1, INV2, INV3, INV4
@@ -144,6 +144,7 @@ F04 writer with independent PR/security review, inspect receipt scope, path norm
   - AC1: Use actual T001 case names/diagnostics and integrated F01–F04 results. Only confirmed fixture isolation edits within test bodies/helpers (including cfg(test) source); no production relaxation or broad unrelated fixture refactor. Normal fixture must be independent of accidental enclosing Git/placeholder, intentional adverse topology tests remain and assert same runtime failure. For another proved sibling file, narrowly revise plan before writer.
   - AC2: Compare candidate exact same root/thread matrix, all selected/discovered counts and negative topology controls. Test neutral, valid and malformed parent ancestors including genuine nested bare; preserve meaningful assertions. If unresolved failures or environmental condition, document case/causal evidence without reclassification by convenience.
   - AC3: Pair each confirmed fixture root's baseline RED/candidate GREEN and valid alternative, independently check no runtime bypass or removal, rerun actual six full candidate matrix rows or preserve explicit externally blocked row. Record raw hashes, frequency, old and new totals.
+  - AC4 (confirmed fixture root map, plan v3): Add opt-in test-only neutral fixture allocation in existing support modules (src/guard/mod.rs and tests/common/mod.rs), not a blanket TMPDIR/environment change or new runtime helper. Verify configured neutral base selected unchanged, valid and placeholder Git ancestors rejected with safe bounded neutral fallback, symlink/unknown ancestry rejected, no valid fallback explicit failure. Keep intentional actual Git and invalid-topology fixtures on original process temp roots and preserve all selectors. Prune fixture must validate RC0/exact run identity and absolute canonical path containment within known state root before consuming output or filesystem writes/deletion; error text and outside-root/symlink controls reject without side effects.
 - verification: cargo test --locked --offline --no-fail-fast -- --test-threads=4
 
 T006 owner assigned after F01–F04 merge; full matrix T009 may use exact immutable T006/T009 overlap only when revision-bound contract permits, otherwise rerun final. No alters to tests merely for passing, no skipped/ignored, no ambient .git deletion outside isolated fixture. Rollback scoped fixtures only, preserve repro logs and old failures.
