@@ -131,6 +131,14 @@ b3 config validate [--json] [--repo-root <dir>] [--user-home <dir>]
 b3 config init [--scope personal|project] [--force] [--dry-run] [--repo-root <dir>] [--user-home <dir>]
 ```
 
+### Configuration mutation locks and read-only projects
+
+`b3 config set` serializes cooperating B3 writers with exclusive locks in the canonical directories of both applicable configuration layers. Cross-layer validation and publication share one ordered transaction. Consequently, a personal or project mutation may require write access to the opposite layer's directory; if that directory is absent, its parent may need to be writable even when the destination configuration itself is writable.
+
+On `CONFIG_FAIL`, use the reported directory or lock path to identify the blocked layer. A permission failure is not evidence that a dependency is absent; B3 rejects the mutation rather than bypassing validation. `--dry-run` is read-only: it does not acquire mutation locks or guarantee a subsequent write will succeed. For an intentionally global personal-only change, run from a non-repository directory; that change is not validated against a particular project's configuration.
+
+Wait for active writers when a configuration lock is held. For an abandoned marker, independently establish that no B3 writer remains and inspect the target for incomplete writes before manual recovery. Never remove a live or unverified lock; there is no automatic stale-lock removal.
+
 ```toml
 # Example ~/.b3/config.toml or <project>/.b3/config.toml (Git-ignored)
 [models]
