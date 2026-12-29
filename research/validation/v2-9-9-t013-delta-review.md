@@ -4,7 +4,7 @@
 
 ## Historical authority and custody (not current evidence)
 
-Actual public source 6aa7078dd5f93e10559f1d9e9454c71193a3fcd8, tree d4be3af15a693af80c6604f7c4e72bf25e32aed3, clean. Linux cloud pinned Rust/Cargo 1.100.0, one offline locked debug build (49.82s), binary SHA256 4bdc0c48ad3be8c900e458c3d8e5661fff080175f499d018e8a143899bd83184. Exact raw commands, candidate IDs and actual disposable ledger/receipt states packaged in archive SHA256 28021cec59fe55e63e0126b5e8ef7015e2d94fa35e265612b58c66bf980d4a95 (Library libfile_ee944cfce6508191a785d95a286fba08); 24-file separate manifest SHA aadb91544d8dac95ee47de9b77283cc7c7abb2db0b1f3e394d708b956b5f9171 (libfile_3798ab9fcf9481918514d5fe2424d31e). Native log SHA 733477b6a20750648ee7d4a00123325b1f9907965b9f68590c4f9c532896c796; runner RC0, 84 driver commands (Git40 RC0; native36 RC0/8 expected RC2), not independent reviewer counts.
+Actual public source 6aa7078dd5f93e10559f1d9e9454c71193a3fcd8, tree d4be3af15a693af80c6604f7c4e72bf25e32aed3, clean. Linux cloud pinned Rust/Cargo 1.100.0, one offline locked debug build (49.82s), binary SHA256 4bdc0c48ad3be8c900e458c3d8e5661fff080175f499d018e8a143899bd83184. Exact raw commands, candidate IDs and actual disposable ledger/receipt states packaged in archive SHA256 28021cec59fe55e63e0126b5e8ef7015e2d94fa35e265612b58c66bf980d4a95; 24-file separate manifest SHA aadb91544d8dac95ee47de9b77283cc7c7abb2db0b1f3e394d708b956b5f9171. Native log SHA 733477b6a20750648ee7d4a00123325b1f9907965b9f68590c4f9c532896c796; runner RC0, 84 driver commands (Git40 RC0; native36 RC0/8 expected RC2), not independent reviewer counts.
 
 ## Characterized native behavior
 
@@ -26,7 +26,7 @@ Source commit `c7ffaca4e9ed6918047f3b0f777cee9edc5a2d0d`, tree `9ef321661dcf49f3
 - Six-size actual lifecycle: RC0, 259 driver commands (Git90 RC0; native148 RC0/21 expected RC2), SHA256 `24e926a10de5cb9f7dcc6541f1e71bfe285659d66d4e8dfac39d19825ee1d31b`. Driver command counts are not independent reviewer counts.
 - `cargo +1.100.0 test --locked --offline --test review_convergence_acceptance v297_reconcile_ -- --test-threads=1`: RC0, 8 passed, 0 failed/ignored/measured, 67 filtered; build 1m56s; test execution 29.67s. Native integration selectors: active_bugbot_dispatch_preserved, exact_cap_and_exhausted, history_recovery_concurrent_and_invalid_state, l_xl_budget_deficit_and_material_dependency_drift, native_partition_split_and_merge, same_tree_reuse_stale_global_and_receipt_refresh, shared_contract_and_legacy_advance_requires_reconcile, structural_changes_and_blocker_lineage (all prefixed v297_reconcile_).
 - Test stdout SHA256 `539050f46fb30fe1bc3e2d12aacad1c6685f9fe36f3a09b2c6a1e593737804b9`, stderr SHA256 `367afae69af64d9995b0e64aff70cd34bbf712e6a313405129ca381b6bf20eb0`, integration test executable SHA256 `6e442ad3c8009f2dba8dceffa79d1875d52b213ef01596f6eff674d5b7d134a4`.
-- Durable current archive SHA256 `ae48a333f41af79e3e0d77b5c0b46ca0c09c1aade1c56aeca9506866c40fc129`, Library `libfile_d3f9c6303edc819187a43803b5e17abe`, 82/82 manifest entries verified; contains actual command/raw logs, receipts, ledgers and predecessor evidence from disposable cases. Exact source and binary identities recorded.
+- Durable current archive SHA256 `ae48a333f41af79e3e0d77b5c0b46ca0c09c1aade1c56aeca9506866c40fc129`, 82/82 manifest entries verified; contains actual command/raw logs, receipts, ledgers and predecessor evidence from disposable cases. Exact source and binary identities recorded.
 
 ### Measured native charge matrix (AC1)
 
