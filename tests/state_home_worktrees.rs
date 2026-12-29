@@ -267,6 +267,181 @@ fn shared_canonical_state_across_worktrees_subdirs_and_namespaces() {
 }
 
 #[test]
+fn v298_nested_bare_state_and_context_use_verified_identity() {
+    let tmp = TempDirGuard::new("v298-bare-state");
+    let personal = tmp.path.join("personal.toml");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_str = home.to_string_lossy();
+    let personal_str = personal.to_string_lossy();
+    for kind in ["valid", "placeholder", "plain"] {
+        let parent = tmp.path.join(kind);
+        fs::create_dir_all(&parent).unwrap();
+        if kind == "valid" {
+            init_fresh_git_repo(&parent);
+        } else if kind == "placeholder" {
+            write_lf(&parent.join(".git"), "placeholder\n");
+        }
+        let bare = parent.join("bare.git");
+        git_in(&parent, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        write_lf(&parent.join("AGENTS.md"), "parent control\n");
+        write_lf(&bare.join("AGENTS.md"), "bare control\n");
+        let common = git_in(
+            &bare,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        assert_eq!(
+            git_in(&bare, &["rev-parse", "--is-bare-repository"]),
+            "true"
+        );
+        assert_eq!(
+            git_in(
+                &bare.join("objects"),
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"]
+            ),
+            common,
+        );
+        let canon = fs::canonicalize(Path::new(&common)).unwrap();
+        assert_eq!(canon, fs::canonicalize(&bare).unwrap());
+        let mut key_input = canon.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            key_input = key_input
+                .strip_prefix("//?/")
+                .unwrap_or(&key_input)
+                .to_ascii_lowercase();
+        }
+        let expected = format!(
+            "bare-{}",
+            &b3::fs::sha256_bytes_hex(key_input.as_bytes())[..16]
+        );
+        let state = tmp.path.join(format!("state-{kind}"));
+        let state_str = state.to_string_lossy();
+        let env = [
+            ("HOME", home_str.as_ref()),
+            ("USERPROFILE", home_str.as_ref()),
+            ("B3_CONFIG_PERSONAL", personal_str.as_ref()),
+            ("B3_STATE_DIR", state_str.as_ref()),
+            ("PATH", ""),
+        ];
+        let bare_str = bare.to_str().unwrap();
+        let (rc, id, err) = run_b3_env(
+            &["guard", "new-run", "--repo-root", bare_str, "--slug", "f02"],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(rc, 0, "{kind}: {err}");
+        let actual = fs::read_dir(&state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        // Exactly the Git common-dir key; no parent state was created.
+        assert_eq!(actual, vec![expected.clone()], "{kind}: {id}");
+        let objects = bare.join("objects");
+        let (rc, run, err) = run_b3_env(
+            &[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                objects.to_str().unwrap(),
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(rc, 0, "{kind}: {err}");
+        assert_eq!(
+            fs::canonicalize(Path::new(run.trim())).unwrap(),
+            fs::canonicalize(state.join(&expected).join("ship/runs").join(id.trim())).unwrap(),
+            "{kind}: wrong worktree identity",
+        );
+        // Both shared zero-Git consumers use the same discovered bare root.
+        let (rc, out, err) = run_b3_env(&["config", "show", "--json"], Some(&objects), &env, &[]);
+        assert_eq!(rc, 0, "{kind}: {err}");
+        let cfg = b3::json::parse_json(&out).unwrap();
+        let project = cfg.get("project_path").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            b3::fs::paths_equal_fs(
+                &project.replace('\\', "/"),
+                &bare
+                    .join(".b3")
+                    .join("config.toml")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                cfg!(windows)
+            ),
+            "{kind}: {project}"
+        );
+        let (rc, out, err) = run_b3_env(
+            &[
+                "context",
+                "resolve",
+                "--repo-root",
+                bare_str,
+                "--paths",
+                "HEAD",
+                "--format",
+                "json",
+            ],
+            None,
+            &env,
+            &[],
+        );
+        assert_eq!(rc, 0, "{kind}: {err}");
+        let ctx = b3::json::parse_json(&out).unwrap();
+        let root = ctx
+            .get("root_instructions")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        let local = ctx
+            .get("local_instructions")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(root.len(), 1, "{kind}: {out}");
+        assert_eq!(root[0].as_str(), Some("AGENTS.md"), "{kind}: {out}");
+        assert!(local.is_empty(), "{kind}: {out}");
+        assert!(out.contains("zero_git"));
+        assert!(!parent.join(".b3").exists(), "{kind}: parent mutated");
+        if kind == "placeholder" {
+            let (rc, _, err) = run_b3_env(
+                &[
+                    "guard",
+                    "new-run",
+                    "--repo-root",
+                    parent.to_str().unwrap(),
+                    "--slug",
+                    "invalid",
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_ne!(rc, 0, "{err}");
+            assert!(err.contains("STATE_UNSAFE"), "{err}");
+            let (rc, _, err) = run_b3_env(
+                &[
+                    "context",
+                    "resolve",
+                    "--repo-root",
+                    parent.to_str().unwrap(),
+                    "--paths",
+                    "AGENTS.md",
+                ],
+                None,
+                &env,
+                &[],
+            );
+            assert_ne!(rc, 0, "{err}");
+            assert!(
+                err.contains("invalid, spoofed, or symlinked enclosing .git"),
+                "{err}"
+            );
+            assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
 fn concurrent_first_init_adoption_prune_and_lock_semantics() {
     let tmp = TempDirGuard::new("state-conc");
     let repo = tmp.path.join("repo");
