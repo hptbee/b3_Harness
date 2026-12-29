@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 5
+- version: 6
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -307,12 +307,12 @@ Disposition IMPLEMENT; risk HIGH. Readiness owner; independent authority reviewe
 
 ### T021
 - depends_on: [T006@integrated, T009@integrated, T012@integrated, T013@integrated, T016@integrated, T018@integrated, T019@integrated, T020@integrated]
-- scope: workflows/ship.md, workflows/research-ship.md, workflows/references/research-ship-gates.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, workflows/references/static-analysis.md, review-loop/strategy.md, tests/eval_contracts.rs, research/validation/v2-9-9-t021-workflow-integration.md
-- read_only_deps: review-loop/spec.md, src/guard/verify.rs, src/guard/ledger.rs, src/guard/merge_policy.rs
+- scope: workflows/ship.md, workflows/research-ship.md, workflows/references/research-ship-gates.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, workflows/references/static-analysis.md, review-loop/strategy.md, review-loop/spec.md, tests/eval_contracts.rs, tests/review_convergence_acceptance.rs, research/validation/v2-9-9-t021-workflow-integration.md
+- read_only_deps: src/guard/verify.rs, src/guard/ledger.rs, src/guard/merge_policy.rs
 - watched_paths: workflows, review-loop/strategy.md, src/guard/verify.rs, src/guard/ledger.rs
 - reqs: REQ3, REQ4, REQ5, REQ6, REQ7, INV1, INV3, INV4
 - acceptance_criteria:
-  - AC1: Ship/research-ship integration. Canonical tiers, one native execution owner, moving explicit branch ref before review, forecast/readiness and parser disposition, resume/scoped/final gates. Candidate capabilities used in later campaign only after independent proof.
+  - AC1: Ship/research-ship integration. Canonical tiers, one native execution owner, exact working-tree snapshot for dirty precommit task review and explicit symbolic branch for clean committed cumulative review, forecast/readiness and parser disposition, resume/scoped/final gates. Preserve separate task/campaign lineage, charges and actual obligations; no unproved approval or target transfer. Candidate capabilities used in later campaign only after independent proof.
   - AC2: Resume/cancel, narrow vs full, duplicate dispatch, exact final drift; command/skill parity, per-file budgets and no always-on growth, no misleading approval.
 - verification: cargo test --locked --offline --test eval_contracts <workflow-selector> -- --exact; b3 context measure --strict
 
@@ -372,7 +372,7 @@ Disposition EXPERIMENTAL; risk HIGH. Benchmark owner; independent statistics aud
 
 ### T026
 - depends_on: [T010@integrated, T016@integrated, T021@integrated, T022@integrated, T023@integrated]
-- scope: Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, docs/ci-architecture.md, adapters/README.md, scripts/README.md, research/validation/v2-9-9-t026-version-preparation.md
+- scope: Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, docs/ci-architecture.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, scripts/README.md, research/validation/v2-9-9-t026-version-preparation.md
 - read_only_deps: docs/roadmap.md, scripts/bootstrap-b3.ps1, scripts/bootstrap-b3.sh, .github/workflows/ci.yml, .github/workflows/release.yml
 - watched_paths: Cargo.toml, Cargo.lock, CHANGELOG.md, scripts, adapters
 - reqs: REQ9, INV3, INV6
@@ -422,3 +422,6 @@ v3: original combined Wave 0 documentation commit d8a136ba14f70a6bd8ea3b0e99bb5e
 v4: T004 frozen historical characterization is a report-only verified task; independently accepted commit 05fab0b775c9e14db5b94cce7794748512311a13 records actual 12/12 focused native setup parity, measured historical suite costs, and the invalid environment trial (1P/5F/174 filtered). Replace the non-executable targeted selector placeholder with exact scoped report identity and arithmetic check. The planned stable-root matched 2/4/6 experiment belongs to T010 once dependencies and uncontended conditions are met; this is not T004 product-test PASS, no failed arm is waived, no T010 implementation/revalidation obligation removed. Preserve prior reports and native ship admission INCOMPLETE; use standalone actual evidence for independent authorized engineering. No final governance relaxation.
 
 v5: T007 accepted isolated ef68b673e0382321dd50a1c36172909759a7614e source and tests, actual affected merge-policy suite 29P/1F (old HIGH fixture lacked mandatory coverage), exact corrected original selector PASS1/1, no full rerun. Independent review identified two sibling fixture assumptions outside original T007 scope: guard_security_and_behavior::review_ledger_security_tamper_and_independence and native_core_behaviors::f06_lifecycle_selective_replanning_and_decomposition_scenarios. Narrowly authorize those two test files, exact reproduction on combined T005/T006/T007 before editing and fixture-only correction if confirmed, no production scope expansion. Serialized integration/writer ownership; T005/T006 earlier evidence remains historical, revalidate affected current selectors/cross-reader on cumulative candidate; no native freshness waiver, no lost coverage or fabricated PASS.
+
+
+v6: T024 independent frozen cohort at ae523054 identified two linked host installation consumers with stale v2.9.7 assertions after T026 updated the canonical published v2.9.8 pin, and a HIGH precommit workflow/committed-ledger target mismatch: symbolic branch inventory omits dirty task changes (first task may return EMPTY_DIFF). Narrowly expand T026 to the two host README consumers only and T021 to the existing ledger spec and native reconciliation acceptance fixture for exact dirty-first/later-dirty witnesses. Reproduce first, correct guidance/fixtures only, retain exact independent review, working-tree versus committed identities, separate legitimate task/campaign accounting, no retarget, reset, or unproved approval transfer. Existing T008 scope already covers the diagnostic chronology/malformed announcement regression; reproduce and fix only confirmed parser defects, preserve real cross-stream ambiguity and native receipt authority. Existing scoped reports may remove private evidence locators while retaining public hashes and outcomes. T023 observed no corrective rounds in its bounded cohort; recurrence and comparative improvement remain unmeasured, no fabricated outcome. Preserve prior immutable evidence, selectively invalidate affected task contracts and downstream gates; no new task IDs, production scope, budget increase, release or governance waiver.
