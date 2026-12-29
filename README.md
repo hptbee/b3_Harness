@@ -47,7 +47,9 @@ Catalogs: [`skills/README.md`](skills/README.md), [`docs/engineering-philosophy.
 
 ## Why it exists
 
-B3 makes existing coding agents more effective under practical model/context limits: fewer unnecessary tokens and retries, better task coordination, strong verification, and less manual intervention. Adaptive autonomy matches guidance depth (`inline`, `notes`, `detailed`) to task uncertainty while enforcing authorization, verification, and independent review gates.
+B3 aims to reduce unnecessary context, retries and manual coordination while keeping verification and independent review explicit. Adaptive autonomy matches guidance depth (`inline`, `notes`, `detailed`) to task uncertainty.
+
+In the [v2.9.6 public review pilot](research/validation/v2-9-6-pilot-results.md), all six matched pairs tied. Both arms found all four seeded root causes. The exercise covered review only and provides no estimate of a reduction in review rounds, tokens or cost.
 
 ## Early live pilot results (v2.9.4)
 
@@ -67,13 +69,14 @@ Evidence over opinion. Progressive disclosure. Small composable skills. Research
 
 Full per-host setup, coexistence guards, native binary distribution, and manual smoke checklists live in [`adapters/README.md`](adapters/README.md) (`adapters/{cursor,codex,claude,antigravity}/README.md`).
 
-- **Sole zero-Rust bootstrapper (`bootstrap-b3.{ps1,sh}`):** For a release with a matching published target (or verified offline bundle), use [`scripts/bootstrap-b3.ps1`](scripts/bootstrap-b3.ps1) / [`scripts/bootstrap-b3.sh`](scripts/bootstrap-b3.sh) once to obtain `b3`. [v2.9.5](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.5) publishes Windows x64 only; Linux/macOS users build from a fresh isolated checkout of the pinned release source. It downloads and verifies `SHA256SUMS.txt` from `hptbee/b3_Harness` GitHub Releases (preferring authenticated `gh` for private/public releases, with HTTPS fallback and `--release-dir` / `-ReleaseDir` offline bundles) and installs `b3` atomically (with `--rollback` / `-Rollback` to `.prev`) without requiring Rust, Cargo, Node.js, Python, PowerShell, or Bash at runtime.
-- **Build from source (including users without a matching release asset):** from a fresh isolated checkout of the desired release tag, `cargo build --release --locked` produces `target/release/b3.exe` / `target/release/b3`.
-- **Native subcommands:** `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>`, and `b3 context <measure|resolve>`. End users need only `git` (and optional `gh` for PR commands).
+- **Windows x64** — [v2.9.6](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.6) ships a native binary and `SHA256SUMS.txt`. Run `.\scripts\bootstrap-b3.ps1 -Version v2.9.6` from the matching checkout.
+- **Linux and macOS** — [build from the pinned source](adapters/README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`. This release has no prebuilt assets for these platforms.
+- **Before activation** — pair the binary with the matching `B3_HOME` checkout. See [release availability](adapters/README.md#release-availability) for setup and the [roadmap](docs/roadmap.md) for work in progress.
+- **Native subcommands** include `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <run|install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>` and `b3 context <measure|resolve>`. Install Git for repository operations and authenticate `gh` for GitHub PR operations.
 - **Machine-global install (Cursor & Antigravity):**
   ```bash
   b3 install global --action install --host all
-  # or per-host: b3 install cursor | b3 install antigravity
+  # For one host, run either `b3 install cursor` or `b3 install antigravity`.
   # actions: install, verify, update, uninstall (supports --dry-run, --force)
   ```
   `b3 install global`, `b3 install product`, and `b3 sync` initialize missing `~/.b3/config.toml` from [`config/config.example.toml`](config/config.example.toml) without overwriting existing preferences (`docs/configuration.md`).

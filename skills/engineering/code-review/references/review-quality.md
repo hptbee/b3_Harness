@@ -4,7 +4,7 @@ Central canonical owner of review quality requirements shared across `/b3-review
 
 Command boundaries stay distinct:
 - `/b3-review`: single-pass, read-only, evidence-based defect discovery (never auto-fixes, creates persistent run state, starts a loop, or posts without authorization).
-- `/b3-review-loop`: iterative independent review, root-cause remediation, verification, and delta+impact re-review within immutable budgets.
+- `/b3-review-loop`: iterative independent review, root-cause remediation, verification, and delta+impact re-review within bounded budgets (explicit verified scope growth only per the [charge contract](../../../../review-loop/spec.md#ledger-charge-accounting)).
 - `/b3-ship`: applies standards from pre-code readiness through Task Review, integration, and fresh independent final review.
 - `/b3-research-ship`: applies standards to implementation/executable stages (`E`/`F`/`G`/`I`); engineering verification never substitutes for research provenance, claim validation, or editorial authority.
 - `/b3-audit`: read-only baseline inspection including unchanged files (empty diff allowed); classifies `BASELINE_DEFECT` separately from PR-introduced regressions.
@@ -29,6 +29,7 @@ Command boundaries stay distinct:
 - Inspect the entire applicable change scope in Pass 1 — **continue investigating independent defect classes after finding the first blocker**.
 - Do not let implementation rationales or the first finding narrow discovery.
 - Sweep equivalent sibling paths and examine relevant unchanged callers before reporting.
+- For MEDIUM+ or material contract/state/trust/integration changes (even if labeled LOW), challenge the strongest plausible counterexample to a changed invariant in P2/P3: trace the condition and consequence, use bounded targeted validation where practical in the current pass, and report observed evidence separately from unproven `SPECULATIVE` hypotheses. Missing mandatory evidence remains `INCOMPLETE`. No extra exercise for genuine LOW changes without such impact; this supplements, never replaces, triggered specialists, full-scope discovery or required independent final review.
 - For plausible high-impact `SPECULATIVE` hypotheses, perform bounded inexpensive targeted validation when practical; keep unproven hypotheses separate from `CONFIRMED` defects.
 
 ## 3. Adaptive Complementary Perspectives (`A..E`)
@@ -75,7 +76,7 @@ Sweep all applicable sibling surfaces before patching:
 8. Related host adapters.
 9. Other implementations of the same contract.
 
-Batch compatible fixes sharing one root cause while retaining independent verification for distinct defects. Request safe scope expansion when reachable equivalent defects sit outside owned files. Reject symptom-only patches when equivalent defects remain in affected scope. Prefer the simplest complete correction without speculative hardening or unrelated refactoring.
+For each discovered sibling, record its location, contract (violated invariant if defective), root cause/trigger conditions where applicable, and disposition: confirmed in-scope (fix and verify), valid lookalike (preserve with evidence of the distinct contract), or unresolved/unowned (return evidence and requested scope to Parent; no edit or closure by the worker). Do not infer equivalence from spelling alone or blanket-replace similar conditions. Batch compatible fixes sharing one root cause; independently verify each affected path and distinct defect. Reject symptom-only patches when equivalent defects remain in scope. Prefer the simplest complete correction without speculative hardening or unrelated refactoring.
 
 ## 6. Regression-Aware Delta+Impact Re-Review & Follow-Up Revalidation
 
@@ -83,6 +84,7 @@ For every meaningful fix:
 - Compare pre-fix and post-fix behavior; confirm the original defect is resolved and previously valid behavior remains intact.
 - Check for newly introduced failure modes, affected downstream callers, and interactions across batched fixes.
 - Verify both positive and negative controls; prefer RED-to-GREEN regression proof when reproducible. Never weaken assertions or alter expected behavior solely to get green tests.
+- **Acceptance per finding:** Map the original failing witness, applicable preservation controls, and confirmed sibling paths/valid lookalikes to actual case identities, outcomes, exact candidate and fresh evidence (receipt where required). State why an otherwise expected witness is inapplicable; no universal three tests. Rerun affected witnesses on drift or prove evidence reuse. Missing required witness leaves the edit `FIXED` and evidence `UNVERIFIED`, never `VERIFIED` or resolved by a generic green check. This does not replace independent review or ledger gates.
 - Use delta-first review with impact expansion: skip unrelated unchanged work, **but invalidate and re-review previously reviewed files whenever a shared contract or invariant changes**.
 
 For standalone follow-up `/b3-review`:

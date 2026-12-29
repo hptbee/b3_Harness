@@ -3328,6 +3328,13 @@ fn v2_4_adaptive_context_intelligence_contracts() {
         "local_instructions",
         "suggested_skills",
         "not** security permissions",
+        "path:line",
+        "symbol identity",
+        "re-exports",
+        "callers/tests",
+        "reject unrelated namesakes",
+        "unresolved matches",
+        "Unavailable tool != zero refs",
     ] {
         assert!(cr.contains(tok), "context-routing.md missing '{tok}'");
     }
@@ -3506,6 +3513,459 @@ fn v2_4_5_review_intelligence_and_convergence_contracts() {
             "adapters/cursor/README.md missing '{tok}'"
         );
     }
+}
+
+/// Local release policy separates live IDE and conditional macOS evidence;
+/// mandatory native, verification and exact-candidate release checks remain independent.
+#[test]
+fn v297_live_ide_optional_release_policy_preserves_mandatory_gates() {
+    let root = repo_root();
+    let read = |path: &str| {
+        normalize_lf(&fs::read_to_string(root.join(path)).expect("read release-policy contract"))
+    };
+    let roadmap = read("docs/roadmap.md");
+    let section = roadmap
+        .split_once("##### Release validation policy\n")
+        .expect("canonical release validation policy")
+        .1
+        .split_once("\n### Proposed follow-up milestones")
+        .expect("bounded policy section")
+        .0;
+    for clause in [
+        "Starting with v2.9.7, representative live IDE workflow validation for Cursor, Codex, Claude Code and Antigravity is OPTIONAL.",
+        "DEFERRED_BY_OWNER / NOT_VERIFIED",
+        "Missing optional live IDE evidence alone does not block release readiness and must not be reported as PASS.",
+        "making it mandatory again requires explicit owner approval.",
+        "Windows and Linux native validation are always mandatory.",
+        "macOS native validation is conditional for local release readiness",
+        "Any mandatory trigger takes precedence; investigate material uncertainty and keep readiness blocked until resolved.",
+        "When no trigger applies, record NOT_VERIFIED, false and DEFERRED_WITH_RATIONALE with the source-backed decision; this is not a native PASS.",
+        "Cross-compilation, Windows/Linux results, inspection or a skipped suite cannot establish native macOS PASS.",
+        "Preserve MSRV, packaging, installation, upgrade and rollback, and exact-candidate evidence.",
+        "A local decision does not weaken the configured hosted CI/release contract, including its macOS matrix and required release assets.",
+        "Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required.",
+        "Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver.",
+    ] {
+        assert!(
+            section.contains(clause),
+            "required release policy clause: {clause}"
+        );
+    }
+    for old in [
+        "Complete representative product-repo workflows across the supported hosts;",
+        "required regression, platform and live workflow checks",
+        "platform checks, and real workflow validation in normal development",
+    ] {
+        assert!(
+            !roadmap.contains(old),
+            "contradictory live IDE requirement: {old}"
+        );
+    }
+    for (path, link, clause) in [
+        (
+            "docs/evaluation.md",
+            "roadmap.md#release-validation-policy",
+            "Windows/Linux native and applicable macOS platform validation and native adapter validation remain mandatory",
+        ),
+        (
+            "docs/system-lifecycle.md",
+            "roadmap.md#release-validation-policy",
+            "does not waive required platform validation (Windows/Linux mandatory, macOS conditional under that policy)",
+        ),
+        (
+            "docs/ci-architecture.md",
+            "roadmap.md#release-validation-policy",
+            "Windows and Linux native validation, MSRV and exact-candidate release gates remain mandatory",
+        ),
+        (
+            "docs/ship-and-review-guide.md",
+            "roadmap.md#release-validation-policy",
+            "not a waiver of mandatory native, platform or independent review gates",
+        ),
+        (
+            "adapters/README.md",
+            "../docs/roadmap.md#release-validation-policy",
+            "Windows/Linux native validation and applicable macOS platform validation remain mandatory",
+        ),
+        (
+            "CHANGELOG.md",
+            "docs/roadmap.md#release-validation-policy",
+            "Unresolved applicability blocks readiness; deferred, unexecuted evidence is NOT_VERIFIED, not PASS.",
+        ),
+        (
+            "research/validation/v2-9-7-field-results.md",
+            "../../docs/roadmap.md#release-validation-policy",
+            "Historical T011 policy:",
+        ),
+        (
+            "research/validation/v2-9-7-integrated-audit.md",
+            "../../docs/roadmap.md#release-validation-policy",
+            "Historical T010 policy:",
+        ),
+    ] {
+        let doc = read(path);
+        assert!(doc.contains(link), "{path}: missing canonical policy link");
+        assert!(doc.contains(clause), "{path}: policy boundary missing");
+    }
+    let evaluation = read("docs/evaluation.md");
+    assert!(
+        !evaluation.contains(
+            "Continue to run regression tests, static context checks and real workflow validation"
+        ),
+        "evaluation reintroduces mandatory live IDE checks"
+    );
+    let checklist = read("research/validation/v2-9-7-release-readiness.md");
+    let platform_row = checklist
+        .lines()
+        .find(|line| line.starts_with("| macOS native source/platform (conditional"))
+        .expect("separate conditional macOS validation row");
+    for clause in [
+        "If required, exact native macOS execution is mandatory; missing evidence blocks.",
+        "Material uncertainty blocks.",
+        "MACOS_REQUIRED=false",
+        "MACOS_NATIVE=NOT_VERIFIED",
+        "MACOS_DISPOSITION=DEFERRED_WITH_RATIONALE",
+        "source-backed rationale",
+    ] {
+        assert!(
+            platform_row.contains(clause),
+            "T013 platform row missing: {clause}"
+        );
+    }
+    let live_row = checklist
+        .lines()
+        .find(|line| line.starts_with("| Optional live IDE workflows |"))
+        .expect("separate optional live IDE validation row");
+    assert!(
+        live_row.contains("OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED")
+            && live_row.contains("missing live workflow evidence alone does not block readiness.")
+            && live_row.contains("No live workflows in this campaign."),
+        "optional T013 live IDE evidence must not block readiness or be run"
+    );
+    let plan = read("research/validation/v2-9-7-master-plan.md");
+    let policy_amendment = plan
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("- AC6 (owner-authorized release policy effective v2.9.7):")
+        })
+        .expect("master plan v9 policy amendment");
+    assert!(
+        policy_amendment.contains("OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED")
+            && policy_amendment.contains("This supersedes only the historical T011 AC2 live-host release prerequisite, not its results or native platform obligations.")
+            && policy_amendment.contains("mandatory platform validation, including macOS"),
+        "AC6 must explicitly supersede historical T011 live-host prerequisite only"
+    );
+    // The current version-specific exception does not rewrite the preceding
+    // canonical conditional-policy row or AC6's historical live-host rule.
+    for clause in [
+        "For v2.9.7 only",
+        "defers actual execution without claiming PASS",
+        "waiving stronger publication requirements",
+        "not an active local owner-readiness blocker",
+    ] {
+        assert!(
+            platform_row.contains(clause),
+            "T013 version-scoped owner exception missing: {clause}"
+        );
+    }
+    let v17_amendment = plan
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("- AC12 (owner v17 amendment superseding v16):")
+        })
+        .expect("current T013 policy amendment");
+    for clause in [
+        "Windows/Linux mandatory",
+        "Reassess macOS platform trigger, material filesystem applicability and stronger contracts",
+        "actual macOS execution v2.9.7 only DEFERRED_BY_OWNER/NOT_VERIFIED",
+        "not local owner-readiness blocker",
+        "no future policy or independently enforced publication waiver",
+        "Keep static macOS CI",
+        "representative live IDE optional/DEFERRED_BY_OWNER/NOT_VERIFIED",
+        "hosted Actions deferred",
+        "maintain Draft even if technically ready",
+    ] {
+        assert!(
+            v17_amendment.contains(clause),
+            "v17 amendment missing: {clause}"
+        );
+    }
+}
+
+/// Parse only the canonical policy table. This is a test of documented decisions,
+/// not a runtime release classifier or evidence that a platform executed.
+fn v297_platform_policy_rows(roadmap: &str) -> Result<BTreeMap<&str, (&str, &str)>, String> {
+    let section = roadmap
+        .split_once("##### Release validation policy\n")
+        .and_then(|(_, tail)| tail.split_once("\n### Proposed follow-up milestones"))
+        .map(|(section, _)| section)
+        .ok_or("missing canonical release validation policy")?;
+    let table = section
+        .split_once(
+            "| Local release policy case | Applicability | Missing evidence disposition |\n",
+        )
+        .map(|(_, tail)| tail)
+        .ok_or("missing local platform decision table")?;
+    let mut lines = table.lines();
+    if lines.next() != Some("| --- | --- | --- |") {
+        return Err("invalid decision table header".into());
+    }
+    let mut rows = BTreeMap::new();
+    for row in lines.take_while(|line| line.starts_with('|')) {
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        if cells.len() != 3 || rows.insert(cells[0], (cells[1], cells[2])).is_some() {
+            return Err(format!("malformed or duplicate platform policy row: {row}"));
+        }
+        // NOT_REQUIRED is not PASS. Unresolved applicability cannot be waived.
+        if !matches!(
+            (cells[1], cells[2]),
+            ("REQUIRED" | "UNRESOLVED", "BLOCK")
+                | ("NOT_REQUIRED", "DEFERRED_WITH_RATIONALE / NOT_VERIFIED")
+                | ("NOT_REQUIRED", "DEFERRED_BY_OWNER / NOT_VERIFIED")
+        ) {
+            return Err(format!("invalid platform evidence disposition: {row}"));
+        }
+    }
+    if rows.len() != 14 {
+        return Err(format!(
+            "expected all 14 platform policy rows, got {}",
+            rows.len()
+        ));
+    }
+    Ok(rows)
+}
+
+/// Sixteen owner-requested cases plus additional contract/precedence witnesses.
+/// The mapping is from independently selected source/distribution conditions
+/// to the canonical table, not a filename/keyword classifier. A clear result
+/// means only no platform-evidence blocker in the synthetic case, never release
+/// readiness or native execution.
+fn v297_check_platform_policy_matrix(roadmap: &str) -> Result<usize, String> {
+    let rows = v297_platform_policy_rows(roadmap)?;
+    const NO_MAC: &str = "No macOS trigger, with source-backed rationale";
+    const REQUIRED: (&str, &str) = ("REQUIRED", "BLOCK");
+    const UNCERTAIN: (&str, &str) = ("UNRESOLVED", "BLOCK");
+    const DEFERRED: (&str, &str) = ("NOT_REQUIRED", "DEFERRED_WITH_RATIONALE / NOT_VERIFIED");
+    const IDE_DEFERRED: (&str, &str) = ("NOT_REQUIRED", "DEFERRED_BY_OWNER / NOT_VERIFIED");
+    let get = |key: &str| {
+        rows.get(key)
+            .copied()
+            .ok_or_else(|| format!("missing expected platform policy row: {key}"))
+    };
+    if get("Windows native")? != REQUIRED || get("Linux native")? != REQUIRED {
+        return Err("Windows and Linux native checks must remain mandatory".into());
+    }
+    if get("Optional representative live IDE workflows")? != IDE_DEFERRED {
+        return Err("optional live IDE missing evidence must be deferred, not PASS".into());
+    }
+    // name, macOS applicability condition, Windows/Linux/macOS/IDE evidence
+    // present, expected macOS missing-evidence policy, expected platform block
+    let cases = [
+        (
+            "Windows-only prebuilt, portable source",
+            NO_MAC,
+            [true, true, false, false],
+            DEFERRED,
+            false,
+        ),
+        (
+            "Linux source build, portable source",
+            NO_MAC,
+            [true, true, false, false],
+            DEFERRED,
+            false,
+        ),
+        (
+            "macOS binary/package",
+            "macOS prebuilt binary or platform-specific package",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "macOS-specific source",
+            "macOS-specific runtime or filesystem behavior change",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "shared platform-sensitive filesystem change",
+            "Material platform-dependent behavior not established by Windows/Linux evidence",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "material case sensitivity change",
+            "Material macOS case-sensitivity change",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "macOS-specific installation change",
+            "macOS-specific installation, rollback or adapter integration change",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "confirmed macOS regression",
+            "Confirmed macOS regression",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "documentation-only, no other trigger",
+            NO_MAC,
+            [true, true, false, false],
+            DEFERRED,
+            false,
+        ),
+        (
+            "test-only fixture, no other trigger",
+            NO_MAC,
+            [true, true, false, false],
+            DEFERRED,
+            false,
+        ),
+        (
+            "missing Windows native",
+            NO_MAC,
+            [false, true, false, true],
+            DEFERRED,
+            true,
+        ),
+        (
+            "missing Linux native",
+            NO_MAC,
+            [true, false, false, true],
+            DEFERRED,
+            true,
+        ),
+        (
+            "missing optional IDE",
+            NO_MAC,
+            [true, true, true, false],
+            DEFERRED,
+            false,
+        ),
+        (
+            "missing required macOS, live IDE evidence cannot substitute",
+            "macOS prebuilt binary or platform-specific package",
+            [true, true, false, true],
+            REQUIRED,
+            true,
+        ),
+        (
+            "unknown macOS applicability even with native evidence",
+            "Material macOS applicability uncertain",
+            [true, true, true, true],
+            UNCERTAIN,
+            true,
+        ),
+        (
+            "claims/assets contradictory even with native evidence",
+            "Contradictory platform claims and release assets",
+            [true, true, true, true],
+            UNCERTAIN,
+            true,
+        ),
+        (
+            "macOS-specific executable resolution, permission or path change",
+            "macOS-specific executable resolution, permissions or path handling change",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "stronger hosted or other applicable release contract",
+            "Stronger applicable release contract",
+            [true, true, false, false],
+            REQUIRED,
+            true,
+        ),
+        (
+            "required macOS with actual native evidence, optional IDE missing",
+            "macOS-specific runtime or filesystem behavior change",
+            [true, true, true, false],
+            REQUIRED,
+            false,
+        ),
+    ];
+    for (name, condition, evidence, expected, blocked) in cases {
+        let actual = get(condition)?;
+        if actual != expected {
+            return Err(format!(
+                "{name}: incorrect macOS applicability/disposition: {actual:?}"
+            ));
+        }
+        let actual_block = [
+            get("Windows native")?,
+            get("Linux native")?,
+            actual,
+            get("Optional representative live IDE workflows")?,
+        ]
+        .iter()
+        .zip(evidence)
+        .any(|(&(applicability, disposition), observed)| {
+            applicability == "UNRESOLVED" || (!observed && disposition == "BLOCK")
+        });
+        if actual_block != blocked {
+            return Err(format!(
+                "{name}: incorrect platform evidence blocking: {actual_block}"
+            ));
+        }
+    }
+    Ok(cases.len())
+}
+
+#[test]
+fn v297_platform_aware_release_policy_decision_matrix() {
+    let roadmap = normalize_lf(
+        &fs::read_to_string(repo_root().join("docs/roadmap.md")).expect("read release policy"),
+    );
+    let cases = v297_check_platform_policy_matrix(&roadmap).expect("platform decision matrix");
+    assert_eq!(
+        cases, 19,
+        "16 required scenarios and 3 additional witnesses"
+    );
+    eprintln!("T023 platform policy: {cases}/19 deterministic decision scenarios");
+}
+
+#[test]
+fn v297_platform_aware_release_policy_negative_controls() {
+    let roadmap = normalize_lf(
+        &fs::read_to_string(repo_root().join("docs/roadmap.md")).expect("read release policy"),
+    );
+    assert_eq!(v297_check_platform_policy_matrix(&roadmap), Ok(19));
+    let mutations = [
+        ("Windows native | REQUIRED | BLOCK", "Windows native | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+        ("Linux native | REQUIRED | BLOCK", "Linux native | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+        ("macOS prebuilt binary or platform-specific package | REQUIRED | BLOCK", "macOS prebuilt binary or platform-specific package | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+        ("Material macOS applicability uncertain | UNRESOLVED | BLOCK", "Material macOS applicability uncertain | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+        ("Optional representative live IDE workflows | NOT_REQUIRED | DEFERRED_BY_OWNER / NOT_VERIFIED", "Optional representative live IDE workflows | REQUIRED | BLOCK"),
+        ("No macOS trigger, with source-backed rationale | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED", "No macOS trigger, with source-backed rationale | NOT_REQUIRED | PASS"),
+        ("| Material macOS case-sensitivity change | REQUIRED | BLOCK |\n", ""),
+        ("| Windows native | REQUIRED | BLOCK |\n", "| Windows native | REQUIRED | BLOCK |\n| Windows native | REQUIRED | BLOCK |\n"),
+        ("Contradictory platform claims and release assets | UNRESOLVED | BLOCK", "Contradictory platform claims and release assets | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+        ("Stronger applicable release contract | REQUIRED | BLOCK", "Stronger applicable release contract | NOT_REQUIRED | DEFERRED_WITH_RATIONALE / NOT_VERIFIED"),
+    ];
+    for (old, new) in mutations {
+        assert!(roadmap.contains(old), "mutation target missing: {old}");
+        let changed = roadmap.replacen(old, new, 1);
+        assert_ne!(roadmap, changed);
+        assert!(
+            v297_check_platform_policy_matrix(&changed).is_err(),
+            "invalid policy accepted: {new}"
+        );
+    }
+    assert_eq!(v297_check_platform_policy_matrix(&roadmap), Ok(19));
+    eprintln!("T023 platform policy: 10/10 in-memory negative mutations rejected; original 19/19");
 }
 
 #[test]
@@ -6410,4 +6870,149 @@ fn v293_pr_b1_minimal_sufficient_change_contracts() {
             "missing PR B.1 eval fixture: {rel}"
         );
     }
+}
+
+#[test]
+fn v297_first_pass_intent_promotion_and_counterexample_binding() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let solving = read_lf("skills/engineering/problem-solving/SKILL.md");
+    let build = read_lf("skills/engineering/problem-solving/references/build-method.md");
+    let feature = read_lf("workflows/feature-implementation.md");
+    let ship = read_lf("workflows/ship.md");
+    let direct = read_lf("commands/b3-implement.md");
+
+    assert!(direct.contains("skips `workflows/feature-implementation.md`"));
+    assert!(direct.contains("skills/engineering/problem-solving/SKILL.md"));
+    let promotion = solving
+        .find("Before fast path")
+        .expect("missing intent-first promotion");
+    assert!(promotion < solving.find("XS/S Low-Risk Fast Path").unwrap());
+    for token in [
+        "standalone promotes XS/S LOW to detailed per Ship Scope.2",
+        "API/contract/schema/auth/migration/concurrency/data-integrity/prod/new layer/subsystem/cache/custom algo or parser",
+        "recheck gates",
+        "reports drift/missing to Parent",
+        "Worker drift blocks affected edits.",
+        "no promotion/packet/resume/handoff",
+        "Promoted, consequential or packetized work requires",
+        "else inline (`XS`/`S`+`LOW`) if unpromoted/unpacketized",
+    ] {
+        assert!(solving.contains(token), "problem-solving missing {token}");
+    }
+    assert!(ship.contains("API/contract/schema/auth/migration/concurrency/data-integrity/prod/new layer/subsystem/cache/custom algo or parser"));
+    for token in [
+        "consequential or packetized",
+        "1-3 realistic counterexamples",
+        "Before editing",
+        "implementation and check choice",
+        "independently",
+        "no mandatory reasoning transcript",
+        "clear `XS`/`S`+`LOW` fast-path",
+        "trimmed hint must never remove a required check",
+    ] {
+        assert!(build.contains(token), "Build method missing {token}");
+    }
+    assert!(feature.find("Before fast path").unwrap() < feature.find("| Fast-path |").unwrap());
+    assert!(feature.contains("Ship Scope.2") && feature.contains("no packet/resume/handoff"));
+    let plan = feature
+        .lines()
+        .find(|line| line.starts_with("| Plan |"))
+        .unwrap();
+    assert!(
+        plan.contains("or inline only on unpromoted/unpacketized `XS`/`S`+`LOW`"),
+        "feature Plan must exclude promoted/packetized inline bypass"
+    );
+    let feature_build = feature
+        .lines()
+        .find(|line| line.starts_with("| Build |"))
+        .unwrap();
+    assert!(feature_build.contains("promoted/consequential/packetized work"));
+    let fast = solving
+        .lines()
+        .find(|line| line.starts_with("- **XS/S Low-Risk Fast Path:**"))
+        .unwrap();
+    assert!(fast.contains("`workflows/feature-implementation.md` Fast-path gates"));
+    assert!(fast.contains("`ship.md` as applicable"));
+    assert!(fast.contains("any Fast-path FULL trigger"));
+    let feature_fast = feature
+        .lines()
+        .find(|line| line.starts_with("| Fast-path |"))
+        .unwrap();
+    for token in [
+        "compatible model/effort",
+        "unproven closure",
+        "manifest/config",
+        "contract",
+        "cross-boundary",
+        "CI",
+        "final_review_required=false",
+    ] {
+        assert!(
+            feature_fast.contains(token),
+            "referenced Fast-path missing {token}"
+        );
+    }
+    assert!(build.contains("for promoted, consequential or packetized tasks"));
+    assert!(build.contains("Before editing promoted, consequential or packetized behavior"));
+    assert!(repo_root()
+        .join("tests/fixtures/v297/first-pass-cache.test.mjs")
+        .is_file());
+}
+
+#[test]
+fn v297_review_cohort_freeze_and_consolidation_contract() {
+    let root = repo_root();
+    let read_lf = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let hierarchical = read_lf("review-loop/hierarchical.md");
+    let (_, tail) = hierarchical.split_once("### Level 2 ").unwrap();
+    let (l2, _) = tail.split_once("### Level 3 ").unwrap();
+    let discovery = l2
+        .find("**Frozen discovery cohort:**")
+        .expect("missing cohort barrier");
+    let remediation = l2.find("**Bounded unit loop:**").unwrap();
+    assert!(
+        discovery < remediation,
+        "cohort barrier must precede fixing"
+    );
+    for token in [
+        "all applicable independent discovery",
+        "before any shared candidate edit",
+        "writer disjointness is not reader stability",
+        "immutable isolated snapshot",
+        "unfinished scope `INCOMPLETE`",
+        "no cross-anchoring",
+        "optional lanes",
+    ] {
+        assert!(
+            l2[discovery..remediation].contains(token),
+            "cohort missing {token}"
+        );
+    }
+    let convergence = read_lf("review-loop/convergence.md");
+    for token in [
+        "all original IDs, evidence and distinct affected",
+        "similar symptoms with different roots",
+        "prerequisite order",
+        "independent compatible batches",
+        "legitimate controls",
+        "review-ledger --action reconcile",
+    ] {
+        assert!(convergence.contains(token), "convergence missing {token}");
+    }
+    let strategy = read_lf("review-loop/strategy.md");
+    assert!(strategy.contains("L2 frozen cohorts before edits"));
+    assert!(strategy.contains("`LOW`: 0-tok checks+`b3-reviewer`"));
+    assert!(strategy.len() <= 5200);
+    assert!(root
+        .join("tests/fixtures/v297/review-consolidation.test.mjs")
+        .is_file());
 }

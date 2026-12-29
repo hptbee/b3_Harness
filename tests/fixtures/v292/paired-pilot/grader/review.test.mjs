@@ -12,6 +12,12 @@ const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
 const original = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
+// grade.mjs: runDeterministicPairedChecks can run two replay tasks;
+// gradeThreeStageReplay runs five sequential 15s-bounded replay spawns per task.
+// Retain the prior 30s allowance for probe/startup/report overhead. This is a
+// finite outer test budget, not an absolute completion bound for child/probe exit.
+const GRADER_RUN_TIMEOUT_MS = 2 * 5 * 15_000 + 30_000;
+
 function setup(t) {
   const base = mkdtempSync(join(tmpdir(), 'b3-v292-grader-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -19,7 +25,7 @@ function setup(t) {
   cpSync(original, dir, { recursive: true });
   const run = (runEnv = env) => {
     const result = spawnSync(process.execPath, [join(dir, 'paired-pilot/grader/grade.mjs')], {
-      cwd: base, env: runEnv, encoding: 'utf8', timeout: 30000,
+      cwd: base, env: runEnv, encoding: 'utf8', timeout: GRADER_RUN_TIMEOUT_MS,
     });
     assert.ifError(result.error);
     assert.notEqual(result.status, null, result.stderr);

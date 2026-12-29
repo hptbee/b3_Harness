@@ -1,14 +1,21 @@
 # Evaluation
 
-This repository evaluates **itself**: whether the right artifact activates, whether the result is good, whether failure is honest, and whether the review loop actually improves the work. Deterministic YAML and contract suites run today; limited manual live implementation evidence is recorded below, while formal semantic LLM and capability benchmark campaigns remain deferred.
+B3 evaluates whether the right artifact activates, whether the result meets requirements, how failures are reported and whether review improves the work. Deterministic contracts, manual pilots and controlled experiments answer different questions.
 
 Application test suites for product work live in those products. Evals for B3 itself live under `evals/`.
 
-**Status:** YAML schema, activation, boundary, rule, command, review-loop, and workflow fixtures live under `evals/` and run deterministically in CI (`.github/workflows/ci.yml`) via `cargo test --test eval_contracts`. Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM eval runner, LLM-eval CI, live IDE activation/hook checks (`NOT_VERIFIED`), and capability benchmarks remain **deferred** (decision-005). See [`evals/README.md`](../evals/README.md) for current fixture counts/layout and [`ci-architecture.md`](ci-architecture.md) for the test ownership matrix.
+Run `cargo test --locked --test eval_contracts` for the YAML schema, activation, boundary, rule, command, review-loop and workflow fixtures. The [CI workflow](../.github/workflows/ci.yml) includes these checks. Hosted Actions were `DEFERRED_BY_OWNER` for [v2.9.6](../CHANGELOG.md). Static context budget audits (`b3 context measure --strict`) emit `telemetry_scope: static_file_bytes_only (runtime_tokens=UNKNOWN)`. Automated LLM evaluation and capability benchmarks remain deferred (decision-005). Live IDE activation and hook checks remain `NOT_VERIFIED`. Under the [release validation policy](roadmap.md#release-validation-policy) effective v2.9.7, representative live IDE workflow validation is OPTIONAL / DEFERRED_BY_OWNER / NOT_VERIFIED for this campaign, while Windows/Linux native and applicable macOS platform validation and native adapter validation remain mandatory. See the [fixture inventory](../evals/README.md) and [test ownership matrix](ci-architecture.md).
 
 ## Reported live implementation evidence
 
 The [v2.9.4 Antigravity pilot](../research/validation/v2-9-4-antigravity-pilot-results.md) records six live implementation attempts on three matched starter tasks (one repetition per arm): Native 2/3 and B3 3/3 hidden-graded task passes, with B3 observed before independent review. All candidates passed public tests. This is a descriptive smoke pilot only: the full Ship lifecycle and matched observation boundaries are incomplete, filesystem isolation was partial, and actual subagent model/effort and runtime cost are unknown. The updated report includes observed B3 pre-review spans of 95–183 s (mean 130 s) and verification receipt durations of 260–263 ms. Native start times are unknown and sessions overlapped; no matched end-to-end latency or speedup is established. It does not replace deterministic regression evidence or establish a controlled harness-efficiency baseline.
+
+## Public review comparison and blind trial
+
+The [v2.9.6 pilot report](../research/validation/v2-9-6-pilot-results.md) separates two experiments.
+
+- **Public reviewer-only comparison** — all six pairs tied on the predefined outcomes. Each arm found 4/4 seeded root causes and correctly classified the two clean controls within the tested scope. The comparison did not measure implementation or remediation rounds.
+- **Blind trial** — each of the three experiments assigned eight cases per arm. None were attempted because the team could not verify isolation of the answer keys. First-pass acceptance, defect escapes, review-round reduction and comparative cost remain unknown. Keep public results separate from those missing observations.
 
 ## What to test
 
@@ -72,7 +79,7 @@ Live folder inventory and fixture counts across `skills/`, `rules/`, `agents/`, 
 
 ### Current Deterministic & Validation Coverage
 
-Historical release-by-release milestones (`0A`/`0B` baseline through `v2.9.2`, including [`decision-020`](../research/decisions/decision-020-v2-1-intelligent-minimalism.md)) live in [`../CHANGELOG.md`](../CHANGELOG.md) and [`../research/validation/README.md`](../research/validation/README.md). Current executed coverage on `main`:
+See the [changelog](../CHANGELOG.md), [validation records](../research/validation/README.md) and [decision-020](../research/decisions/decision-020-v2-1-intelligent-minimalism.md) for historical milestones and per-release results. The repository covers the following areas.
 
 - **Static & schema contracts (`tests/eval_contracts.rs`, `b3 context measure --strict`):** `473` YAML fixtures (`evals/README.md`) covering canonical domain skills (including `dotnet-backend`, `nodejs-runtime`, `typescript-contracts`), strict static context caps (`runtime_tokens=UNKNOWN`), `skills/**` relative Markdown link integrity, bucket/owner/`preferred_skill` consistency, and deterministic domain behavioral discriminators (`decision-025`).
 - **Deterministic CLI, guard, reliability & adapter suites (`cargo test`):** `13` Rust integration test binaries (including `tests/reliability/` single-owner submodules for parser roundtrips, seeded state-machine sequences, and concurrency/sensitivity from v2.9.3 PRs A–E), structured required-case proof (`src/guard/test_proof.rs`, `decision-024`), isolated 3-stage regression replays (`tests/fixtures/v292/`), and the paired pilot harness (`tests/fixtures/v292/paired-pilot/`).
@@ -93,7 +100,7 @@ Separate **defects caught during implementation convergence** from **defects sti
 | Prevention & Tests | Test effectiveness (`mutants_or_bugs_caught / injected`), implementation convergence corrections (reported separately from `A` escapes) |
 | Cost & Efficiency | Review/remediation rounds, planning+impl tokens (`UNKNOWN` if host omits), review+remediation tokens (`UNKNOWN` if host omits), total delivery tokens, elapsed time, planner/worker dispatch counts, verification reuse rate |
 
-**Comparison matrix (`A..D`):** compare **(A)** original baseline, **(B)** baseline + v2.9 Review Effectiveness, **(C)** baseline + v2.9.1 Defect Prevention, and **(D)** integrated v2.9 + v2.9.1 using matched inputs, starting SHAs, checks, and budgets. On standalone v2.9.1, `(A vs C)` can run immediately; `(B)` and `(D)` require published concurrent v2.9 commits. Aspirational targets (`>=50%` fewer pre-review defects, `>=70%` fewer `HIGH`/`CRITICAL`, `>=85%` first acceptance, `>=70%` fewer req omissions, `>=60%` fewer edge-case misses, `>=40%` fewer review/fix tokens, `>=30%` fewer total tokens, `<5%` `XS`/`S` `LOW` overhead, `0 B` always-on growth) are **evaluation goals**, not claimed results until measured on matched live runs.
+**Historical comparison design** — the four arms were (A) original baseline, (B) baseline plus v2.9 Review Effectiveness, (C) baseline plus v2.9.1 Defect Prevention and (D) both changes together. These labels identify configurations, separate from the observation boundaries above. Compare matched inputs, starting SHAs, checks and budgets. Aspirational targets (`>=50%` fewer pre-review defects, `>=70%` fewer `HIGH`/`CRITICAL`, `>=85%` first acceptance, `>=70%` fewer req omissions, `>=60%` fewer edge-case misses, `>=40%` fewer review/fix tokens, `>=30%` fewer total tokens, `<5%` `XS`/`S` `LOW` overhead, `0 B` always-on growth) remain **evaluation goals** pending matched live runs.
 
 ## Honesty metrics
 
@@ -114,7 +121,7 @@ Each case records: intent, input, expected bucket or outcome, and the artifact u
 
 ## Optimization measurement (proposed methodology)
 
-**Optional across milestones.** Use a paired comparison when deciding between alternatives or substantiating an efficiency claim. No [roadmap milestone](roadmap.md) requires a benchmark. Continue to run regression tests, static context checks and real workflow validation even when runtime usage is unavailable.
+**Optional across milestones.** Use a paired comparison when deciding between alternatives or substantiating an efficiency claim. No [roadmap milestone](roadmap.md) requires a benchmark. Continue to run mandatory regression, native adapter, static context and platform checks even when runtime usage is unavailable; optional live IDE workflow evidence is governed by the [release validation policy](roadmap.md#release-validation-policy).
 
 This method follows the [engineering principles](engineering-philosophy.md). Runtime usage and savings remain unverified until measured.
 

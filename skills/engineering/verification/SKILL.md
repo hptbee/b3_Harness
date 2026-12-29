@@ -25,7 +25,7 @@ Verification is evidence. Assertion is not.
    - fresh executed or validated `REUSE` evidence proves claim on current tree → `PASS`
    - executed evidence contradicts claim → `FAIL`
    - missing/unproven/untrusted/stale/incomplete/timed-out/wrong-env/`INCONCLUSIVE` → `UNKNOWN / INCOMPLETE`
-4. **After a fix**, re-run the evidence that would have caught the issue (`verify-run`/`verify-check`). Skip immediate `verify-check` after exit-0 `verify-run` on identical cmd/scope/tree; revalidate on reuse, resume, edits, or new acceptance boundary.
+4. **After a fix**, re-run the evidence that would have caught the issue (`verify-run`/`verify-check`). Map applicable original/preservation/sibling case identities, outcomes and candidate evidence per finding (see `review-quality.md` section 6); include required cases in proof/receipt where supported. Missing required witness: `FIXED`/`UNVERIFIED`, not `VERIFIED`. Skip immediate `verify-check` after exit-0 `verify-run` on identical cmd/scope/tree; revalidate on reuse, resume, edits, or new acceptance boundary.
 5. **Report compactly:** claim, revision (`HEAD` + `tree_hash`/receipt), strategy, cmd, exit code, scope/AC coverage, `pending_shared_checks`, log ref, outcome. Never upgrade unmeasured claims to `PASS`.
 
 ## Progressive disclosure

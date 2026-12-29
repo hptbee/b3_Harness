@@ -4636,28 +4636,10 @@ fn review_ledger_security_tamper_and_independence() {
     assert_eq!(st_c, 1);
     assert!(st_err.contains("LEDGER_CORRUPT:"), "{st_err}");
 
-    // M -> L escalation
+    // M -> L escalation: while HEAD is unchanged, check reports scope growth.
+    assert!(esc_raw.contains("passes_used=1"));
+    assert!(esc_raw.contains("max_passes=3"));
     write_lf(&esc_repo.join("docs/notes.md"), &"Doc line\n".repeat(850));
-    git_in(&esc_repo, &["add", "."]);
-    git_in(&esc_repo, &["commit", "-qm", "l-850"]);
-    assert_eq!(
-        run_b3(&[
-            "guard",
-            "review-ledger",
-            "--repo-root",
-            esc_str,
-            "--action",
-            "update",
-            "--ledger-path",
-            &esc_lp,
-            "--unit-id",
-            "U01",
-            "--status",
-            "REVIEWED"
-        ])
-        .0,
-        0
-    );
     let (ml_c, _, ml_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4672,6 +4654,45 @@ fn review_ledger_security_tamper_and_independence() {
     assert!(
         ml_err.contains("LEDGER_STALE: size_class escalated (M->L)"),
         "{ml_err}"
+    );
+
+    // Committing the growth does not permit a legacy REVIEWED update.
+    git_in(&esc_repo, &["add", "."]);
+    git_in(&esc_repo, &["commit", "-qm", "l-850"]);
+    let (upd_c, _, upd_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        esc_str,
+        "--action",
+        "update",
+        "--ledger-path",
+        &esc_lp,
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+    ]);
+    assert_eq!(upd_c, 2, "{upd_err}");
+    assert!(
+        upd_err.contains("LEDGER_STALE: review inventory changed; use --action reconcile"),
+        "{upd_err}"
+    );
+    assert_eq!(fs::read(&esc_lp).unwrap(), esc_raw.as_bytes());
+    let (moved_c, _, moved_err) = run_b3(&[
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        esc_str,
+        "--action",
+        "check",
+        "--ledger-path",
+        &esc_lp,
+    ]);
+    assert_eq!(moved_c, 2);
+    assert!(
+        moved_err.contains("LEDGER_STALE: head_sha moved"),
+        "{moved_err}"
     );
 
     // 3. H-08 review_independence: UNKNOWN default, SINGLE_AGENT_LIMIT blocks HIGH/CRITICAL, irreversible
@@ -6166,6 +6187,307 @@ fn no_lint_symbol_check_deterministic_fallback_dangling_and_advisory() {
     assert!(dan_out.contains("SYMBOL_FINDINGS"), "{dan_out}");
     assert!(dan_out.contains("exported_removed=helperApi"), "{dan_out}");
     assert!(dan_out.contains("dangling_refs=helperApi(1f)"), "{dan_out}");
+}
+
+#[test]
+fn t015_symbol_arrow_forms_preserve_advisory_consumer_scope() {
+    let tmp = TempDirGuard::new("t015-symbol");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let supported = [
+        ("parentLabel", "export const parentLabel = (x) => x;"),
+        ("localParent", "const localParent = (x) => x;"),
+        ("plainLabel", "export const plainLabel = x => x;"),
+        ("localPlain", "let localPlain = x => x;"),
+        ("underParam", "const underParam = _ => _;"),
+        ("dollarParam", "const dollarParam = $ => $;"),
+        ("asyncParen", "export const asyncParen = async (x) => x;"),
+        ("asyncPlain", "export const asyncPlain = async x => x;"),
+        ("asyncNoSpace", "export const asyncNoSpace = async(x) => x;"),
+        ("asyncName", "export const asyncName = async => async;"),
+        ("asyncDollar", "export const asyncDollar = async $p => $p;"),
+        (
+            "functionExpr",
+            "export const functionExpr = function (x) { return x; };",
+        ),
+        (
+            "asyncFunction",
+            "export const asyncFunction = async function (x) { return x; };",
+        ),
+        (
+            "functionSpace",
+            "export const functionSpace = function\u{a0}(x) { return x; };",
+        ),
+        ("genericFunction", "export const genericFunction = function<T>(x: T): T { return x; };"),
+        ("asyncGenericFunction", "export const asyncGenericFunction = async function<T>(x: T): Promise<T> { return x; };"),
+        ("typedParam", "export const typedParam = (x: number) => x;"),
+    ];
+    let negatives = [
+        ("genericArrow", "const genericArrow = <T>(x: T) => x;"),
+        ("nonArrow", "const nonArrow = x + 1;"),
+        ("nestedArrow", "const nestedArrow = wrap(x => x);"),
+        ("asyncCall", "const asyncCall = asyncNamed(x);"),
+        ("asyncDollarCall", "const asyncDollarCall = async$(x);"),
+        ("functionDollar", "const functionDollar = function$;"),
+        ("functionUnicode", "const functionUnicode = function\u{e9};"),
+        ("inlineComment", "// const inlineComment = x => x;"),
+        (
+            "inlineString",
+            "const text = \"const inlineString = x => x\";",
+        ),
+    ];
+    let forms = supported
+        .iter()
+        .chain(negatives.iter())
+        .map(|(_, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let refs = supported
+        .iter()
+        .chain(negatives.iter())
+        .map(|(name, _)| format!("// lexical reference: {name}\n"))
+        .collect::<String>();
+    write_lf(&repo.join("forms.ts"), &(forms + "\n"));
+    write_lf(&repo.join("refs.ts"), &refs);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed forms"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let root = repo.to_str().unwrap();
+    let symbol = |base: &str| {
+        run_b3(&[
+            "guard",
+            "symbol-check",
+            "--repo-root",
+            root,
+            "--base-sha",
+            base,
+        ])
+    };
+    write_lf(&repo.join("forms.ts"), "// declarations removed\n");
+    let (rc, out, err) = symbol(&base);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    let removed = extract_kv(&out, "removed_symbols").unwrap();
+    let exported = extract_kv(&out, "exported_removed").unwrap();
+    let dangling = extract_kv(&out, "dangling_refs").unwrap();
+    let mut expected: Vec<_> = supported.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(removed, expected.join(","), "{out}");
+    let mut expected_exports: Vec<_> = supported
+        .iter()
+        .filter(|(_, line)| line.starts_with("export "))
+        .map(|(name, _)| *name)
+        .collect();
+    expected_exports.sort_unstable();
+    assert_eq!(exported, expected_exports.join(","), "{out}");
+    assert_eq!(
+        dangling,
+        expected
+            .iter()
+            .map(|name| format!("{name}(1f)"))
+            .collect::<Vec<_>>()
+            .join(","),
+        "{out}"
+    );
+    git_in(&repo, &["restore", "forms.ts"]);
+
+    // Newly added local arrows remain non-blocking advisories.
+    write_lf(&repo.join("new.ts"),
+        "const unusedPlain = x => x;\nlet unusedAsync = async $p => $p;\nexport const exportedPlain = _ => _;\nconst usedPlain = x => x;\nusedPlain(0);\n");
+    let (rc, out, err) = symbol(&base);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(
+        extract_kv(&out, "orphan_internal"),
+        Some("new.ts:unusedAsync,new.ts:unusedPlain"),
+        "{out}"
+    );
+    assert!(out.contains("SYMBOL_ADVISORY"), "{out}");
+
+    // Same spelling in another module is not module identity. This intentionally
+    // demonstrates current advisory output, not a dependency closure guarantee.
+    write_lf(
+        &repo.join("format.mjs"),
+        "export const label = n => String(n);\n",
+    );
+    write_lf(
+        &repo.join("consumer.mjs"),
+        "import { label } from './format.mjs';\nlabel(0);\n",
+    );
+    write_lf(
+        &repo.join("index.mjs"),
+        "export { label } from './format.mjs';\n",
+    );
+    write_lf(
+        &repo.join("dynamic.mjs"),
+        "export const dynamicCall = async path => (await import(path)).label(0);\n",
+    );
+    write_lf(
+        &repo.join("unrelated.mjs"),
+        "export const label = n => String(n);\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed consumer paths"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(
+        &repo.join("format.mjs"),
+        "export const replacement = n => String(n);\n",
+    );
+    let (rc, out, err) = symbol(&base);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("exported_removed=label"), "{out}");
+    // The same name is newly added by a change in another module. The lexical
+    // guard suppresses the removal even though the original import is broken.
+    write_lf(
+        &repo.join("unrelated.mjs"),
+        "export const label = (n) => String(n);\n",
+    );
+    let (rc, out, err) = symbol(&base);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("SYMBOL_OK"), "{out}");
+}
+
+#[test]
+fn t015_symbol_simple_ts_annotation_transition_preserves_real_removals() {
+    let tmp = TempDirGuard::new("t015-ts-transition");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    let symbol = |base: &str| {
+        run_b3(&[
+            "guard",
+            "symbol-check",
+            "--repo-root",
+            root,
+            "--base-sha",
+            base,
+        ])
+    };
+    let transitions = [("forms.ts", "doubleText"), ("forms.tsx", "tripleText")];
+    for (path, name) in transitions {
+        write_lf(
+            &repo.join(path),
+            &format!("export const {name} = value => value + value;\n"),
+        );
+    }
+    // Unchanged actual named consumers, not just unrelated lexical references.
+    write_lf(
+        &repo.join("consumer.ts"),
+        "import { doubleText } from './forms.ts';\nimport { tripleText } from './forms.tsx';\ndoubleText('a');\ntripleText('a');\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "baseline bare arrows"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    for (path, name) in transitions {
+        for annotated in [
+            format!("export const {name}: (value: string) => string = value => value + value;\n"),
+            format!("export const {name} = (value: string): string => value + value;\n"),
+        ] {
+            write_lf(&repo.join(path), &annotated);
+            let (rc, out, err) = symbol(&base);
+            assert_eq!(rc, 0, "{path}: {annotated}{out}\n{err}");
+            assert_eq!(extract_kv(&out, "removed_symbols"), Some("none"), "{out}");
+            assert_eq!(extract_kv(&out, "dangling_refs"), Some("none"), "{out}");
+            git_in(&repo, &["restore", path]);
+        }
+    }
+
+    // Commit each newly recognized declaration form with unchanged callers.
+    write_lf(
+        &repo.join("forms.ts"),
+        "export const doubleText: (value: string) => string = value => value + value;\n",
+    );
+    write_lf(
+        &repo.join("forms.tsx"),
+        "export const tripleText = (value: string): string => value + value;\n",
+    );
+    // Conservative non-arrow and beyond-boundary controls stay unrecognized.
+    let negatives = [
+        ("typedValue", "const typedValue: string = 'text';"),
+        (
+            "namedCallable",
+            "const namedCallable: (x: string) => string = callable;",
+        ),
+        (
+            "typedFunction",
+            "const typedFunction: (x: string) => string = function (x) { return x; };",
+        ),
+        (
+            "genericReturn",
+            "const genericReturn = (x: string): Promise<string> => Promise.resolve(x);",
+        ),
+        (
+            "unionReturn",
+            "const unionReturn = (x: string): string | number => x;",
+        ),
+        (
+            "nestedReturn",
+            "const nestedReturn = (x: string): (y: string) => string => y => x + y;",
+        ),
+        (
+            "genericVariable",
+            "const genericVariable: (x: string) => Promise<string> = x => Promise.resolve(x);",
+        ),
+        (
+            "unionVariable",
+            "const unionVariable: (x: string) => string | number = x => x;",
+        ),
+        (
+            "nestedVariable",
+            "const nestedVariable: (x: (y: string) => string) => string = x => x('a');",
+        ),
+        (
+            "multiType",
+            "const multiType:\n  (x: string) => string = x => x;",
+        ),
+    ];
+    write_lf(
+        &repo.join("negative.ts"),
+        &(negatives
+            .iter()
+            .map(|(_, line)| *line)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    write_lf(
+        &repo.join("negative-refs.ts"),
+        &negatives
+            .iter()
+            .map(|(name, _)| format!("// lexical reference: {name}\n"))
+            .collect::<String>(),
+    );
+    write_lf(
+        &repo.join("forms.js"),
+        "export const ordinaryJs = value => value;\n",
+    );
+    write_lf(
+        &repo.join("consumer.js"),
+        "import { ordinaryJs } from './forms.js';\nordinaryJs('a');\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "typed forms and unchanged JS"]);
+    let typed_base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // A genuine removal of the newly recognized typed arrows still blocks.
+    for path in ["forms.ts", "forms.tsx", "negative.ts", "forms.js"] {
+        write_lf(&repo.join(path), "// declarations removed\n");
+    }
+    let (rc, out, err) = symbol(&typed_base);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert_eq!(
+        extract_kv(&out, "removed_symbols"),
+        Some("doubleText,ordinaryJs,tripleText"),
+        "{out}"
+    );
+    assert_eq!(
+        extract_kv(&out, "exported_removed"),
+        Some("doubleText,ordinaryJs,tripleText"),
+        "{out}"
+    );
+    assert_eq!(
+        extract_kv(&out, "dangling_refs"),
+        Some("doubleText(1f),ordinaryJs(1f),tripleText(1f)"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -10508,6 +10830,23 @@ describe('mixed', () => {
 });
 "#,
     );
+    // Forward the real Node runner's byte streams unchanged, also retaining an
+    // independent measurement of the exact command output outside the repo.
+    write_lf(
+        &repo.join("tests/capture-node-events.mjs"),
+        r#"import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const [reporter, ...args] = process.argv.slice(2);
+const child = spawnSync(process.execPath, ['--test', '--test-reporter=' + reporter, ...args]);
+if (child.error) throw child.error;
+const prefix = process.env.B3_TEST_NODE_CAPTURE_PREFIX;
+writeFileSync(prefix + '.stdout', child.stdout);
+writeFileSync(prefix + '.stderr', child.stderr);
+process.stdout.write(child.stdout);
+process.stderr.write(child.stderr);
+process.exitCode = child.status ?? 1;
+"#,
+    );
     git_in(&repo, &["add", "tests/"]);
     git_in(&repo, &["commit", "-m", "add node test fixtures"]);
 
@@ -10530,7 +10869,17 @@ describe('mixed', () => {
         format!("node --test '--test-reporter={NODE_EVENTS_REPORTER_DATA_URL}' {extra}")
     };
 
-    // Positive: proven target + unrelated skip/todo in same suite -> PASS with log_path=none
+    // Positive: proven target + unrelated skip/todo in same suite -> PASS;
+    // event paths can make even a small test inventory exceed the log cap.
+    let capture_prefix = tmp.path.join("observed-node-events");
+    let capture_str = capture_prefix.to_str().unwrap();
+    let pass_env = [
+        ("B3_STATE_DIR", state_s),
+        ("B3_TEST_NODE_CAPTURE_PREFIX", capture_str),
+    ];
+    let capture_cmd = format!(
+        "node tests/capture-node-events.mjs '{NODE_EVENTS_REPORTER_DATA_URL}' tests/controls.test.mjs"
+    );
     let rec_pass = format!("{run_dir}/evidence/T_PASS.verify");
     let target_alpha = "file=tests/controls.test.mjs|suite=alpha|case=proven target";
     let (c_pass, o_pass, e_pass) = run_b3_env(
@@ -10542,7 +10891,7 @@ describe('mixed', () => {
             "--task-id",
             "T_PASS",
             "--verify-cmd",
-            &node_cmd("tests/controls.test.mjs"),
+            &capture_cmd,
             "--required-case",
             target_alpha,
             "--test-results-format",
@@ -10551,7 +10900,7 @@ describe('mixed', () => {
             &rec_pass,
         ],
         None,
-        &env,
+        &pass_env,
         &[],
     );
     assert_eq!(
@@ -10563,9 +10912,63 @@ describe('mixed', () => {
         "{o_pass}"
     );
     let pass_body = fs::read_to_string(&rec_pass).unwrap();
-    assert!(
-        pass_body.contains("log_path=none"),
-        "short pass output discarded without permanent log:\n{pass_body}"
+    assert!(pass_body.lines().any(|line| line == "status=PASS"));
+    assert!(pass_body.lines().any(|line| line == "exit_code=0"));
+    assert!(pass_body
+        .lines()
+        .any(|line| line == "proven_cases_format=node-test-events"));
+    assert!(pass_body.lines().any(|line| line
+        == r#"proven_cases=[{"file":"tests/controls.test.mjs","suite":["alpha"],"case":"proven target"}]"#));
+    let expected_cases =
+        b3::guard::test_proof::parse_required_cases(&[target_alpha.to_string()]).unwrap();
+    let expected_case_hash = b3::guard::test_proof::hash_proven_cases(&expected_cases);
+    assert!(pass_body
+        .lines()
+        .any(|line| line == format!("proven_cases_sha256={expected_case_hash}")));
+    let raw_stdout = fs::read_to_string(capture_prefix.with_extension("stdout")).unwrap();
+    let raw_stderr = fs::read_to_string(capture_prefix.with_extension("stderr")).unwrap();
+    let lines: Vec<&str> = raw_stdout.lines().chain(raw_stderr.lines()).collect();
+    let joined = lines.join("\n");
+    assert!(!joined.is_empty(), "real Node event stream required");
+    // verify-run counts normalized lines joined by LF, excluding the last LF.
+    // The existing compact PASS boundaries are 8192 bytes / 35 lines.
+    let retained = joined.len() > 8192 || lines.len() > 35;
+    let log_path = pass_body
+        .lines()
+        .find_map(|line| line.strip_prefix("log_path="))
+        .unwrap();
+    let log_hash = pass_body
+        .lines()
+        .find_map(|line| line.strip_prefix("log_sha256="));
+    let expected_log = format!("{rec_pass}.log");
+    if retained {
+        assert_ne!(
+            log_path, "none",
+            "over-budget PASS must retain its measured output"
+        );
+        assert_eq!(
+            fs::canonicalize(log_path).unwrap(),
+            fs::canonicalize(&expected_log).unwrap(),
+            "{pass_body}"
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_log).unwrap(),
+            format!("{joined}\n"),
+            "retained log must equal the emitted Node output"
+        );
+        assert_eq!(
+            log_hash.unwrap(),
+            b3::fs::sha256_file_hex(std::path::Path::new(&expected_log)).unwrap(),
+            "{pass_body}"
+        );
+    } else {
+        assert_eq!(log_path, "none", "{pass_body}");
+        assert!(log_hash.is_none() && !std::path::Path::new(&expected_log).exists());
+    }
+    eprintln!(
+        "Node PASS retention witness: {} joined bytes, {} lines, retained={retained}",
+        joined.len(),
+        lines.len()
     );
 
     // Negative controls via real Node native test runner:
