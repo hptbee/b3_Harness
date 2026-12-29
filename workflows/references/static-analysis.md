@@ -14,6 +14,22 @@ Pick the cheapest safe check from risk, size (`XS..XXL`), consumers, closure, fr
 - **Worker/inline:** runs assigned `LOCAL` checks + scoped auto-fix; returns receipts + `pending_shared_checks`; never rediscovers toolchain or claims done with pending checks.
 - **Read-only:** `REUSE` valid receipts; run only missing checks; never mutate.
 
+### Lifecycle verification tiers (L1-L5)
+
+These are acceptance boundaries, not new native receipt scopes; retain REUSE/LOCAL/BATCH/FULL and required gates.
+
+| Boundary | Minimum sufficient evidence |
+| --- | --- |
+| L1 Development | Exact affected regression/unit and meaningful negative; fast format/compile where applicable. |
+| L2 Task completion | Affected integration suites, sibling behavior, changed contracts and unchanged consumers; scoped task receipt. |
+| L3 Wave integration | Combined affected scope, cross-module/platform/dependency checks and independent integration review. |
+| L4 Final candidate | Exact candidate: mandatory complete native verification, required platforms, packaging, MSRV and governance. |
+| L5 Post-merge | Actual merged SHA/tree and required SHA-bound release verification; reuse only under supported exact-evidence contracts. |
+
+A proven localized change may stay narrow through its applicable L1/L2 checks; don't demand FULL after every small edit. Native recommended full or unproved closure requires FULL before applicable acceptance; a scoped development check never certifies a FULL gate. Escalate uncertain impact, shared contracts, manifests/config, risk or cross-boundary behavior; narrow green is not closure.
+
+Parent assigns one equivalent full execution per valid identity: same repo/revision/tree, effective test command/runner, inputs/config/deps, toolchain/environment, inventory, selectors and obligations. If required canonical preflight already executes equivalent complete coverage, use its actual full execution evidence and receipt instead of another identical full test; compare the underlying executed test and preserve additional preflight obligations. Discovery alone is not execution. Native REUSE still requires matching receipt command identity and freshness, not a status label. Preserve distinct platform, architecture, toolchain, environment or required-case obligations; when identity/coverage differs or evidence is missing, execute the missing gate. This policy is not a native execution lock or an exception to release acceptance.
+
 ## 2. Project-Native Discovery & Adaptive Scope
 
 1. Inspect configs read-only (never run unreviewed PR scripts); defaults: `cargo clippy`, `tsc --noEmit`, `ruff check`, `go vet`, `dotnet build`.
