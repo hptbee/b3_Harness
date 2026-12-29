@@ -107,18 +107,18 @@ From the product root in the same shell, attach the adapter. Use a writable `B3_
 ```bash
 set -euo pipefail
 export B3_STATE_DIR="${B3_STATE_DIR:-$HOME/.b3/state}"
-[ "${B3_VERSION:-}" = "v2.9.7" ]
+[ "${B3_VERSION:-}" = "v2.9.8" ]
 : "${B3_HOME:?Set B3_HOME to the clean pinned canonical checkout}"
 repo_root=$(git -C "$B3_HOME" rev-parse --show-toplevel)
 [ "$(cd "$B3_HOME" && pwd -P)" = "$(cd "$repo_root" && pwd -P)" ]
 head=$(git -C "$B3_HOME" rev-parse HEAD)
-tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.7^{commit}")
+tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.8^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
 [ "$head" = "$tag" ]
-[ "$head" = "6e0523afe25e037a76e74c4488ae7110a3fdc35f" ]
+[ "$head" = "97b3ad1afb6527fdb4062861bf77936067d4a997" ]
 [ -z "$source_status" ]
 version=$(b3 --version)
-[ "$version" = "b3 2.9.7" ]
+[ "$version" = "b3 2.9.8" ]
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host antigravity
 ```
 
@@ -145,7 +145,7 @@ Run this manual verification in two local repositories (`repo-a`, `repo-b`) that
 
 ### Remote Agent cloud smoke test
 
-1. Provision the Linux sandbox with the source build or staged Linux binary above. For v2.9.7, expect `b3 --version` to print `b3 2.9.7`.
+1. Provision the Linux sandbox with the source build or staged Linux binary above. For v2.9.8, expect `b3 --version` to print `b3 2.9.8`.
 2. Verify adapter state: `ls .agents/skills/b3-ship/SKILL.md` (for `b3 install product`) or `b3 install antigravity verify --b3-home "$B3_HOME"` (when `~/.gemini/config` is writable).
 3. Negative control: with an isolated `B3_STATE_DIR`, run `b3 config validate` and `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`. Immediately run `b3 guard run-check --repo-root . --namespace ship --resume-packet`; expect RC1 with `RUN_CHECK_FAIL: missing plan file`. This empty run is not a resumable Ship session. Positive control: use a separate fresh isolated state directory for an actual small Ship session with a persisted plan and progress, then resume that same run (same state directory, repository, product and B3 identities); validate the packet and record actual results, or NOT_VERIFIED if host execution/state persistence is unavailable. Separately trigger `/b3-plan` to observe runtime discovery; it does not materialize the preceding empty Ship run. Record observed runtime results under `research/validation/`.
 
