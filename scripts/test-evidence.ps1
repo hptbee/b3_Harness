@@ -83,6 +83,14 @@ function Parse-Log([string]$raw, [bool]$discovery) {
     if ($footers.Count -lt $headers.Count) { throw 'INCOMPLETE: suite footers' }
     $footerCandidates = if ($discovery) { [regex]::Matches($raw,'(?m)^\d+ tests?\b').Count } else { [regex]::Matches($raw,'(?m)^test result:').Count }
     if ($footers.Count -ne $headers.Count -or $footerCandidates -ne $footers.Count) { throw 'Malformed or additional suite footers' }
+    # The execution start count is a second independent standard output
+    # witness. Each footer-delimited group needs exactly one start count,
+    # before its first progress or terminal test event. Count all candidates
+    # globally, including malformed or trailing records.
+    $runningPattern = '(?m)^running (\d+) tests?\r?$'
+    $progressPattern = '(?m)^test ([^\r\n]+) has been running for over \d+ seconds\r?$'
+    $progressCount = 0
+    if (!$discovery -and [regex]::Matches($raw,'(?m)^running\b').Count -ne $headers.Count) { throw 'Missing, malformed or additional execution starts' }
     $all = New-Object 'System.Collections.Generic.List[string]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $start = 0
@@ -91,6 +99,18 @@ function Parse-Log([string]$raw, [bool]$discovery) {
         $group = $raw.Substring($start, $footer.Index-$start)
         $names = [regex]::Matches($group,$namePattern)
         if ($names.Count -ne [int]$footer.Groups[1].Value) { throw 'Suite footer/name count mismatch' }
+        if (!$discovery) {
+            $running = [regex]::Matches($group,$runningPattern)
+            $progress = [regex]::Matches($group,$progressPattern)
+            if ($running.Count -ne 1 -or [int]$running[0].Groups[1].Value -ne $names.Count) { throw 'Execution start/footer/name count mismatch' }
+            if (($names.Count -gt 0 -and $running[0].Index -gt $names[0].Index) -or ($progress.Count -gt 0 -and $running[0].Index -gt $progress[0].Index)) { throw 'Execution event precedes suite start' }
+            $groupNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            foreach ($name in $names) { [void]$groupNames.Add($name.Groups[1].Value) }
+            foreach ($event in $progress) {
+                if (!$groupNames.Contains($event.Groups[1].Value)) { throw 'Progress event missing terminal identity in its suite' }
+            }
+            $progressCount += $progress.Count
+        }
         for ($j=2; $j -lt $footer.Groups.Count; $j++) {
             if ($footer.Groups[$j].Value -ne '0') { throw 'Nonzero failure, exclusion, or benchmark count' }
         }
@@ -105,6 +125,7 @@ function Parse-Log([string]$raw, [bool]$discovery) {
         $start = $footer.Index+$footer.Length
     }
     if ([regex]::IsMatch($raw.Substring($start),$namePattern)) { throw 'Test identity after final footer' }
+    if (!$discovery -and [regex]::Matches($raw,$progressPattern).Count -ne $progressCount) { throw 'Progress event after final footer' }
     # Reject unexpected test-like records, not merely valid parsed records.
     # This protects a diagnostic from contradictory or malformed extra events.
     $rawNames = [regex]::Matches($raw,$namePattern).Count

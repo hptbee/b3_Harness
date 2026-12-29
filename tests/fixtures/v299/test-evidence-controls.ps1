@@ -80,6 +80,15 @@ Check-Case suite-missing ($discovery.Replace('   Doc-tests b3','')) $execution I
 Check-Case extra-footer $discovery ($execution+[Environment]::NewLine+$footer0) EVIDENCE_PARSER_FAILURE 1
 Check-Case extra-malformed-footer $discovery ($execution+[Environment]::NewLine+'test result: ok nonsense') EVIDENCE_PARSER_FAILURE 1
 Check-Case count-mismatch ($discovery.Replace('2 tests, 0 benchmarks','1 test, 0 benchmarks')) $execution EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-mismatch $discovery ($execution.Replace('running 2 tests','running 3 tests')) EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-missing $discovery ($execution.Replace('running 2 tests','')) EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-duplicate $discovery ($execution.Replace('running 2 tests',('running 2 tests'+[Environment]::NewLine+'running 2 tests'))) EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-malformed $discovery ($execution.Replace('running 2 tests','running two tests')) EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-after-last-footer $discovery ($execution+[Environment]::NewLine+'running 0 tests') EVIDENCE_PARSER_FAILURE 1
+Check-Case running-count-after-first-test $discovery ($execution.Replace(('running 2 tests'+[Environment]::NewLine+'test same has been running for over 60 seconds'),('test same has been running for over 60 seconds'+[Environment]::NewLine+'running 2 tests'))) EVIDENCE_PARSER_FAILURE 1
+Check-Case progress-unknown $discovery ($execution.Replace('test same has been running','test surprise has been running')) EVIDENCE_PARSER_FAILURE 1
+Check-Case progress-cross-suite $discovery ($execution.Replace('test same has been running for over 60 seconds','').Replace('running 1 test',('running 1 test'+[Environment]::NewLine+'test alpha has been running for over 60 seconds'))) EVIDENCE_PARSER_FAILURE 1
+Check-Case progress-after-last-footer $discovery ($execution+[Environment]::NewLine+'test same has been running for over 60 seconds') EVIDENCE_PARSER_FAILURE 1
 Check-Case extra-event $discovery ($execution+[Environment]::NewLine+'test surprise ... ok') EVIDENCE_PARSER_FAILURE 1
 Check-Case malformed-event $discovery ($execution+[Environment]::NewLine+'test surprise ...') EVIDENCE_PARSER_FAILURE 1
 Check-Case case-mismatch $discovery ($execution.Replace('test alpha ... ok','test ALPHA ... ok')) EVIDENCE_PARSER_FAILURE 1
@@ -93,5 +102,5 @@ Check-Case runner-failed $discovery $execution RUNNER_FAILURE 1 -state RunnerFai
 Check-Case canceled $discovery $execution CANCELED_EXECUTION 2 -state Canceled
 Check-Case interrupted $discovery $execution INCOMPLETE_EVIDENCE 2 -state Interrupted
 Check-Case empty-log $discovery '' INCOMPLETE_EVIDENCE 2
-if ($count -ne 27) { throw "Expected 27 cases, got $count" }
+if ($count -ne 36) { throw "Expected 36 cases, got $count" }
 Write-Output "T008_CONTROLS_OK: cases=$count"
