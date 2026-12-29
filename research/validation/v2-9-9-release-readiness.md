@@ -1,6 +1,10 @@
 # B3 Harness v2.9.9 — Release readiness contract (T027 prefreeze)
 
-**PREFREEZE REQUIREMENTS ONLY — no final-candidate PASS, review-ledger acceptance, merge authorization, tag or release.** Master Plan v6 and [T024 corrected cumulative review](v2-9-9-t024-integrated-review.md) plus [T025 matched benchmark](v2-9-9-t025-benchmark.md) integrated. Report parent before this tracked report: `ce0893ac9037648691a53a2a7d37ac6c38c1890f` / tree `d62acfcebb971710e24390b25a85f3b1a9eb01c8`. Published v2.9.8 baseline/main last authenticated `97b3ad1afb6527fdb4062861bf77936067d4a997`. These are historical/pre-report identities, **not** the final SHA. Freeze the actual post-report candidate and current remote base, tree, merge base and clean preview externally before final verification. v2.9.9 remains Unreleased.
+**PREFREEZE REQUIREMENTS ONLY — no final-candidate PASS, review-ledger acceptance, merge authorization, tag or release.** Master Plan v7 and [T024 corrected cumulative review](v2-9-9-t024-integrated-review.md) plus [T025 matched benchmark](v2-9-9-t025-benchmark.md) integrated. Report parent before this tracked report: `ce0893ac9037648691a53a2a7d37ac6c38c1890f` / tree `d62acfcebb971710e24390b25a85f3b1a9eb01c8`. Published v2.9.8 baseline/main last authenticated `97b3ad1afb6527fdb4062861bf77936067d4a997`. These are historical/pre-report identities, **not** the final SHA. Freeze the actual post-report candidate and current remote base, tree, merge base and clean preview externally before final verification. v2.9.9 remains Unreleased.
+
+## Refreeze following independent final review
+
+The initial tracked candidate `e2fa28936900bb8e035152832169d936d66aca6a` / tree `2b903d5586955fa4348ec15bde059bb5c16b36b0` was held before any full native execution or real ledger initialization. Fresh independent review identified a stale published roadmap baseline and a verification-owner retention/identity integration defect. Master Plan v7 narrowly authorized remediation; the corrected scoped implementation, actual targeted controls, and independent reviews are recorded in T009 and T026. The integrated corrective parent is `6a6d6098014aa981623f0e0ff201440fb16acabe` / tree `c4ca7edc152c49c6f283727497e4bbd58212a994`, not the new final candidate. Earlier exact debug/metadata/guard results remain historical. Freeze the actual revised post-report remote candidate before the single required full proof; verify input parity for any legitimately unaffected scoped evidence. Real ledger and release decisions remain pending.
 
 ## 1. Integrated task dispositions and limitations
 
@@ -10,13 +14,13 @@ The following describe independently accepted scoped engineering/report work to 
 |---|---|---|
 | T001 | CHARACTERIZE integrated | [Released baseline and identity](v2-9-9-t001-baseline-identity.md), actual published 2.9.8 |
 | T002 | CHARACTERIZE integrated | [Historical execution/timing baseline](v2-9-9-t002-execution-baseline.md), not a new benchmark |
-| T003 | IMPLEMENT integrated | [Master Plan v6](v2-9-9-master-plan.md), [roadmap decision](../decisions/decision-031-v2-9-9-execution-efficiency.md); independently accepted plan/amendments; original native run incomplete |
+| T003 | IMPLEMENT integrated | [Master Plan v7](v2-9-9-master-plan.md), [roadmap decision](../decisions/decision-031-v2-9-9-execution-efficiency.md); independently accepted plan/amendments; original native run incomplete |
 | T004 | CHARACTERIZE integrated | [Fixture/test profile](v2-9-9-t004-test-profile.md); no broad speed claim |
 | T005 | IMPLEMENT integrated | [Equivalent execution ownership](v2-9-9-t005-duplicate-execution.md), deterministic held barrier; no unsupported generalized scheduler |
 | T006 | IMPLEMENT integrated | [Lifecycle verification tiers](v2-9-9-t006-verification-tiers.md); mandatory full escalation preserved |
 | T007 | IMPLEMENT integrated | [Ledger continuity](v2-9-9-t007-ledger-continuity.md), same-base symbolic and mandatory review gates; no migration or reset |
 | T008 | IMPLEMENT integrated after v6 correction | [Diagnostic parser recovery](v2-9-9-t008-parser-recovery.md), corrected Linux PowerShell 41/41; Windows current and historical raw replay NOT_VERIFIED for correction; diagnostic only, no native PASS reconstruction |
-| T009 | IMPLEMENT integrated | [Ownership/lifecycle visibility](v2-9-9-t009-verification-coordination.md), active/abandoned reservation not proof |
+| T009 | IMPLEMENT integrated after v7 correction | [Ownership/lifecycle visibility and retention](v2-9-9-t009-verification-coordination.md), actual targeted retention and owner-metadata controls; active/abandoned reservation not proof |
 | T010 | IMPLEMENT narrow / DEFER broad | [Fixture execution optimization](v2-9-9-t010-fixture-optimization.md), scoped Windows concurrency finding only; defaults unchanged |
 | T011 | IMPLEMENT integrated | [Incremental verification](v2-9-9-t011-incremental-verification.md), exact native input/freshness guards |
 | T012 | IMPLEMENT integrated | [Receipt reuse](v2-9-9-t012-receipt-reuse.md), explicit parser/artifact and canceled-result boundaries; exact Linux recovery validated; original Windows raw independent authentication remains pending while host unavailable |
@@ -32,8 +36,8 @@ The following describe independently accepted scoped engineering/report work to 
 | T022 | KEEP / REJECT historical T005 as-is / DEFER T004 | [Cache reassessment](v2-9-9-t022-cache-reassessment.md), no speculative production optimization |
 | T023 | EXPERIMENTAL / DESCRIPTIVE integrated | [Daily measurement](v2-9-9-t023-daily-measurement.md): independent first reviews4/4, held-out16/16, quality tie; multiple corrective rounds partially unmeasured; no production efficacy, aggregate timing/token/billing conclusion |
 | T024 | Independent corrected source ACCEPT integrated | [Cumulative review](v2-9-9-t024-integrated-review.md): actual independent cohort and confirmed remediation, exact disposable integrated native controls; **not** a real final release ledger |
-| T025 | KEEP proven scoped prevention / broader target NOT_DEMONSTRATED | [Matched benchmark](v2-9-9-t025-benchmark.md): controlled equivalent duplicate prevention4/4 in bounded fixture, unknown campaign denominator; warm selected suite median candidate about6% higher with overlapping dispersion, no broader 30–50% improvement, total wall UNKNOWN; no causal quality/cost improvement |
-| T026 | IMPLEMENT version prep integrated | [Unreleased version and published provisioning pins](v2-9-9-t026-version-preparation.md); actual corrected host preflight uses published source/stub, not live IDE/install |
+| T025 | KEEP proven scoped prevention / broader target NOT_DEMONSTRATED | [Matched benchmark](v2-9-9-t025-benchmark.md): controlled equivalent duplicate prevention4/4 in bounded fixture, historical pre-v7 measurement with fresh affected correctness evidence in T009, unknown campaign denominator; warm selected suite median candidate about6% higher with overlapping dispersion, no broader 30–50% improvement, total wall UNKNOWN; no causal quality/cost improvement |
+| T026 | IMPLEMENT version prep integrated after v7 correction | [Unreleased version and published provisioning pins](v2-9-9-t026-version-preparation.md); actual corrected host preflight uses published source/stub, not live IDE/install; published roadmap baseline corrected |
 | T027 | **PREFREEZE / PENDING** | Actual immutable exact candidate final verification and real governance gates below; no current final success asserted |
 | T028 | **PENDING** | Existing version branch cumulative PR handoff only after independently adjudicated actual evidence; disclose all remaining blockers, retain Draft/no merge/tag/publish unless separately authorized |
 
