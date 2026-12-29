@@ -2205,6 +2205,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
     let origin = meta.get("adaptive_origin");
     let adaptive_policy = meta.get("adaptive_policy_sha256");
     if origin.is_some() != adaptive_policy.is_some()
+        || origin.is_some() != meta.contains_key("adaptive_policy_values")
         || origin.is_some_and(|s| !matches!(s.as_str(), "default" | "explicit"))
         || adaptive_policy.is_some_and(|s| !is_hex64(s))
         || meta
@@ -4181,6 +4182,7 @@ struct ReconciliationHistory {
     oldest: ReviewLedger,
     accepted: Option<(String, ReviewLedger)>,
     cap_restricted: bool,
+    pending_archive: bool,
     cross_was_applicable: bool,
     final_was_applicable: bool,
 }
@@ -4353,9 +4355,13 @@ fn inspect_reconciliation_history(
             || !log_preserved
             || !exact_new_charges
             || !receipts_preserved
-            || ["adaptive_origin", "adaptive_policy_sha256"]
-                .iter()
-                .any(|key| descendant.meta.get(*key) != prev.meta.get(*key))
+            || [
+                "adaptive_origin",
+                "adaptive_policy_sha256",
+                "adaptive_policy_values",
+            ]
+            .iter()
+            .any(|key| descendant.meta.get(*key) != prev.meta.get(*key))
             || prev
                 .meta
                 .get("reconcile_repo_identity")
@@ -4431,6 +4437,7 @@ fn inspect_reconciliation_history(
         oldest: descendant,
         accepted,
         cap_restricted: restricted,
+        pending_archive: !extra.is_empty(),
         cross_was_applicable,
         final_was_applicable,
     }))
@@ -4543,9 +4550,38 @@ fn proposal_default_cap(
     ))
 }
 
-/// Bind native policy and classification implementation, not a caller statement.
-fn adaptive_policy_sha256(cfg: &crate::config::B3Config) -> String {
-    // Normalize checkout line endings so identical policy source hashes on all hosts.
+/// Only inputs consumed by the native inventory/default formula belong to the
+/// adaptive policy. Historical validation reconstructs these frozen values;
+/// unrelated settings may change without invalidating a past capacity edge.
+fn adaptive_policy_values(cfg: &crate::config::B3Config) -> String {
+    let r = &cfg.review;
+    let s = &r.sizing;
+    [
+        r.max_iterations as usize,
+        r.max_loc_per_unit,
+        r.max_files_per_unit,
+        s.xs_max_loc,
+        s.xs_max_files,
+        s.s_max_loc,
+        s.s_max_files,
+        s.m_max_loc,
+        s.m_max_files,
+        s.l_max_loc,
+        s.l_max_files,
+        s.xl_max_loc,
+        s.xl_max_files,
+    ]
+    .iter()
+    .map(usize::to_string)
+    .chain(std::iter::once(r.bugbot.as_str().to_string()))
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+fn adaptive_policy_hash(values: &str) -> String {
+    // Formula/transition semantics version is part of the policy contract.
+    // Changing those semantics requires a new version, not reinterpretation.
+    // Normalize source line endings for host-independent classification identity.
     let scope_hash = sha256_bytes_hex(include_str!("scope.rs").replace("\r\n", "\n").as_bytes());
     let inventory_hash = sha256_bytes_hex(
         include_str!("inventory.rs")
@@ -4553,8 +4589,72 @@ fn adaptive_policy_sha256(cfg: &crate::config::B3Config) -> String {
             .as_bytes(),
     );
     sha256_bytes_hex(
-        format!("b3-adaptive-budget-v1\n{scope_hash}\n{inventory_hash}\n{cfg:?}").as_bytes(),
+        format!("b3-adaptive-budget-v1\n{scope_hash}\n{inventory_hash}\n{values}").as_bytes(),
     )
+}
+
+fn adaptive_policy_sha256(cfg: &crate::config::B3Config) -> String {
+    adaptive_policy_hash(&adaptive_policy_values(cfg))
+}
+
+fn historical_adaptive_policy(ledger: &ReviewLedger) -> Result<crate::config::B3Config, B3Error> {
+    let values = ledger
+        .meta
+        .get("adaptive_policy_values")
+        .ok_or_else(|| fail("LEDGER_CORRUPT: missing historical adaptive policy", 1))?;
+    if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_hash(values)) {
+        return Err(fail(
+            "LEDGER_STALE: historical adaptive classification policy cannot be reproduced",
+            2,
+        ));
+    }
+    let mut fields = values.split(',').collect::<Vec<_>>();
+    if fields.pop() != Some("off") || fields.len() != 13 {
+        return Err(fail(
+            "LEDGER_CORRUPT: invalid historical adaptive policy",
+            1,
+        ));
+    }
+    let nums = fields
+        .iter()
+        .map(|field| field.parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            fail(
+                "LEDGER_CORRUPT: invalid historical adaptive policy number",
+                1,
+            )
+        })?;
+    if !(1..=20).contains(&nums[0])
+        || !(100..=50_000).contains(&nums[1])
+        || !(5..=1000).contains(&nums[2])
+    {
+        return Err(fail("LEDGER_CORRUPT: historical adaptive policy bounds", 1));
+    }
+    let mut cfg = crate::config::B3Config::default();
+    cfg.review.max_iterations = nums[0] as u32;
+    cfg.review.max_loc_per_unit = nums[1];
+    cfg.review.max_files_per_unit = nums[2];
+    cfg.review.bugbot = ReviewBugbotMode::Off;
+    cfg.review.sizing = crate::config::ReviewSizingConfig {
+        xs_max_loc: nums[3],
+        xs_max_files: nums[4],
+        s_max_loc: nums[5],
+        s_max_files: nums[6],
+        m_max_loc: nums[7],
+        m_max_files: nums[8],
+        l_max_loc: nums[9],
+        l_max_files: nums[10],
+        xl_max_loc: nums[11],
+        xl_max_files: nums[12],
+    };
+    if !cfg.review.sizing.violations().is_empty() || adaptive_policy_values(&cfg) != *values {
+        return Err(fail(
+            "LEDGER_CORRUPT: invalid historical adaptive sizing policy",
+            1,
+        ));
+    }
+    Ok(cfg)
 }
 
 fn adaptive_minimum(
@@ -4650,6 +4750,27 @@ fn adaptive_origin_cap(
     ))
 }
 
+/// Native inventory cannot prove semantic intent. Require at least one
+/// actual prior review path to evolve in the cumulative commit delta, and
+/// refuse disconnected path additions as the sole evidence of scope growth.
+fn adaptive_prior_scope_changed(
+    root: &Path,
+    current: &ReviewLedger,
+    anchor: &ReviewLedger,
+    anchor_inventory: &crate::guard::inventory::InventoryResult,
+) -> Result<bool, B3Error> {
+    let delta = collect_scope_data(
+        root,
+        &anchor.meta["head_sha"],
+        &current.meta["head_sha"],
+        &[],
+        "LEDGER_FAIL",
+    )?;
+    Ok(delta
+        .review_files
+        .iter()
+        .any(|path| anchor_inventory.review_files.contains(path)))
+}
 fn adaptive_eligibility(
     ledger: &ReviewLedger,
     current: &crate::guard::inventory::InventoryResult,
@@ -4657,6 +4778,7 @@ fn adaptive_eligibility(
     cfg: &crate::config::B3Config,
     restricted: bool,
     minimum: i64,
+    prior_scope_changed: bool,
 ) -> Result<Option<&'static str>, B3Error> {
     let cap = ledger.meta["max_passes"]
         .parse::<i64>()
@@ -4673,7 +4795,9 @@ fn adaptive_eligibility(
         || ledger.meta.contains_key("adaptive_cap_restricted")
     {
         Some("EXPLICIT_CAP_RESTRICTION")
-    } else if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg)) {
+    } else if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg))
+        || ledger.meta.get("adaptive_policy_values") != Some(&adaptive_policy_values(cfg))
+    {
         Some("CLASSIFICATION_POLICY_CHANGED")
     } else if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
         Some("EXHAUSTED")
@@ -4689,6 +4813,8 @@ fn adaptive_eligibility(
             .all(|path| current.review_files.contains(path))
     {
         Some("NO_MATERIAL_SCOPE_GROWTH")
+    } else if !prior_scope_changed {
+        Some("DISCONNECTED_SCOPE_GROWTH")
     } else if minimum <= cap - spent {
         Some("SUFFICIENT_CURRENT_CAPACITY")
     } else {
@@ -4709,23 +4835,23 @@ fn validate_adaptive_transition(
     historical_cross: bool,
     historical_final: bool,
 ) -> Result<(), B3Error> {
-    let resolved = resolve_config(Some(root), None, &[]);
-    if !resolved.layer_errors.is_empty()
-        || !resolved.invalid_keys.is_empty()
-        || resolved.config.review.bugbot != ReviewBugbotMode::Off
-    {
-        return Err(fail(
-            "LEDGER_STALE: adaptive history policy indeterminate",
-            2,
-        ));
-    }
-    let cfg = &resolved.config;
+    let frozen_cfg = historical_adaptive_policy(prev)?;
+    let cfg = &frozen_cfg;
     let (current, old) = adaptive_origin_cap(root, prev, anchor, cfg)?;
     let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
     let previous_default = proposal_default_cap(&old, cfg)?;
     let restriction = anchor.meta["max_passes"].parse::<i64>().ok() != Some(previous_default)
         || prev.meta["max_passes"] != anchor.meta["max_passes"];
-    if let Some(reason) = adaptive_eligibility(prev, &current, &old, cfg, restriction, minimum)? {
+    let prior_scope_changed = adaptive_prior_scope_changed(root, prev, anchor, &old)?;
+    if let Some(reason) = adaptive_eligibility(
+        prev,
+        &current,
+        &old,
+        cfg,
+        restriction,
+        minimum,
+        prior_scope_changed,
+    )? {
         return Err(fail(
             format!("LEDGER_CORRUPT: invalid adaptive history: {reason}"),
             1,
@@ -4919,6 +5045,7 @@ fn capacity_proposal_observation(
         history.final_was_applicable,
     )?;
     let historical_cap = oldest.meta["max_passes"].parse::<i64>().unwrap_or(0);
+    let prior_scope_changed = adaptive_prior_scope_changed(root, &ledger, oldest, &old_inventory)?;
     let reason = adaptive_eligibility(
         &ledger,
         &current_inventory,
@@ -4926,7 +5053,14 @@ fn capacity_proposal_observation(
         &cfg,
         history.cap_restricted || historical_cap != cap || historical_cap != historical_default,
         minimum,
+        prior_scope_changed,
     )?;
+    if history.pending_archive && ledger.meta.contains_key("adaptive_transition") {
+        return Err(fail(
+            "LEDGER_STALE: interrupted post-adaptive transition; resume update or reconcile",
+            2,
+        ));
+    }
     let unchanged = history.accepted.is_some()
         && ledger.meta["head_sha"] == oldest.meta["head_sha"]
         && cap == historical_cap
@@ -5951,6 +6085,11 @@ pub fn run(
     }
     if act == "init" {
         let resolved = resolve_config(Some(&repo_root), None, &[]);
+        let adaptive_origin_known = resolved.layer_errors.is_empty()
+            && !resolved
+                .invalid_keys
+                .keys()
+                .any(|key| key.starts_with("review.") || key == "parallel.max_concurrency");
         if let Some(err) = resolved.key_validation_error("review.bugbot") {
             return Err(fail(format!("LEDGER_FAIL: CONFIG_INVALID: {err}"), 2));
         }
@@ -6368,19 +6507,25 @@ pub fn run(
         // Reinitializing an existing ledger is governed by the legacy init
         // contract, never evidence of a fresh default adaptive-budget lineage.
         let explicit_adaptive_restriction = max_passes.is_some() || ledger_full.exists();
-        meta.insert(
-            "adaptive_origin".to_string(),
-            if explicit_adaptive_restriction {
-                "explicit"
-            } else {
-                "default"
-            }
-            .to_string(),
-        );
-        meta.insert(
-            "adaptive_policy_sha256".to_string(),
-            adaptive_policy_sha256(&cfg),
-        );
+        if adaptive_origin_known {
+            meta.insert(
+                "adaptive_origin".to_string(),
+                if explicit_adaptive_restriction {
+                    "explicit"
+                } else {
+                    "default"
+                }
+                .to_string(),
+            );
+            meta.insert(
+                "adaptive_policy_sha256".to_string(),
+                adaptive_policy_sha256(&cfg),
+            );
+            meta.insert(
+                "adaptive_policy_values".to_string(),
+                adaptive_policy_values(&cfg),
+            );
+        }
         if explicit_adaptive_restriction {
             meta.insert("adaptive_cap_restricted".to_string(), "true".to_string());
         }
