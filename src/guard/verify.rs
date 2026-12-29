@@ -436,6 +436,8 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
     let leaf = low.rsplit('/').next().unwrap_or("");
     if low == ".cargo/config.toml"
         || low.ends_with("/.cargo/config.toml")
+        || low == ".cargo/config"
+        || low.ends_with("/.cargo/config")
         || ((low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
             && (low.ends_with(".yml") || low.ends_with(".yaml")))
         || ((low.starts_with(".b3/") || low.contains("/.b3/"))
@@ -460,9 +462,10 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
 
 fn manifest_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(
-        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 7,
+        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 8,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
+    specs.push(":(icase,glob)**/.cargo/config".to_string());
     specs.push(":(icase,glob)**/.github/workflows/**/*.yml".to_string());
     specs.push(":(icase,glob)**/.github/workflows/**/*.yaml".to_string());
     specs.push(":(icase,glob)**/.b3/config.toml".to_string());
@@ -9333,6 +9336,11 @@ mod tests {
     #[test]
     fn manifest_matcher_accepts_exact_lint_and_analyzer_configs() {
         for path in [
+            ".cargo/config",
+            "nested/.cargo/config",
+            ".cargo/config.toml",
+            "nested/.cargo/config.toml",
+            "nested/.CARGO/CONFIG",
             "clippy.toml",
             ".clippy.toml",
             "rustfmt.toml",
@@ -9409,6 +9417,10 @@ mod tests {
     #[test]
     fn manifest_matcher_rejects_non_manifest_files() {
         for path in [
+            "src/config",
+            "src/other/config",
+            ".cargo/config.bak",
+            "nested/.cargo/config-example",
             "",
             "src/main.rs",
             "eslint.config",
@@ -9429,6 +9441,7 @@ mod tests {
     fn manifest_git_pathspecs_contains_all_exact_glob_and_ext_patterns() {
         let specs = manifest_git_pathspecs();
         assert!(specs.contains(&":(icase,glob)**/.cargo/config.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.cargo/config".to_string()));
         for name in MANIFEST_EXACT_NAMES {
             let expected = format!(":(icase,glob)**/{name}");
             assert!(
@@ -9455,7 +9468,7 @@ mod tests {
         assert!(specs.contains(&":(icase,glob)**/.b3/hooks/**".to_string()));
         assert_eq!(
             specs.len(),
-            7 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
+            8 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
     }
 
