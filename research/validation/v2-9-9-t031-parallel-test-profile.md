@@ -52,3 +52,20 @@ The separately planned adjacent 2/4/4/2 confirmation stopped after the first two
 - Fixture/async changes: REJECT speculative setup or wait rewrites; actual cost attribution and parity not established. No new dependency, runtime role, command, test exclusion, or default context. No source write or real ledger mutation.
 
 Raw matrix SHA-256 `b7c257fe274faad90ffc9a273af39acc520d819d87bbd4a30db3ce493058c8cb` (case-insensitive hex). Evidence manifest: 46 entries; SHA-256 `9db74ee5329d21d5a7b0ef52f7ca3bbcb80b833bf83d4e8a29555ead7a6edbf5`. Private durable local evidence retains actual discovery inventories, trial output/identity including interrupted comparison, artifact hashes, build JSON/stderr and boundary process counts.
+
+## Quiet-window adjacent confirmation (addendum)
+
+After the first attempted confirmation was interrupted and the other implementation compiles completed, the coordinator admitted one bounded adjacent check. Same pinned retained convergence executable and original compiled source root, same exact four pr101r identities, source/test/manifests byte-identical to 7c3ce51, independently fresh neutral fixture root and private HOME/config per invocation; no compilation or full-suite repeat. At each before/after boundary the queried cargo, rustc, b3 and related test process counts were empty. This is boundary observation, not continuous system-wide CPU/memory telemetry or a guarantee that no transient unrelated workload existed.
+
+| Trial | Threads | Wall (s) | Exact passing cases |
+| --- | ---: | ---: | ---: |
+| 1 | 2 | 8.5600451 | 4/4 |
+| 2 | 4 | 5.6165510 | 4/4 |
+| 3 | 4 | 5.6881706 | 4/4 |
+| 4 | 2 | 8.4720942 | 4/4 |
+
+Each actual RC0, zero failed/ignored/measured; actual case-name parity with original discovery, no retry. Two-thread median 8.516 s, four-thread median 5.652 s: 33.6% lower elapsed on this exact four-case warm workload on this host. Both adjacent comparisons show lower observed elapsed. This is narrow matched evidence (n=2/arm), not a general median-development or full-suite speedup. Remaining test cases intentionally filtered/unverified here; no tail, CPU, memory, flakiness distribution or cross-host claim.
+
+Total selected executions across all retained trials: 110/110; the original contaminated matrix and truncated comparison remain separately accounted. No full proof repeated. Optional contributor-only four-thread invocation for the exact pr101r group is now supported by matching selected evidence, subject to authorized documentation scope and ordinary artifact/profile isolation and parity controls; no global/default change or mandatory gate relaxation. The two scoped groups' timing must not be summed as an estimated full-suite result.
+
+Quiet-window raw JSON SHA-256: f6e100592526d53ba195c2981ac32cc7c273227bc131209d86bb12662eb432e6. Supplemental integrity manifest (10 entries, includes original 46-entry manifest by hash) SHA-256: c741bc27cc21819c1af1376d6f73bec059caded970c9f8a958823a036cac47a0.
