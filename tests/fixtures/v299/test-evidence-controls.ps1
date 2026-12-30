@@ -83,6 +83,11 @@ Check-Case duplicate-suite $discovery $execution EVIDENCE_PARSER_FAILURE 1 -expe
 Check-Case duplicate-case ($discovery.Replace('alpha: test','same: test')) ($execution.Replace('test alpha ... ok','test same ... ok')) EVIDENCE_PARSER_FAILURE 1
 Check-Case suite-reordered ($discovery.Replace('src\lib.rs','tests\other.rs')) $execution EVIDENCE_PARSER_FAILURE 1
 Check-Case extra-announcement ($discovery + [Environment]::NewLine + '     Running invalid target') $execution EVIDENCE_PARSER_FAILURE 1
+Check-Case duration-valid-integer-decimal $discovery ($execution.Replace($footer2,$footer2.Replace('0.00s','12s')).Replace($footer1,$footer1.Replace('0.00s','12.34s'))) VERIFIED_PASS 0
+Check-Case duration-dot-only $discovery ($execution.Replace($footer2,$footer2.Replace('0.00s','.s'))) INCOMPLETE_EVIDENCE 2
+Check-Case duration-multiple-dots $discovery ($execution.Replace($footer2,$footer2.Replace('0.00s','0.0.0s'))) INCOMPLETE_EVIDENCE 2
+Check-Case duration-leading-dot $discovery ($execution.Replace($footer2,$footer2.Replace('0.00s','.5s'))) INCOMPLETE_EVIDENCE 2
+Check-Case duration-trailing-dot $discovery ($execution.Replace($footer2,$footer2.Replace('0.00s','1.s'))) INCOMPLETE_EVIDENCE 2
 Check-Case footer-truncated $discovery ($execution.Replace($footer0,'')) INCOMPLETE_EVIDENCE 2
 Check-Case suite-missing ($discovery.Replace('   Doc-tests b3','')) $execution INCOMPLETE_EVIDENCE 2
 Check-Case extra-footer $discovery ($execution+[Environment]::NewLine+$footer0) EVIDENCE_PARSER_FAILURE 1
@@ -110,5 +115,5 @@ Check-Case runner-failed $discovery $execution RUNNER_FAILURE 1 -state RunnerFai
 Check-Case canceled $discovery $execution CANCELED_EXECUTION 2 -state Canceled
 Check-Case interrupted $discovery $execution INCOMPLETE_EVIDENCE 2 -state Interrupted
 Check-Case empty-log $discovery '' INCOMPLETE_EVIDENCE 2
-if ($count -ne 41) { throw "Expected 41 cases, got $count" }
+if ($count -ne 46) { throw "Expected 46 cases, got $count" }
 Write-Output "T008_CONTROLS_OK: cases=$count"

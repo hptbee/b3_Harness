@@ -7097,6 +7097,12 @@ fn verify_execution_claim_key(
 }
 
 const ACTIVE_CLAIM_PREFIX: &str = ".verify-active-";
+const DESTINATION_CLAIM_PREFIX: &str = ".verify-dest-";
+
+pub(crate) fn is_verification_claim_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(ACTIVE_CLAIM_PREFIX) || lower.starts_with(DESTINATION_CLAIM_PREFIX)
+}
 
 fn valid_active_claim_token(s: &str) -> bool {
     let Some((nanos, suffix)) = s
@@ -7138,11 +7144,16 @@ pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, 
         let entry = entry.map_err(|_| invalid())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.to_ascii_lowercase().starts_with(ACTIVE_CLAIM_PREFIX) {
+        let lower_name = name.to_ascii_lowercase();
+        let prefix = if lower_name.starts_with(ACTIVE_CLAIM_PREFIX) {
+            ACTIVE_CLAIM_PREFIX
+        } else if lower_name.starts_with(DESTINATION_CLAIM_PREFIX) {
+            DESTINATION_CLAIM_PREFIX
+        } else {
             continue;
-        }
+        };
         let key = name
-            .strip_prefix(ACTIVE_CLAIM_PREFIX)
+            .strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(".lock"))
             .filter(|s| is_hex64_lower(s))
             .ok_or_else(invalid)?;
@@ -7178,7 +7189,22 @@ struct VerifyExecutionClaim {
 
 impl VerifyExecutionClaim {
     fn acquire(run_dir: &Path, key: &str) -> Result<Self, B3Error> {
-        let path = run_dir.join(format!("{ACTIVE_CLAIM_PREFIX}{key}.lock"));
+        Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key)
+    }
+
+    fn acquire_destination(run_dir: &Path, destination: &Path) -> Result<Self, B3Error> {
+        // The artifact resolver already validates containment and links. Use
+        // the canonical existing prefix and conservative case folding so a
+        // case-only variant cannot acquire a separate publication reservation.
+        let identity = super::paths::canonical_display_path(destination)
+            .replace('\\', "/")
+            .to_lowercase();
+        let key = crate::fs::sha256_bytes_hex(identity.as_bytes());
+        Self::acquire_with_prefix(run_dir, DESTINATION_CLAIM_PREFIX, &key)
+    }
+
+    fn acquire_with_prefix(run_dir: &Path, prefix: &str, key: &str) -> Result<Self, B3Error> {
+        let path = run_dir.join(format!("{prefix}{key}.lock"));
         if !is_safe_existing_nonlink_dir(run_dir)
             || crate::fs::has_reparse_in_path_steps(run_dir, &path)
         {
@@ -7219,7 +7245,11 @@ impl VerifyExecutionClaim {
                     .is_some_and(|s| valid_active_claim_token(&s))
                 {
                     Err(fail(
-                        "VERIFY_RUNNING: equivalent execution is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery",
+                        if prefix == DESTINATION_CLAIM_PREFIX {
+                            "VERIFY_RUNNING: artifact destination is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery"
+                        } else {
+                            "VERIFY_RUNNING: equivalent execution is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery"
+                        },
                         2,
                     ))
                 } else {
@@ -7913,44 +7943,67 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
     }
 
-    // Only explicit auto-reuse in a validated run opts into active execution
-    // coordination. Claim BEFORE scanning receipts to close the completed-reuse
-    // scan / new execution race without changing completed receipt semantics.
-    let (_execution_claim, coordinated_key) = if let Some(run_dir) = receipt_run
-        .as_deref()
-        .filter(|_| reuse_from.trim() == "auto")
-    {
-        let snapshot =
-            get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
-        let key = verify_execution_claim_key(
-            &repo_root,
-            &snapshot,
-            verify_cmd,
-            &eff_scope,
-            &ignored,
-            eff_timeout_ms,
-            &parsed_required_cases,
-            &case_opts,
-        )?;
-        let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?.ok_or_else(|| {
-            fail(
-                "VERIFY_RUN_FAIL: coordinated run has no validated namespace lock",
-                1,
-            )
-        })?;
-        // Serialize only claim acquisition with run replacement/adoption/prune
-        // across namespaces, in their existing repo→namespace lock order.
-        // The actual command and terminal receipt publication hold no repo lock.
-        let (_repo_lock, _ns_lock) =
-            super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
-        recheck_write_targets()?;
-        (
-            Some(VerifyExecutionClaim::acquire(run_dir, &key)?),
-            Some(key),
-        )
-    } else {
-        (None, None)
-    };
+    // All run-local publications reserve their receipt and log destinations.
+    // Auto-reuse additionally reserves the execution identity before scanning
+    // completed evidence. A distinct command/tree may still execute in parallel
+    // when its destinations are distinct, but cannot replace an active writer.
+    let (_destination_claims, _execution_claim, coordinated_key) =
+        if let Some(run_dir) = receipt_run.as_deref() {
+            let key = if reuse_from.trim() == "auto" {
+                let snapshot = get_tree_fingerprint_snapshot(
+                    &repo_root,
+                    &rel_arr,
+                    &ignored,
+                    "",
+                    true,
+                    read_ign_cfg,
+                )?;
+                Some(verify_execution_claim_key(
+                    &repo_root,
+                    &snapshot,
+                    verify_cmd,
+                    &eff_scope,
+                    &ignored,
+                    eff_timeout_ms,
+                    &parsed_required_cases,
+                    &case_opts,
+                )?)
+            } else {
+                None
+            };
+            let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no validated namespace lock", 1))?;
+            // Serialize admission with dispatch, replacement, adoption and
+            // prune in the existing repo→namespace lock order. The actual
+            // command and terminal publication hold no repository lock.
+            let (_repo_lock, _ns_lock) =
+                super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
+            recheck_write_targets()?;
+            let state_root = ns_dir
+                .parent()
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no state root", 1))?;
+            let ns = ns_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no namespace identity", 1))?;
+            let wt_root = super::paths::checked_wt_root(&repo_root)?;
+            super::runs::ensure_worktree_not_reserved_by_active_dispatch(
+                state_root,
+                &wt_root,
+                Some((ns, &dest_run_id)),
+                matches!(&write_lease, super::paths::VerifyWriteLease::Worker { .. }),
+                "VERIFY_RUN_FAIL",
+            )?;
+            let execution_claim = key
+                .as_ref()
+                .map(|key| VerifyExecutionClaim::acquire(run_dir, key))
+                .transpose()?;
+            let receipt_claim = VerifyExecutionClaim::acquire_destination(run_dir, &full_receipt)?;
+            let log_claim = VerifyExecutionClaim::acquire_destination(run_dir, &full_log)?;
+            (Some((receipt_claim, log_claim)), execution_claim, key)
+        } else {
+            (None, None, None)
+        };
 
     // An explicit raw results destination requires fresh execution and
     // the existing path validation/lock below. A completed receipt cannot
@@ -10700,6 +10753,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err_huge.message.contains(secret_marker));
+    }
+
+    #[test]
+    fn v299_f03_destination_claims_are_exclusive_and_released() {
+        use super::{active_verification_claims, VerifyExecutionClaim};
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-destination-reservation");
+        let receipt = tmp.join("T001.verify");
+        let log = tmp.join("T001.log");
+        let owner = VerifyExecutionClaim::acquire_destination(&tmp, &receipt).unwrap();
+        let owner_log = VerifyExecutionClaim::acquire_destination(&tmp, &log).unwrap();
+        for destination in [&receipt, &tmp.join("t001.verify"), &log] {
+            let denied = VerifyExecutionClaim::acquire_destination(&tmp, destination)
+                .err()
+                .unwrap();
+            assert_eq!(denied.code, 2, "{}", denied.message);
+            assert!(denied.message.contains("artifact destination is reserved"));
+        }
+        let unicode =
+            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("Épreuve.verify")).unwrap();
+        let denied = VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("épreuve.verify"))
+            .err()
+            .unwrap();
+        assert_eq!(denied.code, 2, "{}", denied.message);
+        let disjoint =
+            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("T002.verify")).unwrap();
+        assert_eq!(active_verification_claims(&tmp).unwrap().len(), 4);
+        drop(disjoint);
+        drop(unicode);
+        drop(owner_log);
+        drop(owner);
+        assert!(active_verification_claims(&tmp).unwrap().is_empty());
+        let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt).unwrap();
     }
 
     #[test]

@@ -685,10 +685,11 @@ fn collect_live_owner_map_for_ns(
     Ok(live_owner_by_run)
 }
 
-fn ensure_worktree_not_reserved_by_active_dispatch(
+pub(crate) fn ensure_worktree_not_reserved_by_active_dispatch(
     state_root: &Path,
     wt_root: &Path,
     self_ns_and_run: Option<(&str, &str)>,
+    allow_self_isolated_dispatch: bool,
     err_prefix: &str,
 ) -> Result<(), B3Error> {
     let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
@@ -815,7 +816,8 @@ fn ensure_worktree_not_reserved_by_active_dispatch(
                     )?;
                     for active in state.effective_records.iter().filter(|r| {
                         r.mode != "SHARED_READ_ONLY"
-                            && (!is_self_run || r.mode == "ISOLATED_WRITES")
+                            && (!is_self_run
+                                || (!allow_self_isolated_dispatch && r.mode == "ISOLATED_WRITES"))
                     }) {
                         let active_wr = exact_worker_root_path(&active.worker_root);
                         if !active_wr.is_empty()
@@ -895,6 +897,7 @@ pub fn new_run(
             state_root,
             &wt_root,
             None,
+            false,
             "NEW_RUN_FAIL",
         )?;
     }
@@ -924,14 +927,13 @@ pub fn new_run(
     Ok(candidate)
 }
 
-fn adopt_run(
+fn validate_adopt_run(
     layout: &RunLayout,
     wt_root: &Path,
     target: &Path,
     run_id: &str,
-) -> Result<(), B3Error> {
+) -> Result<(bool, Vec<PathBuf>), B3Error> {
     crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
-    let (_repo_lock, _lock) = acquire_repo_and_ns_locks(&layout.ns_dir, "RESOLVE_FAIL")?;
     ensure_previous_current_replaceable(layout, wt_root, Some(run_id), "RESOLVE_FAIL")?;
     let cur_ns = layout
         .ns_dir
@@ -943,6 +945,7 @@ fn adopt_run(
             state_root,
             wt_root,
             Some((cur_ns, run_id)),
+            false,
             "RESOLVE_FAIL",
         )?;
     }
@@ -970,12 +973,6 @@ fn adopt_run(
             1,
         ));
     }
-    fs::create_dir_all(&layout.current_dir).map_err(|e| {
-        fail(
-            format!("RESOLVE_FAIL: failed to create current directory: {e}"),
-            1,
-        )
-    })?;
     let own_key = worktree_key_for_wt(wt_root);
     let scan = scan_current_pointers(&layout.current_dir, &own_key, wt_root, "RESOLVE_FAIL")?;
     let rid_key = crate::guard::paths::run_id_key(run_id);
@@ -985,6 +982,7 @@ fn adopt_run(
             1,
         ));
     }
+    let mut stale_pointers = Vec::new();
     for stale in scan
         .stale
         .iter()
@@ -1002,11 +1000,35 @@ fn adopt_run(
                 1,
             ));
         }
-        remove_stale_pointer_file(&stale.pointer_path, "RESOLVE_FAIL")?;
+        stale_pointers.push(stale.pointer_path.clone());
     }
-    if has_verification_claims && same_current_owner {
+    Ok((
+        has_verification_claims && same_current_owner,
+        stale_pointers,
+    ))
+}
+
+fn adopt_run(
+    layout: &RunLayout,
+    wt_root: &Path,
+    target: &Path,
+    run_id: &str,
+) -> Result<(), B3Error> {
+    crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
+    let (_repo_lock, _lock) = acquire_repo_and_ns_locks(&layout.ns_dir, "RESOLVE_FAIL")?;
+    let (same_claim_owner, stale_pointers) = validate_adopt_run(layout, wt_root, target, run_id)?;
+    if same_claim_owner {
         // Idempotent same-run resolution must not rewrite owner state.
         return Ok(());
+    }
+    fs::create_dir_all(&layout.current_dir).map_err(|e| {
+        fail(
+            format!("RESOLVE_FAIL: failed to create current directory: {e}"),
+            1,
+        )
+    })?;
+    for pointer in stale_pointers {
+        remove_stale_pointer_file(&pointer, "RESOLVE_FAIL")?;
     }
     write_current_pointer(layout, wt_root, run_id)
 }
@@ -8310,6 +8332,12 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
         inspect_worktrees_health_scoped(opts.repo_root, &wt_hints.0, &scoped_ignores)?
     };
 
+    // Advisory only: use the same read-only admission checks as the mutation.
+    // resolve-run repeats them under the repo/namespace locks before writing.
+    let adoption_authorized = eval.identity_blockers.is_empty()
+        && eval.malformed_reasons.is_empty()
+        && validate_adopt_run(&layout, &wt_root, &run_dir, &target_run_id).is_ok();
+
     let stamp_after = capture_run_snapshot_stamp_with_head(
         &wt_root,
         Some(&wt_id.git_dir_path),
@@ -8325,7 +8353,8 @@ pub fn run_check(opts: &RunCheckOptions<'_>) -> Result<(String, i32), B3Error> {
             .push("CONCURRENT_STATE_CHANGE".to_string());
     }
 
-    let can_adopt = ownership_status != "owned_by_live_peer_worktree"
+    let can_adopt = adoption_authorized
+        && ownership_status != "owned_by_live_peer_worktree"
         && snapshot_stable
         && eval.identity_blockers.is_empty()
         && eval.malformed_reasons.is_empty();
@@ -8560,6 +8589,81 @@ fn build_verify_next_check_hint(
 mod tests {
     use super::*;
     use crate::guard::test_support::{git_ok, init_test_repo};
+
+    #[test]
+    fn v299_f02_verification_admission_respects_active_writer_reservations() {
+        let (repo, _state) = init_test_repo("verify-admission-dispatch");
+        let state_root = resolve_repo_state_root_for_wt(&repo).unwrap();
+        let run_id = "20261230-0000-dispatch";
+        let run = state_root.join("ship/runs").join(run_id);
+        let dispatches = run.join("dispatches");
+        fs::create_dir_all(&dispatches).unwrap();
+        let reservation = dispatches.join("t001__w1.dispatch");
+        fs::write(
+            &reservation,
+            format!(
+                "schema=b3-dispatch-v1\nstate=active\ntask_id=T001\nagent_id=w1\ndispatch_plan_version=1\ndispatch_fingerprint={}\nmode=ISOLATED_WRITES\nworker_root={}\nbase_sha={}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-30T00:00:00Z\nexit_outcome=none\nexited_at_utc=none\n",
+                "a".repeat(64),
+                exact_worker_root_path(&repo.to_string_lossy()),
+                "b".repeat(40),
+            ),
+        )
+        .unwrap();
+        let contents = fs::read(&reservation).unwrap();
+        let denied = ensure_worktree_not_reserved_by_active_dispatch(
+            &state_root,
+            &repo,
+            Some(("research-ship", run_id)),
+            true,
+            "TEST",
+        )
+        .unwrap_err();
+        assert!(
+            denied.message.contains("actively reserved by dispatch"),
+            "{}",
+            denied.message
+        );
+        // Verification within its authorized run may accompany the dispatch,
+        // whereas adopting the worker's run as parent is still forbidden.
+        assert!(ensure_worktree_not_reserved_by_active_dispatch(
+            &state_root,
+            &repo,
+            Some(("ship", run_id)),
+            true,
+            "TEST",
+        )
+        .is_ok());
+        assert!(ensure_worktree_not_reserved_by_active_dispatch(
+            &state_root,
+            &repo,
+            Some(("ship", run_id)),
+            false,
+            "TEST",
+        )
+        .is_err());
+        assert_eq!(fs::read(&reservation).unwrap(), contents);
+    }
+
+    #[test]
+    fn v299_f04_read_only_adoption_authority_matches_mutation() {
+        let (repo, _state) = init_test_repo("adoption-claim-parity");
+        let layout = RunLayout::resolve_wt(&repo, "ship", "TEST").unwrap();
+        let run_id = "20261230-0000-adopt";
+        let run = layout.runs_dir.join(run_id);
+        fs::create_dir_all(&run).unwrap();
+        let claim = run.join(format!(".verify-active-{}.lock", "a".repeat(64)));
+        fs::write(&claim, "b3-verify-active-v1:1:1.1").unwrap();
+        assert!(validate_adopt_run(&layout, &repo, &run, run_id).is_err());
+        assert!(adopt_run(&layout, &repo, &run, run_id).is_err());
+        assert!(!layout.current_file.exists());
+        fs::remove_file(&claim).unwrap(); // isolated test fixture cleanup
+        assert!(validate_adopt_run(&layout, &repo, &run, run_id).is_ok());
+        assert!(adopt_run(&layout, &repo, &run, run_id).is_ok());
+        assert_eq!(
+            read_current_run_id_for_wt(&layout.current_file, &repo).as_deref(),
+            Some(run_id)
+        );
+    }
 
     #[test]
     fn v299_t009_claim_owner_metadata_requires_matching_safe_root() {

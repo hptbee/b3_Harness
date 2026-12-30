@@ -1104,7 +1104,8 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
         let leaf = *segs.last().unwrap_or(&"");
         if segs.len() == 4
             && (segs[3].eq_ignore_ascii_case(RUN_SCHEMA_FILENAME)
-                || segs[3].eq_ignore_ascii_case(ATTEMPT_SEQ_FILENAME))
+                || segs[3].eq_ignore_ascii_case(ATTEMPT_SEQ_FILENAME)
+                || super::verify::is_verification_claim_filename(segs[3]))
         {
             return StatePathClass::NativeOwned;
         }

@@ -2956,6 +2956,10 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
     ]);
     assert_eq!(li, 0, "{li_out}");
     let led_txt = fs::read_to_string(lp).unwrap();
+    let reviewed_snapshot = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("snapshot_sha="))
+        .expect("native reviewed snapshot");
     let unit_ids: Vec<String> = led_txt
         .lines()
         .filter(|l| l.starts_with("| U"))
@@ -2972,6 +2976,8 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            reviewed_snapshot,
             "--unit-id",
             &uid,
             "--status",
@@ -3001,6 +3007,8 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "update",
         "--ledger-path",
         lp,
+        "--target-ref",
+        reviewed_snapshot,
         "--cross-unit-status",
         "REVIEWED",
         "--behavioral-coverage",

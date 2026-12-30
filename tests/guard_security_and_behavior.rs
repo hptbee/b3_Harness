@@ -4142,6 +4142,7 @@ fn review_ledger_security_tamper_and_independence() {
     );
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "work"]);
+    let reviewed_commit = git_in(&repo, &["rev-parse", "HEAD"]);
     let r_str = repo.to_str().unwrap();
 
     let lp_s = canonical_test_artifact(&repo, "evidence/ledger.md");
@@ -4221,6 +4222,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_doc,
             "--status",
@@ -4240,6 +4243,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4262,6 +4267,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_ord,
             "--status",
@@ -4284,6 +4291,8 @@ fn review_ledger_security_tamper_and_independence() {
                 "update",
                 "--ledger-path",
                 lp,
+                "--target-ref",
+                &reviewed_commit,
                 "--unit-id",
                 u_auth,
                 "--status",
@@ -4324,6 +4333,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_auth,
             "--status",
@@ -4348,6 +4359,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4384,6 +4397,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4413,6 +4428,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--cross-unit-status",
             "REVIEWED",
             "--behavioral-coverage",
@@ -4569,6 +4586,7 @@ fn review_ledger_security_tamper_and_independence() {
     );
     git_in(&c03_repo, &["add", "."]);
     git_in(&c03_repo, &["commit", "-qm", "pr"]);
+    let c03_pr_head = git_in(&c03_repo, &["rev-parse", "HEAD"]);
     let c03_str = c03_repo.to_str().unwrap();
     let c03_main_v = canonical_test_artifact(&c03_repo, "evidence/main.verify");
     let c03_lp = canonical_test_artifact(&c03_repo, "evidence/c03.md");
@@ -4624,6 +4642,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             &c03_lp,
+            "--target-ref",
+            &c03_pr_head,
             "--unit-id",
             "U01",
             "--status",
@@ -13755,6 +13775,26 @@ fn v299_t005_equivalent_execution_ownership_signal_barrier() {
     } else {
         (tmp.path.join("missing-claim"), Vec::new())
     };
+    // A distinct command may run with a distinct destination, but cannot
+    // acquire the already reserved native receipt/log publication target.
+    let destination_conflict = request(
+        "identity-main",
+        "echo destination-control",
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait destination boundary");
+    assert_eq!(
+        destination_conflict.status.code(),
+        Some(2),
+        "{}",
+        describe(&destination_conflict)
+    );
+    assert!(describe(&destination_conflict).contains("artifact destination is reserved"));
+    assert!(!Path::new(&format!("{run_dir}/evidence/identity-main.verify")).exists());
     let altered_cmd = format!("{alt}; echo distinct-command");
     let result_a = tmp
         .path

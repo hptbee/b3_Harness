@@ -78,7 +78,7 @@ function Parse-Log([string]$raw, [bool]$discovery) {
         '(?m)^(\d+) tests?, (\d+) benchmarks?\r?$'
     } else {
         # The existing PowerShell capture may wrap a footer across lines.
-        '(?m)^test result: ok\. (\d+) passed;\s*(\d+) failed;\s*(\d+) ignored;\s*(\d+) measured;\s*(\d+) filtered out;\s*finished in [0-9.]+s\s*$'
+        '(?m)^test result: ok\. (\d+) passed;\s*(\d+) failed;\s*(\d+) ignored;\s*(\d+) measured;\s*(\d+) filtered out;\s*finished in [0-9]+(?:\.[0-9]+)?s\s*$'
     }
     $footers = [regex]::Matches($raw,$footerPattern)
     if ($footers.Count -lt $headers.Count) { throw 'INCOMPLETE: suite footers' }

@@ -14229,6 +14229,40 @@ fn post101_a07_controls_assigned_worker_readonly_and_idle_completed_worktree_reu
         .0,
         0
     );
+    // The idle historical run may not acquire verification work while this
+    // worktree is legitimately reserved to the delegated writer.
+    let marker = h.tmp.path.join("reserved-worktree-child");
+    let marker_s = marker.to_string_lossy().replace('\\', "/");
+    let probe_cmd = if cfg!(windows) {
+        format!(
+            "New-Item -ItemType File -Path '{}' | Out-Null",
+            marker_s.replace('\'', "''")
+        )
+    } else {
+        format!("touch '{}'", marker_s.replace('\'', "'\\''"))
+    };
+    let old_receipt = old_dir.join("evidence/historical.verify");
+    let (blocked_rc, blocked_out, blocked_err) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        wt_idle.to_str().unwrap(),
+        "--scope",
+        "full",
+        "--verify-cmd",
+        &probe_cmd,
+        "--receipt-path",
+        old_receipt.to_str().unwrap(),
+        "--reuse-from",
+        "auto",
+    ]);
+    assert_ne!(blocked_rc, 0, "{blocked_out} {blocked_err}");
+    assert!(
+        format!("{blocked_out} {blocked_err}").contains("actively reserved by dispatch"),
+        "{blocked_out} {blocked_err}"
+    );
+    assert!(!marker.exists(), "denied verification did not execute");
+    assert!(!old_receipt.exists());
     let (c_idle, o_idle, e_idle) = h.verify_task(&wt_idle, "T002", "echo ok", "src/b.rs");
     assert_eq!(
         c_idle, 0,
@@ -23150,7 +23184,31 @@ fn v299_t009_active_claim_resume_visibility() {
     inspect();
     assert_eq!(fs::read_to_string(&claim).unwrap(), token);
     inspect();
+    // An unclaimed run with retained verification work must not advertise
+    // adoption authority. Read-only checking leaves the owner state untouched.
+    let current_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let pointer = fs::read_dir(&current_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pointer_bytes = fs::read(&pointer).unwrap();
+    fs::remove_file(&pointer).unwrap();
+    let (_, unclaimed, output) = h.run_check_json(&["--run-id", &h.run_id]);
+    assert_eq!(json_bool(&unclaimed, "can_adopt"), Some(false), "{output}");
+    assert!(!pointer.exists());
+    assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    fs::write(&pointer, pointer_bytes).unwrap(); // restore the disposable owner
     fs::remove_file(&claim).unwrap();
+    let (_, available, output) = h.run_check_json(&[]);
+    assert_eq!(json_bool(&available, "can_adopt"), Some(true), "{output}");
     let (_, out, _) = h.run_check_extra(&h.repo, &[]);
     assert!(!out.contains(ATTENTION), "{out}");
 

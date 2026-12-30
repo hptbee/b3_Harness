@@ -7081,6 +7081,38 @@ pub fn run(
                 return Err(fail("LEDGER_STALE: material multi-unit HEAD advancement requires --action reconcile", 2));
             }
         }
+        let review_evidence = [status, cross_unit_status, final_review_status]
+            .iter()
+            .any(|s| {
+                matches!(
+                    s.trim().to_ascii_uppercase().as_str(),
+                    "REVIEWED" | "INCOMPLETE" | "BLOCKED"
+                )
+            })
+            || !specialists.trim().is_empty()
+            || !rationale.trim().is_empty()
+            || !behavioral_coverage.trim().is_empty();
+        // Fresh committed reviews must not follow a moving ref. Reconciliation
+        // is the explicit boundary for advancing a ledger (including same-tree
+        // continuity). Only an immutable literal commit permits omitted
+        // target-ref; mutable refs require the exact reviewed snapshot SHA.
+        if !reconciled && review_evidence && !live_target.is_empty() {
+            let snapshot = &ledger.meta["snapshot_sha"];
+            if &live_target != snapshot {
+                return Err(fail(
+                    "LEDGER_STALE: committed review snapshot changed; use --action reconcile",
+                    2,
+                ));
+            }
+            let supplied = target_ref_raw.trim();
+            let mutable_ref = !is_hex40(&recorded_target);
+            if (mutable_ref || !supplied.is_empty()) && supplied != snapshot {
+                return Err(fail(
+                    "LEDGER_STALE: committed review update requires --target-ref <recorded snapshot_sha>",
+                    2,
+                ));
+            }
+        }
         if reconciled {
             let scope = collect_scope_data(
                 &repo_root,
@@ -7135,22 +7167,10 @@ pub fn run(
                     )?;
                 }
             }
-            let terminal = [status, cross_unit_status, final_review_status]
-                .iter()
-                .any(|s| {
-                    matches!(
-                        s.trim().to_ascii_uppercase().as_str(),
-                        "REVIEWED" | "INCOMPLETE" | "BLOCKED"
-                    )
-                });
-            let evidence = terminal
-                || !specialists.trim().is_empty()
-                || !rationale.trim().is_empty()
-                || !behavioral_coverage.trim().is_empty();
-            if evidence && target_ref_raw.trim() != ledger.meta["snapshot_sha"] {
+            if review_evidence && target_ref_raw.trim() != ledger.meta["snapshot_sha"] {
                 return Err(fail("LEDGER_STALE: reconciled review update requires --target-ref <recorded snapshot_sha>", 2));
             }
-            if evidence
+            if review_evidence
                 && ledger.meta["review_independence"] == "INDEPENDENT"
                 && !review_independence
                     .trim()
@@ -7525,7 +7545,9 @@ pub fn run(
             || need_bb_scope_check
         {
             if target_ref_val != "working_tree" {
-                let tr_sha = resolve_ledger_target_commit(&repo_root, &target_ref_val)?;
+                // Use the immutable candidate captured before validation. A
+                // subsequent ref move must never change which tree is stamped.
+                let tr_sha = live_target.clone();
                 target_commit_sha = tr_sha.clone();
                 ledger.meta.insert("target_sha".to_string(), tr_sha.clone());
                 ledger.meta.insert("head_sha".to_string(), tr_sha.clone());
@@ -8960,6 +8982,16 @@ pub fn run(
             require_reconciled_candidate(
                 &repo_root, &ledger, &ignored, &now_head, &hash, &cfg_upd,
             )?;
+        }
+        if !reconciled
+            && review_evidence
+            && !live_target.is_empty()
+            && resolve_ledger_target_commit(&repo_root, &recorded_target)? != live_target
+        {
+            return Err(fail(
+                "LEDGER_STALE: committed review snapshot changed during update; use --action reconcile",
+                2,
+            ));
         }
         if let Some(raw) = adaptive_source {
             let digest = archive_ledger_source(&repo_root, &ledger_full, raw.as_bytes())?;

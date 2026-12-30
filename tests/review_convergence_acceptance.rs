@@ -322,7 +322,7 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
         .0,
         0
     );
-    let _ = run_in_repo(
+    let (rc, out, err) = run_in_repo(
         &repo,
         &[
             "guard",
@@ -333,6 +333,8 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
             r_str,
             "--ledger-path",
             &l_a06,
+            "--target-ref",
+            &before_amend,
             "--unit-id",
             "U01",
             "--status",
@@ -341,6 +343,7 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
             "none",
         ],
     );
+    assert_eq!(rc, 0, "A06 initial review must succeed: {out}\n{err}");
     write_lf(
         &repo.join("src/branch.rs"),
         "pub fn branch_only() -> i32 { 2 }\n",
@@ -1330,6 +1333,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
                 r_str,
                 "--ledger-path",
                 &led_f02,
+                "--target-ref",
+                &ledger_kv_value(&led_f02, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -1356,6 +1361,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
                 r_str,
                 "--ledger-path",
                 &led_f02,
+                "--target-ref",
+                &ledger_kv_value(&led_f02, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -1587,7 +1594,7 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
         .0,
         0
     );
-    let _ = run_in_repo(
+    let (rc, out, err) = run_in_repo(
         &repo,
         &[
             "guard",
@@ -1598,6 +1605,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
             r_str,
             "--ledger-path",
             &led_h04,
+            "--target-ref",
+            &moved_head,
             "--unit-id",
             "U01",
             "--status",
@@ -1606,6 +1615,7 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
             "none",
         ],
     );
+    assert_eq!(rc, 0, "H04 initial review must succeed: {out}\n{err}");
     write_lf(
         &repo.join("src/mod_a.rs"),
         "pub fn a() { /* moved ref */ }\n",
@@ -1774,6 +1784,8 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
                 r_str,
                 "--ledger-path",
                 &led_commit,
+                "--target-ref",
+                &ledger_kv_value(&led_commit, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -2789,6 +2801,8 @@ fn v245_active_ledger_discovery_and_required_readiness_gates_f04_f05() {
                 r_str,
                 "--ledger-path",
                 &slug_ledger,
+                "--target-ref",
+                &ledger_kv_value(&slug_ledger, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3148,6 +3162,8 @@ process.exit(1);
             r_str,
             "--ledger-path",
             &led_ign,
+            "--target-ref",
+            &ledger_kv_value(&led_ign, "snapshot_sha"),
             "--unit-id",
             "U01",
             "--status",
@@ -3446,6 +3462,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_stale_base,
+                "--target-ref",
+                &ledger_kv_value(&led_stale_base, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3599,6 +3617,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_div,
+                "--target-ref",
+                &ledger_kv_value(&led_div, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3764,6 +3784,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_stack,
+                "--target-ref",
+                &ledger_kv_value(&led_stack, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3937,6 +3959,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_auto,
+                "--target-ref",
+                &auto_child_sha,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -6154,6 +6178,8 @@ fn v245_n01_wrong_checkout_cannot_certify_committed_target() {
                 r_str,
                 "--ledger-path",
                 &led_a,
+                "--target-ref",
+                &sha_a,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -6335,6 +6361,8 @@ fn v245_n01_wrong_checkout_cannot_certify_committed_target() {
                 wt_a_s,
                 "--ledger-path",
                 &wt_led,
+                "--target-ref",
+                &sha_a,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -7363,6 +7391,8 @@ fn v245_n04_bugbot_off_mode_preserves_v241_disabled_compat_and_guards() {
                 r_str,
                 "--ledger-path",
                 &led_wt,
+                "--target-ref",
+                &ledger_kv_value(&led_wt, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -10246,6 +10276,7 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         "expected multi-unit L+ ledger:\n{led_text}"
     );
 
+    let reviewed_snapshot = ledger_kv_value(&lp, "snapshot_sha");
     let mark_all_units = |spec_opt: bool| {
         for (uid, _) in &units {
             let mut args = vec![
@@ -10257,6 +10288,8 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
                 r,
                 "--ledger-path",
                 &lp,
+                "--target-ref",
+                &reviewed_snapshot,
                 "--unit-id",
                 uid,
                 "--status",
@@ -10290,6 +10323,8 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
                 r,
                 "--ledger-path",
                 &lp,
+                "--target-ref",
+                &reviewed_snapshot,
                 "--cross-unit-status",
                 "REVIEWED",
                 "--behavioral-coverage",
@@ -13732,7 +13767,9 @@ fn pr103_r3_01_snapshot_blocker_isolation_matrix() {
     );
     assert_eq!(rc, 0, "{out} {err}");
     let up2 = |flags: &[&str]| {
-        let (rc, msg) = update_review_ledger(&repo2, &led2, flags);
+        let mut bound_flags = vec!["--target-ref", head_a.as_str()];
+        bound_flags.extend_from_slice(flags);
+        let (rc, msg) = update_review_ledger(&repo2, &led2, &bound_flags);
         assert_eq!(rc, 0, "{msg}");
         msg
     };
@@ -13749,11 +13786,30 @@ fn pr103_r3_01_snapshot_blocker_isolation_matrix() {
         .unwrap()
         .contains("final_review:BLOCKED"));
 
-    // Commit HEAD_B and mark final_review REVIEWED on HEAD_B.
+    // Commit HEAD_B. Direct review advancement is stale; preserve A's blocker and charges.
     write_lf(&file2, "pub fn h() -> i32 { 2 }\n");
     git_in(&repo2, &["add", "src/file_a.rs"]);
     git_in(&repo2, &["commit", "-m", "HEAD_B"]);
-    up2(&["--final-review-status", "REVIEWED"]);
+    let before_drift = std::fs::read(&led2).unwrap();
+    let (rc, msg) = update_review_ledger(
+        &repo2,
+        &led2,
+        &["--target-ref", &head_a, "--final-review-status", "REVIEWED"],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    assert_eq!(std::fs::read(&led2).unwrap(), before_drift);
+
+    // Review B on its own current, independently bound ledger. The actual
+    // successful B review must still leave the earlier A blocker untouched.
+    let head_b = git_in(&repo2, &["rev-parse", "HEAD"]);
+    let led2_b = format!("{rd2}/review-loop/head-b/ledger.md");
+    v299_symbolic_init(&repo2, &led2_b, &base2, "HEAD", "INDEPENDENT");
+    assert_eq!(ledger_kv_value(&led2_b, "snapshot_sha"), head_b);
+    let (rc, msg) = reconcile_update(&repo2, &led2_b, &["--final-review-status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&led2_b, "final_review_status"), "REVIEWED");
+    assert_eq!(ledger_kv_value(&led2_b, "passes_used"), "1");
     assert!(
         std::fs::read_to_string(&state2)
             .unwrap()
@@ -17396,4 +17452,79 @@ fn v299_t007_symbolic_descendant_review_continuity_exact_cap() {
     let (rc, msg) = v299_target_merge(&repo, &lp, &base, &new, &rec2);
     assert_eq!(rc, 2, "{msg}");
     assert!(msg.contains("PR_READY"));
+}
+
+#[test]
+fn v299_t007_fresh_symbolic_review_requires_current_snapshot() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-t007-review-snapshot", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/t007-binding"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 5 }\n");
+    let reviewed = git_in(&repo, &["rev-parse", "HEAD"]);
+    let path = format!("{rd}/review-loop/binding/ledger.md");
+    v299_symbolic_init(
+        &repo,
+        &path,
+        &base,
+        "refs/heads/feat/t007-binding",
+        "INDEPENDENT",
+    );
+    let initial = std::fs::read(&path).unwrap();
+    assert_eq!(reconcile_units(&path).len(), 1);
+    assert_eq!(ledger_kv_value(&path, "snapshot_sha"), reviewed);
+    let review = ["--unit-id", "U01", "--status", "REVIEWED"];
+    let (rc, msg) = update_review_ledger(&repo, &path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &base,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    let log = reconcile_pass_log(&path);
+    let accepted = std::fs::read(&path).unwrap();
+
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 6 }\n");
+    let current = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("committed review snapshot changed"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), accepted);
+
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "snapshot_sha"), current);
+    assert_eq!(reconcile_pass_log(&path), log);
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "2");
+
+    // HEAD is also a mutable ref. A fresh explicit HEAD ledger requires
+    // the actual reviewed SHA, not an unbound approval.
+    let head_path = format!("{rd}/review-loop/head-binding/ledger.md");
+    v299_symbolic_init(&repo, &head_path, &base, "HEAD", "INDEPENDENT");
+    let head_initial = std::fs::read(&head_path).unwrap();
+    assert_eq!(ledger_kv_value(&head_path, "snapshot_sha"), current);
+    let (rc, msg) = update_review_ledger(&repo, &head_path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&head_path).unwrap(), head_initial);
+    let (rc, msg) = reconcile_update(&repo, &head_path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&head_path, "passes_used"), "1");
 }
