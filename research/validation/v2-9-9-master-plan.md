@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 14
+- version: 15
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -394,14 +394,14 @@ Disposition IMPLEMENT; risk MEDIUM. Version owner; independent docs reviewer. Ro
 
 ### T029
 - depends_on: [T007@integrated, T030@integrated]
-- scope: src/guard/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/lib.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
+- scope: src/guard/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/lib.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/reliability/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
 - read_only_deps: src/guard/ledger.rs, src/guard/verify.rs, research/validation/v2-9-9-release-readiness.md
 - watched_paths: src/guard/state_backup.rs, src/guard/paths.rs, src/guard/runs.rs, src/guard/ledger.rs, src/guard/verify.rs, src/cli.rs, src/lib.rs
 - reqs: REQ4, REQ5, REQ10, INV1, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Inspect authentic original local state/backups read-only; recover exact native lineage only if independently validated. Complete required run-state closure, versioned integrity manifest and trusted identity, original metadata, dispatch/attempt, progress/plan, ledger and reconciliation, receipts/logs, owner state and provenance. Atomic checkpoint and verified restore with lock/identity and freshness checks; require automatic durable checkpoints at safe lifecycle boundaries or concrete evidence of why no safe boundary exists, with supported manual procedure and the remaining limitation. No overwrite of uncertain reservations. An archive digest alone cannot prove latest accounting; absent authoritative latest-lineage proof, restore only into non-authoritative quarantine, never activate or grant approval.
   - AC2: Actual disposable backup/restore, machine restart/session loss/missing state, interrupted operations, eligible worktree replacement and relocation applicability, tamper/negative tests and actionable diagnostics with documented recovery procedure; no fabricated historical run schema, no manual ledger or reset (17/40 preserved), no stale approval or owner exception. Evaluate successor model only if authentic independently verified accounting, explicit lost lineage, carried obligations and fresh independent acceptance can be preserved; otherwise document precise blocker. Apply supported recovery to actual campaign only after independent review and native eligibility.
-- verification: cargo test --offline --locked --test state_backup_recovery; applicable native state_home_worktrees and reconciliation selectors
+- verification: cargo test --offline --locked --test state_home_worktrees state_backup_recovery; applicable native state_home_worktrees and reconciliation selectors
 
 Disposition IMPLEMENT/CHARACTERIZE; risk CRITICAL. Recovery owner; independent governance/security review. Serialize shared CLI and lifecycle writes after T030; narrow scope refinement requires plan amendment. Preserve historical evidence and reversible test-only state. No new slash commands or dependencies.
 
@@ -507,3 +507,5 @@ v12: Owner-approved local-only expansion after exact v11 technical PASS; retain 
 v13: T029 prospective native state-backup operation requires the existing src/lib.rs guard-dispatch integration in addition to CLI/module registration. Narrowly add this actual path; no new task, dependency, role, slash command or authority. Latest-accounting provenance cannot be inferred from an archive digest; retain non-authoritative verified quarantine restoration and native governance blocker for the irrecoverable original run. T031 remains report-only pending controlled evidence.
 
 v14: T031 quiet adjacent matched four-case pr101r control on the same pinned local artifact, 2/4/4/2 threads, 16/16 exact cases PASS, median 8.516s to 5.652s (33.6% lower for this selected workload only). Narrowly add scripts/README.md optional selected developer invocation; preserve global defaults, mandatory full scope and coverage. No universal speed or full-suite inference. Final Windows proof may use bounded four threads as measured candidate-specific choice with actual distinct environment identity.
+
+v15: Independent integration inspection identified existing Windows CI/release shards enumerate test binaries explicitly. Mount the exact T029 recovery controls as a focused module inside existing state_home_worktrees instead of adding a new standalone test target, preserving every assertion and hosted workflow configuration. Narrow test path only; no coverage, dependency, context or policy change. Rerun exact mounted selector and independently verify parity.
