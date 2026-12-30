@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 12
+- version: 13
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -394,9 +394,9 @@ Disposition IMPLEMENT; risk MEDIUM. Version owner; independent docs reviewer. Ro
 
 ### T029
 - depends_on: [T007@integrated, T030@integrated]
-- scope: src/guard/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
+- scope: src/guard/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/lib.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
 - read_only_deps: src/guard/ledger.rs, src/guard/verify.rs, research/validation/v2-9-9-release-readiness.md
-- watched_paths: src/guard/state_backup.rs, src/guard/paths.rs, src/guard/runs.rs, src/guard/ledger.rs, src/guard/verify.rs, src/cli.rs
+- watched_paths: src/guard/state_backup.rs, src/guard/paths.rs, src/guard/runs.rs, src/guard/ledger.rs, src/guard/verify.rs, src/cli.rs, src/lib.rs
 - reqs: REQ4, REQ5, REQ10, INV1, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Inspect authentic original local state/backups read-only; recover exact native lineage only if independently validated. Complete required run-state closure, versioned integrity manifest and trusted identity, original metadata, dispatch/attempt, progress/plan, ledger and reconciliation, receipts/logs, owner state and provenance. Atomic checkpoint and verified restore with lock/identity and freshness checks; require automatic durable checkpoints at safe lifecycle boundaries or concrete evidence of why no safe boundary exists, with supported manual procedure and the remaining limitation. No overwrite of uncertain reservations. An archive digest alone cannot prove latest accounting; absent authoritative latest-lineage proof, restore only into non-authoritative quarantine, never activate or grant approval.
@@ -503,3 +503,5 @@ v10: Actual exact d183bc0120d94a9083cc645a19348c83a7771b87 Linux full failed 897
 v11: The v10 exact Linux full was interrupted by an unexpected external Git transport request; the independent Windows full was canceled before terminal proof. Neither has a valid terminal receipt or current count. Source inspection found legacy synthetic provider origin fixtures could reach native Git remote freshness checks despite Cargo offline mode; exact stopped-request attribution is not established. The owner authorized test-only hermetic correction and offline validation. Reopen T007 and affected downstream verification; restrict Git transport only in the two disposable test subprocess helpers, preserve real local bare-remote checks and provider mock identity, keep production unchanged. Validate affected selectors and independently review the correction before freezing a new candidate for one legitimate offline full per applicable platform. Prior real ledger custody remains blocked; no metadata repair, cap reset or governance waiver.
 
 v12: Owner-approved local-only expansion after exact v11 technical PASS; retain T001–T028 historical identities and failures. Add T029 durable run-state recovery, T030 F08/F09 ownership and task binding, T031 matched parallel test profiling, T032 independent integration. Reopen T007 for F07 and T027/T028 for new final mandatory candidate evidence. No reset of historical 17/40, invented lineage, or release action. Initial Local PC has Windows and no installed WSL distribution; continue all achievable work separately from unresolved Linux/macOS gates.
+
+v13: T029 prospective native state-backup operation requires the existing src/lib.rs guard-dispatch integration in addition to CLI/module registration. Narrowly add this actual path; no new task, dependency, role, slash command or authority. Latest-accounting provenance cannot be inferred from an archive digest; retain non-authoritative verified quarantine restoration and native governance blocker for the irrecoverable original run. T031 remains report-only pending controlled evidence.
