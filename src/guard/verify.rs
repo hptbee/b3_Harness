@@ -7104,22 +7104,51 @@ pub(crate) fn is_verification_claim_filename(name: &str) -> bool {
     lower.starts_with(ACTIVE_CLAIM_PREFIX) || lower.starts_with(DESTINATION_CLAIM_PREFIX)
 }
 
-fn valid_active_claim_token(s: &str) -> bool {
-    let Some((nanos, suffix)) = s
-        .strip_prefix("b3-verify-active-v1:")
-        .and_then(|s| s.split_once(':'))
-    else {
-        return false;
+fn verification_claim_owner(s: &str) -> Option<Option<&str>> {
+    let (token, owner) = if let Some((token, owner)) = s.split_once("\nroot=") {
+        if !super::paths::is_safe_abs_worker_root(owner) {
+            return None;
+        }
+        (token, Some(owner))
+    } else {
+        (s, None)
     };
-    nanos.parse::<u128>().is_ok()
+    let prefix = if owner.is_some() {
+        "b3-verify-active-v2:"
+    } else {
+        "b3-verify-active-v1:"
+    };
+    let (nanos, suffix) = token.strip_prefix(prefix)?.split_once(':')?;
+    (nanos.parse::<u128>().is_ok()
         && suffix
             .split_once('.')
-            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()))
+    .then_some(owner)
+}
+
+fn valid_active_claim_token(s: &str) -> bool {
+    verification_claim_owner(s).is_some()
 }
 
 /// Read-only run-local observations, not evidence of PID liveness or task
 /// completion. The token digest participates in snapshot consistency only.
 pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, String)>, B3Error> {
+    Ok(read_verification_claims(run_dir)?
+        .into_iter()
+        .map(|(name, digest, _)| (name, digest))
+        .collect())
+}
+
+pub(crate) fn active_verification_roots(run_dir: &Path) -> Result<Vec<Option<String>>, B3Error> {
+    Ok(read_verification_claims(run_dir)?
+        .into_iter()
+        .map(|(_, _, root)| root)
+        .collect())
+}
+
+type VerificationClaim = (String, String, Option<String>);
+
+fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3Error> {
     const MAX_CLAIMS: usize = 4096;
     if !is_safe_existing_nonlink_dir(run_dir) {
         return Err(fail(
@@ -7178,6 +7207,9 @@ pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, 
         claims.push((
             name.to_string(),
             crate::fs::sha256_bytes_hex(token.as_bytes()),
+            verification_claim_owner(&token)
+                .ok_or_else(invalid)?
+                .map(str::to_owned),
         ));
     }
     claims.sort_unstable();
@@ -7193,15 +7225,32 @@ struct VerifyExecutionClaim {
 }
 
 impl VerifyExecutionClaim {
-    fn acquire(run_dir: &Path, key: &str) -> Result<Self, B3Error> {
-        Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key)
+    fn acquire(run_dir: &Path, key: &str, root: &Path) -> Result<Self, B3Error> {
+        Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key, Some(root))
     }
 
+    #[cfg(test)]
     fn acquire_destination(
         run_dir: &Path,
         destination: &Path,
         bound_attempt: Option<&super::paths::BoundDispatchRecord>,
         lease_case_ins: bool,
+    ) -> Result<Self, B3Error> {
+        Self::acquire_destination_for_root(
+            run_dir,
+            destination,
+            bound_attempt,
+            lease_case_ins,
+            None,
+        )
+    }
+
+    fn acquire_destination_for_root(
+        run_dir: &Path,
+        destination: &Path,
+        bound_attempt: Option<&super::paths::BoundDispatchRecord>,
+        lease_case_ins: bool,
+        root: Option<&Path>,
     ) -> Result<Self, B3Error> {
         // The artifact resolver already validates containment and links. Use
         // the canonical existing prefix and conservative case folding so a
@@ -7265,10 +7314,15 @@ impl VerifyExecutionClaim {
                 ));
             }
         }
-        Self::acquire_with_prefix(run_dir, DESTINATION_CLAIM_PREFIX, &key)
+        Self::acquire_with_prefix(run_dir, DESTINATION_CLAIM_PREFIX, &key, root)
     }
 
-    fn acquire_with_prefix(run_dir: &Path, prefix: &str, key: &str) -> Result<Self, B3Error> {
+    fn acquire_with_prefix(
+        run_dir: &Path,
+        prefix: &str,
+        key: &str,
+        root: Option<&Path>,
+    ) -> Result<Self, B3Error> {
         let path = run_dir.join(format!("{prefix}{key}.lock"));
         if !is_safe_existing_nonlink_dir(run_dir)
             || crate::fs::has_reparse_in_path_steps(run_dir, &path)
@@ -7286,6 +7340,28 @@ impl VerifyExecutionClaim {
             "b3-verify-active-v1:{nanos}:{}",
             crate::fs::next_tmp_suffix()
         );
+        let token = if let Some(root) = root {
+            let root = root
+                .to_str()
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: non-UTF-8 verification worktree", 1))?;
+            let root = super::paths::exact_worker_root_path(root);
+            if !super::paths::is_safe_abs_worker_root(&root) {
+                return Err(fail("VERIFY_RUN_FAIL: unsafe verification worktree", 1));
+            }
+            let token = format!(
+                "{}\nroot={root}",
+                token.replacen("b3-verify-active-v1:", "b3-verify-active-v2:", 1)
+            );
+            if token.len() > 4096 {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: oversized verification worktree claim",
+                    1,
+                ));
+            }
+            token
+        } else {
+            token
+        };
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -8062,20 +8138,22 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             )?;
             let execution_claim = key
                 .as_ref()
-                .map(|key| VerifyExecutionClaim::acquire(run_dir, key))
+                .map(|key| VerifyExecutionClaim::acquire(run_dir, key, &wt_root))
                 .transpose()?;
             let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
-            let receipt_claim = VerifyExecutionClaim::acquire_destination(
+            let receipt_claim = VerifyExecutionClaim::acquire_destination_for_root(
                 run_dir,
                 &full_receipt,
                 bound_dispatch_rec.as_ref(),
                 lease_case_ins,
+                Some(&wt_root),
             )?;
-            let log_claim = VerifyExecutionClaim::acquire_destination(
+            let log_claim = VerifyExecutionClaim::acquire_destination_for_root(
                 run_dir,
                 &full_log,
                 bound_dispatch_rec.as_ref(),
                 lease_case_ins,
+                Some(&wt_root),
             )?;
             (Some((receipt_claim, log_claim)), execution_claim, key)
         } else {

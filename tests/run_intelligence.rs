@@ -23650,3 +23650,202 @@ fn v299_t009_active_claim_retains_current_adoption_and_prune() {
         "idle non-current PASS run can be pruned"
     );
 }
+
+#[test]
+fn v299_f09_task_bound_final_verification_receipt() {
+    let h = RunHarness::new("v299-f09-binding", "ship");
+    let head = h.commit_file("src/proof.rs", "pub fn proof() {}\n", "proof input");
+    h.write_plan(&ship_plan(
+        "Technical proof",
+        "1",
+        &[("T027", "", "src/proof.rs", "Validate exact source")],
+    ));
+    let fp = h.task_fp("T027");
+    let root = h.repo_str();
+    let (c, o, e) = h.dispatch_record(
+        "T027",
+        "parent-verify",
+        "1",
+        &fp,
+        "SHARED_READ_ONLY",
+        &h.repo,
+        "",
+        "src/proof.rs",
+    );
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(o.contains("attempt_id=T027#1"), "{o}");
+    let receipt = h.receipt_path("T027");
+    let cmd = if cfg!(windows) {
+        "1..2500 | ForEach-Object { 'proof-marker' }"
+    } else {
+        "i=0; while [ \"$i\" -lt 2500 ]; do echo proof-marker; i=$((i+1)); done"
+    };
+    let (c, o, e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &root,
+        "--task-id",
+        "T027",
+        "--attempt-id",
+        "T027#1",
+        "--scope",
+        "full",
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &receipt,
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let raw = fs::read_to_string(&receipt).unwrap();
+    for field in [
+        "task_id=T027",
+        "log_owner=T027",
+        "attempt_id=T027#1",
+        &format!("run_id={}", h.run_id),
+        &format!("head_sha={head}"),
+    ] {
+        assert!(
+            raw.lines().any(|line| line == field),
+            "missing {field}: {raw}"
+        );
+    }
+    let (c, o, e) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &root,
+        "--receipt-path",
+        &receipt,
+        "--expected-scope",
+        "full",
+        "--expected-cmd",
+        cmd,
+        "--target-commit-sha",
+        &head,
+        "--attempt-id",
+        "T027#1",
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let (c, o, e) = h.dispatch_exit("T027", "parent-verify", true, "completed");
+    assert_eq!(c, 0, "{o}\n{e}");
+}
+
+#[test]
+fn v299_f08_linked_worktree_verification_reserves_actual_root() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let h = RunHarness::new("f08-execution-root", "ship");
+    let base = h.commit_file("src/proof.rs", "pub fn proof() {}\n", "seed proof");
+    h.write_plan(&ship_plan(
+        "Historical ownership",
+        "1",
+        &[("T001", "", "src/proof.rs", "Proof")],
+    ));
+    h.write_progress(&h.progress_header(&base, "1"));
+    let pointer = fs::read_dir(
+        h.run_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("current"),
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+    .path();
+    fs::remove_file(pointer).unwrap(); // disposable missing-pointer fixture
+    let peer = h.tmp.path.join("peer");
+    git_in(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "f08-peer",
+            peer.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let marker = h.tmp.path.join("started");
+    let release = h.tmp.path.join("release");
+    let m = marker.to_string_lossy();
+    let r = release.to_string_lossy();
+    let command = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; echo ok",m.replace('\'', "''"),r.replace('\'', "''"),r.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok",m.replace('\'', "'\\''"),r.replace('\'', "'\\''"),r.replace('\'', "'\\''"))
+    };
+    let receipt = h.run_dir.join("evidence/owner.verify");
+    let mut owner = Command::new(common::b3_bin())
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            peer.to_str().unwrap(),
+            "--verify-cmd",
+            &command,
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--timeout-ms",
+            "90000",
+        ])
+        .env("B3_STATE_DIR", &h.state_dir)
+        .env("B3_HOME", RunHarness::b3_home_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && started.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !marker.exists() || owner.try_wait().unwrap().is_some() {
+        write_lf(&release, "go");
+        panic!(
+            "owner missed barrier: {:?}",
+            owner.wait_with_output().unwrap()
+        );
+    }
+    let blocked = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        peer.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "peer",
+    ]);
+    let disjoint = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        h.repo.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "historical",
+    ]);
+    write_lf(&release, "go");
+    let done = owner.wait_with_output().unwrap();
+    assert_ne!(
+        blocked.0, 0,
+        "actual execution worktree admitted: {blocked:?}"
+    );
+    assert_eq!(
+        disjoint.0, 0,
+        "historical but disjoint worktree blocked: {disjoint:?}"
+    );
+    assert!(
+        done.status.success() && receipt.exists(),
+        "terminal publication failed: {done:?}"
+    );
+}

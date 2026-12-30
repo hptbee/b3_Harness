@@ -685,6 +685,23 @@ fn collect_live_owner_map_for_ns(
     Ok(live_owner_by_run)
 }
 
+fn verification_claim_conflicts(
+    run_dir: &Path,
+    worktree: &str,
+    case_insensitive: bool,
+) -> Result<bool, B3Error> {
+    Ok(super::verify::active_verification_roots(run_dir)?
+        .iter()
+        .any(|root| {
+            // Legacy reservations did not authenticate the worktree. Do not
+            // infer independence from a stale progress or current pointer.
+            root.as_ref().map_or(true, |root| {
+                paths_equal_fs(root, worktree, case_insensitive)
+                    || test_worktree_root_overlap(worktree, root, case_insensitive)
+            })
+        }))
+}
+
 pub(crate) fn ensure_worktree_not_reserved_by_active_dispatch(
     state_root: &Path,
     wt_root: &Path,
@@ -766,48 +783,15 @@ pub(crate) fn ensure_worktree_not_reserved_by_active_dispatch(
                     let owner_hint = live_owner_by_run
                         .get(&crate::guard::paths::run_id_key(other_rid))
                         .map(String::as_str);
-                    // Verification claims are run-level reservations, not task
-                    // dispatches. Use the existing owner pointer or validated
-                    // progress root; unknown ownership is not permission to
-                    // replace or admit overlapping work.
+                    // Bind active verification to the actual execution worktree,
+                    // not a possibly historical progress root or parent pointer.
                     if !is_self_run
-                        && !super::verify::active_verification_claims(&other_path)?.is_empty()
+                        && verification_claim_conflicts(&other_path, &wt_canon, case_insensitive)?
                     {
-                        let recorded_owner = if let Some(owner) = owner_hint {
-                            if is_safe_abs_worker_root(owner) {
-                                exact_worker_root_path(owner)
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            let raw = read_nonlink_file_checked(
-                                &other_path.join("progress.md"),
-                                "progress.md",
-                                err_prefix,
-                            )?;
-                            let progress =
-                                parse_progress_markdown(&raw, other_ns == "research-ship");
-                            if !progress.malformed_reasons.is_empty()
-                                || !is_safe_abs_worker_root(&progress.product_root)
-                            {
-                                String::new()
-                            } else {
-                                exact_worker_root_path(&progress.product_root)
-                            }
-                        };
-                        if recorded_owner.is_empty()
-                            || paths_equal_fs(&recorded_owner, &wt_canon, case_insensitive)
-                            || test_worktree_root_overlap(
-                                &wt_canon,
-                                &recorded_owner,
-                                case_insensitive,
-                            )
-                        {
-                            return Err(fail(
-                                format!("{err_prefix}: worktree admission blocked by running or abandoned verification claims in run '{other_rid}' ({other_ns}); inspect run-check and recover explicitly"),
-                                1,
-                            ));
-                        }
+                        return Err(fail(
+                            format!("{err_prefix}: worktree admission blocked by running or abandoned verification claims in run '{other_rid}' ({other_ns}); inspect run-check and recover explicitly"),
+                            1,
+                        ));
                     }
                     // Lifecycle adoption/replacement must conservatively account
                     // for unresolved progress. Verification has an independently
@@ -2609,6 +2593,15 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
         check_worker_conflict(&claim)?;
     }
 
+    // An isolated writer may not claim a worktree while a verification
+    // from this run is still executing there. Distinct roots remain eligible.
+    if mode.is_isolated() && verification_claim_conflicts(&run_dir, &wr_canon, case_insensitive)? {
+        return Err(fail(
+            "DISPATCH_CONFLICT: worker_root reserved by running or abandoned verification",
+            2,
+        ));
+    }
+
     // A08: Enforce cross-run and cross-namespace (`ship` + `research-ship`) worktree exclusivity.
     let cur_ns = layout
         .ns_dir
@@ -2820,6 +2813,11 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
                             format!("DISPATCH_FAIL: unsafe sibling run directory '{other_rid}'"),
                             1,
                         ));
+                    }
+                    if !mode.is_read_only()
+                        && verification_claim_conflicts(&other_path, &wr_canon, case_insensitive)?
+                    {
+                        return Err(fail("DISPATCH_CONFLICT: worker_root reserved by running or abandoned verification", 2));
                     }
                     let owner_hint = live_owner_by_run
                         .get(&crate::guard::paths::run_id_key(other_rid))
@@ -8662,6 +8660,38 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&reservation).unwrap(), contents);
+    }
+
+    #[test]
+    fn v299_f08_verification_claim_uses_execution_root_not_historical_owner() {
+        let (repo, _state) = init_test_repo("verify-actual-root");
+        let state_root = resolve_repo_state_root_for_wt(&repo).unwrap();
+        let run_id = "20261230-0000-verification";
+        let run = state_root.join("ship/runs").join(run_id);
+        fs::create_dir_all(&run).unwrap();
+        let independent = repo.parent().unwrap().join("independent");
+        let actual = exact_worker_root_path(&repo.to_string_lossy());
+        let other = exact_worker_root_path(&independent.to_string_lossy());
+        let claim = run.join(format!(".verify-active-{}.lock", "a".repeat(64)));
+        fs::write(&claim, format!("b3-verify-active-v2:1:1.1\nroot={actual}")).unwrap();
+        assert!(verification_claim_conflicts(&run, &actual, false).unwrap());
+        assert!(!verification_claim_conflicts(&run, &other, false).unwrap());
+        assert!(verification_claim_conflicts(&run, &format!("{actual}/nested"), false).unwrap());
+        assert!(ensure_worktree_not_reserved_by_active_dispatch(
+            &state_root,
+            &repo,
+            Some(("research-ship", run_id)),
+            false,
+            false,
+            "TEST"
+        )
+        .is_err());
+        fs::write(&claim, "b3-verify-active-v1:1:1.1").unwrap();
+        assert!(verification_claim_conflicts(&run, &other, false).unwrap());
+        fs::write(&claim, "b3-verify-active-v2:1:1.1\nroot=relative").unwrap();
+        assert!(verification_claim_conflicts(&run, &other, false).is_err());
+        fs::remove_file(&claim).unwrap();
+        assert!(!verification_claim_conflicts(&run, &actual, false).unwrap());
     }
 
     #[test]
