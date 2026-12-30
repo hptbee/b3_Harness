@@ -308,6 +308,23 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     timestamp,
                     namespace,
                 } => guard::runs::new_run(&repo_root, &slug, &timestamp, &namespace)?,
+                GuardSubcommand::StateBackup {
+                    repo_root,
+                    namespace,
+                    run_id,
+                    action,
+                    archive_dir,
+                    manifest_sha256,
+                    quarantine_dir,
+                } => guard::state_backup::run(
+                    &repo_root,
+                    &namespace,
+                    &run_id,
+                    &action,
+                    &archive_dir,
+                    &manifest_sha256,
+                    &quarantine_dir,
+                )?,
                 GuardSubcommand::ResolveRun {
                     repo_root,
                     run_id,

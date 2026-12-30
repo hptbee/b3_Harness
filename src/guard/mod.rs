@@ -13,6 +13,7 @@ pub mod precommit;
 pub mod runs;
 pub mod scope;
 pub mod snapshot;
+pub mod state_backup;
 pub mod symbol;
 pub mod test_proof;
 pub mod verify;

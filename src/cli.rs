@@ -228,6 +228,15 @@ pub enum GuardSubcommand {
         timestamp: String,
         namespace: String,
     },
+    StateBackup {
+        repo_root: String,
+        namespace: String,
+        run_id: String,
+        action: String,
+        archive_dir: String,
+        manifest_sha256: String,
+        quarantine_dir: String,
+    },
     ResolveRun {
         repo_root: String,
         run_id: String,
@@ -464,6 +473,7 @@ GUARD SUBCOMMANDS:
   context-cache     Record and verify b3-context-v1 anchor/graph/summary cache freshness
   evidence-check    Write or validate SHA-256 b3-evidence-v1 manifests
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
+  state-backup      Snapshot, verify or quarantine terminal idle native run state
   new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
   resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
@@ -1784,6 +1794,29 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 slug,
                 timestamp,
                 namespace,
+            })
+        }
+        "state-backup" => {
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut run_id, mut action, mut archive_dir, mut manifest_sha256, mut quarantine_dir) =
+                Default::default();
+            parse_flags!("STATE_BACKUP_FAIL"; str: {
+                "--repo-root" => repo_root,
+                "--namespace" => namespace,
+                "--run-id" => run_id,
+                "--action" => action,
+                "--archive-dir" => archive_dir,
+                "--manifest-sha256" => manifest_sha256,
+                "--quarantine-dir" => quarantine_dir,
+            });
+            Ok(GuardSubcommand::StateBackup {
+                repo_root,
+                namespace,
+                run_id,
+                action,
+                archive_dir,
+                manifest_sha256,
+                quarantine_dir,
             })
         }
         "resolve-run" => {
