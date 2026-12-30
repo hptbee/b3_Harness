@@ -60,3 +60,20 @@ Protocol b3-hard270-v1; full private preregistration manifest SHA-256 5de752429c
 | X3 | 7c2ada7fbb9f71e452a0b57a050c4bc4fd79bca00f9c7f8c81c8fe61ea5bd935 | 20075ad2d66fc906adf3b26971c0f1712c5ed0c5aba921664ec2d55cf74f17ed | cb8a322ed3044bb0b2e169810e8869dfbd2a4dcb898dfc317c3aa95cb1fed03e |
 
 **Official execution inventory at freeze:** 270 PENDING, 0 official completed. The report will be updated on this separate Draft PR; no merge, tag, release or production modification.
+
+## Interim execution checkpoint (not final)
+
+**12 of 270 planned submissions completed and independently graded.** This is only the first repetition of H1 and H2 (six matched pairs). H3 repetition 1 is underway. No result for the remaining 258 submissions is inferred.
+
+| Task, repetition | Arm | First submission score /100 (mean, n=3) | Final score /100 (mean, n=3) | First objective acceptance | Final objective acceptance | Final independent acceptance | Mean remediation rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H1, 1 | Native | 95.33 | 97.33 | 3/3 | 3/3 | 3/3 | 0.67 |
+| H1, 1 | B3 | 93.17 | 96.00 | 3/3 | 3/3 | 3/3 | 0.67 |
+| H2, 1 | Native | 92.67 | 96.67 | 3/3 | 3/3 | 3/3 | 2.00 |
+| H2, 1 | B3 | 92.00 | 93.83 | 3/3 | 3/3 | 2/3 | 1.67 |
+
+On these first two task families, objective acceptance shows a ceiling: all 12 mechanically passed at first submission. Independent review nonetheless identified additional defects, including structural input consistency and reentrant business operations. H2's blinded adjudication recorded 15 findings, of which 14 were resolved; the bounded three-round limit left one low-severity v1 compatibility regression and incomplete formal review governance. Final independent acceptance is not synonymous with mechanical acceptance. H2 masked grade evidence SHA-256: b17c682e7134e1ffa9577759192779dcb60d3f4cf1ef61a2a5894f97c4392067.
+
+An actual host disk-full interruption affected H2 evidence persistence. The original source candidate identities, valid first-submission timestamps, and verified hashes were recovered without rerunning completed model submissions. Four corrupt scorer directories were preserved and the exact immutable candidates rescored with the unchanged oracle; interrupted review artifacts and independent retries/adjudications were retained. One lost native receipt was rerun on the exact recovered revision. WSL was then relocated to another local drive on the same PC and exact frozen identities reverified. H2 repetition 1 raw wall-clock timings include this interruption and are not clean comparative performance evidence; incomplete command telemetry is disclosed rather than estimated.
+
+This checkpoint is descriptive, not a five-repetition result. No model-level ranking, general effectiveness, performance, token or cost improvement is established. Production code and the earlier benchmark PR remain untouched.
