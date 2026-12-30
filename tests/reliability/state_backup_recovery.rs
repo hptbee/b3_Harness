@@ -143,6 +143,52 @@ fn archive_terminal_run_and_restore_only_quarantine() {
     let (rc, out, detail) = backup("verify", &pin, "");
     assert_eq!(rc, 0, "{out}\n{detail}");
     assert_ne!(backup("verify", &"0".repeat(64), "").0, 0);
+
+    // Capture A is authentic but now stale as custody: advance this disposable
+    // native run through an actual verification command, then capture B.
+    let later = run.join("evidence/later.verify");
+    let later_s = later.to_str().unwrap();
+    let (rc, out, detail) = call(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        "echo custody checkpoint",
+        "--receipt-path",
+        later_s,
+        "--relevant-paths",
+        "README.md",
+    ]);
+    assert_eq!(rc, 0, "{out}{detail}");
+    let receipt_bytes = fs::read(&later).unwrap();
+    assert!(!archive.join("payload/evidence/later.verify").exists());
+    let archive_b = tmp.path.join("archive-b");
+    let (rc, out, detail) = call(&[
+        "guard",
+        "state-backup",
+        "--repo-root",
+        root,
+        "--run-id",
+        id,
+        "--action",
+        "snapshot",
+        "--archive-dir",
+        archive_b.to_str().unwrap(),
+        "--private-parent-confirmed",
+    ]);
+    assert_eq!(rc, 0, "{out}{detail}");
+    let pin_b = b3::fs::sha256_file_hex(&archive_b.join("manifest.txt")).unwrap();
+    assert_ne!(pin, pin_b);
+    assert_eq!(
+        fs::read(archive_b.join("payload/evidence/later.verify")).unwrap(),
+        receipt_bytes
+    );
+    // Historical custody remains verifiable, never a claim of current state.
+    let (rc, out, detail) = backup("verify", &pin, "");
+    assert_eq!(rc, 0, "{out}{detail}");
+    let (rc, native_before, detail) = call(&["guard", "resolve-run", "--repo-root", root]);
+    assert_eq!(rc, 0, "{native_before}{detail}");
     assert_ne!(
         backup("restore-quarantine", &pin, run.to_str().unwrap()).0,
         0
@@ -209,6 +255,31 @@ fn archive_terminal_run_and_restore_only_quarantine() {
         b"raw\r\nbytes"
     );
     assert!(quarantine.join("payload/evidence/empty").is_dir());
+    assert!(!quarantine.join("payload/evidence/later.verify").exists());
+    assert_eq!(fs::read(&later).unwrap(), receipt_bytes);
+    assert_eq!(
+        fs::read(archive_b.join("payload/evidence/later.verify")).unwrap(),
+        receipt_bytes
+    );
+    let (rc, native_after, detail) = call(&["guard", "resolve-run", "--repo-root", root]);
+    assert_eq!(rc, 0, "{native_after}{detail}");
+    assert_eq!(
+        native_before, native_after,
+        "quarantine must not change current run"
+    );
+    let (rc, out, detail) = call(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        root,
+        "--receipt-path",
+        later_s,
+        "--relevant-paths",
+        "README.md",
+        "--expected-cmd",
+        "echo custody checkpoint",
+    ]);
+    assert_eq!(rc, 0, "{out}{detail}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
