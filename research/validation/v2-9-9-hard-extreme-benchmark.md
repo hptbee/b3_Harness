@@ -116,3 +116,17 @@ V3 partial (five completed): all three B3 arms passed 21/21 frozen cases and ind
 Extreme X1 partial: the Astra pair both had 42/42 frozen cases at B and D; final independent reviews still rejected each after three bounded remediation rounds. Astra B3 also had outstanding performance-specialist findings and native capacity cap 5 versus minimum 7 (deficit 2); defensive source review found no blocking issues within its narrow scope, not a full security certification. The initial Terra pair both showed the first actual named-case failure in Extreme (41/42 with one critical failure each) despite green own tests; blinded review/remediation continues. No hidden results were supplied to participants. These are interim observations, not a five-repetition or general model comparison.
 
 V2 masked grade SHA-256: c53efbde22d10562d7f8146e67532495054e7b51502377bdcf5579fc80ff2943. Private aggregate checkpoint SHA-256: a3f6f09433b1e9db9bde3038830cdf99af5c7bbab6ee17c6c10fddeff7a55ba5. Earlier identities and artifacts remain preserved. No B3 production changes, tag, release, merge, or hosted Actions activation.
+
+## Interim execution checkpoint 4 (2026-12-30 22:56 ICT; not final)
+
+**35 completed, 1 agent-timeout, 2 original blocked, 10 running/queued, 222 pending (270 total).** Thirty-three completed candidates now have imported blind grades. V3 repetition 1 is terminal, with five completed attempts and one timeout.
+
+| V3 repetition 1 | Native B / D score | B3 B / D score | Native / B3 final common review |
+| --- | ---: | ---: | --- |
+| Astra | 97.50 / 97.50 | 97.50 / 97.50 | ACCEPT / ACCEPT |
+| Sol | TIMEOUT (B/D absent) | 97.50 / 97.50 | N/A / ACCEPT |
+| Terra | 97.50 / 97.50 | 97.50 / 97.50 | ACCEPT / ACCEPT |
+
+All five completed attempts passed 21/21 frozen named cases and common independent review without findings. They correctly routed consumers through the canonical evaluator, but none added a test discriminating an equivalent duplicated evaluator. Sol Native actually started after recovery from an earlier unstarted dispatch, completed immutable A (21/21), and exceeded the frozen 1200-second budget before B; the author was interrupted and actual A preserved. No on-time B or D exists. This is a timeout in the planned denominator, not an infrastructure exclusion or best-of-five replacement. Comparative effective score is zero for missing B/D per frozen rules, while the actual raw B/D score remains absent. All three B3 formal ledgers remained capacity-ineligible as documented in checkpoint 3; common comparative review acceptance is different from formal native workflow acceptance.
+
+V3 masked grade SHA-256: 0376cb062cccdbf5a99a6b029d81b4a5d6b5482b54bf86f4ef9ac91377e168f5. Private aggregate checkpoint SHA-256: 0347a71f1e62122c9cec13cc0b6d43d22e8f75c792c33af5eeef0704c4137af7. X1 remains under bounded independent review/remediation; X2 first Astra Native A/B passed 46/46 named cases, but independent review identified additional compatibility issues and remediation is ongoing. These are descriptive individual observations, not final scores. No production changes, release, merge, or Actions activation.
