@@ -1,6 +1,6 @@
 # B3 Harness v2.9.9 — Release readiness contract (T027 prefreeze)
 
-**PREFREEZE REQUIREMENTS ONLY — no final-candidate PASS, review-ledger acceptance, merge authorization, tag or release.** Master Plan v9 and [T024 corrected cumulative review](v2-9-9-t024-integrated-review.md) plus [T025 matched benchmark](v2-9-9-t025-benchmark.md) integrated. Report parent before this tracked report: `ce0893ac9037648691a53a2a7d37ac6c38c1890f` / tree `d62acfcebb971710e24390b25a85f3b1a9eb01c8`. Published v2.9.8 baseline/main last authenticated `97b3ad1afb6527fdb4062861bf77936067d4a997`. These are historical/pre-report identities, **not** the final SHA. Freeze the actual post-report candidate and current remote base, tree, merge base and clean preview externally before final verification. v2.9.9 remains Unreleased.
+**PREFREEZE REQUIREMENTS ONLY — no final-candidate PASS, review-ledger acceptance, merge authorization, tag or release.** Master Plan v10 and [T024 corrected cumulative review](v2-9-9-t024-integrated-review.md) plus [T025 matched benchmark](v2-9-9-t025-benchmark.md) integrated. Report parent before this tracked report: `ce0893ac9037648691a53a2a7d37ac6c38c1890f` / tree `d62acfcebb971710e24390b25a85f3b1a9eb01c8`. Published v2.9.8 baseline/main last authenticated `97b3ad1afb6527fdb4062861bf77936067d4a997`. These are historical/pre-report identities, **not** the final SHA. Freeze the actual post-report candidate and current remote base, tree, merge base and clean preview externally before final verification. v2.9.9 remains Unreleased.
 
 ## Refreeze following independent final review
 
@@ -22,6 +22,13 @@ Recovery limitation: the durable v8 actual ledger and receipt/log archives indep
 
 
 
+### Actual v9 full-native regression follow-up (plan v10)
+
+Exact remote d183bc0120d94a9083cc645a19348c83a7771b87 / tree d3747242d564c1101dc3ece0c52ccce2f7c0b2c1 Linux full native FAIL: child RC101/native RC1, 897 passed / 5 failed of 902, 16 suites, zero ignored/measured/filtered, 347797 ms. Raw receipt SHA-256 b2360f3088b5cc2b95bb643c5bafa91b437a55a6ac18b0408fc03467c6d15299, log b4ac7904e8742be5f54704cef26fecfc9511caa8cdeff7bb409a911e674e4971. Two independent source/raw assessments identify confirmed ownership admission and authorized writer succession compatibility regressions, not a neutral-temp setup error or fixture-only problem. Preserve this FAIL and all original legitimate lifecycle controls. Plan v10 authorizes narrow correction and fresh affected verification, followed by actual final refreeze. The v9 scoped targeted proof, Node read-set proof and Windows packaging remain historical unless exact applicable input parity is independently established; no stale full or ledger PASS.
+
+Actual v9 Windows full was canceled after the confirmed Linux product regressions, before a native terminal receipt was published; the interrupted state and original claim bytes were preserved, not cleared. Windows isolated packaging 28/28 on d183bc0 remains historical. Corrective local candidate a6624442fe175eb1dc1cbd293e10473522be068b / tree d0ebf9764af2290d8aa210a1b6b7fac03b8acc36 independently source-reviewed. Pinned Rust 1.100 Linux affected proof 34/34 PASS: library 8, complete state_home_worktrees 21, run_intelligence 4 and guard 1, all five original failures and new bounded legal succession control PASS, zero failed/ignored/measured, shared compile 51.87s. Clean exact identity before/after. Raw manifest 29/29 SHA-256 c332268d0d9ec354c28337dc07eff4b0c7526d2bdccc23360497ad08f2e2fab7. All original positive/negative assertions preserved; no production dependency or command changes. Refreeze exact final after this report, execute one fresh native full per applicable environment; no current final full or governance PASS claimed.
+
+
 ## 1. Integrated task dispositions and limitations
 
 The following describe independently accepted scoped engineering/report work to date, not a blanket native campaign task-status PASS. Earlier actual failures and immutable evidence remain in linked task reports. The original native campaign run did not establish complete dispatch/admission lineage for the early Wave0 boundary; native run state remains incomplete, not retroactively populated or asserted complete. The standalone accepted work and final real formal governance have distinct authority.
@@ -30,16 +37,16 @@ The following describe independently accepted scoped engineering/report work to 
 |---|---|---|
 | T001 | CHARACTERIZE integrated | [Released baseline and identity](v2-9-9-t001-baseline-identity.md), actual published 2.9.8 |
 | T002 | CHARACTERIZE integrated | [Historical execution/timing baseline](v2-9-9-t002-execution-baseline.md), not a new benchmark |
-| T003 | IMPLEMENT integrated | [Master Plan v9](v2-9-9-master-plan.md), [roadmap decision](../decisions/decision-031-v2-9-9-execution-efficiency.md); independently accepted plan/amendments; original native run incomplete |
+| T003 | IMPLEMENT integrated | [Master Plan v10](v2-9-9-master-plan.md), [roadmap decision](../decisions/decision-031-v2-9-9-execution-efficiency.md); independently accepted plan/amendments; original native run incomplete |
 | T004 | CHARACTERIZE integrated | [Fixture/test profile](v2-9-9-t004-test-profile.md); no broad speed claim |
-| T005 | IMPLEMENT integrated | [Equivalent execution ownership](v2-9-9-t005-duplicate-execution.md), deterministic held barrier; no unsupported generalized scheduler |
+| T005 | IMPLEMENT integrated; v10 affected correction targeted PASS | [Equivalent execution ownership](v2-9-9-t005-duplicate-execution.md), deterministic held barrier; no unsupported generalized scheduler |
 | T006 | IMPLEMENT integrated | [Lifecycle verification tiers](v2-9-9-t006-verification-tiers.md); mandatory full escalation preserved |
 | T007 | IMPLEMENT integrated after v8 fixture correction (targeted) | [Ledger continuity](v2-9-9-t007-ledger-continuity.md), same-base symbolic and mandatory review gates; no migration or reset |
-| T008 | IMPLEMENT integrated after v6 correction | [Diagnostic parser recovery](v2-9-9-t008-parser-recovery.md), corrected Linux PowerShell 41/41; Windows current and historical raw replay NOT_VERIFIED for correction; diagnostic only, no native PASS reconstruction |
-| T009 | IMPLEMENT integrated after v7 correction | [Ownership/lifecycle visibility and retention](v2-9-9-t009-verification-coordination.md), actual targeted retention and owner-metadata controls; active/abandoned reservation not proof |
+| T008 | IMPLEMENT integrated after v6 correction | [Diagnostic parser recovery](v2-9-9-t008-parser-recovery.md), historical Linux PowerShell 41/41 and v9 exact scoped Windows PowerShell 46/46, final native proof pending; historical raw replay not re-executed for correction; diagnostic only, no native PASS reconstruction |
+| T009 | IMPLEMENT integrated; v10 affected correction targeted PASS | [Ownership/lifecycle visibility and retention](v2-9-9-t009-verification-coordination.md), actual targeted retention and owner-metadata controls; active/abandoned reservation not proof |
 | T010 | IMPLEMENT narrow / DEFER broad | [Fixture execution optimization](v2-9-9-t010-fixture-optimization.md), scoped Windows concurrency finding only; defaults unchanged |
 | T011 | IMPLEMENT integrated | [Incremental verification](v2-9-9-t011-incremental-verification.md), exact native input/freshness guards |
-| T012 | IMPLEMENT integrated | [Receipt reuse](v2-9-9-t012-receipt-reuse.md), explicit parser/artifact and canceled-result boundaries; exact Linux recovery validated; original Windows raw independent authentication remains pending while host unavailable |
+| T012 | IMPLEMENT integrated | [Receipt reuse](v2-9-9-t012-receipt-reuse.md), explicit parser/artifact and canceled-result boundaries; exact historical Linux recovery validated; original Windows raw archive independently reauthenticated 91/91 after owner reconnected host; no historical rerun |
 | T013 | KEEP / DEFER speculative expansion | [Native delta review](v2-9-9-t013-delta-review.md), conservative material invalidation and same-tree synthetic charge reuse, not actual efficacy |
 | T014 | KEEP / DEFER transfer | [Moving-base assessment](v2-9-9-t014-moving-base.md), incompatible base fail-closed, no migration |
 | T015 | KEEP / DEFER ambiguous shared budget | [Shared Bugbot assessment](v2-9-9-t015-bugbot-budget.md), local forecast is not shared capacity or live provider evidence |

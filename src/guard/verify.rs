@@ -7152,10 +7152,15 @@ pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, 
         } else {
             continue;
         };
-        let key = name
-            .strip_prefix(prefix)
+        name.strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(".lock"))
-            .filter(|s| is_hex64_lower(s))
+            .filter(|s| {
+                is_hex64_lower(s)
+                    || (prefix == DESTINATION_CLAIM_PREFIX
+                        && s.split_once('-').is_some_and(|(path, attempt)| {
+                            is_hex64_lower(path) && is_hex64_lower(attempt)
+                        }))
+            })
             .ok_or_else(invalid)?;
         if claims.len() >= MAX_CLAIMS {
             return Err(fail(
@@ -7171,7 +7176,7 @@ pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, 
             .filter(|s| valid_active_claim_token(s))
             .ok_or_else(invalid)?;
         claims.push((
-            key.to_string(),
+            name.to_string(),
             crate::fs::sha256_bytes_hex(token.as_bytes()),
         ));
     }
@@ -7192,14 +7197,74 @@ impl VerifyExecutionClaim {
         Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key)
     }
 
-    fn acquire_destination(run_dir: &Path, destination: &Path) -> Result<Self, B3Error> {
+    fn acquire_destination(
+        run_dir: &Path,
+        destination: &Path,
+        bound_attempt: Option<&super::paths::BoundDispatchRecord>,
+        lease_case_ins: bool,
+    ) -> Result<Self, B3Error> {
         // The artifact resolver already validates containment and links. Use
         // the canonical existing prefix and conservative case folding so a
         // case-only variant cannot acquire a separate publication reservation.
         let identity = super::paths::canonical_display_path(destination)
             .replace('\\', "/")
             .to_lowercase();
-        let key = crate::fs::sha256_bytes_hex(identity.as_bytes());
+        let destination_key = crate::fs::sha256_bytes_hex(identity.as_bytes());
+        let mut key = destination_key.clone();
+        let mut superseded_keys = std::collections::HashSet::new();
+        // The caller holds the repo and namespace locks and has rechecked
+        // its exact write lease. A native successor can use a distinct
+        // reservation only when the preceding same-task attempt is recorded
+        // terminal; the existing terminal write-lease recheck then refuses
+        // the old writer. Never delete or replace its token (its own Drop
+        // may still be running), and never infer revocation from PID/time.
+        if let Some(current) = bound_attempt.filter(|r| r.attempt_seq.is_some()) {
+            if super::paths::read_run_schema_mode(run_dir)?
+                == super::paths::RunSchemaMode::AttemptAwareV2
+            {
+                let records = super::paths::load_dispatch_records(run_dir)?;
+                // Parent's native lease may remain valid across its worker's
+                // Active→Completed transition. The locked write-lease check
+                // has already applied the actual caller's stricter policy.
+                let live = records
+                    .iter()
+                    .map(super::paths::BoundDispatchRecord::from_record)
+                    .find(|r| r.same_record_for_parent_lease(current, lease_case_ins))
+                    .ok_or_else(|| {
+                        fail(
+                            "STATE_OWNERSHIP: verification destination attempt changed",
+                            1,
+                        )
+                    })?;
+                key.push('-');
+                key.push_str(&crate::fs::sha256_bytes_hex(current.attempt_id.as_bytes()));
+                if live.state.is_active() {
+                    for older in records.iter().filter(|r| {
+                        r.task_id == current.task_id
+                            && r.attempt_seq < current.attempt_seq
+                            && !r.state.is_active()
+                    }) {
+                        superseded_keys.insert(format!(
+                            "{DESTINATION_CLAIM_PREFIX}{destination_key}-{}.lock",
+                            crate::fs::sha256_bytes_hex(older.attempt_id.as_bytes())
+                        ));
+                    }
+                }
+            }
+        }
+        let base_name = format!("{DESTINATION_CLAIM_PREFIX}{destination_key}");
+        let bare_name = format!("{base_name}.lock");
+        let attempt_prefix = format!("{base_name}-");
+        for (name, _) in active_verification_claims(run_dir)? {
+            if (name == bare_name || name.starts_with(&attempt_prefix))
+                && !superseded_keys.contains(&name)
+            {
+                return Err(fail(
+                    "VERIFY_RUNNING: artifact destination is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery",
+                    2,
+                ));
+            }
+        }
         Self::acquire_with_prefix(run_dir, DESTINATION_CLAIM_PREFIX, &key)
     }
 
@@ -7992,14 +8057,26 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 &wt_root,
                 Some((ns, &dest_run_id)),
                 matches!(&write_lease, super::paths::VerifyWriteLease::Worker { .. }),
+                false,
                 "VERIFY_RUN_FAIL",
             )?;
             let execution_claim = key
                 .as_ref()
                 .map(|key| VerifyExecutionClaim::acquire(run_dir, key))
                 .transpose()?;
-            let receipt_claim = VerifyExecutionClaim::acquire_destination(run_dir, &full_receipt)?;
-            let log_claim = VerifyExecutionClaim::acquire_destination(run_dir, &full_log)?;
+            let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+            let receipt_claim = VerifyExecutionClaim::acquire_destination(
+                run_dir,
+                &full_receipt,
+                bound_dispatch_rec.as_ref(),
+                lease_case_ins,
+            )?;
+            let log_claim = VerifyExecutionClaim::acquire_destination(
+                run_dir,
+                &full_log,
+                bound_dispatch_rec.as_ref(),
+                lease_case_ins,
+            )?;
             (Some((receipt_claim, log_claim)), execution_claim, key)
         } else {
             (None, None, None)
@@ -10763,30 +10840,156 @@ mod tests {
         let tmp = TempDirGuard::new("verify-destination-reservation");
         let receipt = tmp.join("T001.verify");
         let log = tmp.join("T001.log");
-        let owner = VerifyExecutionClaim::acquire_destination(&tmp, &receipt).unwrap();
-        let owner_log = VerifyExecutionClaim::acquire_destination(&tmp, &log).unwrap();
+        let owner = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+        let owner_log = VerifyExecutionClaim::acquire_destination(&tmp, &log, None, false).unwrap();
         for destination in [&receipt, &tmp.join("t001.verify"), &log] {
-            let denied = VerifyExecutionClaim::acquire_destination(&tmp, destination)
+            let denied = VerifyExecutionClaim::acquire_destination(&tmp, destination, None, false)
                 .err()
                 .unwrap();
             assert_eq!(denied.code, 2, "{}", denied.message);
             assert!(denied.message.contains("artifact destination is reserved"));
         }
-        let unicode =
-            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("Épreuve.verify")).unwrap();
-        let denied = VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("épreuve.verify"))
-            .err()
-            .unwrap();
+        let unicode = VerifyExecutionClaim::acquire_destination(
+            &tmp,
+            &tmp.join("Épreuve.verify"),
+            None,
+            false,
+        )
+        .unwrap();
+        let denied = VerifyExecutionClaim::acquire_destination(
+            &tmp,
+            &tmp.join("épreuve.verify"),
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
         assert_eq!(denied.code, 2, "{}", denied.message);
         let disjoint =
-            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("T002.verify")).unwrap();
+            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("T002.verify"), None, false)
+                .unwrap();
         assert_eq!(active_verification_claims(&tmp).unwrap().len(), 4);
         drop(disjoint);
         drop(unicode);
         drop(owner_log);
         drop(owner);
         assert!(active_verification_claims(&tmp).unwrap().is_empty());
-        let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt).unwrap();
+        let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+    }
+
+    #[test]
+    fn v299_f03_destination_succession_requires_terminal_same_task_attempt() {
+        use super::{active_verification_claims, VerifyExecutionClaim};
+        use crate::guard::paths::{
+            load_dispatch_records, write_run_schema_v2, BoundDispatchRecord,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-destination-succession");
+        let run_id = "20261230-0000-attempt";
+        let run = tmp.join(run_id);
+        let dispatches = run.join("dispatches");
+        std::fs::create_dir_all(&dispatches).unwrap();
+        write_run_schema_v2(&run).unwrap();
+        let write_record = |task: &str, seq: u64, terminal: Option<&str>| {
+            let (state, outcome, exited) = match terminal {
+                None => ("active", "none", "none"),
+                Some(outcome) => ("exited", outcome, "2026-12-30T00:00:01Z"),
+            };
+            std::fs::write(
+                dispatches.join(format!("{task}-{seq}.dispatch")),
+                format!(
+                    "schema=b3-dispatch-v1\nrun_id={run_id}\nattempt_seq={seq}\nattempt_id={task}#{seq}\nstate={state}\ntask_id={task}\nagent_id=w{seq}\ndispatch_plan_version=1\ndispatch_fingerprint={}\nmode=SHARED_DISJOINT_WRITES\nworker_root={}\nbase_sha={}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-30T00:00:00Z\nexit_outcome={outcome}\nexited_at_utc={exited}\n",
+                    "a".repeat(64), tmp.to_string_lossy(), "b".repeat(40),
+                ),
+            ).unwrap();
+        };
+        let bound = |seq| {
+            let records = load_dispatch_records(&run).unwrap();
+            BoundDispatchRecord::from_record(
+                records.iter().find(|r| r.attempt_seq == Some(seq)).unwrap(),
+            )
+        };
+        write_record("T001", 1, None);
+        let first = bound(1);
+        let receipt = run.join("T001.verify");
+        let old =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&first), false).unwrap();
+        let old_token = std::fs::read(&old.path).unwrap();
+        let alternate = run.join("T001-alt.verify");
+        let old_alt =
+            VerifyExecutionClaim::acquire_destination(&run, &alternate, Some(&first), false)
+                .unwrap();
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&first), false).is_err()
+        );
+        assert!(VerifyExecutionClaim::acquire_destination(&run, &receipt, None, false).is_err());
+
+        // A live predecessor or unrelated task cannot confer succession.
+        write_record("T001", 2, None);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        write_record("T002", 3, None);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(3)), false)
+                .is_err()
+        );
+        // Native terminal predecessor evidence permits precisely its new
+        // authorized same-task attempt, without altering the old token.
+        write_record("T001", 1, Some("cancelled"));
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(3)), false)
+                .is_err()
+        );
+        let next =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .unwrap();
+        assert_eq!(std::fs::read(&old.path).unwrap(), old_token);
+        assert_eq!(active_verification_claims(&run).unwrap().len(), 3);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        drop(old);
+        assert!(next.path.exists());
+        drop(next);
+
+        // Parent may remain bound across a native Active→Completed transition;
+        // Worker strict identity would reject it at the preceding lease check.
+        // The completed current record cannot succeed another retained owner.
+        let parent_before = bound(2);
+        write_record("T001", 2, Some("completed"));
+        let completed = bound(2);
+        assert!(completed.same_record_for_parent_lease(&parent_before, false));
+        assert!(!completed.same_record(&parent_before, false));
+        assert!(VerifyExecutionClaim::acquire_destination(
+            &run,
+            &alternate,
+            Some(&parent_before),
+            false
+        )
+        .is_err());
+        drop(old_alt);
+        let parent = VerifyExecutionClaim::acquire_destination(
+            &run,
+            &alternate,
+            Some(&parent_before),
+            false,
+        )
+        .unwrap();
+        drop(parent);
+        assert!(active_verification_claims(&run).unwrap().is_empty());
+
+        // Unbound publication has no attempt lineage and remains exclusive.
+        let unbound =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, None, false).unwrap();
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        drop(unbound);
     }
 
     #[test]

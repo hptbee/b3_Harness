@@ -690,6 +690,7 @@ pub(crate) fn ensure_worktree_not_reserved_by_active_dispatch(
     wt_root: &Path,
     self_ns_and_run: Option<(&str, &str)>,
     allow_self_isolated_dispatch: bool,
+    include_progress_fallback: bool,
     err_prefix: &str,
 ) -> Result<(), B3Error> {
     let wt_canon = exact_worker_root_path(&wt_root.to_string_lossy());
@@ -808,13 +809,27 @@ pub(crate) fn ensure_worktree_not_reserved_by_active_dispatch(
                             ));
                         }
                     }
-                    let state = collect_run_reservation_state(
-                        &other_path,
-                        other_ns == "research-ship",
-                        owner_hint,
-                        err_prefix,
-                    )?;
-                    for active in state.effective_records.iter().filter(|r| {
+                    // Lifecycle adoption/replacement must conservatively account
+                    // for unresolved progress. Verification has an independently
+                    // validated write lease; check actual active native dispatch
+                    // reservations here without treating legacy progress guesses as
+                    // additional writer grants or revocations.
+                    let records = if include_progress_fallback {
+                        collect_run_reservation_state(
+                            &other_path,
+                            other_ns == "research-ship",
+                            owner_hint,
+                            err_prefix,
+                        )?
+                        .effective_records
+                    } else {
+                        load_dispatch_records(&other_path)?
+                            .iter()
+                            .filter(|r| r.state.is_active())
+                            .map(EffectiveDispatchClaim::from_dispatch)
+                            .collect()
+                    };
+                    for active in records.iter().filter(|r| {
                         r.mode != "SHARED_READ_ONLY"
                             && (!is_self_run
                                 || (!allow_self_isolated_dispatch && r.mode == "ISOLATED_WRITES"))
@@ -898,6 +913,7 @@ pub fn new_run(
             &wt_root,
             None,
             false,
+            true,
             "NEW_RUN_FAIL",
         )?;
     }
@@ -946,6 +962,7 @@ fn validate_adopt_run(
             wt_root,
             Some((cur_ns, run_id)),
             false,
+            true,
             "RESOLVE_FAIL",
         )?;
     }
@@ -8615,6 +8632,7 @@ mod tests {
             &repo,
             Some(("research-ship", run_id)),
             true,
+            false,
             "TEST",
         )
         .unwrap_err();
@@ -8630,6 +8648,7 @@ mod tests {
             &repo,
             Some(("ship", run_id)),
             true,
+            false,
             "TEST",
         )
         .is_ok());
@@ -8638,6 +8657,7 @@ mod tests {
             &repo,
             Some(("ship", run_id)),
             false,
+            true,
             "TEST",
         )
         .is_err());
