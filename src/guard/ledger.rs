@@ -7091,7 +7091,8 @@ pub fn run(
             })
             || !specialists.trim().is_empty()
             || !rationale.trim().is_empty()
-            || !behavioral_coverage.trim().is_empty();
+            || !behavioral_coverage.trim().is_empty()
+            || (!unit_id.trim().is_empty() && !findings.trim().is_empty());
         // Fresh committed reviews must not follow a moving ref. Reconciliation
         // is the explicit boundary for advancing a ledger (including same-tree
         // continuity). Only an immutable literal commit permits omitted

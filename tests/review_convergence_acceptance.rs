@@ -17536,3 +17536,106 @@ fn v299_t007_fresh_symbolic_review_requires_current_snapshot() {
     assert_eq!(rc, 0, "{msg}");
     assert_eq!(ledger_kv_value(&head_path, "passes_used"), "1");
 }
+
+#[test]
+fn v299_f07_findings_are_bound_to_review_snapshot() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-f07-findings", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/f07"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 5 }\n");
+    let old = git_in(&repo, &["rev-parse", "HEAD"]);
+    let path = format!("{rd}/review-loop/f07/ledger.md");
+    v299_symbolic_init(&repo, &path, &base, "HEAD", "INDEPENDENT");
+    let (rc, msg) = reconcile_update(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let update = ["--unit-id", "U01", "--findings", "F701 OPEN"];
+    let clear = ["--unit-id", "U01", "--findings", "none"];
+    let (rc, msg) = reconcile_update(&repo, &path, &update);
+    assert_eq!(rc, 0, "{msg}");
+    let recorded = std::fs::read(&path).unwrap();
+    let log = reconcile_pass_log(&path);
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    assert!(String::from_utf8_lossy(&recorded).contains("F701 OPEN"));
+    let (rc, msg) = update_review_ledger(&repo, &path, &clear);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &base,
+            "--unit-id",
+            "U01",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 6 }\n");
+    let (rc, msg) = reconcile_update(&repo, &path, &clear);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    let current = std::fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&current).contains("F701 OPEN"));
+    assert_eq!(reconcile_pass_log(&path), log);
+    for target in [None, Some(old.as_str())] {
+        let mut args = vec!["--review-independence", "INDEPENDENT"];
+        if let Some(sha) = target {
+            args.extend(["--target-ref", sha]);
+        }
+        args.extend(clear);
+        let (rc, msg) = update_review_ledger(&repo, &path, &args);
+        assert_eq!(rc, 2, "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+    }
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &head,
+            "--unit-id",
+            "U01",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("explicitly confirm independent review"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), current);
+
+    let (rc, msg) = reconcile_update(&repo, &path, &clear);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("F701 OPEN"));
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    assert_eq!(reconcile_pass_log(&path), log);
+
+    // Immutable literal targets and legacy working-tree ledgers retain their
+    // existing omitted-target behavior for findings-only updates.
+    let literal = format!("{rd}/review-loop/f07-literal/ledger.md");
+    v299_symbolic_init(&repo, &literal, &base, &head, "INDEPENDENT");
+    let (rc, msg) = update_review_ledger(&repo, &literal, &update);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(std::fs::read_to_string(&literal)
+        .unwrap()
+        .contains("F701 OPEN"));
+    let legacy = format!("{rd}/review-loop/f07-legacy/ledger.md");
+    init_review_ledger(&repo, &legacy, &base, "10");
+    let (rc, msg) = update_review_ledger(&repo, &legacy, &update);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(std::fs::read_to_string(&legacy)
+        .unwrap()
+        .contains("F701 OPEN"));
+}
