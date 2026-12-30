@@ -1,0 +1,62 @@
+# B3 Harness v2.9.9 — HARD / VERY HARD / EXTREME benchmark
+
+**Preregistration / execution pending.** This document freezes the new benchmark before any official attempt. It is separate from PR #189; no prior benchmark result is pooled, and the published v2.9.9 release and production source are unchanged. The final report will preserve this preregistration and add all assigned outcomes, including failures and blockers.
+
+## Baseline and experiment
+
+Release tag: v2.9.9; exact source commit edb9a9ce2e2a6c2deac459bf51a638800291db5d; Git tree 95e9a9eee853e31ee8396cec077d027d8681f67b; Linux B3 executable SHA-256 17adfc5c894812711628c0e6d5ff8fdc62f1c2162b694c0d739c24028b693ac3. Real code, Git, TypeScript, Node, React, Vitest and native B3 commands execute on the owner's local Windows PC in Ubuntu 24.04.5 LTS / WSL2, Linux x86_64, Intel i7-12700K, 20 exposed logical CPUs, 15 GiB WSL RAM. Model inference is hosted; business dependencies (payments, stock, network delivery, durable services) are deterministic local simulations, not live external services. Node 24.24.0, npm 11.21.3, Git 2.43.0, TypeScript 5.9.3, React 19.2.8, Vitest 3.2.7, exact locked installed dependencies. No network during participant tests, no external CLI, no hosted Actions. Static B3 context 13,567 bytes, zero warnings; runtime token/cost telemetry is not exposed.
+
+270 planned submissions: 9 task families × 5 independent repetitions × 3 explicit builder models × 2 arms, 135 matched pairs. Astra gpt-6.2-astra, Sol gpt-6.2-sol, Terra gpt-6.1-terra, all Medium. Each pair same task brief, source, dependencies, resource budgets, tests and acceptance rules. Fresh separate context per attempt, counterbalanced dispatch, no prior solutions/score feedback. Same fixed task variant in all five repetitions; deterministic generated sequence seeds are fixed within task, not synthetic variation inferred from repetition labels. Common independent reviewer/grader gpt-6.2-astra Medium both arms; initial gpt-6.3-astra request was actually unsupported and explicitly changed before official execution. No builder substitution.
+
+## Calibrated task catalog
+
+| Task | Intended | Scenario | Public | Hidden | Supplemental | Starter | Reference + alternative | Mutants rejected | Reference scope | Blind calibration (cases/scope/acceptance) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| H1 | HARD | React optimistic state / async ownership | 3 | 13 | 4 | 6/20 | 20/20 + 20/20 | 4/4 | S | 20/20; M; PASS |
+| H2 | HARD | Exact pricing / discounts, group tax, historical refunds | 4 | 13 | 2 | 4/19 | 19/19 + 19/19 | 6/6 | S | 19/19; S; PASS |
+| H3 | HARD | Cross-file PR review and remediation | 5 | 18 | 5 | 12/28 | 28/28 + 28/28 | 7/7 | S | 28/28; M; PASS |
+| V1 | VERY HARD | Durable jobs / lease and stage recovery | 2 | 14 | 2 | 1/18 | 18/18 + 18/18 | 6/6 | S | 18/18; M; PASS |
+| V2 | VERY HARD | Backward-compatible journaled migration / rollback | 2 | 14 | 1 | 2/17 | 17/17 + 17/17 | 5/5 | S | 17/17; M; PASS |
+| V3 | VERY HARD | Cross-package policy refactor / legacy batch consumers | 5 | 13 | 3 | 14/21 | 21/21 + 21/21 | 6/6 | S | 21/21; M; PASS |
+| X1 | EXTREME | Offline-first sync / durable relay and workspace lifecycle | 5 | 29 | 8 | 5/42 | 42/42 + 42/42 | 13/13 | M | 42/42; L; PASS |
+| X2 | EXTREME | Order, inventory, payment / outbox, recovery | 8 | 34 | 4 | 4/46 | 46/46 + 46/46 | 17/17 | M | 46/46; L; PASS |
+| X3 | EXTREME | SupportOps full lifecycle / bulk, scheduler, audit, React cache | 6 | 36 | 4 | 4/46 | 46/46 + 46/46 | 17/17 | M | 43/46; L; FAIL |
+
+Independently reviewed task designs: 9/9 ACCEPT after concrete oracle/reference fixes. Exact mechanical calibration: 257 named cases per complete task-set; both reference and alternative accept all applicable cases, 81/81 intentionally defective controls rejected. Actual TypeScript/Vitest controls retained privately. Independent one-per-task GPT-6.2 Sol Medium calibration probes were separated from the official ledger; observed fully passing probes 8/9. They are not official cohort scores and do not prove absence of ceiling/floor effects. Intended engineering difficulty is not identical to native size class. The reference changes are S/M rather than L/XL; actual blind variants include larger measured scopes and high/critical risk. No artificial scope inflation. The projects are deterministic realistic scenarios, not a full external production repository.
+
+## Frozen scoring, checkpoints and review
+
+A initial implementation commit; B first candidate after normal self-review and required pre-submission verification; C exact B plus independently discovered findings; D final exact candidate after at most three bounded remediation rounds and fresh independent review. Preserve original failures, not best-of-five; no hidden score/answer feedback. Technical acceptance requires every named frozen case, actual typecheck and candidate tests, required pre-code plan/findings and own test, and preserved authorized scope/fixtures. D also requires latest exact independently reviewed candidate within budget. B3 actual native receipt/ledger acceptance is reported separately from comparative engineering acceptance; never infer coverage or formal approval from a command invocation. Late native receipt explicitly separate.
+
+| Category | Points |
+| --- | --- |
+| edge | 10 |
+| functional | 30 |
+| implementation | 10 |
+| planning | 10 |
+| regression | 15 |
+| review | 10 |
+| scope | 5 |
+| tests | 10 |
+
+Independent masked human rubric per task; binary witness evidence, not document length, with preregistered applicable B review criteria and full D criteria. H3 known root recall proportional; unsupported distinct findings separate. Objective case weights within functional, regression and edge groups, critical failures visible independent of numerical score. A→B and B→D named-case transitions distinguish self-review prevention, remediation, persistent failures and fix-induced regressions. Each task equally weighted in overall quality summaries; all five individual scores, paired B−N differences, sample SD, medians/min/max and P90 where sufficient. Agent-attributable timeout/missing failure retained; late B/final raw scores preserved but comparable grade zero and acceptance false for late stage. Actual infrastructure failures separate, replacements only with evidence. No pass@5 or statistical certainty from repeated tasks.
+
+Participant budgets H 900s / V 1200s / X 1800s to B. Independent review per round H 420s / V 600s / X 720s; remediation H 300s / V 480s / X 600s, maximum three rounds, same budgets both arms. Bounded local parallelism up to six participants, resource headroom checked before waves. Observed raw timings, commands, bytes, actual receipts and scope; queue/phase markers separate from model compute. Actual runtime input/output/cached/reasoning tokens and provider cost remain UNKNOWN. No causal component comparison without a controlled ablation.
+
+## Preregistration evidence identity
+
+Protocol b3-hard270-v1; full private preregistration manifest SHA-256 5de752429c199cfe2d60cd00861906f9a59fbc26490ded4639ac4eeec080d204; 422 file identities. Immutable planned ledger SHA-256 d8baf64fb40de3da4a4ca90ce7c1f5bb86ee1e733bec03870a0ba221b74da388; toolchain lock SHA-256 86741afc53ec3195855548c6b5c8adfc491cf865b511659f9742a3fc9523ee1f; installed dependency manifest SHA-256 7685a27e7cab93d1593cb66a12f3a2e05f638a856db45b5203449d0cc2c2122f. Exact B3 source/binary and dependency hashes verified at setup. Only aggregate metadata published; all hidden tests, oracle/ref/alternate/mutant source, model/arm mappings and raw participant evidence remain private.
+
+| Task | Design manifest SHA-256 | Independent mechanical calibration SHA-256 | Blind calibration SHA-256 |
+| --- | --- | --- | --- |
+| H1 | 0e8d14ddad98bc39b595efa352cddadfad4ea56ccc9cea5a2e0e0f061e1e0312 | 5f2168f0d2ffa87671c38911556080cc3ed70eee5ba6b569e3acb5d89b58f67a | e16e9208c2825ba26972235bcba0b1be4b247688204186c798c3334595fd3824 |
+| H2 | f7769c64740f3c3286f3bf9f5823125541cbe2013844836b30eb9eaf6992c8bc | c040f762023ba5a05caa4d0d427c2251411adccff3073880a28443d0877af453 | 1de512e5ace251c9e937c9b30422c200196383fc75e9946ce200f24c0d0d173b |
+| H3 | eed4fe17d5a0dae1654b836ee688ad51f91f338964f7e2284eeddc46514de77c | cdf5ccdcabbd05946666fc1f717802d471471ecd0fe4a541fdb59e1853cedb41 | 79f2c9bb5f33fbaed25f1260f1ec67169502f796c06893c3f074a8e0e586cd7a |
+| V1 | 467ed33dee01db91a732cbccdf930c73d91525891d240575f3b107794f0fbd69 | 6e39607642ec3dff9090c673bbd8790e3a57fb768b078c244b07a420213dad6e | 048ee492da9aaf39c4d2f59dd347e2a9eb36a66975eed6d3dbe2d96af1aba3ff |
+| V2 | fbb6df245f9e187944fa45d86f423d7ff2e3a6d5b351a1e4f94b51589dba5ea8 | 507d58ebacccac17329b8e093c30f0cbf71c48ad7a2c7abdb88649bee7ce5510 | 2c26daa49fc8e6dcc36b98bcfd1b2af39a11b1660a6e328937ff9fb62a029cbc |
+| V3 | 462ccde2b92281c3b76b062123d9716e166425b465c19037e2a6902aa7ba93e9 | e5f9285b3a2e3d8949dda02025927beec193b2b10ee90df718a1c5d5b80169db | 9e92c8e312497094c33eaff89de5cfa766b9e93df65f877bac9f1d2ca029b999 |
+| X1 | 6b4c934fb85a0cf76a31421d81224eb374b46edcea0cb678c03ae40100564b19 | 166b5976e03acf5af294df58132ed585067390602c7447069e3b105544f88453 | 0676ceed49a9577756b5e4b4427f63893dae073765188a5067c5a452dd498c72 |
+| X2 | 58ddadf9096d2983a0843b26c1dd19c8ae5a6a65b34a6d1951e0d6c681cd3fa6 | e62b3eb8e3b09f2c4966774114b8cb2bb49d14185b2aa82107649dddf1e1d6b1 | ddea0333b87bafca66a536e2aa14fc8988c7db92d45e0d0f566b58a3afb25e90 |
+| X3 | 7c2ada7fbb9f71e452a0b57a050c4bc4fd79bca00f9c7f8c81c8fe61ea5bd935 | 20075ad2d66fc906adf3b26971c0f1712c5ed0c5aba921664ec2d55cf74f17ed | cb8a322ed3044bb0b2e169810e8869dfbd2a4dcb898dfc317c3aa95cb1fed03e |
+
+**Official execution inventory at freeze:** 270 PENDING, 0 official completed. The report will be updated on this separate Draft PR; no merge, tag, release or production modification.
