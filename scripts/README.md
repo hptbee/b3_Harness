@@ -33,6 +33,17 @@ cargo +1.100.0 test --offline --locked --test run_intelligence pr104r3 -- --test
 
 Reuse an already authenticated fresh discovery inventory for the exact compatible identity instead of repeating discovery; otherwise run the list command once. Compare the actual listed/executed six identities against the evidence report, require RC0 with exact parity and no failures/ignored/measured cases, and treat intentionally filtered tests as unverified. The measured timing excludes compile time; never reuse a binary whose embedded source root or fixture executable has expired. Fall back to normal configured concurrency when scope, host, root, identity or isolation differs; investigate any failure rather than suppressing it. This changes no global/default concurrency, test assertions, release proof, mandatory platform/ancestry coverage or full-gate obligations.
 
+For the isolated Windows four-case `review_convergence_acceptance` group prefixed `pr101r`, a separate adjacent 2/4/4/2 warm-execution comparison returned 16/16 exact passing cases and reduced the observed two-trial median from 8.516 s to 5.652 s (33.6%). Related compiler/test process counts were empty at sampled trial boundaries. See the [T031 matched local profile](../research/validation/v2-9-9-t031-parallel-test-profile.md#quiet-window-adjacent-confirmation-addendum). This does not establish an aggregate development or full-suite speedup.
+
+For this exact L1/L2 group only, under the same isolated neutral temporary/profile, stable compatible artifact, pinned toolchain and no-competing-work preconditions above:
+
+```text
+cargo +1.100.0 test --offline --locked --test review_convergence_acceptance pr101r -- --list
+cargo +1.100.0 test --offline --locked --test review_convergence_acceptance pr101r -- --test-threads=4
+```
+
+Expected four executed identities are `pr101r5_skip_must_name_the_file_that_triggered_the_specialist`, `pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere`, `pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant` and `pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path`. Require RC0, exact case-name parity and zero failed/ignored/measured; intentionally filtered cases remain unverified. Reuse compatible fresh discovery evidence, or otherwise discover once. Fall back to normal configured concurrency if prerequisites or the exact selection differ. This changes no global/default thread count, mandatory full verification, test assertions, platform coverage, or review/receipt authority.
+
 ## Cargo log comparison (diagnostic only)
 
 On Windows, [test-evidence.ps1](test-evidence.ps1) compares bounded UTF-8 Cargo discovery and execution logs without executing tests or writing evidence. Capture the actual independent process exit codes and terminal execution state before comparing; retain the original raw logs and their provenance. For the pinned standard, captured `cargo test -- --list` and `cargo test` text format, the helper pairs ordered Cargo suite announcements with ordered libtest terminal footer groups. It tolerates merged stdout/stderr announcement interleaving, not arbitrary reordering within either original stream. If available, preserve the original streams separately as well. No nightly-only structured Cargo/test format is required.
