@@ -51,6 +51,10 @@ pub use crate::guard::paths::{
     active_worktree_run_id_pure_fs, classify_state_rel_path, resolve_artifact_path,
     resolve_repo_state_root, ArtifactPurpose, StatePathClass,
 };
+mod state_backup;
+
+pub(crate) use state_backup::run as state_backup_run;
+
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct RunLayout {

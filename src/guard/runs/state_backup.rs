@@ -4,18 +4,18 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::paths::{
-    checked_wt_root, display_clean, is_run_completed_idle, parse_safe_abs_dir,
-    read_run_schema_mode, resolve_repo_name_and_common_key_for_wt, resolve_repo_state_root_for_wt,
-    valid_run_id, RunSchemaMode,
-};
-use super::runs::acquire_repo_and_ns_locks;
+use super::acquire_repo_and_ns_locks;
 use crate::error::{fail, B3Error};
 use crate::fs::{
     find_reparse_in_path_hierarchy, is_hex64_lower, is_reparse_or_symlink_meta,
     normalize_repo_root, sha256_bytes_hex, sha256_file_hex, test_safe_repo_path_segments,
 };
 use crate::git::assert_valid_git_rev;
+use crate::guard::paths::{
+    checked_wt_root, display_clean, is_run_completed_idle, parse_safe_abs_dir,
+    read_run_schema_mode, resolve_repo_name_and_common_key_for_wt, resolve_repo_state_root_for_wt,
+    valid_run_id, RunSchemaMode,
+};
 
 const PREFIX: &str = "STATE_BACKUP_FAIL";
 const MANIFEST: &str = "manifest.txt";
@@ -148,7 +148,7 @@ fn inventory(root: &Path) -> Result<Inventory, B3Error> {
                 || low.ends_with(".lock")
                 || low.contains(".tmp.")
                 || low.ends_with(".partial")
-                || super::verify::is_verification_claim_filename(leaf)
+                || crate::guard::verify::is_verification_claim_filename(leaf)
             {
                 return Err(err(format!(
                     "unsafe, ambiguous or active state entry: {rel}"
@@ -283,7 +283,7 @@ pub fn run(
         return Err(err("invalid namespace/run/action"));
     }
     if action != "verify" {
-        super::paths::ensure_parent_mutation_allowed(PREFIX)?;
+        crate::guard::paths::ensure_parent_mutation_allowed(PREFIX)?;
         if cfg!(windows) && !private_parent_confirmed {
             return Err(err("Windows writes require --private-parent-confirmed and a private ACL-inheriting parent"));
         }
@@ -300,7 +300,7 @@ pub fn run(
         .filter(|_| common.file_name().is_some_and(|s| s == ".git"))
         .ok_or_else(|| err("unsupported primary worktree layout"))?;
     let mut protected = vec![common.clone(), primary.to_path_buf()];
-    for linked in super::worktree::list_registered_linked_worktree_roots(&repo)? {
+    for linked in crate::guard::worktree::list_registered_linked_worktree_roots(&repo)? {
         protected.push(PathBuf::from(linked));
     }
     let archive = external_dir(archive_dir, &repo, &state, &protected)?;

@@ -317,7 +317,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     manifest_sha256,
                     quarantine_dir,
                     private_parent_confirmed,
-                } => guard::state_backup::run(
+                } => guard::runs::state_backup_run(
                     &repo_root,
                     &namespace,
                     &run_id,
