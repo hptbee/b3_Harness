@@ -2946,11 +2946,20 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         &xs_auth_sha,
         "--target-ref",
         "HEAD",
+        // Four units, the whole-scope cross review already exercised here,
+        // and the required final review cost six. Set the disposable
+        // fixture's initial cap to that exact known obligation; never raise it.
+        "--max-passes",
+        "6",
         "--review-independence",
         "INDEPENDENT",
     ]);
     assert_eq!(li, 0, "{li_out}");
     let led_txt = fs::read_to_string(lp).unwrap();
+    let reviewed_snapshot = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("snapshot_sha="))
+        .expect("native reviewed snapshot");
     let unit_ids: Vec<String> = led_txt
         .lines()
         .filter(|l| l.starts_with("| U"))
@@ -2967,6 +2976,8 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            reviewed_snapshot,
             "--unit-id",
             &uid,
             "--status",
@@ -2980,6 +2991,13 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         ]);
         assert_eq!(uc, 0, "{uo}");
     }
+    // Preserve the receipt-reuse/independent-review demonstration while
+    // explicitly completing the native mandatory review obligations.
+    let coverage = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("behavioral_coverage="))
+        .expect("native required coverage")
+        .replace("=UNVERIFIED", "=INSPECTED");
     let (cu_c, cu_out, _) = run_b3(&[
         "guard",
         "review-ledger",
@@ -2989,7 +3007,13 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
         "update",
         "--ledger-path",
         lp,
+        "--target-ref",
+        reviewed_snapshot,
         "--cross-unit-status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &coverage,
+        "--final-review-status",
         "REVIEWED",
         "--review-independence",
         "INDEPENDENT",
@@ -3011,6 +3035,15 @@ fn f06_lifecycle_selective_replanning_and_decomposition_scenarios() {
     ]);
     assert_eq!(chk_l, 0, "{chk_l_out}");
     assert!(chk_l_out.contains("LEDGER_GATE_PASS"), "{chk_l_out}");
+    let reviewed = fs::read_to_string(lp).unwrap();
+    assert!(
+        reviewed.lines().any(|line| line == "passes_used=6"),
+        "{reviewed}"
+    );
+    assert!(
+        reviewed.lines().any(|line| line == "max_passes=6"),
+        "{reviewed}"
+    );
 }
 
 #[test]
@@ -4717,4 +4750,173 @@ fn v25_f01_f02_xs_low_full_escalation_and_scoped_manifest_ignored_cfg_freshness(
         );
     }
     let _ = base;
+}
+
+#[test]
+fn v299_verification_tiers_preserve_scope_and_equivalent_execution() {
+    let root = repo_root();
+    let contract =
+        fs::read_to_string(root.join("workflows/references/static-analysis.md")).unwrap();
+    let skill = fs::read_to_string(root.join("skills/engineering/verification/SKILL.md")).unwrap();
+    for tier in [
+        "| L1 Development |",
+        "| L2 Task completion |",
+        "| L3 Wave integration |",
+        "| L4 Final candidate |",
+        "| L5 Post-merge |",
+    ] {
+        assert!(contract.contains(tier), "missing lifecycle tier: {tier}");
+    }
+    for invariant in [
+        "not new native receipt scopes",
+        "unproved closure requires FULL",
+        "never certifies a FULL gate",
+        "one equivalent full execution",
+        "actual full execution evidence and receipt",
+        "distinct platform, architecture, toolchain, environment or required-case obligations",
+    ] {
+        assert!(
+            contract.contains(invariant),
+            "missing tier acceptance invariant: {invariant}"
+        );
+    }
+    assert!(skill.contains("L1-L5 lifecycle tiers"));
+
+    // These probes exercise native scope and receipt semantics in a disposable
+    // repository; echo commands are synthetic evidence, not product test suites.
+    let tmp = TempDirGuard::new("v299-verification-tiers");
+    let repo = tmp.path.join("repo");
+    init_git_repo(&repo);
+    let seed = commit_file(
+        &repo,
+        "src/feature/value.ts",
+        "export const value = 1;\n",
+        "seed local behavior",
+    );
+    let r = repo.to_str().unwrap();
+    let local = commit_file(
+        &repo,
+        "src/feature/value.ts",
+        "export const value = 2;\n",
+        "small local behavior",
+    );
+    let (rc, out, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", &seed]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("recommended_verify_scope=scoped")
+            && out.contains("verify_scope_reason=localized_scope"),
+        "{out}"
+    );
+
+    let scoped = common::canonical_test_artifact(&repo, "evidence/tier-local.verify");
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo v299-local-proof",
+        "--receipt-path",
+        &scoped,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/feature/value.ts",
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_PASS:"), "{out}");
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &scoped,
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_ne!(rc, 0, "scoped probe certified full: {out}\n{err}");
+    assert!(
+        out.contains("VERIFY_MISMATCH") || out.contains("VERIFY_SCOPE_MISMATCH"),
+        "{out}\n{err}"
+    );
+
+    commit_file(
+        &repo,
+        "src/contracts/value.ts",
+        "export interface Value { amount: number; }\n",
+        "shared contract",
+    );
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        r,
+        "--base-sha",
+        &local,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("recommended_verify_scope=full")
+            && out.contains("verify_scope_reason=shared_contract_change"),
+        "{out}"
+    );
+
+    // Model the same completed full execution obligation twice, then a changed
+    // command. Existing native reuse must avoid the equivalent second execution
+    // and must execute the distinct obligation. This is not concurrent ownership.
+    let full = common::canonical_test_artifact(&repo, "evidence/tier-full.verify");
+    let reused = common::canonical_test_artifact(&repo, "evidence/tier-reused.verify");
+    let distinct = common::canonical_test_artifact(&repo, "evidence/tier-distinct.verify");
+    let full_cmd = "echo v299-full-proof";
+    for (dest, cmd, reuse, marker) in [
+        (&full, full_cmd, None, "VERIFY_PASS:"),
+        (&reused, full_cmd, Some(&full), "VERIFY_REUSED:"),
+        (
+            &distinct,
+            "echo v299-distinct-proof",
+            Some(&full),
+            "VERIFY_PASS:",
+        ),
+    ] {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            cmd,
+            "--receipt-path",
+            dest.as_str(),
+            "--scope",
+            "full",
+        ];
+        if let Some(source) = reuse {
+            args.extend(["--reuse-from", source.as_str()]);
+        }
+        let (rc, out, err) = run_b3(&args);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        assert!(out.contains(marker), "{out}\n{err}");
+        if marker == "VERIFY_PASS:" {
+            assert!(!out.contains("VERIFY_REUSED:"), "{out}");
+        }
+    }
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &reused,
+        "--expected-cmd",
+        full_cmd,
+        "--expected-scope",
+        "full",
+        "--relevant-paths",
+        "ALL",
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_VALID:"), "{out}");
 }

@@ -3401,15 +3401,14 @@ fn invoke_review_ledger_check_inner(
 
     // Recompute required behavioral dimensions from effective declared/recorded + live scope
     // so omitting ledger keys or down-scoping risk cannot bypass checks once recorded.
-    if ledger.meta.contains_key("reconciled_from_sha256")
-        && (matches!(eff_size, "L" | "XL" | "XXL")
-            || matches!(eff_risk, "HIGH" | "CRITICAL")
-            || eff_guidance.final_review_required)
+    if (matches!(eff_size, "L" | "XL" | "XXL")
+        || matches!(eff_risk, "HIGH" | "CRITICAL")
+        || eff_guidance.final_review_required)
         && eff_guidance.required_behavioral_dims != "none"
         && !ledger.meta.contains_key("behavioral_coverage")
     {
         return Err(fail(
-            "LEDGER_INCOMPLETE: behavioral_coverage required on reconciled candidate",
+            "LEDGER_INCOMPLETE: behavioral_coverage required on effective candidate",
             2,
         ));
     }
@@ -3437,12 +3436,9 @@ fn invoke_review_ledger_check_inner(
         )?;
     }
 
-    if ledger.meta.contains_key("reconciled_from_sha256")
-        && eff_guidance.final_review_required
-        && !ledger.meta.contains_key("final_review_status")
-    {
+    if eff_guidance.final_review_required && !ledger.meta.contains_key("final_review_status") {
         return Err(fail(
-            "LEDGER_INCOMPLETE: final_review required on reconciled candidate",
+            "LEDGER_INCOMPLETE: final_review required on effective candidate",
             2,
         ));
     }
@@ -6746,6 +6742,19 @@ pub fn run(
             let _ = parse_behavioral_coverage_entries(bc_init)
                 .map_err(|e| fail(format!("LEDGER_FAIL: {e}"), 1))?;
             meta.insert("behavioral_coverage".to_string(), bc_init.to_string());
+        } else if (matches!(inv.size_class, "L" | "XL" | "XXL")
+            || matches!(inv.risk_level, "HIGH" | "CRITICAL")
+            || inv.final_review_required)
+            && inv.required_behavioral_dims != "none"
+        {
+            // Materialize outstanding mandatory coverage rather than letting
+            // an absent optional CLI field appear to waive live obligations.
+            let pending = split_csv_list(&inv.required_behavioral_dims)
+                .into_iter()
+                .map(|d| format!("{d}=UNVERIFIED"))
+                .collect::<Vec<_>>()
+                .join(",");
+            meta.insert("behavioral_coverage".to_string(), pending);
         }
         let fr_init = final_review_status.trim().to_ascii_uppercase();
         if !fr_init.is_empty() {
@@ -6756,6 +6765,9 @@ pub fn run(
                 ));
             }
             meta.insert("final_review_status".to_string(), fr_init);
+            meta.insert("final_review_tree_hash".to_string(), "none".to_string());
+        } else if inv.final_review_required {
+            meta.insert("final_review_status".to_string(), "PENDING".to_string());
             meta.insert("final_review_tree_hash".to_string(), "none".to_string());
         }
         if cfg.review.bugbot != ReviewBugbotMode::Off {
@@ -7069,6 +7081,39 @@ pub fn run(
                 return Err(fail("LEDGER_STALE: material multi-unit HEAD advancement requires --action reconcile", 2));
             }
         }
+        let review_evidence = [status, cross_unit_status, final_review_status]
+            .iter()
+            .any(|s| {
+                matches!(
+                    s.trim().to_ascii_uppercase().as_str(),
+                    "REVIEWED" | "INCOMPLETE" | "BLOCKED"
+                )
+            })
+            || !specialists.trim().is_empty()
+            || !rationale.trim().is_empty()
+            || !behavioral_coverage.trim().is_empty()
+            || (!unit_id.trim().is_empty() && !findings.trim().is_empty());
+        // Fresh committed reviews must not follow a moving ref. Reconciliation
+        // is the explicit boundary for advancing a ledger (including same-tree
+        // continuity). Only an immutable literal commit permits omitted
+        // target-ref; mutable refs require the exact reviewed snapshot SHA.
+        if !reconciled && review_evidence && !live_target.is_empty() {
+            let snapshot = &ledger.meta["snapshot_sha"];
+            if &live_target != snapshot {
+                return Err(fail(
+                    "LEDGER_STALE: committed review snapshot changed; use --action reconcile",
+                    2,
+                ));
+            }
+            let supplied = target_ref_raw.trim();
+            let mutable_ref = !is_hex40(&recorded_target);
+            if (mutable_ref || !supplied.is_empty()) && supplied != snapshot {
+                return Err(fail(
+                    "LEDGER_STALE: committed review update requires --target-ref <recorded snapshot_sha>",
+                    2,
+                ));
+            }
+        }
         if reconciled {
             let scope = collect_scope_data(
                 &repo_root,
@@ -7123,22 +7168,10 @@ pub fn run(
                     )?;
                 }
             }
-            let terminal = [status, cross_unit_status, final_review_status]
-                .iter()
-                .any(|s| {
-                    matches!(
-                        s.trim().to_ascii_uppercase().as_str(),
-                        "REVIEWED" | "INCOMPLETE" | "BLOCKED"
-                    )
-                });
-            let evidence = terminal
-                || !specialists.trim().is_empty()
-                || !rationale.trim().is_empty()
-                || !behavioral_coverage.trim().is_empty();
-            if evidence && target_ref_raw.trim() != ledger.meta["snapshot_sha"] {
+            if review_evidence && target_ref_raw.trim() != ledger.meta["snapshot_sha"] {
                 return Err(fail("LEDGER_STALE: reconciled review update requires --target-ref <recorded snapshot_sha>", 2));
             }
-            if evidence
+            if review_evidence
                 && ledger.meta["review_independence"] == "INDEPENDENT"
                 && !review_independence
                     .trim()
@@ -7513,7 +7546,9 @@ pub fn run(
             || need_bb_scope_check
         {
             if target_ref_val != "working_tree" {
-                let tr_sha = resolve_ledger_target_commit(&repo_root, &target_ref_val)?;
+                // Use the immutable candidate captured before validation. A
+                // subsequent ref move must never change which tree is stamped.
+                let tr_sha = live_target.clone();
                 target_commit_sha = tr_sha.clone();
                 ledger.meta.insert("target_sha".to_string(), tr_sha.clone());
                 ledger.meta.insert("head_sha".to_string(), tr_sha.clone());
@@ -8948,6 +8983,16 @@ pub fn run(
             require_reconciled_candidate(
                 &repo_root, &ledger, &ignored, &now_head, &hash, &cfg_upd,
             )?;
+        }
+        if !reconciled
+            && review_evidence
+            && !live_target.is_empty()
+            && resolve_ledger_target_commit(&repo_root, &recorded_target)? != live_target
+        {
+            return Err(fail(
+                "LEDGER_STALE: committed review snapshot changed during update; use --action reconcile",
+                2,
+            ));
         }
         if let Some(raw) = adaptive_source {
             let digest = archive_ledger_source(&repo_root, &ledger_full, raw.as_bytes())?;

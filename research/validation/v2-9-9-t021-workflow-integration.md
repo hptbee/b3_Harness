@@ -1,0 +1,91 @@
+# T021 — Canonical workflow integration
+
+**Author disposition: IMPLEMENT scoped guidance and structural regression; independent cross-host contract review pending.** Exact post-T020 integration base `91ce4596dd28d5df66d14c40e334dfe53b1502ca`, tree `2f72b70b073125dedc0f8bc28ae1d4d7b1d7dafd`. Actual isolated tested pre-report tree `625b10df3320d76ffc39feb274fc5f365de413a4`. No runtime or Cargo source changes. No real ledger or provider mutation, live host verification, release approval, or duplicate full-suite execution.
+
+The initial frozen revision evidence below is retained as historical; the independent-review correction and its exact current evidence are appended separately.
+
+## Investigate before editing
+
+T006 established L1–L5 verification tiers and an equivalent execution boundary. T009 exposed run-local reservation state, which is not process liveness or completed proof. T012 requires compatible explicit parser provenance and a real fresh execution/artifact when an explicit results destination is requested. T013 conservatively reuses same-tree independent approvals with native proof, invalidates material scope without dependency closure, and retains charge history. T016 lower bound and eligibility are native, with distinct read-only proposal and writer transition; T018/T019 already provide bounded native packets/reference and ownership/admission. T020 separates local readiness summary and native merge-policy/provider authority. Previously proven mechanisms are not subject to another speculative runtime optimization.
+
+Actual workflow gaps: generic ledger init/resume in normal review deferred the canonical symbolic branch/snapshot contract; the Ship direct fast path and Research Ship pre-review phases did not explicitly activate that contract. Research Ship had a symbolic branch link only at the later merge gate, too late to select an evolving ledger target. Both resume paths lacked a direct route to existing coordination disposition before redispatch. Canonical static reference omitted the newly proven explicit parser/results-file reuse contract.
+
+Actual baseline cap RED before edits: `static_analysis_canonical_contract_and_anti_bloat` RC101/0P/1F/34 filtered, `workflows/references/static-analysis.md (9680 B) exceeds 6500 B static cap` on exact source above. The pre-existing cap had not been raised; this is an actual workflow regression, not simulated. Initial pinned Rust/Cargo1.100.0 compile1m07s. Raw SHA256 `ac060d0eb421ca4b36c1428b5b61e5c462eee2015698283ea9fe6c50be8cbcd3`.
+
+## Smallest coherent workflow correction (AC1)
+
+- [Ship](../../workflows/ship.md): activate canonical [L1–L5 verification](../../workflows/references/static-analysis.md) at the Verify phase, retain native full override regardless of size/risk and preserve required test cases/parser arguments. Direct fast path and ordinary Review both point to the canonical ledger initialization/reconciliation rules when relevant; maintain conditional ledger-free low-risk scope. Finalize uses actual full checks and current cumulative independent gates. Internal PR description summary is not authority.
+- [Research Ship](../../workflows/research-ship.md) and [engineering gate](../../workflows/references/research-ship-gates.md): moving-branch ledger initialization/reconciliation before review rather than only at merge; retain independent research/engineering/editorial gates, required coverage, existing ledger gates, and explicit native merge/post-merge acceptance. Internal summary is non-authoritative; no implied new owner approval.
+- [Review strategy](../../review-loop/strategy.md): link required ledger preflight and branch init/resume to the existing canonical [ledger accounting contract](../../review-loop/spec.md#ledger-charge-accounting). That contract determines explicitly authorized local symbolic branch target for an evolving committed campaign, exact immutable snapshot for updates and final HEAD, same-base reconciliation, immutable literal commit behavior, mandatory coverage/independence and deterministic adaptation only if eligible. No base migration/retarget/reset or arbitrary cap. Native capacity/review gate remains final authority; no automatic PASS from forecast.
+- [Ship resume](../../workflows/references/ship-resume.md) and [Research Ship resume](../../workflows/references/research-ship-resume.md): reference existing native coordination resolution for VERIFY_RUNNING/RUNNING_OR_ABANDONED before redispatch, preserving old owner/attempt lineage, read-only inspection, current adoption only after verification, native admission, active read/write scopes and explicit authorized coordinator recovery.
+- [Static analysis](../../workflows/references/static-analysis.md): consolidate redundant wording under original 6500-byte cap; preserve L1–L5, REUSE/LOCAL/BATCH/FULL, same exact identity and complete mandatory final/platform/MSRV/packaging/governance gates, separate one equivalent full execution from evidence label, explicit parser-compatible native proof or fresh execution/parse, explicit results-file fresh execution/artifact and path lock, no synthetic artifact reconstruction. Retain bounded host coordination, confirmed actual owner terminal result, canceled/failed/stale/incompatible/unproven distinctions, no expired/PID claim reclamation, no same-agent approval, original static/consumer/closure/safe mutation/receipt config policies. No extra runtime command, role, dependency, default context or authority framework.
+
+## Actual targeted verification (AC2)
+
+Linux x86_64 pinned Rust/Cargo1.100.0, offline/locked, private incremental Cargo target, max2 build jobs, one test thread. Native production source unchanged throughout. Initial GREEN 8/8 PASS (0 failed/ignored/measured, 28 filtered, 0.21s; incremental compile3.04s) on first corrected candidate: static_analysis_canonical_contract_and_anti_bloat, continuous_scheduling_and_incremental_integration_contracts, adaptive_planning_replanning_and_ownership_contracts, incremental_verified_commits_principle_and_workflow_contracts, commands_and_command_skills_canonical_contracts, v2_4_adaptive_context_intelligence_contracts, v297_review_cohort_freeze_and_consolidation_contract, v299_t021_workflow_activation_and_omission_controls. Raw SHA256 `c3912bfba007cd55417aa1385051db3e8970bc59ffc5cc1021e2aef431d83697`.
+
+Author self-review then tightened complete native/platform evidence, actual fresh parser execution, owner terminal observation, rewrite/receipt-input and resume semantics without changing production. Final affected exact selectors RC0 **6 passed, 0 failed/ignored/measured, 30 filtered**, 0.16s, incremental eval-only compile2.62s. Same list as first corrected candidate except command/skill parity and context intelligence selectors (no changes to command/skill files or relevant native context contract; initial results remain historical). No full-suite or additive 14-test distinct-pass claim.
+
+New exact structural selector `v299_t021_workflow_activation_and_omission_controls` checks 24 actual phase-local/canonical clauses and detects 16 independent in-memory omission mutants covering fast/normal review lineage, native tier/full override, research pre-review binding, both resume entrypoints, parser, raw artifact, equivalent full execution, cancellation/unknown claim retry, explicit symbolic ref, and local summary vs native authority. Those are text contract discriminators; not actual workflow dispatch, human review, or native proof fabrication. The T006 existing native selector’s exact 11 required source-invariant phrases remain present; not re-run as a new native execution claim.
+
+Final test raw SHA256 `0d1a988eaba5d970d9ebc6033d725260b2b0bfc28d616dccfaee0a186eef1c8e`. `cargo fmt --all -- --check` RC0, `git diff --check` clean; scoped structural link scan 60 relative links/14 heading fragments, zero failures. Scan SHA256 `ae87e100487d98fbba0429398548d947af77bde9d8ca025e31858ff04a7e04ea`.
+
+### Hard budgets
+
+| Measured LF bytes | Before | Final | Existing cap |
+|---|---:|---:|---:|
+| Always-on | 13,567 | 13,567 | existing static ceiling |
+| Ship | 9,490 | 9,491 | 9,500 |
+| Ship templates+resume | 5,997 | 5,991 | 6,000 |
+| Research Ship | 9,493 | 9,431 | 9,500 |
+| Research templates+resume+gates | 11,971 | 11,975 | 12,000 |
+| Review strategy | 5,197 | 5,194 | 5,200 |
+| Static analysis | 9,680 | 6,493 | 6,500 |
+
+Native `b3 context measure --strict` on final workflow bytes RC0, always-on13,567 B, warnings0, max skill3998 B. Raw SHA256 `506fe7dc91454e87a45cb318b0a6a18d8545c070de7b7cd0667b1c92f30340fa`. No always-on increase or cap raise; static reference reduced 3,187 B, not a measured runtime context/token saving. No claim of reduced review rounds or time.
+
+Durable raw archive SHA256 `472da121d2d709952abaeaa171a0b47a1636e83a47213885244096ddda4a20d8`, internal 23/23 manifest verified. Contains exact tested source patch/blob hashes, identity, commands, all RED/initial GREEN/final affected test raw logs/RC, strict context and link/source audit. Final readiness is not declared; independent adjudication and exact-candidate downstream gates remain mandatory.
+
+
+## Independent review correction — external parser disposition
+
+Independent semantic review accepted the first frozen workflow preservation; separate review identified a missing activation path for T008 external diagnostic recovery in the actual Ship/Research Ship/verification/resume consumer chain. Corrected on first frozen `8b20a42cc9088b3833417270e80ce99618bb8267`, tree `b3afa2f8c9a7b8201aeb76d16ef71dc40e58d134`, actual corrected tested pre-report tree `7be4a626dd9dab5d0c38d0d1d84f662c836d794e`.
+
+Canonical static-analysis now links the exact existing [Cargo log comparison (diagnostic only)](../../scripts/README.md#cargo-log-comparison-diagnostic-only) authority, discoverable through the actual workflow and resume links. External parser failure retains the original FAIL, actual independently captured child RC/raw logs and provenance. The optional diagnostic is not native proof; absent compatible valid native receipt, execute the minimum required gate again. No reconstructed receipt, retroactive native PASS, automatic parser retry, mandatory PowerShell on other hosts, or repeat of unrelated successful work. Existing native explicit parser/results-file checks stay separate. The referenced existing heading and fragment were independently resolved locally; no change to scripts or native parser/receipt authority.
+
+Compacted equivalent static-reference prose to add this single link/decision while retaining original cap. Source audit confirms all 11 T006 exact acceptance phrases and 14 relevant T009/T012/T008 authority phrases, including terminal owner result, canceled/failed/stale/incompatible/unknown distinctions, no PID/age reclamation, authorized coordinator recovery, real fresh parser/results-file execution, and original FAIL/no native proof. Exact current scoped link check: four relative links, one heading fragment, zero invalid; no semantic or other workflow edits beyond canonical static reference. Three additional independent omission mutants detect missing diagnostic link, original evidence preservation, and no-native-proof/minimum-gate disposition (27 total phase-local/canonical clauses, 19 omission mutants in one structural selector).
+
+Actual final corrected targeted `cargo test --locked --offline --test eval_contracts -- --exact static_analysis_canonical_contract_and_anti_bloat v299_t021_workflow_activation_and_omission_controls --test-threads=1`: RC0 **2 passed, 0 failed/ignored/measured, 34 filtered**, 0.06s; private incremental eval compile3.96s. Prior first-frozen 8 and final affected6 selector evidence remains historical, not added to these two as distinct current passes. No new Cargo production build or full suite. `cargo fmt --all -- --check` RC0; native strict context RC0, always-on13,567 B/zero warnings, all other caps unchanged from table, static-analysis now **6,499/6,500 B** (3,181 B below actual failing baseline). No runtime token claim.
+
+Current test stdout SHA256 `1fe09f2395cc019fcd273f65240c71d065ddfd899222ce3d97db112d28571c6d`, strict context stdout SHA256 `506fe7dc91454e87a45cb318b0a6a18d8545c070de7b7cd0667b1c92f30340fa`, current link/source audit SHA256 `bc6b706bdc32a279b1dd34cf612ff1f22c5a82c43530d1f7d944cad25993bc75`. Durable correction archive SHA256 `13a4fe27f3f36f8ad3371c0afe150a876a9a780c197ee23fa5e177e63669201b`, 14/14 manifest verified; exact corrected source patch and raw outputs retained. No real ledger/provider mutation or release authority. Independent corrected review pending.
+
+
+## Master Plan v6 reopened HIGH — dirty task vs clean cumulative ledger
+
+Actual independently reviewed cumulative candidate exposed a workflow activation defect: the earlier generic symbolic branch link was reachable before a task commit, so native branch inventory could review only old committed content. Corrected against plan v6 base `b0babc72e75b21985e37d14cd1458b0587d59e1a`, tree `d50454426005159fcdd6253db47552cfd5b68528`, actual corrected tested pre-report tree `315a7bb78d36e268b90600572e810fb8d66cdc20`.
+
+### Native reproduction before editing
+
+Exact existing post-version Linux native binary SHA256 `e50aad15a29e30fc5742b0d57ad78c0910f0d49b429103bb2c4dfb3c9679cd71`, pinned Rust1.100, production source unchanged from T026. Disposable repo only; actual 23 driver commands (Git13 RC0; native7 RC0/3 expected RC2), driver RC0.
+
+- First dirty task with HEAD==base: explicit symbolic branch inventory RC2 EMPTY_DIFF, symbolic ledger init RC2 and no ledger created. Working-tree inventory sees actual src/first.rs; task-specific ledger init RC0 records target_ref=working_tree.
+- After first commit with second dirty task: symbolic cumulative inventory contains first committed path only; working-tree cumulative includes both; task-base working-tree inventory includes only second path. Working tree target reconciliation explicitly requesting symbolic branch RC2 incompatible base/target; original task ledger unchanged SHA256 `eec51525aa9f916db47eea25f0dc3bf6ed3941756fdcb9b618a94ebabe5d1598`.
+- After second actual commit, clean symbolic cumulative ledger independently initialized RC0 SHA256 `6d7da5e82c58107bebfc65515fd785cf77d2a0a0956219cf4a90eac72c7ae4c7`; original task ledger still unchanged. No approval transfer or actual review claim; these are disposable target/lineage checks.
+
+Raw native log SHA256 `1f3b7a02fe9b19a7d4c6182c570137a759e3693ead33f5ffd97e06ea74ffdec8`. No native defect demonstrated; the earlier guidance used the wrong evidence authority.
+
+### Root-cause correction
+
+Canonical review spec distinguishes exact dirty precommit task working-tree snapshot (omit target-ref, use actual task base and owned edits) from clean committed cumulative campaign branch ledger (explicit local symbolic branch and exact integration merge base). Required dirty task ledger is separate, never the cumulative final ledger. Preserve separate task/campaign charges and history; no target switch, relabel, reset, migration or unproved approval transfer. Fresh independent cumulative review where required; exact snapshot-bound updates and exact committed HEAD final policy.
+
+Activate task ledger contract in both Ship fast/normal precommit review and Research Ship G; clean cumulative ledger explicit in Ship Finalize, Research Ship gate links task/cumulative selection. Small and large review strategy init routes use canonical authority; preserve required small-scope preflight and explicit native init/resume command. No mandatory new ledger for eligible ledger-free work. Static analysis/parser diagnostic activation unchanged. Public report now removes two private evidence-file IDs only, preserving historical archive hashes and outcomes.
+
+### Exact targeted evidence
+
+Native structural RED on unchanged workflow after adding route/lineage assertions: RC101 0P/1F, 35 filtered, eleven missing bindings; SHA256 `00be2b405ebeb2fb9753747c6f2a2d12ffde0e5082d4bf480d048355800cdea5`. Existing small required-ledger contract also RC101 on baseline (required preflight/init/resume wording accidentally lost): SHA256 `4ec5318c0ade039fd92d0456043ea964085a13790ff39e7fe07da193673266ae`. Existing test retained, actual route restored.
+
+First corrected pinned eval run 5/6 PASS incl original small required-ledger contract, one failure only because immutable literal target sentence capitalization no longer matched original invariant phrase. Restored exact wording without weakening immutable policy. Raw SHA256 `d6af257fefd48dae0ff6829ef96a255a1a04190602e4aea310ebc85e790ab1e7`. Exact final affected rerun RC0: structural activation 1/1 (35 filtered, 0.02s), native review-convergence 2/2 (73 filtered, 23.90s), both no fail/ignored/measured. Exact selectors v299_t021_workflow_activation_and_omission_controls, v245_review_target_and_snapshot_identity_a01_to_a08, v245_r02_working_tree_evidence_cannot_certify_defective_committed_head. Pinned private max2 target, baseline compile1m06s, incremental final11.80s; no full suite. Structural selector now includes six additional omission controls for dirty scope, working-tree authority, clean cumulative symbolic authority, separate accounting, no unproved approval transfer and committed Finalize binding. Original parser/ownership omission controls retained. Prior unaffected successful selectors not added to final as distinct passes.
+
+Final raw SHA256 `49c21cbc15b6ea93253906fd1c14082161e37abcd2b8f8d234f776ac5d360e0d`. Native strict context RC0 13,567 B, zero warnings (raw `787af8790c37a0423e88964d38ad2a14dd753c02d3651d742c003b59565bdbe7`); formatting RC0; git diff --check clean. Scoped link audit 66 relative links/18 fragments zero invalid, static parser activation unchanged; Ship9482/9500, Research Ship9407/9500, strategy5199/5200, static6499/6500. No cap increase, always-on growth, production or Cargo changes. Raw link audit SHA256 `0a765a1bf8d7b174eda484a8ae2e16ababe724d39729a900a94354d3b031f6a7`.
+
+Durable external archive SHA256 `2d19abf4f9b7043bfb9b67dd5abd5b20e3f31135db06dc0b2c81bc2539c98219`, 31/31 manifest verified, pre-report tree and exact source patch and raw disposable evidence preserved. Independent corrected review pending; no real campaign ledger or release authority.

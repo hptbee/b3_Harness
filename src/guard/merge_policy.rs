@@ -1277,6 +1277,66 @@ fn merge_base_sha(root: &Path, a: &str, b: &str) -> Result<(i32, String), B3Erro
     ))
 }
 
+// PR_READY is an observation, never merge authorization. Keep the historical
+// prefix/exit code, and render only data already acquired by that gate path.
+fn pr_ready_token(raw: &str) -> &str {
+    if raw.is_empty()
+        || raw.len() > 256
+        || has_control_chars(raw)
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('=')
+    {
+        "UNKNOWN"
+    } else {
+        raw
+    }
+}
+
+fn pr_ready_target_anchor<'a>(
+    explicit_ref: &'a str,
+    explicit_branch: &'a str,
+    bound_base: &str,
+    trunk_ref: &'a str,
+    trunk_sha: &str,
+) -> &'a str {
+    if bound_base.is_empty() {
+        ""
+    } else if !explicit_ref.is_empty() {
+        explicit_ref
+    } else if !explicit_branch.is_empty() {
+        explicit_branch
+    } else if bound_base == trunk_sha {
+        trunk_ref
+    } else {
+        ""
+    }
+}
+
+fn pr_ready_local(
+    target_anchor: &str,
+    target_sha: &str,
+    head_ref: &str,
+    head_sha: &str,
+    require_ci: bool,
+    receipt_supplied: bool,
+) -> B3Error {
+    let local_ci = if require_ci || receipt_supplied {
+        "VALIDATED"
+    } else {
+        "NOT_REQUIRED"
+    };
+    fail(
+        format!(
+            "PR_READY: auto_merge=disabled mode=local provider=NOT_CHECKED target_anchor={} target_sha={} head_ref={} head_sha={} hosted_ci=NOT_CHECKED mergeable=NOT_CHECKED local_ci_required={require_ci} local_ci={local_ci} merge_authority=NOT_GRANTED",
+            pr_ready_token(target_anchor),
+            pr_ready_token(target_sha),
+            pr_ready_token(head_ref),
+            pr_ready_token(head_sha),
+        ),
+        2,
+    )
+}
+
 /// Executes `b3 guard merge-policy-check`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -2464,7 +2524,24 @@ pub fn run(
             {
                 return Err(fail("MERGE_BLOCKED: invalid_ledger_path", 1));
             }
-            return Err(fail("PR_READY: auto_merge=disabled", 2));
+            return Err(fail(
+                format!(
+                    "PR_READY: auto_merge=disabled mode=github provider=READBACK pr={}#{} target_ref={} target_sha={} head_ref={} head_sha={} hosted_ci_required={eff_req_ci} hosted_ci={} mergeable={} local_ci=NOT_CHECKED merge_authority=NOT_GRANTED",
+                    pr_ready_token(f_get("base_repo")),
+                    pr_ready_token(pr_num_trim),
+                    pr_ready_token(gh_base_ref),
+                    pr_ready_token(resolved_base_sha),
+                    pr_ready_token(f_get("head_ref")),
+                    pr_ready_token(&live_head_sha),
+                    pr_ready_token(gh_ci),
+                    match f_get("mergeable") {
+                        "true" => "true",
+                        "false" => "false",
+                        _ => "UNKNOWN",
+                    },
+                ),
+                2,
+            ));
         }
 
         let gh_led_obj =
@@ -2535,7 +2612,20 @@ pub fn run(
                     require_ci,
                 )?;
             }
-            return Err(fail("PR_READY: auto_merge=disabled", 2));
+            return Err(pr_ready_local(
+                pr_ready_target_anchor(
+                    eff_target_ref_arg,
+                    target_br_trim,
+                    &req_base_sha,
+                    &canon_trunk.sym_full,
+                    &canon_trunk.sha,
+                ),
+                &req_base_sha,
+                &cur_sym_full,
+                &live_head_sha,
+                require_ci,
+                !receipt_path.trim().is_empty(),
+            ));
         }
 
         let bt = base_sha.trim();
@@ -2704,8 +2794,21 @@ pub fn run(
         if need_ledger_for_review && opt_led_obj.is_none() {
             return Err(fail(format!("MERGE_BLOCKED: review_status={rev_st}"), 1));
         }
-        let _ = resolved_local_base;
-        return Err(fail("PR_READY: auto_merge=disabled", 2));
+        let bound_base = resolved_local_base.as_deref().unwrap_or("");
+        return Err(pr_ready_local(
+            pr_ready_target_anchor(
+                eff_target_ref_arg,
+                target_br_trim,
+                bound_base,
+                &canon_trunk.sym_full,
+                &canon_trunk.sha,
+            ),
+            bound_base,
+            &cur_sym_full,
+            &live_head_sha,
+            require_ci,
+            !receipt_path.trim().is_empty(),
+        ));
     }
 
     // auto_merge == 'authorized' without -PrNumber (or with -LocalOnly)
@@ -2915,7 +3018,21 @@ pub fn run(
                 eff_req_ci,
             )?;
         }
-        return Err(fail("PR_READY: auto_merge=disabled", 2));
+        let bound_base = req_base_opt.as_deref().unwrap_or("");
+        return Err(pr_ready_local(
+            pr_ready_target_anchor(
+                eff_target_ref_arg,
+                target_br_trim,
+                bound_base,
+                &eff_auth_sym_full,
+                &eff_auth_sha,
+            ),
+            bound_base,
+            &cur_sym_full,
+            &live_head_sha,
+            eff_req_ci,
+            !receipt_path.trim().is_empty(),
+        ));
     }
 
     let mut target_sym_full = String::new();

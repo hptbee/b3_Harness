@@ -14229,6 +14229,40 @@ fn post101_a07_controls_assigned_worker_readonly_and_idle_completed_worktree_reu
         .0,
         0
     );
+    // The idle historical run may not acquire verification work while this
+    // worktree is legitimately reserved to the delegated writer.
+    let marker = h.tmp.path.join("reserved-worktree-child");
+    let marker_s = marker.to_string_lossy().replace('\\', "/");
+    let probe_cmd = if cfg!(windows) {
+        format!(
+            "New-Item -ItemType File -Path '{}' | Out-Null",
+            marker_s.replace('\'', "''")
+        )
+    } else {
+        format!("touch '{}'", marker_s.replace('\'', "'\\''"))
+    };
+    let old_receipt = old_dir.join("evidence/historical.verify");
+    let (blocked_rc, blocked_out, blocked_err) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        wt_idle.to_str().unwrap(),
+        "--scope",
+        "full",
+        "--verify-cmd",
+        &probe_cmd,
+        "--receipt-path",
+        old_receipt.to_str().unwrap(),
+        "--reuse-from",
+        "auto",
+    ]);
+    assert_ne!(blocked_rc, 0, "{blocked_out} {blocked_err}");
+    assert!(
+        format!("{blocked_out} {blocked_err}").contains("actively reserved by dispatch"),
+        "{blocked_out} {blocked_err}"
+    );
+    assert!(!marker.exists(), "denied verification did not execute");
+    assert!(!old_receipt.exists());
     let (c_idle, o_idle, e_idle) = h.verify_task(&wt_idle, "T002", "echo ok", "src/b.rs");
     assert_eq!(
         c_idle, 0,
@@ -23101,5 +23135,717 @@ fn pr102_r5_sibling_lifecycle_research_reuse_paths_and_peer_worktree_spool() {
     assert!(
         format!("{out} {err}").contains("VERIFY_INPUT_MUTATED:"),
         "expected VERIFY_INPUT_MUTATED: {out} {err}"
+    );
+}
+
+#[test]
+fn v299_t009_active_claim_resume_visibility() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let h = RunHarness::new("ri-t009", "ship");
+    let base = h.head_sha();
+    h.write_plan(&ship_plan(
+        "Verification coordination",
+        "1",
+        &[("T001", "", "src/t1.rs", "t1")],
+    ));
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&base, "1"),
+        pending_row(
+            "T001",
+            &h.repo_str(),
+            &base,
+            "src/t1.rs",
+            &h.task_fp("T001")
+        )
+    ));
+    const ATTENTION: &str = "verification-coordination:RUNNING_OR_ABANDONED";
+    let claim = h
+        .run_dir
+        .join(format!(".verify-active-{}.lock", "a".repeat(64)));
+    let token = "b3-verify-active-v1:1:1.1";
+    let inspect = || {
+        let (rc, out, err) = h.run_check_extra(&h.repo, &[]);
+        assert_eq!(rc, 2, "{out}\n{err}");
+        assert!(out.contains(ATTENTION), "{out}\n{err}");
+        let (rc, _, out) = h.run_check_json(&[]);
+        assert_eq!(rc, 2, "{out}");
+        assert!(out.contains(ATTENTION), "{out}");
+        for args in [&[][..], &["--format", "json"][..]] {
+            let (rc, out, err) = h.run_resume(args);
+            assert_eq!(rc, 2, "{out}\n{err}");
+            assert!(out.contains(ATTENTION), "{out}\n{err}");
+            assert!(!out.contains("b3-verify-active-v1:"), "{out}");
+        }
+    };
+    write_lf(&claim, token);
+    inspect();
+    assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    inspect();
+    // An unclaimed run with retained verification work must not advertise
+    // adoption authority. Read-only checking leaves the owner state untouched.
+    let current_dir = h
+        .run_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("current");
+    let pointer = fs::read_dir(&current_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pointer_bytes = fs::read(&pointer).unwrap();
+    fs::remove_file(&pointer).unwrap();
+    let (_, unclaimed, output) = h.run_check_json(&["--run-id", &h.run_id]);
+    assert_eq!(json_bool(&unclaimed, "can_adopt"), Some(false), "{output}");
+    assert!(!pointer.exists());
+    assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    fs::write(&pointer, pointer_bytes).unwrap(); // restore the disposable owner
+    fs::remove_file(&claim).unwrap();
+    let (_, available, output) = h.run_check_json(&[]);
+    assert_eq!(json_bool(&available, "can_adopt"), Some(true), "{output}");
+    let (_, out, _) = h.run_check_extra(&h.repo, &[]);
+    assert!(!out.contains(ATTENTION), "{out}");
+
+    // A real owner waits on an explicit release marker. No timing-only overlap.
+    let marker = h.tmp.path.join("verify-start");
+    let release = h.tmp.path.join("verify-release");
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"go");
+        }
+    }
+    let _release = ReleaseOnDrop(&release);
+    let m = marker.to_string_lossy().replace('\\', "/");
+    let g = release.to_string_lossy().replace('\\', "/");
+    let cmd = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(90); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; Write-Output 'ok'", m.replace('\'', "''"), g.replace('\'', "''"), g.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 4500 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok", m.replace('\'', "'\\''"), g.replace('\'', "'\\''"), g.replace('\'', "'\\''"))
+    };
+    let receipt = h.run_dir.join("evidence/owner.verify");
+    let spawn = |receipt: &Path| {
+        Command::new(common::b3_bin())
+            .args([
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &h.repo_str(),
+                "--verify-cmd",
+                &cmd,
+                "--receipt-path",
+                receipt.to_str().unwrap(),
+                "--scope",
+                "full",
+                "--reuse-from",
+                "auto",
+                "--timeout-ms",
+                "120000",
+            ])
+            .env("B3_STATE_DIR", &h.state_dir)
+            .env("B3_HOME", RunHarness::b3_home_str())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut owner = spawn(&receipt);
+    let start = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && start.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.exists() && owner.try_wait().unwrap().is_none(),
+        "owner did not reach barrier"
+    );
+    assert!(!receipt.exists(), "active work cannot create PASS receipt");
+    inspect();
+    assert!(
+        owner.try_wait().unwrap().is_none(),
+        "owner exited before release"
+    );
+    write_lf(&release, "go");
+    let output = owner.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let (_, out, _) = h.run_check_extra(&h.repo, &[]);
+    assert!(!out.contains(ATTENTION), "{out}");
+    let reused = spawn(&h.run_dir.join("evidence/reused.verify"))
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        reused.status.success()
+            && String::from_utf8_lossy(&reused.stdout).contains("VERIFY_REUSED"),
+        "{reused:?}"
+    );
+
+    write_lf(&claim, "malformed");
+    let (rc, out, err) = h.run_check_extra(&h.repo, &[]);
+    assert_ne!(rc, 0, "{out}\n{err}");
+    assert!(
+        format!("{out}\n{err}").contains("malformed active verification claim"),
+        "{out}\n{err}"
+    );
+    assert_eq!(fs::read_to_string(&claim).unwrap(), "malformed");
+}
+
+#[test]
+fn v299_t009_active_claim_retains_current_adoption_and_prune() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let h = RunHarness::new("t009-retention", "ship");
+    let base = h.head_sha();
+    let head = h.commit_file("src/a.rs", "pub fn a() {}\n", "fixture scope");
+    let root = h.repo_str();
+    let plan = ship_plan("Retention", "1", &[("T001", "", "src/a.rs", "a")]);
+    h.write_plan(&plan);
+    let fp = h.task_fp("T001");
+    let mark_pass = |rid: &str, dir: &Path| {
+        write_lf(&dir.join("master-plan.md"), &plan);
+        let receipt = dir.join("evidence/old.verify");
+        let (rc, out, err) = h.b3(&[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &root,
+            "--verify-cmd",
+            "echo ok",
+            "--scope",
+            "full",
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+        ]);
+        assert_eq!(rc, 0, "{out} {err}");
+        let header = h
+            .progress_header(&base, "1")
+            .replace(&format!("run_id: {}", h.run_id), &format!("run_id: {rid}"))
+            .replace("run_status: running", "run_status: PASS");
+        write_lf(
+            &dir.join("progress.md"),
+            &format!(
+                "{header}{}",
+                progress_row(
+                    "T001",
+                    "completed",
+                    "SHARED_DISJOINT_WRITES",
+                    &root,
+                    &base,
+                    "src/a.rs",
+                    &head,
+                    receipt.to_str().unwrap(),
+                    "PASS",
+                    "integrated",
+                    &fp,
+                    "none",
+                    "none",
+                    "none"
+                )
+            ),
+        );
+    };
+    mark_pass(&h.run_id, &h.run_dir);
+    let (held_id, held_dir) =
+        RunHarness::create_run(&h.repo, &h.state_dir, "ship", "held-retention");
+    mark_pass(&held_id, &held_dir);
+    let peer = h.tmp.path.join("t009-disjoint-peer");
+    git_in(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "t009-disjoint",
+            peer.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let marker = h.tmp.path.join("t009-retention-start");
+    let release = h.tmp.path.join("t009-retention-release");
+    let m = marker.to_string_lossy();
+    let g = release.to_string_lossy();
+    let command = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; echo ok",m.replace('\'', "''"),g.replace('\'', "''"),g.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \\\"$i\\\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok",m.replace('\'', "'\\''"),g.replace('\'', "'\\''"),g.replace('\'', "'\\''")).replace("\\\"", "\"")
+    };
+    let receipt = held_dir.join("evidence/owner.verify");
+    let mut owner = Command::new(common::b3_bin())
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &root,
+            "--verify-cmd",
+            &command,
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--reuse-from",
+            "auto",
+            "--timeout-ms",
+            "90000",
+        ])
+        .env("B3_STATE_DIR", &h.state_dir)
+        .env("B3_HOME", RunHarness::b3_home_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && started.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !marker.exists() || owner.try_wait().unwrap().is_some() {
+        write_lf(&release, "go");
+        panic!(
+            "owner missed barrier: {:?}",
+            owner.wait_with_output().unwrap()
+        );
+    }
+    let pointer = fs::read_dir(held_dir.parent().unwrap().parent().unwrap().join("current"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pointer_before = fs::read(&pointer).unwrap();
+    let same = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &held_id,
+        "--set-current",
+    ]);
+    let same_pointer_unchanged = fs::read(&pointer).unwrap() == pointer_before;
+    let cross = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "cross-held",
+    ]);
+    let replacement = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--slug",
+        "replace-held",
+    ]);
+    let disjoint = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        peer.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "disjoint-held",
+    ]);
+    let adoption = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &h.run_id,
+        "--set-current",
+    ]);
+    let prune = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+    let retained = held_dir.exists();
+    write_lf(&release, "go");
+    let terminal = owner.wait_with_output().unwrap();
+    assert_eq!(
+        same.0, 0,
+        "same current adoption changes no ownership: {same:?}"
+    );
+    assert!(
+        same_pointer_unchanged,
+        "same current adoption changed pointer bytes"
+    );
+    assert_ne!(cross.0, 0, "cross namespace admitted held run: {cross:?}");
+    assert_ne!(replacement.0, 0, "replaced held owner: {replacement:?}");
+    assert_eq!(
+        disjoint.0, 0,
+        "known disjoint peer falsely blocked: {disjoint:?}"
+    );
+    assert_ne!(adoption.0, 0, "adopted other run while held: {adoption:?}");
+    assert_eq!(prune.0, 0, "prune: {prune:?}");
+    assert!(
+        retained && terminal.status.success() && receipt.exists(),
+        "owner must finish: {terminal:?}"
+    );
+    // Valid abandoned reservation is still protected; malformed is fail-closed.
+    let claim = held_dir.join(format!(".verify-active-{}.lock", "a".repeat(64)));
+    // A legacy pointer lacks the explicit owner identity needed for idempotent
+    // same-run adoption of a retained claim. Do not rewrite it as a new owner.
+    let explicit_pointer = fs::read(&pointer).unwrap();
+    write_lf(&claim, "b3-verify-active-v1:1:1.1");
+    write_lf(&pointer, &format!("{held_id}\n"));
+    let legacy_pointer = fs::read(&pointer).unwrap();
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &held_id,
+        "--set-current",
+    ]);
+    assert_ne!(rc, 0, "ambiguous active legacy adoption: {o} {e}");
+    assert_eq!(fs::read(&pointer).unwrap(), legacy_pointer);
+    assert_eq!(
+        fs::read_to_string(&claim).unwrap(),
+        "b3-verify-active-v1:1:1.1"
+    );
+    write_lf(
+        &pointer,
+        &format!("{held_id}\nworktree_root=relative-invalid\n"),
+    );
+    let unsafe_pointer = fs::read(&pointer).unwrap();
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "unsafe-owner",
+    ]);
+    assert_ne!(rc, 0, "unsafe active owner cross admission: {o} {e}");
+    assert_eq!(fs::read(&pointer).unwrap(), unsafe_pointer);
+    assert_eq!(
+        fs::read_to_string(&claim).unwrap(),
+        "b3-verify-active-v1:1:1.1"
+    );
+    fs::write(&pointer, explicit_pointer).unwrap(); // disposable witness restoration.
+                                                    // Two current pointers naming the same claimed run with distinct actual
+                                                    // roots are ambiguous: neither root may be selected by map iteration order.
+    let research_current = held_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("research-ship/current");
+    let peer_pointer = fs::read_dir(research_current)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let duplicate = pointer
+        .parent()
+        .unwrap()
+        .join(peer_pointer.file_name().unwrap());
+    assert!(!duplicate.exists());
+    write_lf(
+        &duplicate,
+        &format!("{held_id}\nworktree_root={}\n", peer.to_string_lossy()),
+    );
+    let duplicate_bytes = fs::read(&duplicate).unwrap();
+    let owner_bytes = fs::read(&pointer).unwrap();
+    for target in [&h.repo, &peer] {
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            target.to_str().unwrap(),
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "duplicate-owner",
+        ]);
+        assert_ne!(rc, 0, "ambiguous duplicate owner admission: {o} {e}");
+        assert_eq!(fs::read(&pointer).unwrap(), owner_bytes);
+        assert_eq!(fs::read(&duplicate).unwrap(), duplicate_bytes);
+        assert_eq!(
+            fs::read_to_string(&claim).unwrap(),
+            "b3-verify-active-v1:1:1.1"
+        );
+    }
+    fs::remove_file(&duplicate).unwrap(); // disposable ambiguity cleanup only.
+    for token in ["b3-verify-active-v1:1:1.1", "malformed"] {
+        write_lf(&claim, token);
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &root,
+            "--slug",
+            "blocked-claim",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &root,
+            "--namespace",
+            "research-ship",
+            "--slug",
+            "cross-claim",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    }
+    fs::remove_file(&claim).unwrap(); // disposable test cleanup only, not recovery.
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        &root,
+        "--slug",
+        "normal-after",
+    ]);
+    assert_eq!(rc, 0, "no-claim normal replacement: {o} {e}");
+    // Non-current PASS run with abandoned/malformed claim cannot be pruned
+    // or adopted into a new current pointer. Existing owner receipt survives.
+    let new_pointer = fs::read(&pointer).unwrap();
+    let receipt_bytes = fs::read(&receipt).unwrap();
+    for token in ["b3-verify-active-v1:1:1.1", "malformed"] {
+        write_lf(&claim, token);
+        let (rc, o, e) = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+        assert_eq!(rc, 0, "{o} {e}");
+        assert!(held_dir.exists());
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            &root,
+            "--run-id",
+            &held_id,
+            "--set-current",
+        ]);
+        assert_ne!(rc, 0, "{o} {e}");
+        assert_eq!(fs::read(&pointer).unwrap(), new_pointer);
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+        assert_eq!(fs::read_to_string(&claim).unwrap(), token);
+    }
+    fs::remove_file(&claim).unwrap(); // disposable test cleanup only.
+    let (rc, o, e) = h.b3(&["guard", "prune", "--repo-root", &root, "--keep", "0"]);
+    assert_eq!(rc, 0, "normal prune: {o} {e}");
+    assert!(
+        !held_dir.exists(),
+        "idle non-current PASS run can be pruned"
+    );
+}
+
+#[test]
+fn v299_f09_task_bound_final_verification_receipt() {
+    let h = RunHarness::new("v299-f09-binding", "ship");
+    let head = h.commit_file("src/proof.rs", "pub fn proof() {}\n", "proof input");
+    h.write_plan(&ship_plan(
+        "Technical proof",
+        "1",
+        &[("T027", "", "src/proof.rs", "Validate exact source")],
+    ));
+    let fp = h.task_fp("T027");
+    let root = h.repo_str();
+    let (c, o, e) = h.dispatch_record(
+        "T027",
+        "parent-verify",
+        "1",
+        &fp,
+        "SHARED_READ_ONLY",
+        &h.repo,
+        "",
+        "src/proof.rs",
+    );
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(o.contains("attempt_id=T027#1"), "{o}");
+    let receipt = h.receipt_path("T027");
+    let cmd = if cfg!(windows) {
+        "1..2500 | ForEach-Object { 'proof-marker' }"
+    } else {
+        "i=0; while [ \"$i\" -lt 2500 ]; do echo proof-marker; i=$((i+1)); done"
+    };
+    let (c, o, e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &root,
+        "--task-id",
+        "T027",
+        "--attempt-id",
+        "T027#1",
+        "--scope",
+        "full",
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &receipt,
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let raw = fs::read_to_string(&receipt).unwrap();
+    for field in [
+        "task_id=T027",
+        "log_owner=T027",
+        "attempt_id=T027#1",
+        &format!("run_id={}", h.run_id),
+        &format!("head_sha={head}"),
+    ] {
+        assert!(
+            raw.lines().any(|line| line == field),
+            "missing {field}: {raw}"
+        );
+    }
+    let (c, o, e) = h.b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        &root,
+        "--receipt-path",
+        &receipt,
+        "--expected-scope",
+        "full",
+        "--expected-cmd",
+        cmd,
+        "--target-commit-sha",
+        &head,
+        "--attempt-id",
+        "T027#1",
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let (c, o, e) = h.dispatch_exit("T027", "parent-verify", true, "completed");
+    assert_eq!(c, 0, "{o}\n{e}");
+}
+
+#[test]
+fn v299_f08_linked_worktree_verification_reserves_actual_root() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let h = RunHarness::new("f08-execution-root", "ship");
+    let base = h.commit_file("src/proof.rs", "pub fn proof() {}\n", "seed proof");
+    h.write_plan(&ship_plan(
+        "Historical ownership",
+        "1",
+        &[("T001", "", "src/proof.rs", "Proof")],
+    ));
+    h.write_progress(&h.progress_header(&base, "1"));
+    let pointer = fs::read_dir(
+        h.run_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("current"),
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+    .path();
+    fs::remove_file(pointer).unwrap(); // disposable missing-pointer fixture
+    let peer = h.tmp.path.join("peer");
+    git_in(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "f08-peer",
+            peer.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let marker = h.tmp.path.join("started");
+    let release = h.tmp.path.join("release");
+    let m = marker.to_string_lossy();
+    let r = release.to_string_lossy();
+    let command = if cfg!(windows) {
+        format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; echo ok",m.replace('\'', "''"),r.replace('\'', "''"),r.replace('\'', "''"))
+    } else {
+        format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok",m.replace('\'', "'\\''"),r.replace('\'', "'\\''"),r.replace('\'', "'\\''"))
+    };
+    let receipt = h.run_dir.join("evidence/owner.verify");
+    let mut owner = Command::new(common::b3_bin())
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            peer.to_str().unwrap(),
+            "--verify-cmd",
+            &command,
+            "--receipt-path",
+            receipt.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--timeout-ms",
+            "90000",
+        ])
+        .env("B3_STATE_DIR", &h.state_dir)
+        .env("B3_HOME", RunHarness::b3_home_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && started.elapsed() < Duration::from_secs(40)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !marker.exists() || owner.try_wait().unwrap().is_some() {
+        write_lf(&release, "go");
+        panic!(
+            "owner missed barrier: {:?}",
+            owner.wait_with_output().unwrap()
+        );
+    }
+    let blocked = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        peer.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "peer",
+    ]);
+    let disjoint = h.b3(&[
+        "guard",
+        "new-run",
+        "--repo-root",
+        h.repo.to_str().unwrap(),
+        "--namespace",
+        "research-ship",
+        "--slug",
+        "historical",
+    ]);
+    write_lf(&release, "go");
+    let done = owner.wait_with_output().unwrap();
+    assert_ne!(
+        blocked.0, 0,
+        "actual execution worktree admitted: {blocked:?}"
+    );
+    assert_eq!(
+        disjoint.0, 0,
+        "historical but disjoint worktree blocked: {disjoint:?}"
+    );
+    assert!(
+        done.status.success() && receipt.exists(),
+        "terminal publication failed: {done:?}"
     );
 }

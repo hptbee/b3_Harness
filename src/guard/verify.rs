@@ -436,6 +436,8 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
     let leaf = low.rsplit('/').next().unwrap_or("");
     if low == ".cargo/config.toml"
         || low.ends_with("/.cargo/config.toml")
+        || low == ".cargo/config"
+        || low.ends_with("/.cargo/config")
         || ((low.starts_with(".github/workflows/") || low.contains("/.github/workflows/"))
             && (low.ends_with(".yml") || low.ends_with(".yaml")))
         || ((low.starts_with(".b3/") || low.contains("/.b3/"))
@@ -460,9 +462,10 @@ pub(crate) fn is_dependency_or_config_manifest(path: &str) -> bool {
 
 fn manifest_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::with_capacity(
-        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 7,
+        MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len() + 8,
     );
     specs.push(":(icase,glob)**/.cargo/config.toml".to_string());
+    specs.push(":(icase,glob)**/.cargo/config".to_string());
     specs.push(":(icase,glob)**/.github/workflows/**/*.yml".to_string());
     specs.push(":(icase,glob)**/.github/workflows/**/*.yaml".to_string());
     specs.push(":(icase,glob)**/.b3/config.toml".to_string());
@@ -3356,6 +3359,25 @@ fn test_verify_receipt_inner(
                 );
             }
         };
+    // Native parser provenance is optional for historical receipts, but if
+    // present it must be canonical, attached to actual PASS case proof, and
+    // consistent with the fixed Node runner label. Neutral reports choose
+    // their own runner label; that label alone is not parser provenance.
+    if let Some(raw) = kv.get("proven_cases_parser") {
+        let valid = TestResultsFormat::parse(raw).is_some_and(|parser| {
+            parser.as_str() == raw
+                && parsed_status.is_pass()
+                && parsed_proven_cases
+                    .as_ref()
+                    .is_some_and(|cases| !cases.is_empty())
+                && (parser != TestResultsFormat::NodeTestEvents
+                    || kv.get("proven_cases_format").map(String::as_str)
+                        == Some(TestResultsFormat::NodeTestEvents.as_str()))
+        });
+        if !valid {
+            return fail_res(1, "VERIFY_CORRUPT: invalid proven_cases_parser".to_string());
+        }
+    }
     if !valid_timestamp_utc(&kv["timestamp_utc"]) {
         return fail_res(1, "VERIFY_CORRUPT: invalid timestamp_utc".to_string());
     }
@@ -6963,6 +6985,439 @@ impl Drop for ExplicitResultsFileLock {
     }
 }
 
+/// Identity of an opt-in coordinated execution, not a receipt fingerprint. No
+/// raw command, environment value, or path is persisted in the claim.
+#[allow(clippy::too_many_arguments)]
+fn verify_execution_claim_key(
+    repo_root: &Path,
+    snapshot: &PreVerifySnapshot,
+    verify_cmd: &str,
+    scope: &str,
+    ignored: &[String],
+    timeout_ms: Option<u64>,
+    required: &[RequiredTestCase],
+    case_opts: &VerifyCaseOptions<'_>,
+) -> Result<String, B3Error> {
+    let mut hasher = crate::fs::Sha256Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    // Length-framed ordered fields avoid separator ambiguities, including
+    // non-Unicode environment values. The key is only comparable on this host.
+    part(b"b3-verify-active-v1");
+    let root = std::fs::canonicalize(repo_root).map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot identify execution worktree: {e}"),
+            1,
+        )
+    })?;
+    part(root.as_os_str().as_encoded_bytes());
+    part(snapshot.fp.head_sha.as_bytes());
+    part(snapshot.fp.tree_hash.as_bytes());
+    part(snapshot.fp.paths_csv.as_bytes());
+    part(&[u8::from(snapshot.is_clean), u8::from(snapshot.cfg_tracked)]);
+    part(&[match snapshot.cfg_mode {
+        IgnoredB3ConfigMode::NonOrchestrationCanonical => 0,
+        IgnoredB3ConfigMode::ExactBytes => 1,
+    }]);
+    if let Some((path, entry)) = &snapshot.ignored_cfg {
+        part(&[1]);
+        part(path.as_bytes());
+        part(entry.as_bytes());
+    } else {
+        part(&[0]);
+    }
+    part(&(snapshot.cached_all.len() as u64).to_le_bytes());
+    for (path, entry) in &snapshot.cached_all {
+        part(path.as_bytes());
+        part(entry.as_bytes());
+    }
+    for paths in [
+        &snapshot.fp.unstaged_in_scope,
+        &snapshot.fp.unstaged_manifests,
+    ] {
+        part(&(paths.len() as u64).to_le_bytes());
+        for path in paths {
+            part(path.as_bytes());
+        }
+    }
+    part(verify_cmd.as_bytes());
+    part(scope.as_bytes());
+    part(&(ignored.len() as u64).to_le_bytes());
+    for path in ignored {
+        part(path.as_bytes());
+    }
+    part(&[u8::from(timeout_ms.is_some())]);
+    part(&timeout_ms.unwrap_or_default().to_le_bytes());
+    part(&(required.len() as u64).to_le_bytes());
+    for case in required {
+        part(case.canonical_id().as_bytes());
+    }
+    part(case_opts.test_results_format.trim().as_bytes());
+    part(case_opts.test_results_file.trim().as_bytes());
+    part(compute_verify_env_hash().as_bytes());
+    // The receipt's selected environment keys remain unchanged. Active
+    // coordination is narrower: distinguish every inherited environment value,
+    // not just the keys which native receipt freshness understands.
+    let mut env: Vec<_> = std::env::vars_os().collect();
+    env.sort();
+    part(&(env.len() as u64).to_le_bytes());
+    for (key, value) in env {
+        part(key.as_os_str().as_encoded_bytes());
+        part(value.as_os_str().as_encoded_bytes());
+    }
+    // Identify the actual native runner location/build metadata. This is not
+    // authentication of arbitrary subprocesses or external mutable inputs.
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| {
+            fail(
+                format!("VERIFY_RUN_FAIL: cannot identify execution runner: {e}"),
+                1,
+            )
+        })?;
+    let meta = std::fs::metadata(&exe).map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot inspect execution runner: {e}"),
+            1,
+        )
+    })?;
+    let modified = meta.modified().map_err(|e| {
+        fail(
+            format!("VERIFY_RUN_FAIL: cannot inspect execution runner time: {e}"),
+            1,
+        )
+    })?;
+    part(exe.as_os_str().as_encoded_bytes());
+    part(env!("CARGO_PKG_VERSION").as_bytes());
+    part(&meta.len().to_le_bytes());
+    part(format!("{modified:?}").as_bytes());
+    Ok(hasher.finalize_hex())
+}
+
+const ACTIVE_CLAIM_PREFIX: &str = ".verify-active-";
+const DESTINATION_CLAIM_PREFIX: &str = ".verify-dest-";
+
+pub(crate) fn is_verification_claim_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(ACTIVE_CLAIM_PREFIX) || lower.starts_with(DESTINATION_CLAIM_PREFIX)
+}
+
+fn verification_claim_owner(s: &str) -> Option<Option<&str>> {
+    let (token, owner) = if let Some((token, owner)) = s.split_once("\nroot=") {
+        if !super::paths::is_safe_abs_worker_root(owner) {
+            return None;
+        }
+        (token, Some(owner))
+    } else {
+        (s, None)
+    };
+    let prefix = if owner.is_some() {
+        "b3-verify-active-v2:"
+    } else {
+        "b3-verify-active-v1:"
+    };
+    let (nanos, suffix) = token.strip_prefix(prefix)?.split_once(':')?;
+    (nanos.parse::<u128>().is_ok()
+        && suffix
+            .split_once('.')
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()))
+    .then_some(owner)
+}
+
+fn valid_active_claim_token(s: &str) -> bool {
+    verification_claim_owner(s).is_some()
+}
+
+/// Read-only run-local observations, not evidence of PID liveness or task
+/// completion. The token digest participates in snapshot consistency only.
+pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, String)>, B3Error> {
+    Ok(read_verification_claims(run_dir)?
+        .into_iter()
+        .map(|(name, digest, _)| (name, digest))
+        .collect())
+}
+
+pub(crate) fn active_verification_roots(run_dir: &Path) -> Result<Vec<Option<String>>, B3Error> {
+    Ok(read_verification_claims(run_dir)?
+        .into_iter()
+        .map(|(_, _, root)| root)
+        .collect())
+}
+
+type VerificationClaim = (String, String, Option<String>);
+
+fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3Error> {
+    const MAX_CLAIMS: usize = 4096;
+    if !is_safe_existing_nonlink_dir(run_dir) {
+        return Err(fail(
+            "RUN_CHECK_FAIL: unsafe active verification claim directory",
+            2,
+        ));
+    }
+    let invalid = || {
+        fail(
+            "RUN_CHECK_FAIL: unsafe or malformed active verification claim",
+            2,
+        )
+    };
+    let entries = std::fs::read_dir(run_dir).map_err(|_| {
+        fail(
+            "RUN_CHECK_FAIL: cannot inspect active verification claims",
+            2,
+        )
+    })?;
+    let mut claims = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| invalid())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let lower_name = name.to_ascii_lowercase();
+        let prefix = if lower_name.starts_with(ACTIVE_CLAIM_PREFIX) {
+            ACTIVE_CLAIM_PREFIX
+        } else if lower_name.starts_with(DESTINATION_CLAIM_PREFIX) {
+            DESTINATION_CLAIM_PREFIX
+        } else {
+            continue;
+        };
+        name.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(".lock"))
+            .filter(|s| {
+                is_hex64_lower(s)
+                    || (prefix == DESTINATION_CLAIM_PREFIX
+                        && s.split_once('-').is_some_and(|(path, attempt)| {
+                            is_hex64_lower(path) && is_hex64_lower(attempt)
+                        }))
+            })
+            .ok_or_else(invalid)?;
+        if claims.len() >= MAX_CLAIMS {
+            return Err(fail(
+                "RUN_CHECK_FAIL: active verification claim limit exceeded",
+                2,
+            ));
+        }
+        let path = entry.path();
+        if crate::fs::has_reparse_in_path_steps(run_dir, &path) {
+            return Err(invalid());
+        }
+        let token = crate::fs::read_small_nonlink_file(&path)
+            .filter(|s| valid_active_claim_token(s))
+            .ok_or_else(invalid)?;
+        claims.push((
+            name.to_string(),
+            crate::fs::sha256_bytes_hex(token.as_bytes()),
+            verification_claim_owner(&token)
+                .ok_or_else(invalid)?
+                .map(str::to_owned),
+        ));
+    }
+    claims.sort_unstable();
+    Ok(claims)
+}
+
+/// A fail-closed, per-run execution claim, held through terminal receipt
+/// publication. Short lifecycle mutation locks are held only for acquisition;
+/// unrelated verification identities may execute without serializing the run.
+struct VerifyExecutionClaim {
+    path: PathBuf,
+    token: String,
+}
+
+impl VerifyExecutionClaim {
+    fn acquire(run_dir: &Path, key: &str, root: &Path) -> Result<Self, B3Error> {
+        Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key, Some(root))
+    }
+
+    #[cfg(test)]
+    fn acquire_destination(
+        run_dir: &Path,
+        destination: &Path,
+        bound_attempt: Option<&super::paths::BoundDispatchRecord>,
+        lease_case_ins: bool,
+    ) -> Result<Self, B3Error> {
+        Self::acquire_destination_for_root(
+            run_dir,
+            destination,
+            bound_attempt,
+            lease_case_ins,
+            None,
+        )
+    }
+
+    fn acquire_destination_for_root(
+        run_dir: &Path,
+        destination: &Path,
+        bound_attempt: Option<&super::paths::BoundDispatchRecord>,
+        lease_case_ins: bool,
+        root: Option<&Path>,
+    ) -> Result<Self, B3Error> {
+        // The artifact resolver already validates containment and links. Use
+        // the canonical existing prefix and conservative case folding so a
+        // case-only variant cannot acquire a separate publication reservation.
+        let identity = super::paths::canonical_display_path(destination)
+            .replace('\\', "/")
+            .to_lowercase();
+        let destination_key = crate::fs::sha256_bytes_hex(identity.as_bytes());
+        let mut key = destination_key.clone();
+        let mut superseded_keys = std::collections::HashSet::new();
+        // The caller holds the repo and namespace locks and has rechecked
+        // its exact write lease. A native successor can use a distinct
+        // reservation only when the preceding same-task attempt is recorded
+        // terminal; the existing terminal write-lease recheck then refuses
+        // the old writer. Never delete or replace its token (its own Drop
+        // may still be running), and never infer revocation from PID/time.
+        if let Some(current) = bound_attempt.filter(|r| r.attempt_seq.is_some()) {
+            if super::paths::read_run_schema_mode(run_dir)?
+                == super::paths::RunSchemaMode::AttemptAwareV2
+            {
+                let records = super::paths::load_dispatch_records(run_dir)?;
+                // Parent's native lease may remain valid across its worker's
+                // Active→Completed transition. The locked write-lease check
+                // has already applied the actual caller's stricter policy.
+                let live = records
+                    .iter()
+                    .map(super::paths::BoundDispatchRecord::from_record)
+                    .find(|r| r.same_record_for_parent_lease(current, lease_case_ins))
+                    .ok_or_else(|| {
+                        fail(
+                            "STATE_OWNERSHIP: verification destination attempt changed",
+                            1,
+                        )
+                    })?;
+                key.push('-');
+                key.push_str(&crate::fs::sha256_bytes_hex(current.attempt_id.as_bytes()));
+                if live.state.is_active() {
+                    for older in records.iter().filter(|r| {
+                        r.task_id == current.task_id
+                            && r.attempt_seq < current.attempt_seq
+                            && !r.state.is_active()
+                    }) {
+                        superseded_keys.insert(format!(
+                            "{DESTINATION_CLAIM_PREFIX}{destination_key}-{}.lock",
+                            crate::fs::sha256_bytes_hex(older.attempt_id.as_bytes())
+                        ));
+                    }
+                }
+            }
+        }
+        let base_name = format!("{DESTINATION_CLAIM_PREFIX}{destination_key}");
+        let bare_name = format!("{base_name}.lock");
+        let attempt_prefix = format!("{base_name}-");
+        for (name, _) in active_verification_claims(run_dir)? {
+            if (name == bare_name || name.starts_with(&attempt_prefix))
+                && !superseded_keys.contains(&name)
+            {
+                return Err(fail(
+                    "VERIFY_RUNNING: artifact destination is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery",
+                    2,
+                ));
+            }
+        }
+        Self::acquire_with_prefix(run_dir, DESTINATION_CLAIM_PREFIX, &key, root)
+    }
+
+    fn acquire_with_prefix(
+        run_dir: &Path,
+        prefix: &str,
+        key: &str,
+        root: Option<&Path>,
+    ) -> Result<Self, B3Error> {
+        let path = run_dir.join(format!("{prefix}{key}.lock"));
+        if !is_safe_existing_nonlink_dir(run_dir)
+            || crate::fs::has_reparse_in_path_steps(run_dir, &path)
+        {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: unsafe active verification claim path",
+                1,
+            ));
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let token = format!(
+            "b3-verify-active-v1:{nanos}:{}",
+            crate::fs::next_tmp_suffix()
+        );
+        let token = if let Some(root) = root {
+            let root = root
+                .to_str()
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: non-UTF-8 verification worktree", 1))?;
+            let root = super::paths::exact_worker_root_path(root);
+            if !super::paths::is_safe_abs_worker_root(&root) {
+                return Err(fail("VERIFY_RUN_FAIL: unsafe verification worktree", 1));
+            }
+            let token = format!(
+                "{}\nroot={root}",
+                token.replacen("b3-verify-active-v1:", "b3-verify-active-v2:", 1)
+            );
+            if token.len() > 4096 {
+                return Err(fail(
+                    "VERIFY_RUN_FAIL: oversized verification worktree claim",
+                    1,
+                ));
+            }
+            token
+        } else {
+            token
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut f) => {
+                // On interrupted/failed publication, a partial claim remains
+                // fail-closed. Never delete a claim we cannot authenticate.
+                f.write_all(token.as_bytes()).map_err(|e| {
+                    fail(
+                        format!("VERIFY_RUN_FAIL: cannot write active verification claim: {e}"),
+                        1,
+                    )
+                })?;
+                Ok(Self { path, token })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if crate::fs::read_small_nonlink_file(&path)
+                    .is_some_and(|s| valid_active_claim_token(&s))
+                {
+                    Err(fail(
+                        if prefix == DESTINATION_CLAIM_PREFIX {
+                            "VERIFY_RUNNING: artifact destination is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery"
+                        } else {
+                            "VERIFY_RUNNING: equivalent execution is reserved (active or abandoned); no receipt accepted; retry after the owner exits or explicit recovery"
+                        },
+                        2,
+                    ))
+                } else {
+                    Err(fail(
+                        "VERIFY_RUN_FAIL: unsafe or malformed active verification claim",
+                        1,
+                    ))
+                }
+            }
+            Err(e) => Err(fail(
+                format!("VERIFY_RUN_FAIL: cannot acquire active verification claim: {e}"),
+                1,
+            )),
+        }
+    }
+}
+
+impl Drop for VerifyExecutionClaim {
+    fn drop(&mut self) {
+        if !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
+            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
     path_is_same_or_descendant(cand, base, case_ins)
         && !path_is_same_or_descendant(base, cand, case_ins)
@@ -7627,6 +8082,88 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     if has_reuse {
         check_case_collision(&full_receipt, "receipt")?;
         check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+    }
+
+    // All run-local publications reserve their receipt and log destinations.
+    // Auto-reuse additionally reserves the execution identity before scanning
+    // completed evidence. A distinct command/tree may still execute in parallel
+    // when its destinations are distinct, but cannot replace an active writer.
+    let (_destination_claims, _execution_claim, coordinated_key) =
+        if let Some(run_dir) = receipt_run.as_deref() {
+            let key = if reuse_from.trim() == "auto" {
+                let snapshot = get_tree_fingerprint_snapshot(
+                    &repo_root,
+                    &rel_arr,
+                    &ignored,
+                    "",
+                    true,
+                    read_ign_cfg,
+                )?;
+                Some(verify_execution_claim_key(
+                    &repo_root,
+                    &snapshot,
+                    verify_cmd,
+                    &eff_scope,
+                    &ignored,
+                    eff_timeout_ms,
+                    &parsed_required_cases,
+                    &case_opts,
+                )?)
+            } else {
+                None
+            };
+            let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no validated namespace lock", 1))?;
+            // Serialize admission with dispatch, replacement, adoption and
+            // prune in the existing repo→namespace lock order. The actual
+            // command and terminal publication hold no repository lock.
+            let (_repo_lock, _ns_lock) =
+                super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
+            recheck_write_targets()?;
+            let state_root = ns_dir
+                .parent()
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no state root", 1))?;
+            let ns = ns_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no namespace identity", 1))?;
+            let wt_root = super::paths::checked_wt_root(&repo_root)?;
+            super::runs::ensure_worktree_not_reserved_by_active_dispatch(
+                state_root,
+                &wt_root,
+                Some((ns, &dest_run_id)),
+                matches!(&write_lease, super::paths::VerifyWriteLease::Worker { .. }),
+                false,
+                "VERIFY_RUN_FAIL",
+            )?;
+            let execution_claim = key
+                .as_ref()
+                .map(|key| VerifyExecutionClaim::acquire(run_dir, key, &wt_root))
+                .transpose()?;
+            let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+            let receipt_claim = VerifyExecutionClaim::acquire_destination_for_root(
+                run_dir,
+                &full_receipt,
+                bound_dispatch_rec.as_ref(),
+                lease_case_ins,
+                Some(&wt_root),
+            )?;
+            let log_claim = VerifyExecutionClaim::acquire_destination_for_root(
+                run_dir,
+                &full_log,
+                bound_dispatch_rec.as_ref(),
+                lease_case_ins,
+                Some(&wt_root),
+            )?;
+            (Some((receipt_claim, log_claim)), execution_claim, key)
+        } else {
+            (None, None, None)
+        };
+
+    // An explicit raw results destination requires fresh execution and
+    // the existing path validation/lock below. A completed receipt cannot
+    // prove that output was materialized or safely owned at this path.
+    if has_reuse && case_opts.test_results_file.trim().is_empty() {
         let req_paths_str = if rel_arr.is_empty() {
             "ALL".to_string()
         } else {
@@ -7747,6 +8284,20 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     ..
                 }) = parsed
                 {
+                    // Required case identities alone do not prove that the
+                    // explicitly requested parser accepted the report.
+                    // Legacy proofs remain inspectable, but decline ambiguous
+                    // completed reuse under a specified parser.
+                    let requested_parser = case_opts.test_results_format.trim();
+                    if !parsed_required_cases.is_empty()
+                        && !requested_parser.is_empty()
+                        && !TestResultsFormat::parse(requested_parser).is_some_and(|parser| {
+                            kv.get("proven_cases_parser").map(String::as_str)
+                                == Some(parser.as_str())
+                        })
+                    {
+                        continue;
+                    }
                     let existing_task = kv.get("task_id").map(String::as_str).unwrap_or("unknown");
                     let same_task = existing_task == eff_task_id;
                     let same_file = cand_disp == receipt_rel
@@ -8076,6 +8627,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         if let Some(fmt) = kv.get("proven_cases_format") {
                             receipt_fields.push(format!("proven_cases_format={fmt}"));
                         }
+                        if let Some(parser) = kv.get("proven_cases_parser") {
+                            receipt_fields.push(format!("proven_cases_parser={parser}"));
+                        }
                         if let (Some(pc), Some(psha)) =
                             (kv.get("proven_cases"), kv.get("proven_cases_sha256"))
                         {
@@ -8306,6 +8860,29 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         (enforce_dest_owner, pre_existing_own_receipt)
     };
 
+    let pre_snapshot =
+        get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+    // The claim observation is not the pre-execution freshness boundary.
+    // Auto-reuse discovery and destination invalidation may have taken time.
+    // Never run under a claim whose effective inputs have already changed.
+    if let Some(expected) = coordinated_key {
+        let actual = verify_execution_claim_key(
+            &repo_root,
+            &pre_snapshot,
+            verify_cmd,
+            &eff_scope,
+            &ignored,
+            eff_timeout_ms,
+            &parsed_required_cases,
+            &case_opts,
+        )?;
+        if actual != expected {
+            return Err(fail(
+                "VERIFY_RUN_FAIL: coordinated execution inputs changed before command; retry with fresh inputs",
+                1,
+            ));
+        }
+    }
     let PreVerifySnapshot {
         fp: pre_fp,
         cached_all: pre_cached_all,
@@ -8313,7 +8890,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         cfg_tracked: pre_cfg_tracked,
         cfg_mode: pre_cfg_mode,
         ignored_cfg: pre_ign_cfg,
-    } = get_tree_fingerprint_snapshot(&repo_root, &rel_arr, &ignored, "", true, read_ign_cfg)?;
+    } = pre_snapshot;
     let pre_env_hash = compute_verify_env_hash();
 
     let spool_source = SpillDirSource::Lazy {
@@ -8563,7 +9140,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let input_mutated = head_changed || tree_changed || env_changed;
 
     let tool_unavailable = summary.tool_unavailable;
-    let mut proven_cases_meta: Option<(String, String, String, usize)> = None;
+    let mut proven_cases_meta: Option<(TestResultsFormat, String, String, String, usize)> = None;
     let mut unproven_reason: Option<String> = None;
 
     let (status_val, failure_kind): (&str, Option<&str>) = if timed_out {
@@ -8594,7 +9171,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         } => {
                             let enc = encode_proven_cases_field(&proven_cases);
                             let sha = hash_proven_cases(&proven_cases);
-                            proven_cases_meta = Some((runner, enc, sha, proven_cases.len()));
+                            proven_cases_meta = Some((fmt, runner, enc, sha, proven_cases.len()));
                             ("PASS", None)
                         }
                         RequiredCaseProofOutcome::Unproven { reason } => {
@@ -8731,7 +9308,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 sanitize_receipt_single_line(reason)
             ));
         }
-        if let Some((ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+        if let Some((parser, ref runner, ref enc, ref sha, _)) = proven_cases_meta {
+            receipt_fields.push(format!("proven_cases_parser={}", parser.as_str()));
             receipt_fields.push(format!(
                 "proven_cases_format={}",
                 sanitize_receipt_single_line(runner)
@@ -8808,7 +9386,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let short_tree = &pre_fp.tree_hash[..12];
     if status_val == "PASS" {
         let extra = match proven_cases_meta {
-            Some((_, _, _, n)) => format!(" proven_cases={n}"),
+            Some((_, _, _, _, n)) => format!(" proven_cases={n}"),
             None => String::new(),
         };
         return Ok((
@@ -9011,6 +9589,11 @@ mod tests {
     #[test]
     fn manifest_matcher_accepts_exact_lint_and_analyzer_configs() {
         for path in [
+            ".cargo/config",
+            "nested/.cargo/config",
+            ".cargo/config.toml",
+            "nested/.cargo/config.toml",
+            "nested/.CARGO/CONFIG",
             "clippy.toml",
             ".clippy.toml",
             "rustfmt.toml",
@@ -9087,6 +9670,10 @@ mod tests {
     #[test]
     fn manifest_matcher_rejects_non_manifest_files() {
         for path in [
+            "src/config",
+            "src/other/config",
+            ".cargo/config.bak",
+            "nested/.cargo/config-example",
             "",
             "src/main.rs",
             "eslint.config",
@@ -9107,6 +9694,7 @@ mod tests {
     fn manifest_git_pathspecs_contains_all_exact_glob_and_ext_patterns() {
         let specs = manifest_git_pathspecs();
         assert!(specs.contains(&":(icase,glob)**/.cargo/config.toml".to_string()));
+        assert!(specs.contains(&":(icase,glob)**/.cargo/config".to_string()));
         for name in MANIFEST_EXACT_NAMES {
             let expected = format!(":(icase,glob)**/{name}");
             assert!(
@@ -9133,7 +9721,7 @@ mod tests {
         assert!(specs.contains(&":(icase,glob)**/.b3/hooks/**".to_string()));
         assert_eq!(
             specs.len(),
-            7 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
+            8 + MANIFEST_EXACT_NAMES.len() + MANIFEST_GLOB_PATTERNS.len() + MANIFEST_EXTS.len()
         );
     }
 
@@ -10320,6 +10908,252 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err_huge.message.contains(secret_marker));
+    }
+
+    #[test]
+    fn v299_f03_destination_claims_are_exclusive_and_released() {
+        use super::{active_verification_claims, VerifyExecutionClaim};
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-destination-reservation");
+        let receipt = tmp.join("T001.verify");
+        let log = tmp.join("T001.log");
+        let owner = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+        let owner_log = VerifyExecutionClaim::acquire_destination(&tmp, &log, None, false).unwrap();
+        for destination in [&receipt, &tmp.join("t001.verify"), &log] {
+            let denied = VerifyExecutionClaim::acquire_destination(&tmp, destination, None, false)
+                .err()
+                .unwrap();
+            assert_eq!(denied.code, 2, "{}", denied.message);
+            assert!(denied.message.contains("artifact destination is reserved"));
+        }
+        let unicode = VerifyExecutionClaim::acquire_destination(
+            &tmp,
+            &tmp.join("Épreuve.verify"),
+            None,
+            false,
+        )
+        .unwrap();
+        let denied = VerifyExecutionClaim::acquire_destination(
+            &tmp,
+            &tmp.join("épreuve.verify"),
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(denied.code, 2, "{}", denied.message);
+        let disjoint =
+            VerifyExecutionClaim::acquire_destination(&tmp, &tmp.join("T002.verify"), None, false)
+                .unwrap();
+        assert_eq!(active_verification_claims(&tmp).unwrap().len(), 4);
+        drop(disjoint);
+        drop(unicode);
+        drop(owner_log);
+        drop(owner);
+        assert!(active_verification_claims(&tmp).unwrap().is_empty());
+        let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+    }
+
+    #[test]
+    fn v299_f03_destination_succession_requires_terminal_same_task_attempt() {
+        use super::{active_verification_claims, VerifyExecutionClaim};
+        use crate::guard::paths::{
+            load_dispatch_records, write_run_schema_v2, BoundDispatchRecord,
+        };
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-destination-succession");
+        let run_id = "20261230-0000-attempt";
+        let run = tmp.join(run_id);
+        let dispatches = run.join("dispatches");
+        std::fs::create_dir_all(&dispatches).unwrap();
+        write_run_schema_v2(&run).unwrap();
+        let write_record = |task: &str, seq: u64, terminal: Option<&str>| {
+            let (state, outcome, exited) = match terminal {
+                None => ("active", "none", "none"),
+                Some(outcome) => ("exited", outcome, "2026-12-30T00:00:01Z"),
+            };
+            std::fs::write(
+                dispatches.join(format!("{task}-{seq}.dispatch")),
+                format!(
+                    "schema=b3-dispatch-v1\nrun_id={run_id}\nattempt_seq={seq}\nattempt_id={task}#{seq}\nstate={state}\ntask_id={task}\nagent_id=w{seq}\ndispatch_plan_version=1\ndispatch_fingerprint={}\nmode=SHARED_DISJOINT_WRITES\nworker_root={}\nbase_sha={}\nwrite_paths=a.rs\nread_paths=none\nstage=execution\nrecorded_at_utc=2026-12-30T00:00:00Z\nexit_outcome={outcome}\nexited_at_utc={exited}\n",
+                    "a".repeat(64), tmp.to_string_lossy(), "b".repeat(40),
+                ),
+            ).unwrap();
+        };
+        let bound = |seq| {
+            let records = load_dispatch_records(&run).unwrap();
+            BoundDispatchRecord::from_record(
+                records.iter().find(|r| r.attempt_seq == Some(seq)).unwrap(),
+            )
+        };
+        write_record("T001", 1, None);
+        let first = bound(1);
+        let receipt = run.join("T001.verify");
+        let old =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&first), false).unwrap();
+        let old_token = std::fs::read(&old.path).unwrap();
+        let alternate = run.join("T001-alt.verify");
+        let old_alt =
+            VerifyExecutionClaim::acquire_destination(&run, &alternate, Some(&first), false)
+                .unwrap();
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&first), false).is_err()
+        );
+        assert!(VerifyExecutionClaim::acquire_destination(&run, &receipt, None, false).is_err());
+
+        // A live predecessor or unrelated task cannot confer succession.
+        write_record("T001", 2, None);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        write_record("T002", 3, None);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(3)), false)
+                .is_err()
+        );
+        // Native terminal predecessor evidence permits precisely its new
+        // authorized same-task attempt, without altering the old token.
+        write_record("T001", 1, Some("cancelled"));
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(3)), false)
+                .is_err()
+        );
+        let next =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .unwrap();
+        assert_eq!(std::fs::read(&old.path).unwrap(), old_token);
+        assert_eq!(active_verification_claims(&run).unwrap().len(), 3);
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        drop(old);
+        assert!(next.path.exists());
+        drop(next);
+
+        // Parent may remain bound across a native Active→Completed transition;
+        // Worker strict identity would reject it at the preceding lease check.
+        // The completed current record cannot succeed another retained owner.
+        let parent_before = bound(2);
+        write_record("T001", 2, Some("completed"));
+        let completed = bound(2);
+        assert!(completed.same_record_for_parent_lease(&parent_before, false));
+        assert!(!completed.same_record(&parent_before, false));
+        assert!(VerifyExecutionClaim::acquire_destination(
+            &run,
+            &alternate,
+            Some(&parent_before),
+            false
+        )
+        .is_err());
+        drop(old_alt);
+        let parent = VerifyExecutionClaim::acquire_destination(
+            &run,
+            &alternate,
+            Some(&parent_before),
+            false,
+        )
+        .unwrap();
+        drop(parent);
+        assert!(active_verification_claims(&run).unwrap().is_empty());
+
+        // Unbound publication has no attempt lineage and remains exclusive.
+        let unbound =
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, None, false).unwrap();
+        assert!(
+            VerifyExecutionClaim::acquire_destination(&run, &receipt, Some(&bound(2)), false)
+                .is_err()
+        );
+        drop(unbound);
+    }
+
+    #[test]
+    fn v299_t005_claim_snapshot_drift_before_spawn_fails_closed() {
+        use super::{
+            read_ignored_b3_config_entry_with_mode, verify_run_with_options,
+            verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("v299-t005-claim-drift");
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n.b3/spawned\n").unwrap();
+        write_atomic_lf(&tmp.join("source.txt"), "seed\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "source.txt"]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        fs::write(tmp.join(".b3/config.toml"), "[review]\nbugbot = \"off\"\n").unwrap();
+
+        let root = tmp.as_str();
+        let id =
+            crate::guard::runs::new_run(&root, "v299-t005-drift", "20261230-0100", "ship").unwrap();
+        let run = crate::guard::runs::resolve_run(&root, &id, "ship", false).unwrap();
+        let receipt = format!("{run}/evidence/v299-t005.verify");
+        let command = if cfg!(windows) {
+            "Set-Content -LiteralPath '.b3/spawned' 'ran'"
+        } else {
+            "printf ran > .b3/spawned"
+        };
+        let mut reads = 0;
+        let mut reader = |root: &Path, ignored: &[String], mode: IgnoredB3ConfigMode| {
+            reads += 1;
+            let observed = read_ignored_b3_config_entry_with_mode(root, ignored, mode);
+            if reads == 1 {
+                fs::write(
+                    root.join(".b3/config.toml"),
+                    "[review]\nbugbot = \"required\"\n",
+                )
+                .unwrap();
+            }
+            observed
+        };
+        let err = verify_run_with_options_with_cfg_reader(
+            &root,
+            command,
+            &receipt,
+            "T005",
+            "full",
+            "",
+            "",
+            "",
+            "auto",
+            None,
+            &mut reader,
+        )
+        .unwrap_err();
+        assert_ne!(err.code, 0);
+        assert!(
+            err.message
+                .contains("coordinated execution inputs changed before command"),
+            "{}",
+            err.message
+        );
+        assert_eq!(reads, 2, "separate claim and pre-exec observations");
+        assert!(
+            !tmp.join(".b3/spawned").exists(),
+            "drifted command must never execute"
+        );
+        assert!(
+            !Path::new(&receipt).exists(),
+            "claim cannot publish evidence"
+        );
+        assert!(!fs::read_dir(&run).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".verify-active-")));
+
+        let (msg, code) = verify_run_with_options(
+            &root, command, &receipt, "T005", "full", "", "", "", "auto", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(msg.contains("VERIFY_PASS:"), "{msg}");
+        assert!(tmp.join(".b3/spawned").exists(), "stable retry executes");
     }
 
     #[test]
@@ -13986,6 +14820,101 @@ mod tests {
             "expected merge-policy to reject via reused_read_paths_changed, got: {}",
             err_mp_c.message
         );
+    }
+
+    #[test]
+    fn v299_t012_cancelled_dispatch_receipt_cannot_supply_completed_reuse() {
+        use super::{verify_check, verify_run_with_options};
+        use crate::fs::write_atomic_lf;
+        use crate::guard::runs::{run_dispatch, RunDispatchOptions};
+        use crate::guard::test_support::{git_ok, init_test_repo};
+        use std::fs;
+        use std::path::Path;
+
+        let (repo, _state) = init_test_repo("t012-cancelled-reuse");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        write_atomic_lf(&repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "base"]);
+        let base = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let repo_s = repo.as_str();
+        let source_id =
+            crate::guard::runs::new_run(&repo_s, "t012-source", "20261230-0201", "ship").unwrap();
+        let source_dir =
+            crate::guard::runs::resolve_run(&repo_s, &source_id, "ship", false).unwrap();
+        write_atomic_lf(
+            &Path::new(&source_dir).join("master-plan.md"),
+            "# Plan T012\n- version: 1\n\n## Tasks\n\n### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: works\n- verification: echo ok\n",
+        )
+        .unwrap();
+        write_atomic_lf(
+            &Path::new(&source_dir).join("progress.md"),
+            &format!("# Progress\n- run_id: {source_id}\n- run_base_sha: {base}\n\n## Tasks\n| id | status | mode | worker_root | task_base | scope | commit | verification | review | integration | impl_agent | dispatch_plan_version | dispatch_fingerprint |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n|T001|pending||||||||||||\n"),
+        )
+        .unwrap();
+        let fp = crate::guard::paths::load_live_plan_task_fps(Path::new(&source_dir), false)
+            .unwrap()
+            .unwrap()["T001"]
+            .clone();
+        let mut dispatch = RunDispatchOptions {
+            repo_root: &repo_s,
+            namespace: "ship",
+            run_id: &source_id,
+            action: "record",
+            task_id: "T001",
+            agent_id: "worker-1",
+            plan_version: "1",
+            fingerprint: &fp,
+            mode: "SEQUENTIAL",
+            worker_root: &repo_s,
+            base_sha: &base,
+            write_paths: "src/a.rs",
+            read_paths: "",
+            stage: "",
+            host_confirmed: false,
+            outcome: "",
+            attempt_id: "",
+        };
+        assert_eq!(run_dispatch(&dispatch).unwrap().1, 0);
+        let source = format!("{source_dir}/evidence/T001.verify");
+        let (msg, code) = verify_run_with_options(
+            &repo_s, "echo ok", &source, "T001", "scoped", "src/a.rs", "", "", "none", None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(msg.starts_with("VERIFY_PASS:"));
+        let original = fs::read(&source).unwrap();
+        // A native completed command is not completed dispatch acceptance.
+        dispatch.action = "exit";
+        dispatch.plan_version = "";
+        dispatch.fingerprint = "";
+        dispatch.mode = "";
+        dispatch.worker_root = "";
+        dispatch.base_sha = "";
+        dispatch.write_paths = "";
+        dispatch.host_confirmed = true;
+        dispatch.outcome = "cancelled";
+        dispatch.attempt_id = "T001#1";
+        assert_eq!(run_dispatch(&dispatch).unwrap().1, 0);
+        let (msg, code) =
+            verify_check(&repo_s, &source, "echo ok", "src/a.rs", "", "", false).unwrap();
+        assert_ne!(code, 0, "{msg}");
+        assert!(msg.contains("VERIFY_ATTEMPT_MISMATCH"), "{msg}");
+
+        let dest_id =
+            crate::guard::runs::new_run(&repo_s, "t012-dest", "20261230-0202", "ship").unwrap();
+        let dest_dir = crate::guard::runs::resolve_run(&repo_s, &dest_id, "ship", false).unwrap();
+        let dest = format!("{dest_dir}/evidence/T001.verify");
+        let (msg, code) = verify_run_with_options(
+            &repo_s, "echo ok", &dest, "T001", "scoped", "src/a.rs", "", "", &source, None,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{msg}");
+        assert!(
+            msg.starts_with("VERIFY_PASS:"),
+            "cancelled source cannot be reused: {msg}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
     }
 
     #[test]

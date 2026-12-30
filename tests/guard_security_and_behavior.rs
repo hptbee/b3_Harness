@@ -4142,6 +4142,7 @@ fn review_ledger_security_tamper_and_independence() {
     );
     git_in(&repo, &["add", "."]);
     git_in(&repo, &["commit", "-qm", "work"]);
+    let reviewed_commit = git_in(&repo, &["rev-parse", "HEAD"]);
     let r_str = repo.to_str().unwrap();
 
     let lp_s = canonical_test_artifact(&repo, "evidence/ledger.md");
@@ -4221,6 +4222,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_doc,
             "--status",
@@ -4240,6 +4243,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4262,6 +4267,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_ord,
             "--status",
@@ -4284,6 +4291,8 @@ fn review_ledger_security_tamper_and_independence() {
                 "update",
                 "--ledger-path",
                 lp,
+                "--target-ref",
+                &reviewed_commit,
                 "--unit-id",
                 u_auth,
                 "--status",
@@ -4324,6 +4333,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_auth,
             "--status",
@@ -4348,6 +4359,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4384,6 +4397,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--unit-id",
             u_con,
             "--status",
@@ -4396,6 +4411,13 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    // Complete the native mandatory dimensions/final review in the fixture
+    // before asserting the original rationale and ledger acceptance gates.
+    let coverage = led_txt
+        .lines()
+        .find_map(|line| line.strip_prefix("behavioral_coverage="))
+        .expect("native required coverage")
+        .replace("=UNVERIFIED", "=INSPECTED");
     assert_eq!(
         run_b3(&[
             "guard",
@@ -4406,7 +4428,13 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             lp,
+            "--target-ref",
+            &reviewed_commit,
             "--cross-unit-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &coverage,
+            "--final-review-status",
             "REVIEWED"
         ])
         .0,
@@ -4558,6 +4586,7 @@ fn review_ledger_security_tamper_and_independence() {
     );
     git_in(&c03_repo, &["add", "."]);
     git_in(&c03_repo, &["commit", "-qm", "pr"]);
+    let c03_pr_head = git_in(&c03_repo, &["rev-parse", "HEAD"]);
     let c03_str = c03_repo.to_str().unwrap();
     let c03_main_v = canonical_test_artifact(&c03_repo, "evidence/main.verify");
     let c03_lp = canonical_test_artifact(&c03_repo, "evidence/c03.md");
@@ -4613,6 +4642,8 @@ fn review_ledger_security_tamper_and_independence() {
             "update",
             "--ledger-path",
             &c03_lp,
+            "--target-ref",
+            &c03_pr_head,
             "--unit-id",
             "U01",
             "--status",
@@ -4856,6 +4887,37 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    // Supply otherwise complete fixture review evidence so the negative
+    // controls below reach the independence check, not unrelated obligations.
+    let complete_h08_obligations = |ledger: &str| {
+        let raw = fs::read_to_string(ledger).unwrap();
+        let coverage = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("behavioral_coverage="))
+            .expect("native required coverage")
+            .replace("=UNVERIFIED", "=INSPECTED");
+        assert_eq!(
+            run_b3(&[
+                "guard",
+                "review-ledger",
+                "--repo-root",
+                h08_str,
+                "--action",
+                "update",
+                "--ledger-path",
+                ledger,
+                "--behavioral-coverage",
+                &coverage,
+                "--final-review-status",
+                "REVIEWED",
+                "--receipt-path",
+                &h08_v,
+            ])
+            .0,
+            0
+        );
+    };
+    complete_h08_obligations(&h08_unk_lp);
     let (uh_c, _, uh_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -4913,6 +4975,7 @@ fn review_ledger_security_tamper_and_independence() {
         .0,
         0
     );
+    complete_h08_obligations(&h08_sal_lp);
     let (sh_c, _, sh_err) = run_b3(&[
         "guard",
         "review-ledger",
@@ -13426,4 +13489,1045 @@ fn v292_r2_sibling_controls_ignore_paths_live_empty_directives_and_multifile_sum
         rep_zf.records.iter().all(|rec| !rec.synthetic_file_pass),
         "skipped non-file nesting=0 test must never be tagged synthetic_file_pass"
     );
+}
+/// A native process, not a mocked receipt, holds the verification command at a signal
+/// barrier while an equivalent auto-reuse request arrives. The barrier is bounded so
+/// the RED baseline cannot hang if it launches the second command.
+#[test]
+fn v299_t005_equivalent_execution_ownership_signal_barrier() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new("v299-t005-owner");
+    let repo = tmp.path.join("repo");
+    let state = tmp.path.join("state");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("src/a.txt"), "seed\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed"]);
+
+    let r = repo.to_string_lossy().replace('\\', "/");
+    let state_s = state.to_string_lossy().replace('\\', "/");
+    let env = [("B3_STATE_DIR", state_s.as_str())];
+    let (nc, nout, nerr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            &r,
+            "--slug",
+            "v299-owner",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(nc, 0, "{nout}\n{nerr}");
+    let (rc, rout, rerr) = run_b3_env(
+        &["guard", "resolve-run", "--repo-root", &r],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(rc, 0, "{rout}\n{rerr}");
+    let run_dir = rout.trim();
+    let owner_receipt = format!("{run_dir}/evidence/owner.verify");
+    let contender_receipt = format!("{run_dir}/evidence/contender.verify");
+
+    // Prior unrelated, valid contender evidence must not be overwritten or deleted
+    // merely because a new request finds an equivalent execution already in progress.
+    let (pc, pout, perr) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--verify-cmd",
+            "echo prior",
+            "--receipt-path",
+            &contender_receipt,
+            "--scope",
+            "full",
+        ],
+        None,
+        &env,
+        &[],
+    );
+    assert_eq!(pc, 0, "{pout}\n{perr}");
+    let prior = fs::read(&contender_receipt).expect("prior contender receipt");
+
+    // Each actual shell creates one unique PID-labelled marker. Shared
+    // append-only lines could race when the distinct controls start together.
+    // The per-fixture safety bounds are deliberately separate from production
+    // defaults. A missed release is an explicit failure, never a silent PASS.
+    const OWNER_TIMEOUT_MS: &str = "120000";
+    const DISTINCT_TIMEOUT_MS: &str = "121000";
+    let observe_limit = Duration::from_secs(60);
+    let marker = tmp.path.join("executions");
+    fs::create_dir(&marker).expect("private execution marker directory");
+    let release = tmp.path.join("release");
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"go");
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(&release);
+    let mark = marker.to_string_lossy().replace('\\', "/");
+    let gate = release.to_string_lossy().replace('\\', "/");
+    let cmd = if cfg!(windows) {
+        let m = mark.replace('\'', "''");
+        let g = gate.replace('\'', "''");
+        format!("$m = Join-Path '{m}' (\"$PID.marker.\" + [DateTime]::UtcNow.Ticks); try {{ $f = [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $f.Dispose() }} catch {{ Write-Output 'fixture marker creation failed'; exit 91 }}; $deadline = [DateTime]::UtcNow.AddSeconds(90); while (!(Test-Path -LiteralPath '{g}') -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{g}')) {{ Write-Output 'fixture release not observed'; exit 91 }}; Write-Output 'owner-probe'")
+    } else {
+        let m = mark.replace('\'', "'\\''");
+        let g = gate.replace('\'', "'\\''");
+        format!("mktemp '{m}/'\"$$\"'.marker.XXXXXXXX' >/dev/null || exit 91; i=0; while [ ! -e '{g}' ] && [ \"$i\" -lt 4500 ]; do sleep 0.02; i=$((i+1)); done; if [ ! -e '{g}' ]; then printf 'fixture release not observed\\n' >&2; exit 91; fi; printf 'owner-probe\\n'")
+    };
+    let count = || {
+        fs::read_dir(&marker)
+            .expect("execution markers")
+            .map(|entry| entry.expect("marker entry"))
+            .filter(|entry| entry.file_type().expect("marker type").is_file())
+            .count()
+    };
+    let wait_marker = |child: &mut std::process::Child, expected: usize| {
+        let start = Instant::now();
+        while count() < expected
+            && child.try_wait().expect("control poll").is_none()
+            && start.elapsed() < observe_limit
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        count() == expected && child.try_wait().expect("held control poll").is_none()
+    };
+    let spawn = |receipt: &str| {
+        Command::new(env!("CARGO_BIN_EXE_b3"))
+            .args([
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &r,
+                "--scope",
+                "full",
+                "--verify-cmd",
+                &cmd,
+                "--receipt-path",
+                receipt,
+                "--reuse-from",
+                "auto",
+                "--timeout-ms",
+                OWNER_TIMEOUT_MS,
+            ])
+            .env("B3_STATE_DIR", &state_s)
+            .env_remove("B3_T005_FIXTURE_ENV")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start native verification")
+    };
+
+    let mut owner = spawn(&owner_receipt);
+    if !wait_marker(&mut owner, 1) {
+        write_lf(&release, "go");
+        let out = owner.wait_with_output().expect("wait owner startup");
+        panic!(
+            "owner never entered command: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut contender = spawn(&contender_receipt);
+    let wait = Instant::now();
+    while count() < 2
+        && contender.try_wait().expect("contender poll").is_none()
+        && owner.try_wait().expect("owner held poll").is_none()
+        && wait.elapsed() < observe_limit
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let observed = count();
+    let owner_held = owner.try_wait().expect("owner pre-release poll").is_none();
+    let contender_exited = contender
+        .try_wait()
+        .expect("contender pre-release poll")
+        .is_some();
+    let prior_while_active = fs::read(&contender_receipt).ok();
+    write_lf(&release, "go");
+    let owner_out = owner.wait_with_output().expect("wait owner");
+    let contender_out = contender.wait_with_output().expect("wait contender");
+    let owner_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&owner_out.stdout),
+        String::from_utf8_lossy(&owner_out.stderr)
+    );
+    let contender_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&contender_out.stdout),
+        String::from_utf8_lossy(&contender_out.stderr)
+    );
+    assert!(
+        owner_out.status.success() && owner_text.contains("VERIFY_PASS:"),
+        "{owner_text}"
+    );
+    assert_eq!(
+        observed, 1,
+        "equivalent request executed twice: {contender_text}"
+    );
+    assert_eq!(
+        count(),
+        1,
+        "equivalent command executed after owner release"
+    );
+    assert!(
+        !contender_out.status.success() && contender_text.contains("VERIFY_RUNNING"),
+        "{contender_text}"
+    );
+    assert!(
+        owner_held && contender_exited,
+        "equivalent contender must decline while owner remains held: {owner_text}
+{contender_text}"
+    );
+    assert_eq!(prior_while_active.as_deref(), Some(prior.as_slice()));
+    assert_eq!(fs::read(&contender_receipt).unwrap(), prior);
+
+    let retry = spawn(&contender_receipt).wait_with_output().expect("retry");
+    let retry_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(
+        retry.status.success() && retry_text.contains("VERIFY_REUSED"),
+        "{retry_text}"
+    );
+    assert_eq!(
+        count(),
+        1,
+        "validated completed reuse must not rerun command"
+    );
+
+    // Overlap non-equivalent requests with a second active owner; each must
+    // execute, not merely decline completed reuse after owner publication.
+    fs::remove_file(&release).expect("reset private barrier");
+    let alt = format!("{cmd}; echo second-identity");
+    let request = |name: &str,
+                   command: &str,
+                   scope: &str,
+                   timeout: &str,
+                   extra: &[&str],
+                   different_env: bool| {
+        let receipt = format!("{run_dir}/evidence/{name}.verify");
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_b3"));
+        proc.args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            &r,
+            "--scope",
+            scope,
+            "--verify-cmd",
+            command,
+            "--receipt-path",
+            &receipt,
+            "--reuse-from",
+            "auto",
+            "--timeout-ms",
+            timeout,
+        ])
+        .args(extra)
+        .env("B3_STATE_DIR", &state_s)
+        .env_remove("B3_T005_FIXTURE_ENV");
+        if different_env {
+            proc.env("B3_T005_FIXTURE_ENV", "different");
+        }
+        proc.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start native identity control")
+    };
+    let describe = |o: &std::process::Output| {
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let mut main = request("identity-main", &alt, "full", OWNER_TIMEOUT_MS, &[], false);
+    let mut expected = 2;
+    let main_started = wait_marker(&mut main, expected);
+    let claims = fs::read_dir(run_dir)
+        .expect("verified run directory")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".verify-active-")
+        })
+        .collect::<Vec<_>>();
+    let claim_count = claims.len();
+    // Capture the owner-created claim, not a guessed identity, for simulated
+    // abandoned/malformed controls after the actual owner finishes.
+    let (claim_path, claim_token) = if claims.len() == 1 {
+        let path = claims[0].path();
+        (path.clone(), fs::read(&path).unwrap_or_default())
+    } else {
+        (tmp.path.join("missing-claim"), Vec::new())
+    };
+    // A distinct command may run with a distinct destination, but cannot
+    // acquire the already reserved native receipt/log publication target.
+    let destination_conflict = request(
+        "identity-main",
+        "echo destination-control",
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait destination boundary");
+    assert_eq!(
+        destination_conflict.status.code(),
+        Some(2),
+        "{}",
+        describe(&destination_conflict)
+    );
+    assert!(describe(&destination_conflict).contains("artifact destination is reserved"));
+    assert!(!Path::new(&format!("{run_dir}/evidence/identity-main.verify")).exists());
+    let altered_cmd = format!("{alt}; echo distinct-command");
+    let result_a = tmp
+        .path
+        .join("identity-results-a.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let result_b = tmp
+        .path
+        .join("identity-results-b.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let controls = [
+        (
+            "identity-command",
+            altered_cmd.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[][..],
+            false,
+        ),
+        (
+            "identity-env",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[][..],
+            true,
+        ),
+        (
+            "identity-scope",
+            alt.as_str(),
+            "scoped",
+            OWNER_TIMEOUT_MS,
+            &["--relevant-paths", "src/a.txt"][..],
+            false,
+        ),
+        (
+            "identity-case",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-format",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "node-test-events",
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-results-a",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                result_a.as_str(),
+            ][..],
+            false,
+        ),
+        (
+            "identity-case-results-b",
+            alt.as_str(),
+            "full",
+            OWNER_TIMEOUT_MS,
+            &[
+                "--required-case",
+                "file=src/a.txt|case=unproven",
+                "--test-results-format",
+                "b3-test-results-v1",
+                "--test-results-file",
+                result_b.as_str(),
+            ][..],
+            false,
+        ),
+        (
+            "identity-timeout",
+            alt.as_str(),
+            "full",
+            DISTINCT_TIMEOUT_MS,
+            &[][..],
+            false,
+        ),
+    ];
+    let mut children = Vec::new();
+    for (name, command, scope, timeout, opts, env_delta) in controls {
+        children.push((
+            name,
+            request(name, command, scope, timeout, opts, env_delta),
+        ));
+    }
+    // One shared observation deadline for the cohort, rather than independent
+    // per-child cutoffs that can misattribute late aggregate markers.
+    expected += children.len();
+    let start = Instant::now();
+    while count() < expected
+        && main.try_wait().expect("main held poll").is_none()
+        && children
+            .iter_mut()
+            .all(|(_, child)| child.try_wait().expect("cohort held poll").is_none())
+        && start.elapsed() < observe_limit
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let observed_before_release = count();
+    let cohort_held = main.try_wait().expect("main pre-release poll").is_none()
+        && children.iter_mut().all(|(_, child)| {
+            child
+                .try_wait()
+                .expect("control pre-release poll")
+                .is_none()
+        });
+    // Every marker was created by an actual unique shell, exactly once, and
+    // every requested control must still be held when the parent releases it.
+    // Always release and join before asserting, including failed observation.
+    write_lf(&release, "go");
+    let main_out = main.wait_with_output().expect("wait identity-main");
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|(name, child)| (name, child.wait_with_output().expect("wait control")))
+        .collect();
+    assert!(
+        main_started && main_out.status.success(),
+        "{}",
+        describe(&main_out)
+    );
+    assert_eq!(claim_count, 1, "one initial claim");
+    assert!(!claim_token.is_empty());
+    assert_eq!(
+        observed_before_release,
+        expected,
+        "all distinct command markers must be observed before release: {:?}",
+        outputs
+            .iter()
+            .map(|(name, output)| (*name, describe(output)))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        cohort_held,
+        "the owner and every distinct control must remain held until release: {:?}",
+        outputs
+            .iter()
+            .map(|(name, output)| (*name, describe(output)))
+            .collect::<Vec<_>>()
+    );
+    for (name, output) in outputs {
+        if name.starts_with("identity-case") {
+            assert!(
+                !output.status.success() && describe(&output).contains("VERIFY_CASE_UNPROVEN"),
+                "{}",
+                describe(&output)
+            );
+        } else {
+            assert!(
+                output.status.success() && describe(&output).contains("VERIFY_PASS:"),
+                "{}",
+                describe(&output)
+            );
+        }
+    }
+    assert_eq!(count(), expected);
+    assert!(
+        !claim_path.exists(),
+        "owner must release its claim after publication"
+    );
+
+    // A crash-stranded claim is simulated using the exact owner-created bytes
+    // inside this fixture. Its presence does not certify completed evidence.
+    fs::write(&claim_path, &claim_token).expect("simulate abandoned owner claim");
+    let abandoned = request(
+        "identity-abandoned",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait abandoned");
+    assert!(
+        !abandoned.status.success() && describe(&abandoned).contains("VERIFY_RUNNING"),
+        "{}",
+        describe(&abandoned)
+    );
+    assert_eq!(fs::read(&claim_path).unwrap(), claim_token);
+    assert_eq!(count(), expected);
+    assert!(!Path::new(&format!("{run_dir}/evidence/identity-abandoned.verify")).exists());
+    fs::write(&claim_path, b"malformed").expect("simulate malformed claim");
+    let malformed = request(
+        "identity-malformed",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait malformed");
+    assert!(
+        !malformed.status.success() && describe(&malformed).contains("VERIFY_RUN_FAIL"),
+        "{}",
+        describe(&malformed)
+    );
+    assert_eq!(fs::read(&claim_path).unwrap(), b"malformed");
+    assert_eq!(count(), expected);
+    fs::remove_file(&claim_path).expect("remove simulated claim from private fixture");
+    let outside = tmp.path.join("claim-link-target");
+    fs::create_dir(&outside).unwrap();
+    write_lf(&outside.join("untouched"), "preserve");
+    create_dir_link(&claim_path, &outside);
+    let linked = request(
+        "identity-linked",
+        &alt,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait linked");
+    assert!(
+        !linked.status.success() && describe(&linked).contains("VERIFY_RUN_FAIL"),
+        "{}",
+        describe(&linked)
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("untouched"))
+            .unwrap()
+            .trim(),
+        "preserve"
+    );
+    assert_eq!(count(), expected);
+    remove_dir_link_only(&claim_path);
+
+    // A failed command releases its claim, but never becomes reusable PASS.
+    let failure_cmd = format!("{alt}; exit 7");
+    for name in ["identity-fail-a", "identity-fail-b"] {
+        let failed = request(name, &failure_cmd, "full", OWNER_TIMEOUT_MS, &[], false)
+            .wait_with_output()
+            .expect("wait failed control");
+        expected += 1;
+        assert!(
+            !failed.status.success() && describe(&failed).contains("VERIFY_FAIL:"),
+            "{}",
+            describe(&failed)
+        );
+        assert_eq!(count(), expected);
+    }
+
+    // A changed effective tree is distinct. The overlapping old execution must
+    // fail on drift rather than certify the fresh revision.
+    fs::remove_file(&release).expect("reset private tree barrier");
+    let tree_cmd = format!("{alt}; echo tree-control");
+    let mut old_tree = request(
+        "identity-tree-old",
+        &tree_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    );
+    expected += 1;
+    let old_started = wait_marker(&mut old_tree, expected);
+    write_lf(&repo.join("src/a.txt"), "changed\n");
+    let mut new_tree = request(
+        "identity-tree-new",
+        &tree_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    );
+    expected += 1;
+    let new_started = wait_marker(&mut new_tree, expected);
+    let old_held = old_tree
+        .try_wait()
+        .expect("old tree pre-release poll")
+        .is_none();
+    write_lf(&release, "go");
+    let old_out = old_tree.wait_with_output().expect("wait old tree");
+    let new_out = new_tree.wait_with_output().expect("wait new tree");
+    assert!(
+        old_started && new_started && old_held,
+        "{}\n{}",
+        describe(&old_out),
+        describe(&new_out)
+    );
+    assert!(
+        !old_out.status.success() && describe(&old_out).contains("INPUT_MUTATED"),
+        "{}",
+        describe(&old_out)
+    );
+    assert!(
+        new_out.status.success() && describe(&new_out).contains("VERIFY_PASS:"),
+        "{}",
+        describe(&new_out)
+    );
+    assert_eq!(count(), expected);
+
+    // Exercise the missed-release branch without a real safety-deadline wait.
+    // It must produce actual failed verification, never a false completed PASS.
+    fs::remove_file(&release).expect("reset private missed-release barrier");
+    let missed_release_cmd = if cfg!(windows) {
+        cmd.replace("AddSeconds(90)", "AddSeconds(0)")
+    } else {
+        cmd.replace("-lt 4500", "-lt 0")
+    };
+    assert_ne!(missed_release_cmd, cmd);
+    let missed = request(
+        "identity-missed-release",
+        &missed_release_cmd,
+        "full",
+        OWNER_TIMEOUT_MS,
+        &[],
+        false,
+    )
+    .wait_with_output()
+    .expect("wait missed release control");
+    expected += 1;
+    assert!(
+        !missed.status.success() && describe(&missed).contains("VERIFY_FAIL:"),
+        "{}",
+        describe(&missed)
+    );
+    let missed_receipt =
+        fs::read_to_string(format!("{run_dir}/evidence/identity-missed-release.verify"))
+            .expect("missed-release terminal receipt");
+    assert_eq!(extract_kv(&missed_receipt, "status"), Some("FAIL"));
+    assert_eq!(extract_kv(&missed_receipt, "exit_code"), Some("91"));
+    assert_eq!(count(), expected);
+    write_lf(&release, "go");
+}
+
+#[test]
+fn v299_t011_extensionless_cargo_config_invalidates_native_receipts() {
+    use std::process::Command;
+
+    let tmp = TempDirGuard::new("v299-t011-cargo-config");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"t011-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_lf(&repo.join("src/lib.rs"), "pub fn untouched() {}\n");
+    write_lf(
+        &repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"t011-probe\"\nversion = \"0.1.0\"\n",
+    );
+    let cfg = repo.join(".cargo/config");
+    let valid = "[net]\noffline = true\n";
+    let invalid = "[net\n";
+    write_lf(&cfg, valid);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed cargo fixture"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+    let cmd = "cargo metadata --locked --offline --no-deps --format-version 1";
+    let direct = || {
+        Command::new("cargo")
+            .args([
+                "metadata",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let initial = direct();
+    assert!(
+        initial.status.success(),
+        "valid legacy Cargo config: {:?}",
+        initial
+    );
+
+    let run = |name: &str, reuse: Option<&str>| {
+        let receipt = canonical_test_artifact(&repo, &format!("evidence/{name}.verify"));
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            cmd,
+            "--receipt-path",
+            &receipt,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "src/lib.rs",
+        ];
+        if let Some(prior) = reuse {
+            args.extend(["--reuse-from", prior]);
+        }
+        let (rc, out, err) = run_b3(&args);
+        (receipt, rc, format!("{out}\n{err}"))
+    };
+    let check = |receipt: &str| {
+        run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            receipt,
+            "--expected-cmd",
+            cmd,
+            "--expected-scope",
+            "scoped",
+            "--relevant-paths",
+            "src/lib.rs",
+        ])
+    };
+    let scope = |base: &str| {
+        let (rc, out, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", base]);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        out
+    };
+    let stale = |receipt: &str| {
+        let (rc, out, err) = check(receipt);
+        assert_eq!(rc, 2, "expected stale legacy config receipt: {out}\n{err}");
+        assert!(out.contains("VERIFY_STALE:"), "{out}\n{err}");
+    };
+    let fresh = |receipt: &str| {
+        let (rc, out, err) = check(receipt);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        assert!(out.contains("VERIFY_VALID:"), "{out}");
+    };
+
+    let (receipt, rc, out) = run("valid", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&receipt);
+
+    // This is a real command semantic change, not only a simulated path.
+    write_lf(&cfg, invalid);
+    let raw = direct();
+    assert!(
+        !raw.status.success(),
+        "Cargo ignored invalid extensionless config: {:?}",
+        raw
+    );
+    assert!(
+        String::from_utf8_lossy(&raw.stderr).contains("config"),
+        "{raw:?}"
+    );
+    stale(&receipt);
+    let (_, fail_rc, fail_out) = run("bad-config", Some(&receipt));
+    assert_ne!(fail_rc, 0, "{fail_out}");
+    assert!(
+        fail_out.contains("VERIFY_FAIL:") && !fail_out.contains("VERIFY_REUSED:"),
+        "{fail_out}"
+    );
+    let diff = scope(&base);
+    assert!(
+        diff.contains("recommended_verify_scope=full")
+            && diff.contains("verify_scope_reason=manifest_or_config_change"),
+        "{diff}"
+    );
+
+    write_lf(&cfg, valid);
+    let (restored, rc, out) = run("restored", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&restored);
+
+    // Conservative manifest inventory includes nested config and index/WT sides.
+    let nested = repo.join("nested/.cargo/config");
+    write_lf(&nested, valid);
+    stale(&restored);
+    assert!(scope(&base).contains("recommended_verify_scope=full"));
+    git_in(&repo, &["add", "nested/.cargo/config"]);
+    let (staged, rc, out) = run("staged", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&staged);
+    write_lf(&nested, "[net]\noffline = false\n");
+    stale(&staged);
+    git_in(&repo, &["add", "nested/.cargo/config"]);
+    git_in(&repo, &["commit", "-qm", "nested legacy config"]);
+    stale(&restored);
+    let nested_base = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (tracked, rc, out) = run("tracked", None);
+    assert_eq!(rc, 0, "{out}");
+    fresh(&tracked);
+
+    fs::rename(&nested, repo.join("nested/.cargo/config.toml")).unwrap();
+    stale(&tracked);
+    assert!(scope(&nested_base).contains("recommended_verify_scope=full"));
+    let (renamed, rc, out) = run("renamed", None);
+    assert_eq!(rc, 0, "{out}");
+    fs::remove_file(repo.join("nested/.cargo/config.toml")).unwrap();
+    stale(&renamed);
+    assert!(scope(&nested_base).contains("recommended_verify_scope=full"));
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "remove nested config"]);
+
+    let (unrelated, rc, out) = run("unrelated", None);
+    assert_eq!(rc, 0, "{out}");
+    let unrelated_base = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(&repo.join("src/other/config"), "unrelated text\n");
+    fresh(&unrelated);
+    let unrelated_scope = scope(&unrelated_base);
+    assert!(
+        !unrelated_scope.contains("verify_scope_reason=manifest_or_config_change"),
+        "{unrelated_scope}"
+    );
+    let (_, rc, out) = run("unrelated-reuse", Some(&unrelated));
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+}
+
+#[test]
+fn v299_t012_explicit_parser_and_results_path_reuse_contract() {
+    let tmp = TempDirGuard::new("v299-t012-parser");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    write_lf(&repo.join("tests/probe.test"), "alpha\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed parser probe"]);
+    let r = repo.to_str().unwrap();
+    let counter = tmp.path.join("executions");
+    let report = r#"{"schema":"b3-test-results-v1","runner":"neutral-fixture","complete":true,"suite_failed":false,"cases":[{"file":"tests/probe.test","case":"alpha","status":"pass"}]}"#;
+    let write_cmd = if cfg!(windows) {
+        format!(
+            "Set-Content -LiteralPath $env:B3_VERIFY_RESULTS_PATH -Value '{}'",
+            report.replace('\'', "''")
+        )
+    } else {
+        format!("printf '%s\\n' '{}' > \"$B3_VERIFY_RESULTS_PATH\"", report)
+    };
+    // The standalone counter helper exits before a subsequent Windows
+    // report writer can execute. Use a marker without an early exit.
+    let marker_path = counter.to_string_lossy().replace('\\', "/");
+    let marker_cmd = if cfg!(windows) {
+        format!(
+            "Add-Content -LiteralPath '{}' -Value 'run'",
+            marker_path.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "printf 'run\\n' >> '{}'",
+            marker_path.replace('\'', "'\\''")
+        )
+    };
+    let cmd = format!("{marker_cmd}; {write_cmd}");
+    let case = "file=tests/probe.test|case=alpha";
+    let path = |name: &str| canonical_test_artifact(&repo, &format!("evidence/{name}.verify"));
+    let count = || fs::read_to_string(&counter).map_or(0, |s| s.lines().count());
+    let run = |dest: &str, parser: &str, reuse: Option<&str>, file: Option<&str>| {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            r,
+            "--verify-cmd",
+            &cmd,
+            "--task-id",
+            "T012",
+            "--receipt-path",
+            dest,
+            "--scope",
+            "scoped",
+            "--relevant-paths",
+            "tests/probe.test",
+            "--required-case",
+            case,
+            "--test-results-format",
+            parser,
+        ];
+        if let Some(p) = reuse {
+            args.extend(["--reuse-from", p]);
+        }
+        if let Some(p) = file {
+            args.extend(["--test-results-file", p]);
+        }
+        run_b3(&args)
+    };
+    let check = |dest: &str| {
+        run_b3(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            r,
+            "--receipt-path",
+            dest,
+            "--expected-cmd",
+            &cmd,
+            "--expected-scope",
+            "scoped",
+            "--relevant-paths",
+            "tests/probe.test",
+            "--required-case",
+            case,
+        ])
+    };
+    let source = path("source");
+    let (rc, out, err) = run(&source, "b3-test-results-v1", None, None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(count(), 1);
+    let original = fs::read_to_string(&source).unwrap();
+    assert!(original.contains("proven_cases_format=neutral-fixture\n"));
+    assert!(original.contains("proven_cases_parser=b3-test-results-v1\n"));
+    assert_eq!(check(&source).0, 0);
+
+    // Native canonical parser aliases preserve proof reuse; runner label is not
+    // overwritten with the parser identity.
+    let alias = path("alias");
+    let (rc, out, err) = run(&alias, "B3-TEST-RESULTS-V1", Some(&source), None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+    assert_eq!(count(), 1);
+    let alias_body = fs::read_to_string(&alias).unwrap();
+    assert!(alias_body.contains("proven_cases_format=neutral-fixture\n"));
+    assert!(alias_body.contains("proven_cases_parser=b3-test-results-v1\n"));
+
+    // Same command and case, incompatible requested parser: baseline reused
+    // the neutral proof even though actual Node event parsing is unproven.
+    let mismatch = path("mismatch");
+    let (rc, out, err) = run(&mismatch, "node-test-events", Some(&source), None);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_CASE_UNPROVEN") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 2);
+
+    // Legacy case proof remains valid for inspection but cannot prove an
+    // explicit parser identity. Only the replacement's actual proof is stamped.
+    let legacy = path("legacy");
+    let legacy_body = original.replace("proven_cases_parser=b3-test-results-v1\n", "");
+    write_lf(Path::new(&legacy), &legacy_body);
+    assert_eq!(check(&legacy).0, 0);
+    // An unspecified parser asks for case proof alone; retain the supported
+    // historical contract rather than blanket-invalidating receipts.
+    let (rc, out, err) = run(&path("legacy-proof-only"), "", Some(&legacy), None);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_REUSED:"), "{out}");
+    assert_eq!(count(), 2);
+    let (rc, out, err) = run(
+        &path("legacy-dest"),
+        "b3-test-results-v1",
+        Some(&legacy),
+        None,
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 3);
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), legacy_body);
+
+    let malformed = path("malformed");
+    for parser in ["unsupported", "NODE-TEST-EVENTS", "node-test-events"] {
+        write_lf(
+            Path::new(&malformed),
+            &original.replace(
+                "proven_cases_parser=b3-test-results-v1",
+                &format!("proven_cases_parser={parser}"),
+            ),
+        );
+        let (rc, out, err) = check(&malformed);
+        assert_ne!(rc, 0, "{out}\n{err}");
+        assert!(
+            out.contains("VERIFY_CORRUPT: invalid proven_cases_parser"),
+            "{out}"
+        );
+    }
+    let (rc, out, err) = run(
+        &path("malformed-dest"),
+        "b3-test-results-v1",
+        Some(&malformed),
+        None,
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 4);
+
+    // A raw result path is an actual output obligation, not proof material
+    // that can be reconstructed from case receipt metadata.
+    let results = tmp.path.join("fresh-results.json");
+    let dest = path("explicit");
+    let (rc, out, err) = run(
+        &dest,
+        "b3-test-results-v1",
+        Some(&source),
+        Some(results.to_str().unwrap()),
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+    assert_eq!(count(), 5);
+    assert_eq!(fs::read_to_string(&results).unwrap().trim(), report);
+    let prior = fs::read(&dest).unwrap();
+    let unsafe_path = repo.join("tests/probe.test");
+    let raw_input = fs::read(&unsafe_path).unwrap();
+    let (rc, out, err) = run(
+        &dest,
+        "b3-test-results-v1",
+        Some(&source),
+        Some(unsafe_path.to_str().unwrap()),
+    );
+    assert_ne!(rc, 0, "{out}\n{err}");
+    assert!(
+        !out.contains("VERIFY_REUSED:") && !out.contains("VERIFY_PASS:"),
+        "{out}"
+    );
+    assert_eq!(count(), 5);
+    assert_eq!(fs::read(&dest).unwrap(), prior);
+    assert_eq!(fs::read(&unsafe_path).unwrap(), raw_input);
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
 }

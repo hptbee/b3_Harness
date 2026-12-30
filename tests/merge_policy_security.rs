@@ -6,11 +6,32 @@ mod common;
 
 use common::{
     canonical_test_artifact, clone_seeded_git_repo, ensure_test_run_dir, git_in, prepend_path_env,
-    run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf, write_mock_gh,
-    TempDirGuard,
+    run_b3_env_combined, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
+
+// These fixtures use local bare remotes or synthetic provider URLs. A simulated
+// remote must never become an actual network dependency in a native test.
+fn run_b3_env(
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> (i32, String, String) {
+    let mut fixture_env = envs.to_vec();
+    fixture_env.push(("GIT_ALLOW_PROTOCOL", "file"));
+    let mut fixture_unset = unset.to_vec();
+    if envs.iter().any(|(key, _)| *key == "B3_TEST_GH_DIR") && !fixture_unset.contains(&"B3_GH_BIN")
+    {
+        fixture_unset.push("B3_GH_BIN");
+    }
+    run_b3_env_combined(args, cwd, &fixture_env, &fixture_unset)
+}
+
+fn run_b3(args: &[&str]) -> (i32, String, String) {
+    run_b3_env(args, None, &[], &[])
+}
 
 fn st_path(repo: &Path, name: &str) -> String {
     canonical_test_artifact(repo, &format!("evidence/{name}"))
@@ -277,6 +298,42 @@ fn init_independent_ledger(repo: &Path, ledger_rel: &str, base_sha: &str) {
             }
         }
     }
+}
+
+fn complete_fixture_review_obligations(repo: &Path, ledger: &str, base: &str, receipt: &str) {
+    let r = repo.to_str().unwrap();
+    let (rc, scope, err) = run_b3(&["guard", "diff-scope", "--repo-root", r, "--base-sha", base]);
+    assert_eq!(rc, 0, "{scope} {err}");
+    let dims = scope
+        .lines()
+        .find_map(|l| l.strip_prefix("required_behavioral_dims="))
+        .expect("native dimensions");
+    let coverage = dims
+        .split(',')
+        .filter(|d| *d != "none")
+        .map(|d| format!("{d}=INSPECTED"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(!coverage.is_empty(), "{scope}");
+    let mut args = vec![
+        "guard",
+        "review-ledger",
+        "--repo-root",
+        r,
+        "--action",
+        "update",
+        "--ledger-path",
+        ledger,
+        "--behavioral-coverage",
+        &coverage,
+        "--receipt-path",
+        receipt,
+    ];
+    if scope.lines().any(|l| l == "final_review_required=true") {
+        args.extend(["--final-review-status", "REVIEWED"]);
+    }
+    let (rc, out, err) = run_b3(&args);
+    assert_eq!(rc, 0, "{out} {err}");
 }
 
 fn file_uri(dir: &Path) -> String {
@@ -2652,6 +2709,8 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
         "update",
         "--ledger-path",
         &other_ref_led,
+        "--target-ref",
+        &h11_sha,
         "--unit-id",
         "U01",
         "--status",
@@ -2752,6 +2811,8 @@ fn zero_remote_gitlab_ledger_binding_and_json_hardening() {
             "update",
             "--ledger-path",
             &other_head_led,
+            "--target-ref",
+            &dev_sha,
             "--unit-id",
             "U01",
             "--status",
@@ -3131,6 +3192,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         .0,
         0
     );
+    complete_fixture_review_obligations(&repo, &high_led, &main_sha, &high_verify);
     let fx_high = tmp.path.join("fx-high");
     write_premerge_fixtures(
         &fx_high,
@@ -3250,6 +3312,7 @@ fn policy_toml_risk_ceilings_dual_conflict_invalid_and_tamper_guards() {
         .0,
         0
     );
+    complete_fixture_review_obligations(&r_high_ok, &high_ok_led, &mh_sha, &high_ok_verify);
     let (cho, outho, errho) = run_b3(&[
         "guard",
         "merge-policy-check",
@@ -4133,6 +4196,8 @@ fn commit_bound_ledger_allows_fresh_ancestor_receipt_while_ci_requires_exact_com
             "update",
             "--ledger-path",
             &ref_led,
+            "--target-ref",
+            &c2_sha,
             "--unit-id",
             "U01",
             "--status",
@@ -5206,6 +5271,8 @@ fn v29_g4_github_pr_disabled_enforces_review_ledger_when_review_unknown() {
                 r_str,
                 "--ledger-path",
                 &led,
+                "--target-ref",
+                &head_sha,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -5243,6 +5310,55 @@ fn v29_g4_github_pr_disabled_enforces_review_ledger_when_review_unknown() {
         format!("{o_ok}\n{e_ok}").contains("PR_READY: auto_merge=disabled"),
         "{o_ok}\n{e_ok}"
     );
+
+    // Explicit native exhaustion is a blocker even after previously ready
+    // evidence. The readiness observation cannot restore budget or authority.
+    let (rc, out, err) = run_b3_env(
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--repo-root",
+            r_str,
+            "--ledger-path",
+            &led,
+            "--budget-status",
+            "EXHAUSTED",
+        ],
+        None,
+        &[
+            ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+            ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+        ],
+        &[],
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let exhausted = fs::read(&led).unwrap();
+    let (rc, out, err) = run_b3_env(
+        &[
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r_str,
+            "--pr-number",
+            "42",
+            "--ledger-path",
+            &led,
+        ],
+        None,
+        &env,
+        &["B3_GH_BIN"],
+    );
+    let blocked = format!("{out}\n{err}");
+    assert_eq!(rc, 1, "{blocked}");
+    assert!(
+        blocked.contains("MERGE_BLOCKED: ledger_check_failed")
+            && blocked.contains("budget exhausted"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("PR_READY:"));
+    assert_eq!(fs::read(&led).unwrap(), exhausted);
 }
 
 #[test]
@@ -5317,6 +5433,8 @@ fn v29_r003_local_disabled_feature_branch_rejects_narrow_intermediate_ledger_whe
                 r_str,
                 "--ledger-path",
                 &led_mid,
+                "--target-ref",
+                &git_in(&repo, &["rev-parse", "HEAD"]),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -5420,6 +5538,8 @@ fn v29_r003_local_disabled_feature_branch_rejects_narrow_intermediate_ledger_whe
                 r_str,
                 "--ledger-path",
                 &led_full,
+                "--target-ref",
+                &git_in(&repo, &["rev-parse", "HEAD"]),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -5584,6 +5704,8 @@ fn v29_r003_local_disabled_feature_branch_rejects_narrow_intermediate_ledger_whe
                 rc_s,
                 "--ledger-path",
                 &r4_led,
+                "--target-ref",
+                &git_in(&repo_ci, &["rev-parse", "HEAD"]),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -5625,5 +5747,242 @@ fn v29_r003_local_disabled_feature_branch_rejects_narrow_intermediate_ledger_whe
     assert!(
         format!("{r4_o} {r4_e}").contains("MERGE_BLOCKED:"),
         "{r4_o} {r4_e}"
+    );
+}
+
+#[test]
+fn v299_t020_pr_ready_attribution_preserves_gate_boundaries() {
+    let tmp = TempDirGuard::new("v299-t020-ready");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    write_lf(
+        &repo.join(".b3/policy.toml"),
+        "auto_merge = \"disabled\"\nrequire_review = false\nrequire_ci = false\nprotected_paths = []\n",
+    );
+    git_in(&repo, &["add", ".b3/policy.toml"]);
+    git_in(&repo, &["commit", "-qm", "disabled optional policy"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "-qb", "feat/readiness"]);
+    write_lf(&repo.join("docs/note.md"), "change\n");
+    git_in(&repo, &["add", "docs/note.md"]);
+    git_in(&repo, &["commit", "-qm", "candidate"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let r = repo.to_str().unwrap();
+
+    let local = |extra: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r,
+            "--local-only",
+        ];
+        args.extend_from_slice(extra);
+        run_b3(&args)
+    };
+    let (rc, out, err) = local(&[
+        "--target-ref",
+        "refs/heads/main",
+        "--base-sha",
+        &base,
+        "--head-sha",
+        &head,
+    ]);
+    let local_text = format!("{out}\n{err}");
+    assert_eq!(rc, 2, "{local_text}");
+    for field in [
+        "PR_READY: auto_merge=disabled",
+        "mode=local provider=NOT_CHECKED",
+        "target_anchor=refs/heads/main",
+        "head_ref=refs/heads/feat/readiness",
+        "hosted_ci=NOT_CHECKED",
+        "mergeable=NOT_CHECKED",
+        "local_ci_required=false local_ci=NOT_REQUIRED",
+        "merge_authority=NOT_GRANTED",
+    ] {
+        assert!(local_text.contains(field), "missing {field}: {local_text}");
+    }
+    assert!(
+        local_text.contains(&format!("target_sha={base}")),
+        "{local_text}"
+    );
+    assert!(
+        local_text.contains(&format!("head_sha={head}")),
+        "{local_text}"
+    );
+    assert!(!local_text.contains("MERGE_AUTHORIZED"));
+
+    let (rc, out, err) = local(&[]);
+    let unbound = format!("{out}\n{err}");
+    assert_eq!(rc, 2, "{unbound}");
+    assert!(
+        unbound.contains("target_anchor=UNKNOWN target_sha=UNKNOWN"),
+        "{unbound}"
+    );
+    assert!(unbound.contains("provider=NOT_CHECKED"), "{unbound}");
+
+    let (rc, out, err) = local(&["--target-ref", "refs/heads/main", "--head-sha", &base]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("head_sha_mismatch"));
+
+    // A real local receipt does not become hosted CI or merge authorization.
+    let receipt = st_path(&repo, "v299-t020.verify");
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &receipt,
+        "--scope",
+        "full",
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    let (rc, out, err) = local(&[
+        "--target-ref",
+        "refs/heads/main",
+        "--receipt-path",
+        &receipt,
+    ]);
+    let receipt_text = format!("{out}\n{err}");
+    assert_eq!(rc, 2, "{receipt_text}");
+    assert!(
+        receipt_text.contains("local_ci_required=false local_ci=VALIDATED"),
+        "{receipt_text}"
+    );
+    assert!(
+        receipt_text.contains("hosted_ci=NOT_CHECKED"),
+        "{receipt_text}"
+    );
+
+    let mock_bin = tmp.path.join("mock-bin");
+    write_mock_gh(&mock_bin, "gh", MOCK_GH_JS);
+    let mock_path = prepend_path_env(&mock_bin);
+    let slug = "octo/t020-ready";
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
+    git_in(&repo, &["update-ref", "refs/remotes/origin/main", &base]);
+    let fx = tmp.path.join("fx");
+    let fixtures = |conc, status, live_base: &str| {
+        write_premerge_fixtures(
+            &fx,
+            slug,
+            42,
+            "main",
+            &base,
+            "main",
+            &base,
+            live_base,
+            "feat/readiness",
+            &head,
+            conc,
+            status,
+            true,
+            "unknown",
+            "docs/note.md",
+            slug,
+            "pending",
+            0,
+        );
+        let pr = fx.join("repos__octo__t020-ready__pulls__42.json");
+        let raw = fs::read_to_string(&pr).unwrap();
+        write_lf(
+            &pr,
+            &raw.replace("\"mergeable\":true", "\"mergeable\":null"),
+        );
+    };
+    fixtures(None, "none", &base);
+    let fake_cfg = tmp.path.join("missing-personal-config.toml");
+    let test_state_dir = common::default_test_state_dir();
+    let env = [
+        ("PATH", mock_path.as_str()),
+        ("B3_TEST_GH_DIR", fx.to_str().unwrap()),
+        ("B3_CONFIG_PERSONAL", fake_cfg.to_str().unwrap()),
+        ("B3_STATE_DIR", test_state_dir.to_str().unwrap()),
+    ];
+    let github = |extra: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "merge-policy-check",
+            "--repo-root",
+            r,
+            "--pr-number",
+            "42",
+        ];
+        args.extend_from_slice(extra);
+        run_b3_env(&args, None, &env, &[])
+    };
+    let (rc, out, err) = github(&["--base-sha", &base, "--head-sha", &head]);
+    let gh = format!("{out}\n{err}");
+    assert_eq!(rc, 2, "{gh}");
+    for field in [
+        "PR_READY: auto_merge=disabled",
+        "mode=github provider=READBACK",
+        "pr=octo/t020-ready#42",
+        "target_ref=main",
+        "head_ref=feat/readiness",
+        "hosted_ci_required=false hosted_ci=UNKNOWN",
+        "mergeable=UNKNOWN",
+        "local_ci=NOT_CHECKED",
+        "merge_authority=NOT_GRANTED",
+    ] {
+        assert!(gh.contains(field), "missing {field}: {gh}");
+    }
+    assert!(gh.contains(&format!("target_sha={base}")), "{gh}");
+    assert!(gh.contains(&format!("head_sha={head}")), "{gh}");
+    assert!(!gh.contains("MERGE_AUTHORIZED"));
+
+    // Optional UNKNOWN is different from required UNKNOWN or observed FAIL.
+    let (rc, out, err) = github(&["--require-remote-ci"]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("MERGE_BLOCKED: ci_status=UNKNOWN"));
+    fixtures(Some("failure"), "completed", &base);
+    let (rc, out, err) = github(&[]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("MERGE_BLOCKED: ci_status=FAIL"));
+
+    fixtures(None, "none", &head);
+    let (rc, out, err) = github(&[]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(format!("{out}\n{err}").contains("target_branch_moved"));
+
+    // Provider unavailability remains a distinct non-ready RC2 outcome.
+    fixtures(None, "none", &base);
+    write_lf(
+        &fx.join("repos__octo__t020-ready__pulls__42.err"),
+        "HTTP 502 Bad Gateway\n",
+    );
+    let (rc, out, err) = github(&[]);
+    let unavailable = format!("{out}\n{err}");
+    assert_eq!(rc, 2, "{unavailable}");
+    assert!(
+        unavailable.contains("PROVIDER_UNAVAILABLE:") && !unavailable.contains("PR_READY:"),
+        "{unavailable}"
+    );
+
+    // Changed HEAD invalidates the original local receipt, not provider status.
+    write_lf(&repo.join("docs/note.md"), "changed again\n");
+    git_in(&repo, &["add", "docs/note.md"]);
+    git_in(&repo, &["commit", "-qm", "new candidate"]);
+    let (rc, out, err) = local(&[
+        "--target-ref",
+        "refs/heads/main",
+        "--receipt-path",
+        &receipt,
+    ]);
+    let stale = format!("{out}\n{err}");
+    assert_eq!(rc, 1, "{stale}");
+    assert!(
+        stale.contains("MERGE_BLOCKED: ci_evidence_") && !stale.contains("PR_READY:"),
+        "{stale}"
     );
 }

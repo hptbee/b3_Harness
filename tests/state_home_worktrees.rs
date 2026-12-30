@@ -2,6 +2,9 @@
 
 mod common;
 
+#[path = "reliability/state_backup_recovery.rs"]
+mod state_backup_recovery;
+
 use common::{
     create_dir_link, git_in, init_fresh_git_repo, run_b3_env_combined as run_b3_env, write_lf,
     TempDirGuard,

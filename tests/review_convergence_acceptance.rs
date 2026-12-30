@@ -29,7 +29,15 @@ fn run_in_repo_with_extra_env(
         ("B3_STATE_DIR", sd_s.as_str()),
     ];
     env_pairs.extend_from_slice(extra);
-    run_b3_env(args, Some(repo), &env_pairs, &[])
+    // Native local freshness checks must only access fixture-owned local
+    // remotes; literal provider URLs are identity data, not network targets.
+    env_pairs.push(("GIT_ALLOW_PROTOCOL", "file"));
+    let unset: &[&str] = if extra.iter().any(|(key, _)| *key == "B3_TEST_GH_DIR") {
+        &["B3_GH_BIN"]
+    } else {
+        &[]
+    };
+    run_b3_env(args, Some(repo), &env_pairs, unset)
 }
 
 fn run_in_repo(repo: &Path, args: &[&str]) -> (i32, String, String) {
@@ -322,7 +330,7 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
         .0,
         0
     );
-    let _ = run_in_repo(
+    let (rc, out, err) = run_in_repo(
         &repo,
         &[
             "guard",
@@ -333,6 +341,8 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
             r_str,
             "--ledger-path",
             &l_a06,
+            "--target-ref",
+            &before_amend,
             "--unit-id",
             "U01",
             "--status",
@@ -341,6 +351,7 @@ fn v245_review_target_and_snapshot_identity_a01_to_a08() {
             "none",
         ],
     );
+    assert_eq!(rc, 0, "A06 initial review must succeed: {out}\n{err}");
     write_lf(
         &repo.join("src/branch.rs"),
         "pub fn branch_only() -> i32 { 2 }\n",
@@ -1330,6 +1341,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
                 r_str,
                 "--ledger-path",
                 &led_f02,
+                "--target-ref",
+                &ledger_kv_value(&led_f02, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -1356,6 +1369,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
                 r_str,
                 "--ledger-path",
                 &led_f02,
+                "--target-ref",
+                &ledger_kv_value(&led_f02, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -1587,7 +1602,7 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
         .0,
         0
     );
-    let _ = run_in_repo(
+    let (rc, out, err) = run_in_repo(
         &repo,
         &[
             "guard",
@@ -1598,6 +1613,8 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
             r_str,
             "--ledger-path",
             &led_h04,
+            "--target-ref",
+            &moved_head,
             "--unit-id",
             "U01",
             "--status",
@@ -1606,6 +1623,7 @@ fn v245_verification_environment_and_pr_lifecycle_f01_to_h08() {
             "none",
         ],
     );
+    assert_eq!(rc, 0, "H04 initial review must succeed: {out}\n{err}");
     write_lf(
         &repo.join("src/mod_a.rs"),
         "pub fn a() { /* moved ref */ }\n",
@@ -1774,6 +1792,8 @@ fn v245_bugbot_dispatch_identity_diff_fidelity_and_unit_scope_f01_f02_f03() {
                 r_str,
                 "--ledger-path",
                 &led_commit,
+                "--target-ref",
+                &ledger_kv_value(&led_commit, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -2789,6 +2809,8 @@ fn v245_active_ledger_discovery_and_required_readiness_gates_f04_f05() {
                 r_str,
                 "--ledger-path",
                 &slug_ledger,
+                "--target-ref",
+                &ledger_kv_value(&slug_ledger, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3148,6 +3170,8 @@ process.exit(1);
             r_str,
             "--ledger-path",
             &led_ign,
+            "--target-ref",
+            &ledger_kv_value(&led_ign, "snapshot_sha"),
             "--unit-id",
             "U01",
             "--status",
@@ -3446,6 +3470,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_stale_base,
+                "--target-ref",
+                &ledger_kv_value(&led_stale_base, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3599,6 +3625,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_div,
+                "--target-ref",
+                &ledger_kv_value(&led_div, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3764,6 +3792,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_stack,
+                "--target-ref",
+                &ledger_kv_value(&led_stack, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -3937,6 +3967,8 @@ process.exit(1);
                 r_str,
                 "--ledger-path",
                 &led_auto,
+                "--target-ref",
+                &auto_child_sha,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -6154,6 +6186,8 @@ fn v245_n01_wrong_checkout_cannot_certify_committed_target() {
                 r_str,
                 "--ledger-path",
                 &led_a,
+                "--target-ref",
+                &sha_a,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -6335,6 +6369,8 @@ fn v245_n01_wrong_checkout_cannot_certify_committed_target() {
                 wt_a_s,
                 "--ledger-path",
                 &wt_led,
+                "--target-ref",
+                &sha_a,
                 "--unit-id",
                 "U01",
                 "--status",
@@ -7363,6 +7399,8 @@ fn v245_n04_bugbot_off_mode_preserves_v241_disabled_compat_and_guards() {
                 r_str,
                 "--ledger-path",
                 &led_wt,
+                "--target-ref",
+                &ledger_kv_value(&led_wt, "snapshot_sha"),
                 "--unit-id",
                 "U01",
                 "--status",
@@ -9755,8 +9793,22 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
         );
         (code, format!("{out} {err}"))
     };
-    let (code, msg) =
-        update_review_ledger(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    // Satisfy independent non-specialist gates before exercising the waiver.
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    let (code, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--final-review-status",
+            "REVIEWED",
+        ],
+    );
     assert_eq!(code, 0, "{msg}");
     let (code, msg) = check();
     assert_eq!(code, 2, "control: {msg}");
@@ -9770,6 +9822,12 @@ fn pr101c_m09_doc_only_rationale_does_not_cover_separate_api_noise() {
     assert_eq!(code, 0, "{msg}");
     let (code, msg) = check();
     assert_eq!(code, 2, "unrelated rationale cleared the gate: {msg}");
+    assert!(
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{msg}"
+    );
 
     let (code, msg) = update_review_ledger(
         &repo,
@@ -9817,7 +9875,17 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -9826,6 +9894,12 @@ fn pr101r6_skip_for_one_bundle_does_not_waive_same_basename_elsewhere() {
     update(&["--unit-id", "U01", "--rationale", &reason]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{msg}"
+    );
     update(&[
         "--unit-id",
         "U01",
@@ -9870,7 +9944,17 @@ fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -9878,6 +9962,12 @@ fn pr101r8_skip_must_not_match_a_suffix_inside_a_quoted_path() {
     update(&["--unit-id", "U01", "--rationale", &reason]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the waiver for {a} incorrectly covered {b}: {msg}");
+    assert!(
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{msg}"
+    );
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
     update(&[
         "--unit-id",
@@ -9921,7 +10011,17 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let reason =
         format!("Skip b3-architecture-reviewer for {scoped} because scoped package is vendored");
     update(&["--unit-id", "U01", "--rationale", &reason]);
@@ -9929,6 +10029,12 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     assert_eq!(
         code, 2,
         "waiving {scoped} must NOT waive {plain} via '@' boundary: {msg}"
+    );
+    assert!(
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{msg}"
     );
     update(&[
         "--unit-id",
@@ -9950,10 +10056,20 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     git_in(&repo2, &["commit", "-m", "case-sensitive api bundle"]);
     let path2 = format!("{rd2}/review-loop/case/ledger.md");
     init_review_ledger(&repo2, &path2, &base2, "6");
+    let cov2 = pr103_inspected(&pr103_scope(&repo2, &base2));
     let (c, m) = update_review_ledger(
         &repo2,
         &path2,
-        &["--unit-id", "U01", "--status", "REVIEWED"],
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov2,
+            "--final-review-status",
+            "REVIEWED",
+        ],
     );
     assert_eq!(c, 0, "{m}");
     let reason2 =
@@ -9978,6 +10094,12 @@ fn pr101r7_skip_does_not_waive_scoped_at_prefix_or_case_variant() {
     assert_eq!(
         code, 2,
         "waiving {lower} must NOT waive distinct Git path {upper}: {out} {err}"
+    );
+    assert!(
+        format!("{out} {err}").contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{out} {err}"
     );
     // Exact case match in rationale MUST pass.
     let reason_exact =
@@ -10042,7 +10164,17 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
         );
         (code, format!("{out} {err}"))
     };
-    update(&["--unit-id", "U01", "--status", "REVIEWED"]);
+    let cov = pr103_inspected(&pr103_scope(&repo, &base));
+    update(&[
+        "--unit-id",
+        "U01",
+        "--status",
+        "REVIEWED",
+        "--behavioral-coverage",
+        &cov,
+        "--final-review-status",
+        "REVIEWED",
+    ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "{msg}");
     assert!(msg.contains("b3-architecture-reviewer"), "{msg}");
@@ -10054,6 +10186,12 @@ fn pr101r5_skip_must_name_the_file_that_triggered_the_specialist() {
     ]);
     let (code, msg) = check();
     assert_eq!(code, 2, "the API bundle still needs coverage: {msg}");
+    assert!(
+        msg.contains(
+            "LEDGER_INCOMPLETE: missing noise-triggered specialist (b3-architecture-reviewer)"
+        ),
+        "{msg}"
+    );
     update(&[
         "--unit-id",
         "U01",
@@ -10146,6 +10284,7 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         "expected multi-unit L+ ledger:\n{led_text}"
     );
 
+    let reviewed_snapshot = ledger_kv_value(&lp, "snapshot_sha");
     let mark_all_units = |spec_opt: bool| {
         for (uid, _) in &units {
             let mut args = vec![
@@ -10157,6 +10296,8 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
                 r,
                 "--ledger-path",
                 &lp,
+                "--target-ref",
+                &reviewed_snapshot,
                 "--unit-id",
                 uid,
                 "--status",
@@ -10177,6 +10318,7 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
         }
     };
     mark_all_units(true);
+    let initial_coverage = pr103_inspected(&pr103_scope(&repo, &base));
     assert_eq!(
         run_in_repo(
             &repo,
@@ -10189,7 +10331,13 @@ fn v29_g3_non_contract_unit_edit_invalidates_cross_unit_review() {
                 r,
                 "--ledger-path",
                 &lp,
+                "--target-ref",
+                &reviewed_snapshot,
                 "--cross-unit-status",
+                "REVIEWED",
+                "--behavioral-coverage",
+                &initial_coverage,
+                "--final-review-status",
                 "REVIEWED",
             ]
         )
@@ -12802,7 +12950,8 @@ fn pr103_sibling_cross_unit_and_unit_blockers_survive_intermediate_and_reset_tra
 #[test]
 fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
     // 1. diff-scope --prev-sha surfaces modified risk-bearing noise in delta_files.
-    //    Even without --final-review-status (bugbot=off), editing bundle.min.js stales unit_tree_hash.
+    //    With bugbot=off, editing bundle.min.js still stales unit_tree_hash.
+    //    Establish the now-mandatory behavioral and final review prerequisites first.
     let (_tmp1, repo1, base1, rd1) = setup_r0x_repo("pr103-sib-noise-off", "off", "");
     git_in(&repo1, &["checkout", "-b", "feat/pr103-sib-noise"]);
     let bundle1 = repo1.join("src/api/bundle.min.js");
@@ -12813,6 +12962,7 @@ fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
     let prev1 = git_in(&repo1, &["rev-parse", "HEAD"]);
     let path1 = format!("{rd1}/review-loop/final/ledger.md");
     init_review_ledger(&repo1, &path1, &base1, "8");
+    let cov1 = pr103_inspected(&pr103_scope(&repo1, &base1));
     let (code, msg) = update_review_ledger(
         &repo1,
         &path1,
@@ -12823,6 +12973,10 @@ fn pr103_sibling_risky_noise_invalidates_unit_bugbot_and_delta_scope() {
             "REVIEWED",
             "--specialists",
             "b3-architecture-reviewer",
+            "--behavioral-coverage",
+            &cov1,
+            "--final-review-status",
+            "REVIEWED",
         ],
     );
     assert_eq!(code, 0, "{msg}");
@@ -13621,7 +13775,9 @@ fn pr103_r3_01_snapshot_blocker_isolation_matrix() {
     );
     assert_eq!(rc, 0, "{out} {err}");
     let up2 = |flags: &[&str]| {
-        let (rc, msg) = update_review_ledger(&repo2, &led2, flags);
+        let mut bound_flags = vec!["--target-ref", head_a.as_str()];
+        bound_flags.extend_from_slice(flags);
+        let (rc, msg) = update_review_ledger(&repo2, &led2, &bound_flags);
         assert_eq!(rc, 0, "{msg}");
         msg
     };
@@ -13638,11 +13794,30 @@ fn pr103_r3_01_snapshot_blocker_isolation_matrix() {
         .unwrap()
         .contains("final_review:BLOCKED"));
 
-    // Commit HEAD_B and mark final_review REVIEWED on HEAD_B.
+    // Commit HEAD_B. Direct review advancement is stale; preserve A's blocker and charges.
     write_lf(&file2, "pub fn h() -> i32 { 2 }\n");
     git_in(&repo2, &["add", "src/file_a.rs"]);
     git_in(&repo2, &["commit", "-m", "HEAD_B"]);
-    up2(&["--final-review-status", "REVIEWED"]);
+    let before_drift = std::fs::read(&led2).unwrap();
+    let (rc, msg) = update_review_ledger(
+        &repo2,
+        &led2,
+        &["--target-ref", &head_a, "--final-review-status", "REVIEWED"],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("LEDGER_STALE"), "{msg}");
+    assert_eq!(std::fs::read(&led2).unwrap(), before_drift);
+
+    // Review B on its own current, independently bound ledger. The actual
+    // successful B review must still leave the earlier A blocker untouched.
+    let head_b = git_in(&repo2, &["rev-parse", "HEAD"]);
+    let led2_b = format!("{rd2}/review-loop/head-b/ledger.md");
+    v299_symbolic_init(&repo2, &led2_b, &base2, "HEAD", "INDEPENDENT");
+    assert_eq!(ledger_kv_value(&led2_b, "snapshot_sha"), head_b);
+    let (rc, msg) = reconcile_update(&repo2, &led2_b, &["--final-review-status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&led2_b, "final_review_status"), "REVIEWED");
+    assert_eq!(ledger_kv_value(&led2_b, "passes_used"), "1");
     assert!(
         std::fs::read_to_string(&state2)
             .unwrap()
@@ -16962,4 +17137,505 @@ fn v297_adaptive_capacity_disconnected_growth_and_frozen_policy() {
     assert_eq!(rc, 2, "{msg}");
     assert!(msg.contains("CLASSIFICATION_POLICY_CHANGED"), "{msg}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+fn v299_full_fixture_receipt(repo: &Path, rd: &str, label: &str) -> String {
+    let receipt = format!("{rd}/evidence/{label}.verify");
+    let (rc, out, err) = run_in_repo(
+        repo,
+        &[
+            "guard",
+            "verify-run",
+            "--task-id",
+            label,
+            "--scope",
+            "full",
+            "--receipt-path",
+            &receipt,
+            "--verify-cmd",
+            "git diff --check",
+        ],
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    receipt
+}
+
+fn v299_symbolic_init(repo: &Path, ledger: &str, base: &str, target: &str, independence: &str) {
+    let (rc, out, err) = run_in_repo(
+        repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            ledger,
+            "--base-sha",
+            base,
+            "--target-ref",
+            target,
+            "--review-independence",
+            independence,
+        ],
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+}
+
+fn v299_target_merge(
+    repo: &Path,
+    ledger: &str,
+    base: &str,
+    head: &str,
+    receipt: &str,
+) -> (i32, String) {
+    let (rc, out, err) = run_in_repo(
+        repo,
+        &[
+            "guard",
+            "merge-policy-check",
+            "--local-only",
+            "--base-sha",
+            base,
+            "--head-sha",
+            head,
+            "--ledger-path",
+            ledger,
+            "--receipt-path",
+            receipt,
+        ],
+    );
+    (rc, format!("{out} {err}"))
+}
+
+#[test]
+fn v299_t007_fresh_required_review_obligations_fail_closed() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-t007-fresh", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/t007"]);
+    reconcile_write_commit(
+        &repo,
+        "src/auth/token.rs",
+        "pub fn token() -> bool { true }\n",
+    );
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let scope = pr103_scope(&repo, &base);
+    assert_eq!(kv_val(&scope, "risk_level"), Some("CRITICAL"), "{scope}");
+    let cov = pr103_inspected(&scope);
+    let spec = kv_val(&scope, "recommended_specialists").unwrap();
+    let rec = v299_full_fixture_receipt(&repo, &rd, "T007");
+    let lp = format!("{rd}/review-loop/fresh/ledger.md");
+    v299_symbolic_init(&repo, &lp, &base, "refs/heads/feat/t007", "INDEPENDENT");
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &lp,
+        &[
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--specialists",
+            spec,
+            "--receipt-path",
+            &rec,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &lp);
+    assert_eq!(rc, 2, "missing mandatory review cannot pass: {msg}");
+    assert!(
+        msg.contains("behavioral_coverage") || msg.contains("final_review"),
+        "{msg}"
+    );
+    let (rc, msg) = v299_target_merge(&repo, &lp, &base, &head, &rec);
+    assert_eq!(rc, 1, "{msg}");
+    assert!(msg.contains("MERGE_BLOCKED"), "{msg}");
+    let initialized = std::fs::read_to_string(&lp).unwrap();
+    assert!(initialized.contains("behavioral_coverage=") && initialized.contains("=UNVERIFIED"));
+    assert!(initialized.contains("final_review_status=PENDING"));
+    // Disposable historical representation: missing keys must not certify an incomplete review.
+    let legacy = initialized
+        .lines()
+        .filter(|l| {
+            !l.starts_with("behavioral_coverage=")
+                && !l.starts_with("final_review_status=")
+                && !l.starts_with("final_review_tree_hash=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&lp, legacy.as_bytes()).unwrap();
+    let before = std::fs::read(&lp).unwrap();
+    let (rc, msg) = pr103_check(&repo, &lp);
+    assert_eq!(rc, 2, "legacy missing obligations: {msg}");
+    assert_eq!(std::fs::read(&lp).unwrap(), before);
+    let (rc, msg) = v299_target_merge(&repo, &lp, &base, &head, &rec);
+    assert_eq!(rc, 1, "{msg}");
+    let (rc, msg) = reconcile_update(&repo, &lp, &["--behavioral-coverage", &cov]);
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &lp);
+    assert_eq!(rc, 2, "missing final approval despite coverage: {msg}");
+    assert!(msg.contains("final_review"), "{msg}");
+    assert_eq!(v299_target_merge(&repo, &lp, &base, &head, &rec).0, 1);
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &lp,
+        &[
+            "--final-review-status",
+            "REVIEWED",
+            "--specialists",
+            spec,
+            "--receipt-path",
+            &rec,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    let (rc, msg) = pr103_check(&repo, &lp);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&lp, "passes_used"), "2");
+    let (rc, msg) = v299_target_merge(&repo, &lp, &base, &head, &rec);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("PR_READY"), "{msg}");
+
+    // An otherwise complete fresh approval still cannot certify readiness
+    // if independence is missing or explicitly limited. Status changes
+    // must not erase historical reviewed charges.
+    let old_log = reconcile_pass_log(&lp);
+    for independence in ["UNKNOWN", "SINGLE_AGENT_LIMIT"] {
+        let (rc, msg) = update_review_ledger(
+            &repo,
+            &lp,
+            &["--target-ref", &head, "--review-independence", independence],
+        );
+        assert_eq!(rc, 0, "{msg}");
+        let (rc, msg) = pr103_check(&repo, &lp);
+        assert_eq!(rc, 2, "{msg}");
+        assert!(
+            msg.contains("review_independence") || msg.contains("single_agent_limit"),
+            "{msg}"
+        );
+        assert_eq!(v299_target_merge(&repo, &lp, &base, &head, &rec).0, 1);
+        assert_eq!(reconcile_pass_log(&lp), old_log);
+    }
+}
+
+#[test]
+fn v299_t007_symbolic_descendant_review_continuity_exact_cap() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-t007-symbolic", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/t007"]);
+    for module in ["alpha", "beta", "gamma", "delta"] {
+        let body = (0..450)
+            .map(|i| format!("// {module} case {i}\n"))
+            .collect::<String>();
+        write_lf(&repo.join(format!("src/{module}/{module}.rs")), &body);
+    }
+    git_in(&repo, &["add", "src"]);
+    git_in(&repo, &["commit", "-m", "four review groups"]);
+    let old = git_in(&repo, &["rev-parse", "HEAD"]);
+    let lp = format!("{rd}/review-loop/symbolic/ledger.md");
+    let literal = format!("{rd}/review-loop/literal/ledger.md");
+    v299_symbolic_init(&repo, &lp, &base, "refs/heads/feat/t007", "INDEPENDENT");
+    v299_symbolic_init(&repo, &literal, &base, &old, "INDEPENDENT");
+    let scope = pr103_scope(&repo, &base);
+    let cov = pr103_inspected(&scope);
+    let spec = kv_val(&scope, "recommended_specialists").unwrap();
+    let rec = v299_full_fixture_receipt(&repo, &rd, "T001");
+    let units = reconcile_units(&lp);
+    assert_eq!(units.len(), 4);
+    for unit in units.values() {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &lp,
+            &[
+                "--unit-id",
+                &unit.id,
+                "--status",
+                "REVIEWED",
+                "--specialists",
+                spec,
+                "--receipt-path",
+                &rec,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &lp,
+        &[
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(pr103_check(&repo, &lp).0, 0);
+    assert_eq!(ledger_kv_value(&lp, "passes_used"), "6");
+    assert_eq!(ledger_kv_value(&lp, "max_passes"), "12");
+    let old_log = reconcile_pass_log(&lp);
+    let old_receipt = std::fs::read(&rec).unwrap();
+    let path = "src/alpha/alpha.rs";
+    let changed = std::fs::read_to_string(repo.join(path)).unwrap() + "// fix\n";
+    reconcile_write_commit(&repo, path, &changed);
+    let new = git_in(&repo, &["rev-parse", "HEAD"]);
+    let literal_before = std::fs::read(&literal).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &literal, &base, &["--target-ref", &new]);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&literal).unwrap(), literal_before);
+    let (rc, msg) = v299_target_merge(&repo, &literal, &base, &new, &rec);
+    assert_eq!(rc, 1, "{msg}");
+    assert!(msg.contains("ledger_head_mismatch"), "{msg}");
+    let before = std::fs::read(&lp).unwrap();
+    let (rc, msg) = reconcile_native(&repo, &lp, &base, &["--target-ref", "refs/heads/main"]);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&lp).unwrap(), before);
+    let (rc, msg) = reconcile_native(&repo, &lp, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(reconcile_value(&msg, "passes"), "6/12");
+    assert_eq!(reconcile_value(&msg, "minimum_remaining_charges"), "6");
+    assert_eq!(reconcile_pass_log(&lp), old_log);
+    assert_eq!(ledger_kv_value(&lp, "snapshot_sha"), new);
+    assert_eq!(ledger_kv_value(&lp, "target_ref"), "refs/heads/feat/t007");
+    assert!(reconcile_units(&lp).values().all(|u| u.status == "STALE"));
+    assert_eq!(pr103_check(&repo, &lp).0, 2);
+    let (rc, out, err) = run_in_repo(&repo, &["guard", "verify-check", "--receipt-path", &rec]);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert_eq!(std::fs::read(&rec).unwrap(), old_receipt);
+    let stale_before = std::fs::read(&lp).unwrap();
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &lp,
+        &[
+            "--target-ref",
+            &old,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_ne!(rc, 0, "{msg}");
+    assert_eq!(std::fs::read(&lp).unwrap(), stale_before);
+    let rec2 = v299_full_fixture_receipt(&repo, &rd, "T002");
+    for unit in reconcile_units(&lp).values() {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &lp,
+            &[
+                "--unit-id",
+                &unit.id,
+                "--status",
+                "REVIEWED",
+                "--specialists",
+                spec,
+                "--receipt-path",
+                &rec2,
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let (rc, msg) = reconcile_update(
+        &repo,
+        &lp,
+        &[
+            "--cross-unit-status",
+            "REVIEWED",
+            "--final-review-status",
+            "REVIEWED",
+            "--behavioral-coverage",
+            &cov,
+            "--specialists",
+            spec,
+            "--receipt-path",
+            &rec2,
+        ],
+    );
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&lp, "passes_used"), "12");
+    assert!(reconcile_pass_log(&lp).starts_with(&old_log));
+    assert_eq!(pr103_check(&repo, &lp).0, 0);
+    let (rc, msg) = v299_target_merge(&repo, &lp, &base, &new, &rec2);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("PR_READY"));
+}
+
+#[test]
+fn v299_t007_fresh_symbolic_review_requires_current_snapshot() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-t007-review-snapshot", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/t007-binding"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 5 }\n");
+    let reviewed = git_in(&repo, &["rev-parse", "HEAD"]);
+    let path = format!("{rd}/review-loop/binding/ledger.md");
+    v299_symbolic_init(
+        &repo,
+        &path,
+        &base,
+        "refs/heads/feat/t007-binding",
+        "INDEPENDENT",
+    );
+    let initial = std::fs::read(&path).unwrap();
+    assert_eq!(reconcile_units(&path).len(), 1);
+    assert_eq!(ledger_kv_value(&path, "snapshot_sha"), reviewed);
+    let review = ["--unit-id", "U01", "--status", "REVIEWED"];
+    let (rc, msg) = update_review_ledger(&repo, &path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &base,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    let log = reconcile_pass_log(&path);
+    let accepted = std::fs::read(&path).unwrap();
+
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 6 }\n");
+    let current = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("committed review snapshot changed"), "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), accepted);
+
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "snapshot_sha"), current);
+    assert_eq!(reconcile_pass_log(&path), log);
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    let (rc, msg) = reconcile_update(&repo, &path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "2");
+
+    // HEAD is also a mutable ref. A fresh explicit HEAD ledger requires
+    // the actual reviewed SHA, not an unbound approval.
+    let head_path = format!("{rd}/review-loop/head-binding/ledger.md");
+    v299_symbolic_init(&repo, &head_path, &base, "HEAD", "INDEPENDENT");
+    let head_initial = std::fs::read(&head_path).unwrap();
+    assert_eq!(ledger_kv_value(&head_path, "snapshot_sha"), current);
+    let (rc, msg) = update_review_ledger(&repo, &head_path, &review);
+    assert_eq!(rc, 2, "{msg}");
+    assert!(msg.contains("recorded snapshot_sha"), "{msg}");
+    assert_eq!(std::fs::read(&head_path).unwrap(), head_initial);
+    let (rc, msg) = reconcile_update(&repo, &head_path, &review);
+    assert_eq!(rc, 0, "{msg}");
+    assert_eq!(ledger_kv_value(&head_path, "passes_used"), "1");
+}
+
+#[test]
+fn v299_f07_findings_are_bound_to_review_snapshot() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v299-f07-findings", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/f07"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 5 }\n");
+    let old = git_in(&repo, &["rev-parse", "HEAD"]);
+    let path = format!("{rd}/review-loop/f07/ledger.md");
+    v299_symbolic_init(&repo, &path, &base, "HEAD", "INDEPENDENT");
+    let (rc, msg) = reconcile_update(&repo, &path, &["--unit-id", "U01", "--status", "REVIEWED"]);
+    assert_eq!(rc, 0, "{msg}");
+    let update = ["--unit-id", "U01", "--findings", "F701 OPEN"];
+    let clear = ["--unit-id", "U01", "--findings", "none"];
+    let (rc, msg) = reconcile_update(&repo, &path, &update);
+    assert_eq!(rc, 0, "{msg}");
+    let recorded = std::fs::read(&path).unwrap();
+    let log = reconcile_pass_log(&path);
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    assert!(String::from_utf8_lossy(&recorded).contains("F701 OPEN"));
+    let (rc, msg) = update_review_ledger(&repo, &path, &clear);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &base,
+            "--unit-id",
+            "U01",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    reconcile_write_commit(&repo, "src/file_a.rs", "fn a() -> i32 { 6 }\n");
+    let (rc, msg) = reconcile_update(&repo, &path, &clear);
+    assert_eq!(rc, 2, "{msg}");
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+
+    let (rc, msg) = reconcile_native(&repo, &path, &base, &[]);
+    assert_eq!(rc, 0, "{msg}");
+    let current = std::fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&current).contains("F701 OPEN"));
+    assert_eq!(reconcile_pass_log(&path), log);
+    for target in [None, Some(old.as_str())] {
+        let mut args = vec!["--review-independence", "INDEPENDENT"];
+        if let Some(sha) = target {
+            args.extend(["--target-ref", sha]);
+        }
+        args.extend(clear);
+        let (rc, msg) = update_review_ledger(&repo, &path, &args);
+        assert_eq!(rc, 2, "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+    }
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let (rc, msg) = update_review_ledger(
+        &repo,
+        &path,
+        &[
+            "--target-ref",
+            &head,
+            "--unit-id",
+            "U01",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc, 2, "{msg}");
+    assert!(
+        msg.contains("explicitly confirm independent review"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), current);
+
+    let (rc, msg) = reconcile_update(&repo, &path, &clear);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("F701 OPEN"));
+    assert_eq!(ledger_kv_value(&path, "passes_used"), "1");
+    assert_eq!(reconcile_pass_log(&path), log);
+
+    // Immutable literal targets and legacy working-tree ledgers retain their
+    // existing omitted-target behavior for findings-only updates.
+    let literal = format!("{rd}/review-loop/f07-literal/ledger.md");
+    v299_symbolic_init(&repo, &literal, &base, &head, "INDEPENDENT");
+    let (rc, msg) = update_review_ledger(&repo, &literal, &update);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(std::fs::read_to_string(&literal)
+        .unwrap()
+        .contains("F701 OPEN"));
+    let legacy = format!("{rd}/review-loop/f07-legacy/ledger.md");
+    init_review_ledger(&repo, &legacy, &base, "10");
+    let (rc, msg) = update_review_ledger(&repo, &legacy, &update);
+    assert_eq!(rc, 0, "{msg}");
+    assert!(std::fs::read_to_string(&legacy)
+        .unwrap()
+        .contains("F701 OPEN"));
 }

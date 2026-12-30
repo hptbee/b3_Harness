@@ -65,6 +65,9 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-7-t023-platform-policy.md](v2-9-7-t023-platform-policy.md) | T023 conditional platform policy, deterministic controls and provisional applicability. |
 | [v2-9-7-release-readiness.md](v2-9-7-release-readiness.md) | Historical T013 prevalidation checklist; final exact-candidate and post-release evidence in [PR #178](https://github.com/hptbee/b3_Harness/pull/178) and [v2.9.7 changelog](../../CHANGELOG.md#297---root-cause--recurrence-prevention-2026-12-29). |
 | [v2-9-8-master-plan.md](v2-9-8-master-plan.md) | Reliability & Correctness Hotfix; T001–T009, F01–F04. |
+| [v2-9-9-master-plan.md](v2-9-9-master-plan.md) | Execution Efficiency & Token Optimization: 28 tasks, P0 test time and ledger continuity, measured evidence and final Draft PR. |
+| [v2-9-9-t001-baseline-identity.md](v2-9-9-t001-baseline-identity.md) | Exact published v2.9.8 and isolated v2.9.9 baseline identity. |
+| [v2-9-9-t002-execution-baseline.md](v2-9-9-t002-execution-baseline.md) | Historical measured execution baseline and daily evaluation protocol. |
 | [OBS-01 and OBS-02 from PR #148](v2-9-9-review-observations.md) | LOW investigations moved to [v2.9.10](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality). The filename preserves the original assignment. |
 
 ## What was not done

@@ -1104,7 +1104,8 @@ pub fn classify_state_rel_path(rel_slash: &str) -> StatePathClass {
         let leaf = *segs.last().unwrap_or(&"");
         if segs.len() == 4
             && (segs[3].eq_ignore_ascii_case(RUN_SCHEMA_FILENAME)
-                || segs[3].eq_ignore_ascii_case(ATTEMPT_SEQ_FILENAME))
+                || segs[3].eq_ignore_ascii_case(ATTEMPT_SEQ_FILENAME)
+                || super::verify::is_verification_claim_filename(segs[3]))
         {
             return StatePathClass::NativeOwned;
         }
@@ -2351,6 +2352,11 @@ fn is_run_idle_matching<F: FnOnce(&str) -> bool>(run_dir: &Path, status_ok: F) -
     if !status_ok(&st) {
         return false;
     }
+    // A run-level verification reservation survives terminal progress metadata.
+    // Only a successful empty observation is safe for cleanup or idle reuse.
+    if !super::verify::active_verification_claims(run_dir).is_ok_and(|claims| claims.is_empty()) {
+        return false;
+    }
     let is_research = run_dir_is_research_namespace(run_dir);
     let parsed = parse_progress_markdown(&raw, is_research);
     if !parsed.malformed_reasons.is_empty() {
@@ -2385,6 +2391,9 @@ pub(crate) fn run_requires_owner_retention(
         Err(_) => return true,
         Ok(meta) if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() => return true,
         Ok(_) => {}
+    }
+    if !super::verify::active_verification_claims(run_dir).is_ok_and(|claims| claims.is_empty()) {
+        return true;
     }
     let prog_path = run_dir.join("progress.md");
     let parsed_opt = match fs::symlink_metadata(&prog_path) {

@@ -201,15 +201,6 @@ pub fn remove_link_only(link_path: &Path) -> Result<(), B3Error> {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateFileW(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        dw_share_mode: u32,
-        lp_security_attributes: *const core::ffi::c_void,
-        dw_creation_disposition: u32,
-        dw_flags_and_attributes: u32,
-        h_template_file: *mut core::ffi::c_void,
-    ) -> *mut core::ffi::c_void;
     fn DeviceIoControl(
         h_device: *mut core::ffi::c_void,
         dw_io_control_code: u32,
@@ -220,7 +211,6 @@ extern "system" {
         lp_bytes_returned: *mut u32,
         lp_overlapped: *mut core::ffi::c_void,
     ) -> i32;
-    fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
 }
 
 /// Creates a directory link (NTFS junction on Windows without cmd.exe, symlink on Unix).
@@ -241,16 +231,15 @@ pub fn create_dir_link(dest_path: &Path, target_path: &Path) -> Result<(), B3Err
 
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
 
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const FILE_SHARE_ALL: u32 = 0x0000_0007;
-        const OPEN_EXISTING: u32 = 3;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-        const INVALID_HANDLE_VALUE: isize = -1;
 
         let target_norm = normalize_abs_path_str(target_path);
         let sub_name = format!("\\??\\{target_norm}");
@@ -291,22 +280,18 @@ pub fn create_dir_link(dest_path: &Path, target_path: &Path) -> Result<(), B3Err
             )
         })?;
 
-        let mut dest_wide: Vec<u16> = dest_path.as_os_str().encode_wide().collect();
-        dest_wide.push(0);
-
-        // SAFETY: `dest_wide` is NUL-terminated UTF-16; handle is closed cleanly on every path.
-        unsafe {
-            let handle = CreateFileW(
-                dest_wide.as_ptr(),
-                GENERIC_WRITE,
-                FILE_SHARE_ALL,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                core::ptr::null_mut(),
-            );
-            if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
-                let err = std::io::Error::last_os_error();
+        // Use the same native path normalization as std::fs::create_dir,
+        // including Windows extended-length paths. Keep the exact access,
+        // sharing and no-follow flags; never canonicalize the new junction
+        // leaf (which could follow a concurrently substituted reparse point).
+        let file = match fs::OpenOptions::new()
+            .access_mode(GENERIC_WRITE)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dest_path)
+        {
+            Ok(file) => file,
+            Err(err) => {
                 let _ = fs::remove_dir(dest_path);
                 return Err(fail(
                     format!(
@@ -316,9 +301,14 @@ pub fn create_dir_link(dest_path: &Path, target_path: &Path) -> Result<(), B3Err
                     1,
                 ));
             }
+        };
+
+        // SAFETY: file owns the non-following directory handle for this call;
+        // buf remains live and valid, and the file is closed by RAII.
+        unsafe {
             let mut returned: u32 = 0;
             let ok = DeviceIoControl(
-                handle,
+                file.as_raw_handle(),
                 FSCTL_SET_REPARSE_POINT,
                 buf.as_ptr() as *const core::ffi::c_void,
                 buf.len() as u32,
@@ -327,9 +317,9 @@ pub fn create_dir_link(dest_path: &Path, target_path: &Path) -> Result<(), B3Err
                 &mut returned,
                 core::ptr::null_mut(),
             );
-            CloseHandle(handle);
             if ok == 0 {
                 let err = std::io::Error::last_os_error();
+                drop(file);
                 let _ = fs::remove_dir(dest_path);
                 return Err(fail(
                     format!(
@@ -1427,6 +1417,51 @@ mod tests {
 
         let _ = remove_link_only(&link);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_dir_link_accepts_long_local_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "b3-junction-length-{}",
+            crate::fs::next_tmp_suffix()
+        ));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("marker"), b"preserve").unwrap();
+        let short = root.join("short-link");
+        create_dir_link(&short, &target).expect("short local junction");
+        assert!(test_link_target(&short, &target, false));
+        assert!(
+            create_dir_link(&short, &target).is_err(),
+            "existing junction rejected"
+        );
+        assert_eq!(fs::read(target.join("marker")).unwrap(), b"preserve");
+        remove_link_only(&short).unwrap();
+
+        let mut parent = root.clone();
+        while parent.as_os_str().to_string_lossy().len() < 275 {
+            parent = parent.join("long-local-directory-segment");
+        }
+        fs::create_dir_all(&parent).unwrap();
+        // Deliberately use the normal mixed-separator form emitted by run state.
+        let long =
+            std::path::PathBuf::from(parent.to_string_lossy().replace('\\', "/")).join("long-link");
+        assert!(long.as_os_str().to_string_lossy().len() > 260);
+        create_dir_link(&long, &target).expect("valid long local junction");
+        assert!(test_link_target(&long, &target, false));
+        assert!(
+            create_dir_link(&long, &target).is_err(),
+            "existing long junction rejected"
+        );
+        remove_link_only(&long).unwrap();
+
+        let verbatim = fs::canonicalize(&parent).unwrap().join("verbatim-link");
+        create_dir_link(&verbatim, &target).expect("already-verbatim local junction");
+        assert!(test_link_target(&verbatim, &target, false));
+        remove_link_only(&verbatim).unwrap();
+        assert_eq!(fs::read(target.join("marker")).unwrap(), b"preserve");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
