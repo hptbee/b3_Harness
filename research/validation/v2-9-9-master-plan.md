@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 15
+- version: 16
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -394,9 +394,9 @@ Disposition IMPLEMENT; risk MEDIUM. Version owner; independent docs reviewer. Ro
 
 ### T029
 - depends_on: [T007@integrated, T030@integrated]
-- scope: src/guard/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/lib.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/reliability/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
+- scope: src/guard/runs/state_backup.rs, src/guard/mod.rs, src/cli.rs, src/lib.rs, src/guard/paths.rs, src/guard/runs.rs, tests/state_home_worktrees.rs, tests/reliability/state_backup_recovery.rs, docs/configuration.md, workflows/references/ship-resume.md, scripts/README.md, research/validation/v2-9-9-t029-state-recovery.md
 - read_only_deps: src/guard/ledger.rs, src/guard/verify.rs, research/validation/v2-9-9-release-readiness.md
-- watched_paths: src/guard/state_backup.rs, src/guard/paths.rs, src/guard/runs.rs, src/guard/ledger.rs, src/guard/verify.rs, src/cli.rs, src/lib.rs
+- watched_paths: src/guard/runs/state_backup.rs, src/guard/paths.rs, src/guard/runs.rs, src/guard/ledger.rs, src/guard/verify.rs, src/cli.rs, src/lib.rs
 - reqs: REQ4, REQ5, REQ10, INV1, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Inspect authentic original local state/backups read-only; recover exact native lineage only if independently validated. Complete required run-state closure, versioned integrity manifest and trusted identity, original metadata, dispatch/attempt, progress/plan, ledger and reconciliation, receipts/logs, owner state and provenance. Atomic checkpoint and verified restore with lock/identity and freshness checks; require automatic durable checkpoints at safe lifecycle boundaries or concrete evidence of why no safe boundary exists, with supported manual procedure and the remaining limitation. No overwrite of uncertain reservations. An archive digest alone cannot prove latest accounting; absent authoritative latest-lineage proof, restore only into non-authoritative quarantine, never activate or grant approval.
@@ -433,7 +433,7 @@ Disposition CHARACTERIZE/CONDITIONAL IMPLEMENT; risk MEDIUM. Profiling owner; on
 
 ### T032
 - depends_on: [T029@integrated, T030@integrated, T031@integrated, T024@integrated]
-- scope: research/validation/v2-9-9-t032-integrated-remediation.md, docs/roadmap.md, CHANGELOG.md
+- scope: research/validation/v2-9-9-t032-integrated-remediation.md, docs/roadmap.md, CHANGELOG.md, src/adapters/common.rs, research/validation/v2-9-9-junction-long-path.md
 - read_only_deps: research/validation/v2-9-9-master-plan.md, research/validation/v2-9-9-release-readiness.md, src, tests, scripts
 - watched_paths: src, tests, scripts, docs, workflows, review-loop
 - reqs: REQ9, REQ10, REQ11, REQ12, INV1, INV2, INV3, INV4, INV6
@@ -509,3 +509,5 @@ v13: T029 prospective native state-backup operation requires the existing src/li
 v14: T031 quiet adjacent matched four-case pr101r control on the same pinned local artifact, 2/4/4/2 threads, 16/16 exact cases PASS, median 8.516s to 5.652s (33.6% lower for this selected workload only). Narrowly add scripts/README.md optional selected developer invocation; preserve global defaults, mandatory full scope and coverage. No universal speed or full-suite inference. Final Windows proof may use bounded four threads as measured candidate-specific choice with actual distinct environment identity.
 
 v15: Independent integration inspection identified existing Windows CI/release shards enumerate test binaries explicitly. Mount the exact T029 recovery controls as a focused module inside existing state_home_worktrees instead of adding a new standalone test target, preserving every assertion and hosted workflow configuration. Narrow test path only; no coverage, dependency, context or policy change. Rerun exact mounted selector and independently verify parity.
+
+v16: Actual exact Windows full on 45e94c6 failed 891/894 (child RC101/native RC1, 16 suites, zero ignored/measured/filtered, 918817 ms), three confirmed failures. Two structural fitness tests require exactly 20 root guard modules and explicitly support cohesive private submodules; relocate state backup under existing runs lifecycle owner, preserve both assertions and recursive checks unchanged. Third existing ownership fixture failed before its assertion opening a valid long Windows junction path. Narrowly authorize src/adapters/common.rs and its direct native unit control plus junction evidence report only if actual RED confirms long-path helper defect; preserve non-following junction handle, original scope and target checks. No path shortening, global OS configuration, or coverage waiver. Rerun exact affected selectors on corrected candidate, independent review, then one fresh required full; retain actual failed attempt and report no causal whole-suite benchmark.
