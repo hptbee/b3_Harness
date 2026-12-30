@@ -1,6 +1,6 @@
 # v2.9.9 Master Plan - Execution Efficiency & Token Optimization
 - plan_id: v299-execution-efficiency
-- version: 13
+- version: 14
 - source: Owner-confirmed v2.9.9 campaign prompt (2026-12-30) and [Roadmap](../../docs/roadmap.md#v299--execution-efficiency--token-optimization)
 
 ## Scope and authority
@@ -420,7 +420,7 @@ Disposition IMPLEMENT/CHARACTERIZE; risk CRITICAL. Verification owner; independe
 
 ### T031
 - depends_on: [T004@integrated, T010@integrated, T005@integrated]
-- scope: research/validation/v2-9-9-t031-parallel-test-profile.md
+- scope: research/validation/v2-9-9-t031-parallel-test-profile.md, scripts/README.md
 - read_only_deps: src/guard/verify.rs, docs/ci-architecture.md, research/validation/v2-9-9-t004-test-profile.md, research/validation/v2-9-9-t010-fixture-optimization.md, research/validation/v2-9-9-t025-benchmark.md
 - watched_paths: scripts, tests, Cargo.toml, Cargo.lock
 - reqs: REQ2, REQ3, REQ5, REQ12, INV2, INV3, INV4, INV5
@@ -505,3 +505,5 @@ v11: The v10 exact Linux full was interrupted by an unexpected external Git tran
 v12: Owner-approved local-only expansion after exact v11 technical PASS; retain T001–T028 historical identities and failures. Add T029 durable run-state recovery, T030 F08/F09 ownership and task binding, T031 matched parallel test profiling, T032 independent integration. Reopen T007 for F07 and T027/T028 for new final mandatory candidate evidence. No reset of historical 17/40, invented lineage, or release action. Initial Local PC has Windows and no installed WSL distribution; continue all achievable work separately from unresolved Linux/macOS gates.
 
 v13: T029 prospective native state-backup operation requires the existing src/lib.rs guard-dispatch integration in addition to CLI/module registration. Narrowly add this actual path; no new task, dependency, role, slash command or authority. Latest-accounting provenance cannot be inferred from an archive digest; retain non-authoritative verified quarantine restoration and native governance blocker for the irrecoverable original run. T031 remains report-only pending controlled evidence.
+
+v14: T031 quiet adjacent matched four-case pr101r control on the same pinned local artifact, 2/4/4/2 threads, 16/16 exact cases PASS, median 8.516s to 5.652s (33.6% lower for this selected workload only). Narrowly add scripts/README.md optional selected developer invocation; preserve global defaults, mandatory full scope and coverage. No universal speed or full-suite inference. Final Windows proof may use bounded four threads as measured candidate-specific choice with actual distinct environment identity.
