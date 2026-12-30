@@ -41,6 +41,7 @@ fn archive_terminal_run_and_restore_only_quarantine() {
             pin,
             "--quarantine-dir",
             dest,
+            "--private-parent-confirmed",
         ])
     };
     assert_ne!(backup("snapshot", "", "").0, 0); // no terminal progress
@@ -59,6 +60,78 @@ fn archive_terminal_run_and_restore_only_quarantine() {
     assert_ne!(backup("snapshot", "", "").0, 0);
     assert!(!archive.exists());
     fs::write(schema, original).unwrap(); // restore actual fixture bytes
+    let worker = [("B3_STATE_DIR", state_s), ("B3_PR_MUTATION_ROLE", "worker")];
+    let (rc, out, detail) = run_b3_env_combined(
+        &[
+            "guard",
+            "state-backup",
+            "--repo-root",
+            root,
+            "--run-id",
+            id,
+            "--action",
+            "snapshot",
+            "--archive-dir",
+            archive_s,
+            "--private-parent-confirmed",
+        ],
+        None,
+        &worker,
+        &["B3_CONFIG_PERSONAL"],
+    );
+    assert_ne!(rc, 0);
+    assert!(format!("{out}{detail}").contains("worker/subagent"));
+    assert!(!archive.exists());
+    #[cfg(windows)]
+    {
+        assert_ne!(
+            call(&[
+                "guard",
+                "state-backup",
+                "--repo-root",
+                root,
+                "--run-id",
+                id,
+                "--action",
+                "snapshot",
+                "--archive-dir",
+                archive_s
+            ])
+            .0,
+            0
+        );
+        assert!(!archive.exists());
+    }
+    let linked = tmp.path.join("peer");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let inside = linked.join("backup");
+    assert_ne!(
+        call(&[
+            "guard",
+            "state-backup",
+            "--repo-root",
+            root,
+            "--run-id",
+            id,
+            "--action",
+            "snapshot",
+            "--archive-dir",
+            inside.to_str().unwrap(),
+            "--private-parent-confirmed"
+        ])
+        .0,
+        0
+    );
+    assert!(!inside.exists());
     let partial = tmp.path.join("archive.partial");
     fs::create_dir(&partial).unwrap();
     assert_ne!(backup("snapshot", "", "").0, 0);
@@ -75,6 +148,52 @@ fn archive_terminal_run_and_restore_only_quarantine() {
         backup("restore-quarantine", &pin, run.to_str().unwrap()).0,
         0
     );
+    // Worker inspection remains read-only; both kinds of writes are denied.
+    let (rc, out, detail) = run_b3_env_combined(
+        &[
+            "guard",
+            "state-backup",
+            "--repo-root",
+            root,
+            "--run-id",
+            id,
+            "--action",
+            "verify",
+            "--archive-dir",
+            archive_s,
+            "--manifest-sha256",
+            &pin,
+        ],
+        None,
+        &worker,
+        &["B3_CONFIG_PERSONAL"],
+    );
+    assert_eq!(rc, 0, "{out}{detail}");
+    let (rc, out, detail) = run_b3_env_combined(
+        &[
+            "guard",
+            "state-backup",
+            "--repo-root",
+            root,
+            "--run-id",
+            id,
+            "--action",
+            "restore-quarantine",
+            "--archive-dir",
+            archive_s,
+            "--manifest-sha256",
+            &pin,
+            "--quarantine-dir",
+            q_s,
+            "--private-parent-confirmed",
+        ],
+        None,
+        &worker,
+        &["B3_CONFIG_PERSONAL"],
+    );
+    assert_ne!(rc, 0);
+    assert!(format!("{out}{detail}").contains("worker/subagent"));
+    assert!(!quarantine.exists());
     let interrupted = tmp.path.join("quarantine.partial");
     fs::create_dir(&interrupted).unwrap();
     assert_ne!(backup("restore-quarantine", &pin, q_s).0, 0);
@@ -91,6 +210,21 @@ fn archive_terminal_run_and_restore_only_quarantine() {
         b"raw\r\nbytes"
     );
     assert!(quarantine.join("payload/evidence/empty").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn private_tree(path: &std::path::Path) {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o077, 0, "{}", path.display());
+            if meta.is_dir() {
+                for e in fs::read_dir(path).unwrap() {
+                    private_tree(&e.unwrap().path());
+                }
+            }
+        }
+        private_tree(&archive);
+        private_tree(&quarantine);
+    }
     assert_ne!(backup("snapshot", "", "").0, 0);
     assert_ne!(backup("restore-quarantine", &pin, q_s).0, 0);
     fs::write(archive.join("payload/evidence/actual.log"), b"changed").unwrap();

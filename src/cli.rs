@@ -236,6 +236,7 @@ pub enum GuardSubcommand {
         archive_dir: String,
         manifest_sha256: String,
         quarantine_dir: String,
+        private_parent_confirmed: bool,
     },
     ResolveRun {
         repo_root: String,
@@ -1800,6 +1801,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let (mut repo_root, mut namespace) = (".".into(), "ship".into());
             let (mut run_id, mut action, mut archive_dir, mut manifest_sha256, mut quarantine_dir) =
                 Default::default();
+            let mut private_parent_confirmed = false;
             parse_flags!("STATE_BACKUP_FAIL"; str: {
                 "--repo-root" => repo_root,
                 "--namespace" => namespace,
@@ -1808,7 +1810,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 "--archive-dir" => archive_dir,
                 "--manifest-sha256" => manifest_sha256,
                 "--quarantine-dir" => quarantine_dir,
-            });
+            }; bool: { "--private-parent-confirmed" => private_parent_confirmed });
             Ok(GuardSubcommand::StateBackup {
                 repo_root,
                 namespace,
@@ -1817,6 +1819,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 archive_dir,
                 manifest_sha256,
                 quarantine_dir,
+                private_parent_confirmed,
             })
         }
         "resolve-run" => {

@@ -28,6 +28,32 @@ fn err(detail: impl std::fmt::Display) -> B3Error {
 fn io<T>(r: std::io::Result<T>) -> Result<T, B3Error> {
     r.map_err(err)
 }
+fn private_dir(p: &Path) -> Result<(), B3Error> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    io(builder.create(p))
+}
+fn private_file(p: &Path) -> Result<fs::File, B3Error> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    io(options.open(p))
+}
+fn write_manifest(p: &Path, raw: &str) -> Result<(), B3Error> {
+    use std::io::Write;
+    let mut file = private_file(p)?;
+    io(file.write_all(raw.as_bytes()))?;
+    io(file.sync_all())
+}
 fn absent(p: &Path) -> Result<(), B3Error> {
     match fs::symlink_metadata(p) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -61,7 +87,12 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     }
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
-fn external_dir(raw: &str, repo: &Path, state: &Path) -> Result<PathBuf, B3Error> {
+fn external_dir(
+    raw: &str,
+    repo: &Path,
+    state: &Path,
+    protected: &[PathBuf],
+) -> Result<PathBuf, B3Error> {
     let p = parse_safe_abs_dir(raw, "archive/quarantine directory")?;
     if p.file_name()
         .and_then(|s| s.to_str())
@@ -77,7 +108,10 @@ fn external_dir(raw: &str, repo: &Path, state: &Path) -> Result<PathBuf, B3Error
     let path = PathBuf::from(display_clean(&io(fs::canonicalize(parent))?))
         .join(p.file_name().ok_or_else(|| err("missing name"))?);
     let state_parent = state.parent().ok_or_else(|| err("invalid state root"))?;
-    if overlaps(&path, &io(fs::canonicalize(repo))?) || overlaps(&path, state_parent) {
+    if overlaps(&path, &io(fs::canonicalize(repo))?)
+        || overlaps(&path, state_parent)
+        || protected.iter().any(|p| overlaps(&path, p))
+    {
         return Err(err(
             "archive/quarantine must be outside repository and native state",
         ));
@@ -147,17 +181,17 @@ fn manifest(header: &str, inv: &Inventory) -> String {
     result
 }
 fn copy_tree(src: &Path, dst: &Path, inv: &Inventory) -> Result<(), B3Error> {
-    io(fs::create_dir(dst))?;
+    private_dir(dst)?;
     for (path, value) in inv {
         let s = src.join(path);
         let d = dst.join(path);
         if value == "D" {
             checked_dir(&s)?;
-            io(fs::create_dir(&d))?;
+            private_dir(&d)?;
         } else {
             checked_file(&s)?;
             let mut input = io(fs::File::open(s))?;
-            let mut output = io(fs::OpenOptions::new().write(true).create_new(true).open(d))?;
+            let mut output = private_file(&d)?;
             io(std::io::copy(&mut input, &mut output))?;
             io(output.sync_all())?;
         }
@@ -182,7 +216,7 @@ fn publish(stage: &Path, dest: &Path) -> Result<(), B3Error> {
     // create_dir reserves a previously absent destination even on platforms where
     // renaming a directory can overwrite an existing empty directory. Manifest
     // is the commit marker, published last. Interrupted output cannot verify.
-    io(fs::create_dir(dest))?;
+    private_dir(dest)?;
     io(fs::rename(stage.join(PAYLOAD), dest.join(PAYLOAD)))?;
     io(fs::rename(stage.join(MANIFEST), dest.join(MANIFEST)))?;
     io(fs::remove_dir(stage))?;
@@ -216,12 +250,12 @@ fn verify_archive(
         .next()
         .ok_or_else(|| err("missing recorded HEAD"))?;
     let head = head_line
-        .strip_prefix("head=")
+        .strip_prefix("capture_head=")
         .ok_or_else(|| err("invalid recorded HEAD"))?;
     if !crate::git::is_hex40(head) {
         return Err(err("invalid recorded HEAD"));
     }
-    let header = format!("{header_prefix}head={head}\n");
+    let header = format!("{header_prefix}capture_head={head}\n");
     let inv = inventory(&archive.join(PAYLOAD))?;
     if raw != manifest(&header, &inv) {
         return Err(err("archive payload mismatch"));
@@ -231,6 +265,7 @@ fn verify_archive(
     }
     Ok((raw, inv))
 }
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     repo_root: &str,
     namespace: &str,
@@ -239,6 +274,7 @@ pub fn run(
     archive_dir: &str,
     manifest_sha256: &str,
     quarantine_dir: &str,
+    private_parent_confirmed: bool,
 ) -> Result<String, B3Error> {
     if !matches!(namespace, "ship" | "research-ship")
         || !valid_run_id(run_id)
@@ -246,12 +282,28 @@ pub fn run(
     {
         return Err(err("invalid namespace/run/action"));
     }
+    if action != "verify" {
+        super::paths::ensure_parent_mutation_allowed(PREFIX)?;
+        if cfg!(windows) && !private_parent_confirmed {
+            return Err(err("Windows writes require --private-parent-confirmed and a private ACL-inheriting parent"));
+        }
+    }
     let repo = checked_wt_root(&normalize_repo_root(repo_root)?)?;
     let state = resolve_repo_state_root_for_wt(&repo)?;
     let (_, key) = resolve_repo_name_and_common_key_for_wt(&repo)?;
     let ns = state.join(namespace);
     let source = ns.join("runs").join(run_id);
-    let archive = external_dir(archive_dir, &repo, &state)?;
+    let common = crate::git::resolve_verified_git_common_dir_pure_fs(&repo)
+        .ok_or_else(|| err("cannot establish Git common directory"))?;
+    let primary = common
+        .parent()
+        .filter(|_| common.file_name().is_some_and(|s| s == ".git"))
+        .ok_or_else(|| err("unsupported primary worktree layout"))?;
+    let mut protected = vec![common.clone(), primary.to_path_buf()];
+    for linked in super::worktree::list_registered_linked_worktree_roots(&repo)? {
+        protected.push(PathBuf::from(linked));
+    }
+    let archive = external_dir(archive_dir, &repo, &state, &protected)?;
     let header_prefix = format!(
         "schema=b3-state-backup-v1\nrepo_key_sha256={}\nrun_path_sha256={}\nnamespace={namespace}\nrun_id={run_id}\n",
         sha256_bytes_hex(key.as_bytes()), sha256_bytes_hex(display_clean(&source).as_bytes())
@@ -267,15 +319,10 @@ pub fn run(
         let head = assert_valid_git_rev(&repo, "HEAD", "commit", PREFIX, "HEAD")?;
         let inv = inventory(&source)?;
         let stage = publish_paths(&archive)?;
-        io(fs::create_dir(&stage))?;
+        private_dir(&stage)?;
         copy_tree(&source, &stage.join(PAYLOAD), &inv)?;
-        let raw = manifest(&format!("{header_prefix}head={head}\n"), &inv);
-        io(fs::write(stage.join(MANIFEST), &raw))?;
-        io(fs::OpenOptions::new()
-            .write(true)
-            .open(stage.join(MANIFEST)))?
-        .sync_all()
-        .map_err(err)?;
+        let raw = manifest(&format!("{header_prefix}capture_head={head}\n"), &inv);
+        write_manifest(&stage.join(MANIFEST), &raw)?;
         // A second complete scan detects drift from non-namespace artifact writers.
         if inventory(&source)? != inv
             || !is_run_completed_idle(&source)
@@ -297,19 +344,14 @@ pub fn run(
     if action == "verify" {
         return Ok("STATE_BACKUP_VALID: authority=NONE\n".into());
     }
-    let quarantine = external_dir(quarantine_dir, &repo, &state)?;
+    let quarantine = external_dir(quarantine_dir, &repo, &state, &protected)?;
     if overlaps(&quarantine, &archive) {
         return Err(err("quarantine must not overlap source archive"));
     }
     let stage = publish_paths(&quarantine)?;
-    io(fs::create_dir(&stage))?;
+    private_dir(&stage)?;
     copy_tree(&archive.join(PAYLOAD), &stage.join(PAYLOAD), &inv)?;
-    io(fs::write(stage.join(MANIFEST), &raw))?;
-    io(fs::OpenOptions::new()
-        .write(true)
-        .open(stage.join(MANIFEST)))?
-    .sync_all()
-    .map_err(err)?;
+    write_manifest(&stage.join(MANIFEST), &raw)?;
     verify_archive(&archive, &header_prefix, manifest_sha256)?;
     verify_archive(&stage, &header_prefix, manifest_sha256)?;
 

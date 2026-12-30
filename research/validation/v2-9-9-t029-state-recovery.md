@@ -8,9 +8,9 @@ marker, reconstruct historical metadata, reset charges, or silently reapprove re
 
 ## Native checkpoint procedure
 
-At an existing terminal, idle run boundary, verify that all native writers have
+As the Parent (not a worker/subagent), at an existing terminal, idle run boundary, verify that all native writers have
 finished. Use a new absolute archive directory outside the product and configured
-B3 state base, with an existing local non-link parent. The command uses existing
+B3 state base, with an existing private, user-controlled, local non-link parent. Also keep the destination outside the Git common directory, primary repository and registered linked worktrees. Unsupported or unresolved Git layouts fail closed. The command uses existing
 repo/namespace locks, native terminal/idleness and schema checks, inventory of every
 file and empty directory in the canonical run subtree, and a second complete source
 scan. Active claims, lock artifacts, transient files, invalid paths, links, ambiguous
@@ -24,6 +24,22 @@ only into a new reserved destination; the manifest is published last as the comm
 - `b3 guard state-backup --action verify --repo-root <repo> --namespace ship --run-id <id> --archive-dir <absolute-archive> --manifest-sha256 <independently-retained-digest>`
 - `b3 guard state-backup --action restore-quarantine --repo-root <repo> --namespace ship --run-id <id> --archive-dir <absolute-archive> --manifest-sha256 <digest> --quarantine-dir <absolute-new-dir>`
 
+On Unix, every newly created directory and file (including staging, payload and
+manifest) uses creation modes 0700 and 0600 respectively, restricted further by
+the process umask. Do not broaden them. On Windows, the command cannot verify the
+effective ACL with the current dependency-free primitives. Writes require the
+caller to first verify the parent is private and ACL-inheriting, and explicitly
+supply the additional --private-parent-confirmed flag to the snapshot and restore-quarantine examples above; this acknowledges custody requirements, not
+native ACL enforcement. Read-only verify does not require that flag. Neither
+mode nor flag is governance authorization. Do not use shared/synchronizing
+destinations with broader access. This procedure assumes no hostile concurrent
+parent-directory/ACL mutation or concurrent Git worktree topology changes; independently verify digest and custody after
+recovery.
+
+The manifest capture_head records the caller worktree HEAD at capture time only,
+not any historical reviewed/authorized revision. Original progress, ledger and
+receipt bytes remain unchanged and carry their own identities.
+
 Quarantine is a byte-verified non-native copy with an explicit manifest and payload.
 It is never activated or put into canonical state. No existing archive or quarantine
 is overwritten. Interrupted stages are retained for diagnosis, and a retry requires a
@@ -36,8 +52,8 @@ remain mandatory. A historical archive can also contain references to external r
 material; custody of the run subtree does not certify those referenced sources,
 platform validation, or freshness.
 
-Do not invoke automatic capture from a live verification or ledger mutation: those
+A Parent workflow checkpoint before environment disposal may invoke the documented command after all workers and reservations are confirmed quiescent, with the owner-selected private destination and independently retained manifest digest. Do not invoke automatic capture from a live verification or ledger mutation: those
 writers have independent locks or claims, and capturing at an arbitrary command
 boundary can yield incomplete closure. Use the explicit terminal checkpoint only,
 after all writers finish, and independently retain its digest. This is a
-non-authoritative prospective mechanism; historical 17/40 remains blocked.
+non-authoritative prospective mechanism; historical 17/40 remains blocked. Unix creation-mode regression is included but actual Linux/macOS execution remains NOT_VERIFIED on this local Windows host.

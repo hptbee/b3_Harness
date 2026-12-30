@@ -316,6 +316,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     archive_dir,
                     manifest_sha256,
                     quarantine_dir,
+                    private_parent_confirmed,
                 } => guard::state_backup::run(
                     &repo_root,
                     &namespace,
@@ -324,6 +325,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     &archive_dir,
                     &manifest_sha256,
                     &quarantine_dir,
+                    private_parent_confirmed,
                 )?,
                 GuardSubcommand::ResolveRun {
                     repo_root,
