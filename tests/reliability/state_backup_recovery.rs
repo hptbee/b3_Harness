@@ -1,5 +1,4 @@
-mod common;
-use common::{git_in, init_fresh_git_repo, run_b3_env_combined, write_lf, TempDirGuard};
+use super::common::{git_in, init_fresh_git_repo, run_b3_env_combined, write_lf, TempDirGuard};
 use std::fs;
 
 #[test]

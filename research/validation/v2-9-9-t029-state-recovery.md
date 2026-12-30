@@ -57,3 +57,4 @@ writers have independent locks or claims, and capturing at an arbitrary command
 boundary can yield incomplete closure. Use the explicit terminal checkpoint only,
 after all writers finish, and independently retain its digest. This is a
 non-authoritative prospective mechanism; historical 17/40 remains blocked. Unix creation-mode regression is included but actual Linux/macOS execution remains NOT_VERIFIED on this local Windows host.
+The focused recovery test is mounted from tests/reliability/state_backup_recovery.rs into the existing state_home_worktrees test binary, preserving existing CI shard enumeration. Use cargo test --offline --locked --test state_home_worktrees state_backup_recovery::archive_terminal_run_and_restore_only_quarantine -- --exact for the focused gate.
