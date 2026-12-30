@@ -29,7 +29,15 @@ fn run_in_repo_with_extra_env(
         ("B3_STATE_DIR", sd_s.as_str()),
     ];
     env_pairs.extend_from_slice(extra);
-    run_b3_env(args, Some(repo), &env_pairs, &[])
+    // Native local freshness checks must only access fixture-owned local
+    // remotes; literal provider URLs are identity data, not network targets.
+    env_pairs.push(("GIT_ALLOW_PROTOCOL", "file"));
+    let unset: &[&str] = if extra.iter().any(|(key, _)| *key == "B3_TEST_GH_DIR") {
+        &["B3_GH_BIN"]
+    } else {
+        &[]
+    };
+    run_b3_env(args, Some(repo), &env_pairs, unset)
 }
 
 fn run_in_repo(repo: &Path, args: &[&str]) -> (i32, String, String) {

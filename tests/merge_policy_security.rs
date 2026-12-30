@@ -6,11 +6,32 @@ mod common;
 
 use common::{
     canonical_test_artifact, clone_seeded_git_repo, ensure_test_run_dir, git_in, prepend_path_env,
-    run_b3_combined as run_b3, run_b3_env_combined as run_b3_env, write_lf, write_mock_gh,
-    TempDirGuard,
+    run_b3_env_combined, write_lf, write_mock_gh, TempDirGuard,
 };
 use std::fs;
 use std::path::Path;
+
+// These fixtures use local bare remotes or synthetic provider URLs. A simulated
+// remote must never become an actual network dependency in a native test.
+fn run_b3_env(
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    unset: &[&str],
+) -> (i32, String, String) {
+    let mut fixture_env = envs.to_vec();
+    fixture_env.push(("GIT_ALLOW_PROTOCOL", "file"));
+    let mut fixture_unset = unset.to_vec();
+    if envs.iter().any(|(key, _)| *key == "B3_TEST_GH_DIR") && !fixture_unset.contains(&"B3_GH_BIN")
+    {
+        fixture_unset.push("B3_GH_BIN");
+    }
+    run_b3_env_combined(args, cwd, &fixture_env, &fixture_unset)
+}
+
+fn run_b3(args: &[&str]) -> (i32, String, String) {
+    run_b3_env(args, None, &[], &[])
+}
 
 fn st_path(repo: &Path, name: &str) -> String {
     canonical_test_artifact(repo, &format!("evidence/{name}"))
