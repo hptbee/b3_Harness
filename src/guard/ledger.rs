@@ -10027,6 +10027,58 @@ mod tests {
         let mut led_after_first = parse_review_ledger(&led_full).unwrap();
         let snap_id = led_after_first.meta["bugbot_snapshot_id"].clone();
         let coord_dir = resolve_bugbot_coord_dir(&led_full, &snap_id).unwrap();
+        let root = coord_dir.parent().unwrap();
+        let lock_path = root.join(".state.lock");
+        let ledger_before = fs::read(&led_full).unwrap();
+        let coord_before = fs::read(coord_dir.join("state.kv")).unwrap();
+        let repeat_dispatch = || {
+            ledger_run(
+                &r_str,
+                "update",
+                &led_arg,
+                "",
+                "",
+                "",
+                0,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "dispatched",
+                "",
+                "",
+                "",
+                "",
+                None,
+                false,
+            )
+        };
+        // Actual native ownership: no synthetic lock, no platform shim or sleeps.
+        // Holder remains alive throughout the contender's bounded acquisition loop.
+        let holder = crate::guard::runs::StateLockGuard::acquire(root, "TEST").unwrap();
+        let token = fs::read(&lock_path).unwrap();
+        let busy = repeat_dispatch().unwrap_err();
+        assert_eq!(busy.code, 1);
+        assert!(busy.message.contains("state lock held by another process"));
+        assert!(busy
+            .message
+            .contains(&lock_path.to_string_lossy().into_owned()));
+        assert_eq!(fs::read(&lock_path).unwrap(), token);
+        assert_eq!(fs::read(&led_full).unwrap(), ledger_before);
+        assert_eq!(fs::read(coord_dir.join("state.kv")).unwrap(), coord_before);
+        drop(holder);
+        assert!(!lock_path.exists());
+        let inflight = repeat_dispatch().unwrap_err();
+        assert_eq!(inflight.code, 2);
+        assert!(inflight.message.contains("bugbot_decision=IN_FLIGHT"));
+        assert_eq!(fs::read(&led_full).unwrap(), ledger_before);
+        assert_eq!(fs::read(coord_dir.join("state.kv")).unwrap(), coord_before);
         let mut cst = read_bugbot_coord_state(&coord_dir).unwrap().unwrap();
         cst.status = "timed_out".to_string();
         cst.dispatched_at = 0;

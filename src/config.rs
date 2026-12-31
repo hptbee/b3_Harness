@@ -3019,7 +3019,24 @@ impl ConfigMutationGuard {
         path: PathBuf,
         created_dirs: std::sync::Arc<CreatedConfigDirs>,
     ) -> Result<Self, ConfigLockAttemptError> {
+        Self::acquire_with_probes(
+            path,
+            created_dirs,
+            |leaf| fs::symlink_metadata(leaf),
+            path_has_reparse,
+        )
+    }
+
+    fn acquire_with_probes(
+        path: PathBuf,
+        created_dirs: std::sync::Arc<CreatedConfigDirs>,
+        mut inspect_leaf: impl FnMut(&Path) -> std::io::Result<fs::Metadata>,
+        mut unsafe_ancestors: impl FnMut(&Path) -> bool,
+    ) -> Result<Self, ConfigLockAttemptError> {
         let path_ref = &path;
+        let parent = path_ref
+            .parent()
+            .ok_or_else(|| fail("CONFIG_FAIL: config write lock has no parent directory", 1))?;
         let token = format!(
             "{}-{}\n",
             crate::fs::next_tmp_suffix(),
@@ -3029,7 +3046,7 @@ impl ConfigMutationGuard {
                 .unwrap_or(0)
         );
         for _ in 0..200 {
-            match fs::symlink_metadata(path_ref) {
+            match inspect_leaf(path_ref) {
                 Ok(m) if !m.is_file() || is_reparse_or_symlink_meta(&m) => {
                     return Err(ConfigLockAttemptError::Fatal(fail(
                         format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
@@ -3054,7 +3071,13 @@ impl ConfigMutationGuard {
                     )));
                 }
             }
-            if path_has_reparse(path_ref) {
+            // The typed metadata check above already validated the lock
+            // leaf. A concurrent unlink can make another Windows leaf stat
+            // temporarily return PermissionDenied; the bool path guard
+            // would misclassify that contention as an unsafe link. Keep
+            // the full fail-closed check on the parent and its ancestors.
+            // create_new never opens an existing (or replacement) leaf.
+            if unsafe_ancestors(parent) {
                 return Err(ConfigLockAttemptError::Fatal(fail(
                     format!("CONFIG_FAIL: unsafe config write lock {}", path.display()),
                     1,
@@ -4018,6 +4041,90 @@ pub fn run_config_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f05_config_lock_leaf_transient_metadata_is_not_an_unsafe_ancestor() {
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("cfg-f05-leaf");
+        let parent = tmp.join("config");
+        fs::create_dir_all(&parent).unwrap();
+        let lock = parent.join(CONFIG_WRITE_LOCK);
+        fs::write(&lock, "fixture-owner\n").unwrap();
+
+        // Model the observed Windows regular -> PermissionDenied ->
+        // NotFound sequence without relying on scheduler timing. The
+        // first exclusive create sees the held fixture marker; the second
+        // attempt cannot inspect the deleting leaf; the third can create.
+        let mut leaf_probes = 0;
+        let mut ancestor_checks = 0;
+        let acquired = ConfigMutationGuard::acquire_with_probes(
+            lock.clone(),
+            std::sync::Arc::new(CreatedConfigDirs::default()),
+            |leaf| {
+                assert_eq!(leaf, lock);
+                leaf_probes += 1;
+                match leaf_probes {
+                    1 => fs::symlink_metadata(leaf),
+                    2 => {
+                        // The exclusive create must not have opened or
+                        // changed another owner's marker.
+                        assert_eq!(fs::read_to_string(leaf).unwrap(), "fixture-owner\n");
+                        fs::remove_file(leaf).unwrap();
+                        Err(ErrorKind::PermissionDenied.into())
+                    }
+                    3 => {
+                        assert!(!leaf.exists(), "permission-denied step must not create");
+                        fs::symlink_metadata(leaf)
+                    }
+                    _ => panic!("unexpected leaf probe"),
+                }
+            },
+            |ancestor| {
+                assert_eq!(
+                    ancestor, parent,
+                    "never reprobe the lock leaf as an ancestor"
+                );
+                ancestor_checks += 1;
+                path_has_reparse(ancestor)
+            },
+        )
+        .unwrap();
+        assert_eq!(leaf_probes, 3);
+        assert_eq!(ancestor_checks, 2);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), acquired.token);
+        drop(acquired);
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn v2910_f05_config_lock_still_rejects_nonregular_leaf_and_unsafe_ancestor() {
+        let tmp = crate::guard::test_support::TempDirGuard::new_non_git("cfg-f05-negative");
+        let parent = tmp.join("config");
+        fs::create_dir_all(&parent).unwrap();
+        let lock = parent.join(CONFIG_WRITE_LOCK);
+        fs::create_dir(&lock).unwrap();
+        let attempt = ConfigMutationGuard::acquire(
+            lock.clone(),
+            std::sync::Arc::new(CreatedConfigDirs::default()),
+        );
+        assert!(matches!(attempt, Err(ConfigLockAttemptError::Fatal(_))));
+        assert!(lock.is_dir());
+        fs::remove_dir(&lock).unwrap();
+
+        // An absent leaf cannot make an unsafe ancestor safe. No marker
+        // may be created when ancestor inspection fails closed.
+        let attempt = ConfigMutationGuard::acquire_with_probes(
+            lock.clone(),
+            std::sync::Arc::new(CreatedConfigDirs::default()),
+            |leaf| fs::symlink_metadata(leaf),
+            |ancestor| {
+                assert_eq!(ancestor, parent);
+                true
+            },
+        );
+        assert!(matches!(attempt, Err(ConfigLockAttemptError::Fatal(_))));
+        assert!(!lock.exists());
+    }
 
     #[test]
     fn v298_r02_prepared_waiter_rebuilds_after_directory_cleanup() {
