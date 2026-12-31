@@ -65,3 +65,15 @@ F06 independent disposable actual same-tree parent/empty-descendant control: par
 F07 separate current platform re-probe: Dot Cloud Debian 13 (trixie), x86-64 kernel 6.18.64, Node 24.24.0, npm 11.21.3, Git 2.56.1; cargo/rustc/rustup not found, standard toolchain dirs absent. Native Linux NOT_VERIFIED; no installation. Existing incomplete cloud checkout left intact. Node24 exact final test is a separate applicable gate, not Linux native Rust proof.
 
 Independent plan reviewer ACCEPT the consolidated evidence and pre-freeze T018 report contract; exact current final review remains separate. No ledger reset, cap change or publication.
+
+### Current bounded tier-invariant correction after ef84060 full RED
+
+Exact failed full receipt retained (538P/1F, 449151ms), canonical root cause and two targeted final PASS documented in [F08 proof freshness](v2-9-10-proof-freshness.md). Final 6498 B within unchanged 6500 cap, all existing tier/F01/F08 assertions retained, no Rust/test changes. Current affected scoped proofs actually revalidated, T017 measured inputs and raw evidence unchanged (no repeated scored run). Current receipt identities:
+
+- T012 duration_ms=24717 SHA256 C43CC2F857D950DA504F59A76245AD93A3C1782CDF74EDB7F80A020804AC828D
+- T014 duration_ms=65727 SHA256 6F3265EB2F226A02C177433732B59B69CFBC33E5EDA10856D8CAA3365C16B3A0
+- T015 duration_ms=57253 SHA256 01F4EA340017AA84A67BA2E0E4D22E395B4CC8BF2809EEF0E69F6B4F54848364
+- T017 duration_ms=186 SHA256 37FC5097BD77F6960DE625088F81DDC73AD0E5B78CF7BF37F8E1B5E27FAAF6E2
+- T021 duration_ms=57762 SHA256 9C64D5FE2CF0CDC6D5772F989C6901D71AC95BFD304883235B7B9298972E7D19
+
+Owner explicitly authorized native exact cap47 from the prior frozen scope; actual adapt-capacity RC0 preserved six historical charges, remaining41, no gate acceptance. Reconcile the next committed exact candidate without additional increase. Final exact T018 still pending.
