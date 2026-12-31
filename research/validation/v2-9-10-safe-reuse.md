@@ -30,3 +30,6 @@ The integrated F05 change affects configuration locking and adds a test-only nat
 
 ### Worktree lifecycle delta revalidation (v11)
 Owner-only publication now uses lifecycle admission locks; existing reconciliation, receipt distinction, charge/approval policy and conservative material invalidation preserved. Independent scoped review ACCEPT. Rerun actual current native reconciliation selector; do not infer completion from same-tree history or old review.
+
+### v12 final tier-contract revalidation
+Actual full failure at ef84060 was canonical wording, not native accounting. Independent current T021 correction restores full distinct obligations and exact equivalence within fixed cap; no native ledger/verify/inventory source changed. Actual watched guidance changed, so current reconciliation selector reruns. Native owner-approved cap47 is a separate real transition; the historical six charges and conservative review invalidation remain unchanged.
