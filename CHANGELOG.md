@@ -5,6 +5,9 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 ## [Unreleased]
 
+- **Ledger planning and proof-gated efficiency:** Optional read-only initial capacity forecast; mandatory applicable preflight for every required ledger, including reuse/resume and drift. Actual spent charges and existing coverage remain authoritative. Reuse matching guard and verification evidence only with proof-specific execution inputs; avoid duplicate work without weakening mandatory gates.
+- **Reliability and verification:** Correct Windows optional-directory metadata race while preserving ancestor and lock ownership checks. Require exact committed candidate receipts, distinct applicable platform evidence and exact staged path scope; retain failure history. Final exact acceptance and publication remain separate.
+- **Evidence integrity and guidance:** Distinguish review approval from reusable technical receipts and duplicate work from mandatory revalidation; record actual native route/exit-code evidence, align canonical/adapters and add three static security-reviewer fixtures. No inferred token, cost, live-host or general workflow-quality improvement.
 - **Worktree reuse:** Ship and Research Ship share explicit native worktree lifecycle routing. Parent may reuse a clean idle PASS owner on a new branch, explicitly release reconciled unfinished work, or recover a pristine interrupted allocation using exact live identity and native ownership checks. Historical evidence and charges remain unchanged; no automatic checkout, deletion, reset or concurrent older-binary mutation. See [worktree reuse](docs/configuration.md#worktree-reuse).
 
 ## [2.9.9] — Execution Efficiency & Token Optimization (2026-12-30)
