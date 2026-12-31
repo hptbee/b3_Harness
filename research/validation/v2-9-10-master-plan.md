@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 6
+- version: 7
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -169,7 +169,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T010
 - depends_on: []
 - scope: docs/roadmap.md, research/validation/v2-9-10-master-plan.md
-- read_only_deps: workflows/ship.md, workflows/references/ship-resume.md, research/validation/v2-9-10-self-evaluation.md
+- Historical read-only deps (frozen f76637b): workflows/ship.md, workflows/references/ship-resume.md, research/validation/v2-9-10-self-evaluation.md; later workflow changes are verified individually and at T018, not interpreted as changing historical plan discovery.
 - reqs: REQ8, INV1, INV2, INV5, INV6
 - acceptance_criteria:
   - AC1: Preserve T001–T009 identities, historical conclusions, exact receipt identities, and owner-approved scope revision; bind the native plan to the existing ship lifecycle, reconcile selective staleness explicitly.
@@ -227,7 +227,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T015
 - depends_on: [T014]
-- scope: review-loop/README.md, review-loop/strategy.md, workflows/ship.md, workflows/references/context-routing.md, commands/b3-implement.md, research/validation/v2-9-10-optimization.md, evals/commands, evals/workflows
+- scope: review-loop/README.md, review-loop/strategy.md, workflows/ship.md, research/validation/v2-9-10-optimization.md
 - read_only_deps: review-loop/hierarchical.md, review-loop/spec.md, workflows/references/static-analysis.md, src/guard/verify.rs, src/guard/inventory.rs
 - reqs: REQ12, REQ13, INV1, INV2, INV6
 - acceptance_criteria:
@@ -284,3 +284,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v5: JIT scope correction following independent source and release provenance review: T012 includes all three F03 report descriptions (F01 report remains immutable); T013 includes src/lib.rs for opt-in CLI dispatch; T016 includes current release/changelog and fixture-count consumer paths. No acceptance weakened. Native invalidation applies to affected pending tasks; retain all historical evidence.
 
 - v6: Native packet blocked after T011 baseline receipt watched production paths changed by downstream T013 and historical report changed by T012. Preserve actual baseline execution and receipt, make T011 report scope immutable and record frozen historical source dependencies; F03 report correction owned by T012. Current behavioral reconciliation reruns are mandatory at T014/T018. Additional design review caught full-source adaptive policy fingerprint: keep inventory.rs and scope.rs unchanged, opt-in forecast in ledger module via existing inventory builder, verify cross-binary continuity. Separate overlapping guidance ownership. No changes to accounting or mandatory behavior; T013#1 exited without acceptance, no prior evidence deleted.
+
+- v7: T015 integration revealed native plan-discovery freshness watched workflows/ship.md, legitimately changed later, and broad planned write scope exceeded actual changed files. Treat T010 discovery dependencies as frozen historical inputs; revalidate actual plan amendment. Narrow T015 scope to exact four justified files (no wrapper/context or fixture edits without measured need); revalidate exact static suite. All mandatory tests and native gate requirements unchanged. Prior receipts and failure attempts preserved.
