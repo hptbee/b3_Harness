@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 5
+- version: 6
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -179,13 +179,14 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T011
 - depends_on: [T010]
-- scope: research/validation/v2-9-10-ledger-feasibility.md, research/validation/v2-9-10-remediation.md
-- read_only_deps: src/guard/ledger.rs, src/guard/inventory.rs, review-loop/spec.md, review-loop/hierarchical.md, tests/review_convergence_acceptance.rs
+- scope: research/validation/v2-9-10-remediation.md
+- Historical read-only deps (frozen f76637b): src/guard/ledger.rs, src/guard/inventory.rs, review-loop/spec.md, review-loop/hierarchical.md, tests/review_convergence_acceptance.rs; current downstream production edits do not reinterpret the baseline proof.
 - reqs: REQ9, INV1, INV2, INV6
 - acceptance_criteria:
   - AC1: F01 distinguish approval from receipt freshness, actual material tree/shared dependencies/policy/partition/size drift vs unchanged or same-tree moved HEAD; preserve charge/blocker lineage and fresh global obligations.
   - AC2: Execute existing native reconciliation controls; correct missing-receipt causality and label the single-stale scenario only if naturally reached; no unsafe selective material reuse.
-- verification: cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_
+- verification: git diff --cached --check -- research/validation/v2-9-10-remediation.md
+- Evidence / substantive verification: required actual frozen baseline cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_ (previously executed on unchanged product source, RC0 with saved native receipt; preserve initial failure), independent causality audit; T014 repeats on changed candidate and T018 full exact-current native suite. This scoped document receipt is not behavioral proof.
 - owner: Ledger audit read-only; Parent report and independent accounting reviewer. Risk HIGH. Report-only correction, preserve historical observation/failed attempts.
 
 ### T012
@@ -208,7 +209,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - acceptance_criteria:
   - AC1: Read-only pre-init diagnostic using actual authoritative inventory and same resolved config, existing cap formula and shared cross-unit predicate; no extra inventory construction, no automatic cap change; distinguish ledger-free, sufficient, zero headroom, deficit, unknown; explicit planned cap only valid positive; explain cap source, mandatory local unit/cross/final charges and shared uncertainty.
   - AC2: Cover XS/S/M/L/XL/XXL, LOW/MEDIUM/HIGH/CRITICAL and 0/1/4/5/6/8/12+ units, auto/explicit/hard cap, required shared Bugbot, invalid config; native fixture 4/5/6/8 + final => 5/6/7/9, existing init and growth/resume accounting unchanged. Existing historical ledger path remains authoritative for spent and reconciliation.
-  - AC3: Preserve prior ledger/init/update/reconcile/adapt/gate and CLI compatibility; no write, stale approval or false PASS. Independent architecture/accounting review and tests.
+  - AC3: Preserve prior ledger/init/update/reconcile/adapt/gate and CLI compatibility; no write, stale approval or false PASS. Keep full-source adaptive classification fingerprint inputs inventory.rs and scope.rs unchanged, with a cross-binary old-ledger control; do not weaken v1 history validation. Independent architecture/accounting review and tests.
 - verification: cargo test --offline --locked --test review_convergence_acceptance v2910_initial_ledger_feasibility
 - Evidence / substantive verification: cargo test --offline --locked --lib initial_ledger_feasibility; cargo test --offline --locked --test review_convergence_acceptance v297_capacity; cargo test --offline --locked --test review_convergence_acceptance v297_adaptive_capacity; cargo test --offline --locked --test review_convergence_acceptance v299_t007
 - owner: Single native ledger implementation writer, independent accounting/architecture reviewer. Risk HIGH. Prefer additive opt-in inventory diagnostic over a new subsystem, revert only new capability without modifying existing ledgers.
@@ -221,7 +222,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - acceptance_criteria:
   - AC1: Compare actual exact same-tree and current same-scope verification reuse with changed materials, command, dependencies, receipt refresh and ownership; independent current review vs past receipts.
   - AC2: Adopt existing proven exact reuse routes; if selective material-change review reuse lacks full dependency witness, retain conservative invalidation and record limitation. No new stale acceptance.
-- verification: cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_same_tree_reuse_stale_global_and_receipt_refresh -- --exact
+- verification: cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_
 - owner: Parent plus independent freshness reviewer. Risk HIGH. No speculative production edits; new bounded fix requires scoped plan amendment and tests. Rollback report only.
 
 ### T015
@@ -237,8 +238,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T016
 - depends_on: [T015]
-- scope: review-loop/README.md, review-loop/strategy.md, review-loop/hierarchical.md, agents/b3-security-reviewer.md, workflows/feature-implementation.md, skills/engineering/problem-solving/SKILL.md, README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, docs/ci-architecture.md, docs/configuration.md, CHANGELOG.md, scripts/README.md, docs/evaluation.md, evals/README.md, evals/agents, tests/eval_contracts.rs
-- read_only_deps: docs/precedence.md, docs/evaluation.md, commands/b3-implement.md, workflows/ship.md, review-loop/spec.md
+- scope: review-loop/hierarchical.md, agents/b3-security-reviewer.md, workflows/feature-implementation.md, skills/engineering/problem-solving/SKILL.md, README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, docs/ci-architecture.md, docs/configuration.md, CHANGELOG.md, scripts/README.md, docs/evaluation.md, evals/README.md, evals/agents, tests/eval_contracts.rs
+- read_only_deps: docs/precedence.md, commands/b3-implement.md, workflows/ship.md, review-loop/spec.md, review-loop/README.md, review-loop/strategy.md
 - reqs: REQ13, INV1, INV2, INV3, INV6
 - acceptance_criteria:
   - AC1: Resolve canonical README/strategy S/M required ledger and XXL scaled floor; security reviewer always read-only; feature/problem-solving route ownership; exact verification command guidance; current installer version pins only where exact release proof supports update, preserve historical docs and platform limitations.
@@ -281,3 +282,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v4: Owner explicitly approved scope expansion from assessment to Wave 6–12; preserve T001–T009 historical contracts and raw artifacts, reconcile freshness rather than reset. Add T010–T018 (active continuation; T001–T009 frozen history), REQ8–REQ15, INV6 and exact continuation gates. Revalidate only genuinely affected evidence.
 
 - v5: JIT scope correction following independent source and release provenance review: T012 includes all three F03 report descriptions (F01 report remains immutable); T013 includes src/lib.rs for opt-in CLI dispatch; T016 includes current release/changelog and fixture-count consumer paths. No acceptance weakened. Native invalidation applies to affected pending tasks; retain all historical evidence.
+
+- v6: Native packet blocked after T011 baseline receipt watched production paths changed by downstream T013 and historical report changed by T012. Preserve actual baseline execution and receipt, make T011 report scope immutable and record frozen historical source dependencies; F03 report correction owned by T012. Current behavioral reconciliation reruns are mandatory at T014/T018. Additional design review caught full-source adaptive policy fingerprint: keep inventory.rs and scope.rs unchanged, opt-in forecast in ledger module via existing inventory builder, verify cross-binary continuity. Separate overlapping guidance ownership. No changes to accounting or mandatory behavior; T013#1 exited without acceptance, no prior evidence deleted.
