@@ -18,3 +18,7 @@ T013#4 requires native verification on the newly bound report and actual impleme
 ### Wave 13 v9 revalidation
 
 The earlier native forecast and historical proof are unchanged; independent current review accepted its read-only semantics, not a real capacity grant. The existing campaign ledger retains 6/12 charges. Current task receipt reruns the exact initial-ledger-feasibility selector; actual reconciliation and expanded worktree boundaries are separate. No historical charge or report result is modified.
+
+### Wave 14 v10 scoped revalidation
+
+The F05 delta changes config mutation lock handling and adds a ledger test-only busy/IN_FLIGHT control; forecast and historical accounting semantics remain unchanged. Independent reinspection at 07da48d accepted this boundary, and the direct exact initial-ledger-feasibility selector passed 2/2 (RC0, 14.65 s). The v10 native task receipt must be obtained separately; prior v9 evidence remains historical and is not a new cumulative ledger gate.
