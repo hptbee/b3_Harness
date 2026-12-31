@@ -2,7 +2,7 @@
 
 **Trigger:** `commands/b3-review-loop.md`/`/b3-ship` Review. **Guard->Review->Fix->Verify->fresh Review** to gate/`STUCK`/cap.
 
-**Orchestrator:** merge findings; alone emit result; no review+fix same pass. `hierarchical.md` (L+) & `convergence.md` (S0/trajectories/Bugbot) on demand; defer `spec`/`sizing`/`models.md`.
+**Orchestrator:** dedup; sole result; review/fix separate. `hierarchical.md` (L+) & `convergence.md` (S0/trajectories/Bugbot) on demand; defer `spec`/`sizing`/`models.md`.
 
 ## Dispatch (`b3-*` only)
 
@@ -17,7 +17,7 @@
 
 ## 0. Guard/size/risk/status
 
-1. **Guard:** `diff-scope` (`--base-sha`, no `HEAD~1`; Iter 2+ `--prev-sha`; L+ once `review-inventory`)+`mechanical-check` (`--base-sha`,`--allowed-paths`,`--protected-paths`,`--obsoletes`)+`symbol-check` (refactor/gaps); skip Iter-1 guards & lint if fresh same-tree/`HEAD`/scope ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; note proven FP); `exit 0` advisories+lint->review.
+1. **Guard:** known L+/req ledger: `review-inventory`; else `diff-scope` (both --base-sha, no HEAD~1); promote->inventory; Iter 2+ `diff-scope --prev-sha`; require `mechanical-check` (--base-sha,--allowed-paths,--protected-paths,--obsoletes)+`symbol-check` (refactor/gaps); skip Iter-1 guards & lint if fresh base/HEAD/tree/scope/options ([`static-analysis.md`](../workflows/references/static-analysis.md)). Empty->`INCOMPLETE`; `CLEAN_AFTER_FIX`->§1 `delta_files`. `exit 2` blocks (`MECHANICAL_FINDINGS`/`SYMBOL_FINDINGS` `dangling_refs`; `safety_hits`->`BLOCKED`; note FP proof); `exit 0` advisories+lint->review.
 2. **Sizing:** `size_class`/`[review.sizing]`: `NOISE_ONLY` no ledger trigger->green else §1; `XS|S|M`->§1 (`review.max_iterations` def5); L/XL/XXL->§2. Ledger required: L+/effective `HIGH`/`CRITICAL`/`final_review_required=true`/`bugbot=required`/existing ledger; cov L+/HIGH/CRITICAL/final-req; final+INDEPENDENT if req; else optional.
 3. **Statuses (`R001`..):** `OPEN`=blocking `CONFIRMED` (`CRITICAL|HIGH|MEDIUM`,`CONFIRMED REDUNDANCY`,proven overengineering,hot `EVIDENCED RISK`); `FIXED`=unverified (`VERIFIED`/`CLOSED`); `REJECTED`=`FALSE_POSITIVE`; `ACCEPTED`=`INTENTIONAL COMPLEXITY`/OOS; `SPECULATIVE`=nonblocking; `UNKNOWN`=unproven.
 
@@ -30,7 +30,7 @@
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
-1. Reuse §0.1/caller inventory or L0 (`PARTITION_INCOMPLETE` if unsafe)+[init](spec.md#ledger-charge-accounting) (`--max-concurrency`,`passes_used`,def12 L/XL,24 XXL); Split separable; no skipped units.
+1. Reuse matching inventory or L0 (unsafe->PARTITION_INCOMPLETE)+[init](spec.md#ledger-charge-accounting) (12 L/XL,XXL>=24 scaled); Split separable; no skipped units.
 2. **L1-L3:** L1 if `l1_specialists != none` (else `l1_skip_rationale`); L2 frozen cohorts before edits (`SHARED_READ_ONLY`, adaptive, single-writer ledger, max 3/unit); L3 cross-unit post-integration (max 2)+`verify-run` after code waves.
 3. **L4 Gate:** `review-ledger --action check`=`LEDGER_GATE_PASS`; ref drift/stale receipt/missing/oversize unit/bad CRITICAL waiver/tamper/cap->`INCOMPLETE`/`BLOCKED`.
 
