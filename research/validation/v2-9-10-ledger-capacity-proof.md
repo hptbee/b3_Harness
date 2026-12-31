@@ -26,3 +26,7 @@ The F05 delta changes config mutation lock handling and adds a ledger test-only 
 ### Wave 15 v11 scoped revalidation
 
 The Worktree Lifecycle delta adds owner-publication locking before existing ledger mutation authorization; forecast, cap, charge and approval semantics are unchanged. Independent reinspection at b2e064e accepted the scoped boundary, and the current direct initial-ledger-feasibility selector passed 2/2 (RC0, 12.57 s). Native T013 v11 task verification is recorded separately; previous receipts remain historical and no cumulative ledger acceptance is inferred.
+
+### Wave 16 v12 scoped revalidation
+
+T026 adds a managed-pointer identity rejection in inspect_lifecycle_pointer: absent generation or worktree root is not treated as a legacy pointer for lifecycle transitions. Reinspection at 6164232 confirms the only new T013 native watched-source delta since the integrated T024 baseline is this ten-line runs.rs guard; ledger forecast arithmetic, inventory/scope inputs, cap and charge accounting, and the exact selector remain unchanged. Fresh v12 native scoped execution is recorded separately. Previous receipts remain historical and this forecast does not confer ownership or authorize ledger mutation.
