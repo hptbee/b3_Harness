@@ -18,3 +18,5 @@ Historical bootstrap transient remains unconfirmed; no speculative runtime patch
 
 ## Integrated targeted verification
 Actual integrated Windows focused unit selectors: F05 config 2/2 RC0 (log DE80F195FAF95F7384FF55A5CA3893F888120146D99F5FE0C6A05BAE39B92329); root busy negative 1/1 RC0 (BE53C2AA517D5880BC987ED3E71BED779A8693927C96523B5FB9143DBF543D04); v298_ lib siblings 6/6 RC0 (EE3F42E09B225A2590FF0BA5FEB41EE9B97752FF1E8D83113B0A91520F5C004A). Review convergence exact original four-worker and v245_n02, v245_r01, v245_n03, v297_reconcile_active_bugbot each 1/1 RC0. Independent integrated diff ACCEPT; production code only config.rs, ledger.rs test-only 52 lines. Native T020 primary selector/receipt and commit recorded in checkpoint; no full candidate PASS claimed.
+
+v10 sequencing-only contract revision: integrated source from 2ce5b5b retained; actual primary v298_r02 direct reinspection 2/2 PASS, then native receipt revalidation under v10. No production change, full final proof still required.
