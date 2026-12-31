@@ -12,3 +12,5 @@
 
 
 Current v9 recovery after historical task revalidation: T010-T017 native acceptance restored with actual scoped receipts and separate commits; initial T012 inherited-run environment failure retained, T013/T016 old dispatch invalidation resolved through actual new attempts 6/7. No prior charges removed. F05/F08 and isolated worktree investigations have begun; current actual product implementation remains pending until task admission.
+
+v10 independent plan review and actual native baseline comparison: eight changed execution contracts (T018/T019–T025), T010–T017 contracts unchanged; actual live source drift independently revalidated. Order-only edges sequence independent work; all current tasks remain hard prerequisites for T025/T018. Existing ledger history unchanged.
