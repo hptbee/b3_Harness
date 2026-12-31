@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-29).** [v2.9.8 — Reliability & Correctness Hotfix](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.8) is stable/latest, at `97b3ad1afb6527fdb4062861bf77936067d4a997` ([#183](https://github.com/hptbee/b3_Harness/pull/183)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
+**Current baseline (2026-12-31).** [v2.9.9 - Execution Efficiency & Token Optimization](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) is the released baseline, at `edb9a9ce2e2a6c2deac459bf51a638800291db5d` ([#184](https://github.com/hptbee/b3_Harness/pull/184)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -10,7 +10,7 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 milestone below is historical; subsequent milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 and v2.9.9 milestones below are historical; v2.9.10 is under owner-approved Draft development and later milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
 
 [v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
@@ -168,7 +168,7 @@ Each milestone applies the [release validation policy](#release-validation-polic
 Start with the largest measured source of repeated work on the patched baseline. Report total cost per independently verified result, including failed attempts and retries. With zero completions, report total cost and leave the ratio undefined.
 
 - **P0 implementation.** Begin measured test-time reduction, equivalent verification ownership, five-tier verification, parser reliability and same-base descendant review-ledger continuity in parallel. Preserve charges, exact proof and independence; avoid duplicate full tests when a required preflight covers the same identity. See [Master Plan](../research/validation/v2-9-9-master-plan.md) and [Decision 031](../research/decisions/decision-031-v2-9-9-execution-efficiency.md).
-- **Owner-approved local remediation.** Extend v2.9.9 to complete review-evidence revision binding and actual verification ownership, durable integrity-validated native state backup/recovery, and matched local test parallelism experiments. Preserve original review accounting and provenance; fail closed if authentic recovery is not possible. Use the existing Draft PR, no release action. See [Master Plan](../research/validation/v2-9-9-master-plan.md).
+- **Owner-approved local remediation.** Extend v2.9.9 to complete review-evidence revision binding and actual verification ownership, durable integrity-validated native state backup/recovery, and matched local test parallelism experiments. Preserve original review accounting and provenance; fail closed if authentic recovery is not possible. At the time of that remediation the scope was the existing Draft PR with no release action; v2.9.9 was subsequently published after separate owner authorization. See [Master Plan](../research/validation/v2-9-9-master-plan.md).
 - **Execution and context profiling.** Use opt-in, ephemeral summaries for repeated reads, redundant dispatches, parent and worker handoffs, review rounds, verification reruns and valid reuse. Separate human intervention, active time and waiting. Runtime tokens and billed cost remain `UNKNOWN` unless observed.
 - **Reduce duplicate work.** Compare one change at a time using the [evaluation protocol](evaluation.md#paired-harness-efficiency-baseline-not-yet-run). Try compact handoffs, filtered events, existing CLI checks and delta review of affected consumers. Reuse evidence only with proven scope and freshness. Exercise contract, dependency, revision and working-tree drift.
 - **PR Readiness Summary.** In `/b3-ship`, combine scope, verification, review, branch and provider checks for the exact base and head. Surface unresolved findings, missing evidence, deferred CI and the next safe action separately. Recheck when either revision moves. Readiness grants no permission to merge, tag or publish.
@@ -191,7 +191,9 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 - Recommend `KEEP`, `SIMPLIFY`, `MERGE`, `REMOVE`, `AUTOMATE` or `INVESTIGATE` for each item reviewed. Cite the supporting cases, unique behavior at risk, proposed change and how to reverse it. Sparse usage alone cannot justify removal.
 - Keep recommendations separate from changes. Require human approval before promoting lessons into shared instructions. Recheck adopted changes on fresh cases for recurrence, missed defects, false positives and cost.
 
-**Exit criterion.** Deliver a read-only report with evidence gaps, recommendations and follow-up results. Preserve unique coverage and the default context budget. Use existing records without adding a standing role, scheduled model call or persistent feedback store.
+**Assessment and owner-approved remediation.** Preserve the initial read-only self-evaluation as historical evidence. On 2026-12-31 the owner approved the scoped implementation continuation (Master Plan v4+, Wave 6–12): correct F01–F04, add read-only native initial Ledger feasibility, safely reuse exact evidence, reduce measured avoidable workflow overhead, simplify justified canonical conflicts and compare frozen before/after candidates. Prioritize accounting and freshness; no selective material-tree approval reuse without complete dependency proof. Maintain one cumulative Draft PR and no publication until separately authorized.
+
+**Exit criterion.** Deliver the historical assessment, scoped remediation, matched measurements, independent review and applicable exact-candidate verification; expose remaining technical and governance blockers honestly. Preserve gate strength, unique coverage and default context budget. No new runtime, standing role, persistent cache/telemetry store or unrelated feature.
 
 #### v2.9.11 — Developer Experience & Product Integration
 

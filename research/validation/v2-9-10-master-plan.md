@@ -1,32 +1,35 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 3
+- version: 4
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
-- REQ1: Synchronize exact baseline and preserve past evidence; one canonical validated Ship plan.
-- REQ2: Prioritize ledger initial feasibility, capacity, reconciliation and independent obligations.
-- REQ3: Prioritize measured workflow overhead and evidence reuse without loss of coverage.
-- REQ4: Audit canonical skills, rules, commands, roles, workflows and adapters using evidence and precedence.
-- REQ5: Compare quality on eligible paired evidence; preserve separation of populations and grading independence.
-- REQ6: Investigate OBS-01/02 and Decision 027 concrete maintainability friction; no speculative implementation.
-- REQ7: Deliver scoped assessment, backlog, independent review, exact evidence and one cumulative Draft PR.
+- REQ8: Owner-approved extension on 2026-12-31; revise roadmap and continue existing Ship run without erasing T001–T009 historical proof.
+- REQ9: Resolve F01–F04 with actual causality, measurable evidence, staged-path proof and real command trace.
+- REQ10: Quantify existing overhead and distinguish observable duplication, required checks and unknown telemetry.
+- REQ11: Implement read-only initial ledger feasibility using native inventory and accounting; preserve explicit cap, shared budget and historical charges.
+- REQ12: Safely reuse exact fresh receipts and reviews; preserve conservative material drift absent complete dependency witness.
+- REQ13: Reduce measured avoidable workflow overhead and resolve canonical conflicts without weakening activation or verification.
+- REQ14: Controlled matched deterministic before/after benchmark, no unsupported live or token claims.
+- REQ15: Exact integrated candidate verification, independent review, one updated Draft PR #192, no publication.
 
 ## Scope
-Base 28f4f281c0eeb1c067c74b0947eab115312717e9; tree c032c1d1c441b997755c4f5a75d03bfc8e148026. Released v2.9.9 source edb9a9ce2e2a6c2deac459bf51a638800291db5d; separate report-only milestone. Native Windows installed version 2.9.9. Local Windows and WSL, existing B3 commands, Dot workers. Production and canonical guidance are read-only; experiment changes isolated and discarded, report files only.
+Base 28f4f281c0eeb1c067c74b0947eab115312717e9; tree c032c1d1c441b997755c4f5a75d03bfc8e148026. Released v2.9.9 source edb9a9ce2e2a6c2deac459bf51a638800291db5d; separate report-only milestone. Native Windows installed version 2.9.9. Local Windows and WSL, existing B3 commands, Dot workers. T001–T009 were the original report-only assessment; historical artifacts remain evidence of that boundary. Owner explicitly expanded scope to Wave 6–12 (T010 onward): targeted production changes for initial Ledger feasibility, exact reuse and evidence-backed workflow/canonical optimization. Keep current release version and one existing Draft PR #192. Experiments isolated; no mutation of historical evidence.
 
 ## Exclusions
-No runtime or default/config/contract changes, no version bump, no new dependencies/roles/commands, telemetry store or agent runtime, no Codex CLI, no hosted Actions, no merge/tag/release/Ready/automerge. No new 270-attempt campaign. Never inherit historical exceptions.
+No unrelated runtime, default/config or major public contract changes, no version bump, no new dependencies/roles/commands, telemetry store or agent runtime, no Codex CLI, no hosted Actions, no merge/tag/release/Ready/automerge. No new 270-attempt campaign. Never inherit historical exceptions.
 
 ## Invariants
 - INV1: Preserve identity, historical accounting, blockers, current independent review obligations; no fake evidence, resets or arbitrary capacity amendments.
 - INV2: Exact revision, scope, command, options, inputs, environment and freshness for each verification claim; preserve negatives and failures.
-- INV3: Read-only audits/research and one integration writer; preserve production, existing default context and host-neutral architecture.
+- INV3: Read-only audits/research and one integration writer; preserve assessment-era production identity in historical claims, default context and host-neutral architecture; new scoped production edits only under the approved continuation.
 - INV4: Separate historical cohorts, experimental arms, raw private evidence and published sanitized reports; UNKNOWN for unavailable telemetry. No hidden answer/context exposure.
 - INV5: One cumulative Draft PR on version branch; owner retains publication/merge authority.
 
+- INV6: New feasibility diagnostics are read-only and cannot grant review acceptance or capacity, lower risk, clear obligations or reuse stale approval; any optimization requires equal coverage and measured evidence.
+
 ## Shared contracts
-B3 native plan/run/receipt/ledger contracts are authoritative. Audit results recommend, not promote. REQ/INV map to tasks and acceptance checks; actual recorded receipt versus independently reviewed substance separate. Isolated experiments use disposable fixture repos and local state, with no historical ledger mutation.
+B3 native plan/run/receipt/ledger contracts are authoritative. Historical audits recommend; owner approved the bounded Wave 6–12 implementation. Existing native contracts remain authoritative. REQ/INV map to tasks and acceptance checks; actual recorded receipt versus independently reviewed substance separate. Isolated experiments use disposable fixture repos and local state, with no historical ledger mutation.
 
 ## Technical context
 - canonical_checks: b3 guard plan-check --plan-path research/validation/v2-9-10-master-plan.md; b3 context measure --strict; git diff --check
@@ -35,20 +38,32 @@ B3 native plan/run/receipt/ledger contracts are authoritative. Audit results rec
 - workflow: b3-ship via commands/b3-ship.md and workflows/ship.md; b3-plan via canonical planning/specification methods; parent executes native guards; audits/research read-only.
 
 ## Architecture
-Independent read-only workers for ledger and overhead audits; parent owns all evidence and integrated writes; one cumulative review and applicable native gates. Use compatible bounded local target dirs only for non-scored work; no duplicated full suites. Public evidence paths limited to research/validation/v2-9-10-*.
+Independent read-only workers for ledger and overhead audits; parent owns all evidence and integrated writes; one cumulative review and applicable native gates. Use compatible bounded local target dirs only for non-scored work; no duplicated full suites. Public evidence remains sanitized; new approved source/tests and canonical docs limited to owned task scopes.
 
 ## Assumptions
-No open PR or version branch before synchronization; current version branch created from observed origin/main. Historical evidence may be absent locally; reconstruct and label, never imply exact replay. Native model telemetry unknown.
+The historical assessment began from main; continuation verified the existing clean release/v2.9.10 and Draft PR #192. Historical evidence may be absent locally; reconstruct and label, never imply exact replay. Native model telemetry unknown.
 
 ## Risks
-Ledger feasibility shortfall or stale evidence; misleading paired timing; private data exposure; invalid context separation; report-only scope escape. Control by read-only audits, disposable independent replays, frozen identities and reviewer checks; hold material blocked claims rather than waiving gates.
+Ledger feasibility shortfall or stale evidence; misleading paired timing; private data exposure; invalid context separation; unrelated scope expansion. Control by read-only audits, disposable independent replays, frozen identities and reviewer checks; hold material blocked claims rather than waiving gates.
 
 ## Size and split check
-- estimate: M (~8f,~900L,9a)
-- risk: MEDIUM
-- warning: none
+- estimate: XL (~35f,~2400L,18a)
+- risk: HIGH
+- warning: split
 
-## Tasks
+## Historical assessment tasks (v3 frozen)
+
+Original v3 requirements (historical, fully recorded in frozen prior plan):
+- REQ1: Synchronize exact baseline and preserve past evidence; one canonical validated Ship plan.
+- REQ2: Prioritize ledger initial feasibility, capacity, reconciliation and independent obligations.
+- REQ3: Prioritize measured workflow overhead and evidence reuse without loss of coverage.
+- REQ4: Audit canonical skills, rules, commands, roles, workflows and adapters using evidence and precedence.
+- REQ5: Compare quality on eligible paired evidence; preserve separation of populations and grading independence.
+- REQ6: Investigate OBS-01/02 and Decision 027 concrete maintainability friction; no speculative implementation.
+- REQ7: Deliver scoped assessment, backlog, independent review, exact evidence and one cumulative Draft PR.
+
+Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact task receipts valid, no stale or unproven tasks; global RUN_ATTENTION RC1 remained for historical worktree records and non-release status. Native v4-v3 comparison returns CONSERVATIVE_WIDEN for the owner-approved global scope/exclusion/invariant change (all tasks invalidated). Do not rebind old assessment proof to changed production or reset completed records. Preserve the prior run and use a linked continuation with a single active parent, no prior campaign ledger existed. Full canonical prior plan is [v3 at f76637b](https://github.com/hptbee/b3_Harness/blob/f76637b27d719b3e0b418b50b45bbdae9dcec827/research/validation/v2-9-10-master-plan.md); definitions below preserved as history, not tasks to re-execute. Later T010 consumes that frozen historical baseline.
+
 ### T001
 - depends_on: []
 - scope: research/validation/v2-9-10-master-plan.md
@@ -149,10 +164,118 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - Evidence / substantive verification: b3 context measure --strict; git diff --check; b3 guard plan-check --plan-path research/validation/v2-9-10-master-plan.md; native final inventory/mechanical/verify/precommit gates as applicable
 - owner: Parent; independent cumulative reviewer; revalidate on candidate drift.
 
+
+## Tasks (active continuation)
+### T010
+- depends_on: []
+- scope: docs/roadmap.md, research/validation/v2-9-10-master-plan.md
+- read_only_deps: workflows/ship.md, workflows/references/ship-resume.md, research/validation/v2-9-10-self-evaluation.md
+- reqs: REQ8, INV1, INV2, INV5, INV6
+- acceptance_criteria:
+  - AC1: Preserve T001–T009 identities, historical conclusions, exact receipt identities, and owner-approved scope revision; bind the native plan to the existing ship lifecycle, reconcile selective staleness explicitly.
+  - AC2: One valid dependency graph; scope, acceptance, risk, rollback and verification for Wave 6–12; independent plan review before production edits.
+- verification: b3 guard plan-check --plan-path research/validation/v2-9-10-master-plan.md
+- owner: Parent; independent planner. Risk MEDIUM. Rollback scoped roadmap/plan edit; preserve v3 raw evidence and never reset run history.
+
+### T011
+- depends_on: [T010]
+- scope: research/validation/v2-9-10-ledger-feasibility.md, research/validation/v2-9-10-remediation.md
+- read_only_deps: src/guard/ledger.rs, src/guard/inventory.rs, review-loop/spec.md, review-loop/hierarchical.md, tests/review_convergence_acceptance.rs
+- reqs: REQ9, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: F01 distinguish approval from receipt freshness, actual material tree/shared dependencies/policy/partition/size drift vs unchanged or same-tree moved HEAD; preserve charge/blocker lineage and fresh global obligations.
+  - AC2: Execute existing native reconciliation controls; correct missing-receipt causality and label the single-stale scenario only if naturally reached; no unsafe selective material reuse.
+- verification: cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_
+- owner: Ledger audit read-only; Parent report and independent accounting reviewer. Risk HIGH. Report-only correction, preserve historical observation/failed attempts.
+
+### T012
+- depends_on: [T011]
+- scope: research/validation/v2-9-10-workflow-overhead.md, research/validation/v2-9-10-wave1-checkpoint.md, research/validation/v2-9-10-remediation.md, tests/guard_security_and_behavior.rs
+- read_only_deps: src/guard/precommit.rs, src/guard/verify.rs, research/validation/v2-9-9-benchmark-summary.md, workflows/references/static-analysis.md
+- reqs: REQ9, REQ10, INV2, INV4, INV6
+- acceptance_criteria:
+  - AC1: F02 classify historical #189/#190/#191 and current #192 counts, distinguish true duplicated operations from required revalidation, no inference of unseen tokens/waiting.
+  - AC2: F03 correct staged whitespace-only claims, exercise empty, wrong path, valid staged and whitespace failure with existing native precommit; preserve exact staged/tree identity.
+  - AC3: F04 maintain trace of logical route, native actual RC and evidence, not retroactive fabricated execution.
+- verification: cargo test --offline --locked --test guard_security_and_behavior precommit
+- owner: Parent, independent evidence reader; risk MEDIUM. Reuse existing precommit checks rather than duplicate enforcement. Rollback scoped report/test corrections.
+
+### T013
+- depends_on: [T011]
+- scope: src/guard/inventory.rs, src/guard/ledger.rs, src/cli.rs, tests/review_convergence_acceptance.rs
+- read_only_deps: src/config.rs, src/guard/scope.rs, src/guard/runs.rs, review-loop/spec.md, review-loop/hierarchical.md
+- reqs: REQ11, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Read-only pre-init diagnostic using actual authoritative inventory and same resolved config, existing cap formula and shared cross-unit predicate; no extra inventory construction, no automatic cap change; distinguish ledger-free, sufficient, zero headroom, deficit, unknown; explicit planned cap only valid positive; explain cap source, mandatory local unit/cross/final charges and shared uncertainty.
+  - AC2: Cover XS/S/M/L/XL/XXL, LOW/MEDIUM/HIGH/CRITICAL and 0/1/4/5/6/8/12+ units, auto/explicit/hard cap, required shared Bugbot, invalid config; native fixture 4/5/6/8 + final => 5/6/7/9, existing init and growth/resume accounting unchanged. Existing historical ledger path remains authoritative for spent and reconciliation.
+  - AC3: Preserve prior ledger/init/update/reconcile/adapt/gate and CLI compatibility; no write, stale approval or false PASS. Independent architecture/accounting review and tests.
+- verification: cargo test --offline --locked --test review_convergence_acceptance v2910_initial_ledger_feasibility
+- Evidence / substantive verification: cargo test --offline --locked --lib initial_ledger_feasibility; cargo test --offline --locked --test review_convergence_acceptance v297_capacity; cargo test --offline --locked --test review_convergence_acceptance v297_adaptive_capacity; cargo test --offline --locked --test review_convergence_acceptance v299_t007
+- owner: Single native ledger implementation writer, independent accounting/architecture reviewer. Risk HIGH. Prefer additive opt-in inventory diagnostic over a new subsystem, revert only new capability without modifying existing ledgers.
+
+### T014
+- depends_on: [T013,T012]
+- scope: research/validation/v2-9-10-safe-reuse.md
+- read_only_deps: src/guard/ledger.rs, src/guard/verify.rs, src/guard/inventory.rs, tests/review_convergence_acceptance.rs, tests/guard_security_and_behavior.rs, workflows/references/static-analysis.md
+- reqs: REQ12, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Compare actual exact same-tree and current same-scope verification reuse with changed materials, command, dependencies, receipt refresh and ownership; independent current review vs past receipts.
+  - AC2: Adopt existing proven exact reuse routes; if selective material-change review reuse lacks full dependency witness, retain conservative invalidation and record limitation. No new stale acceptance.
+- verification: cargo test --offline --locked --test review_convergence_acceptance v297_reconcile_same_tree_reuse_stale_global_and_receipt_refresh -- --exact
+- owner: Parent plus independent freshness reviewer. Risk HIGH. No speculative production edits; new bounded fix requires scoped plan amendment and tests. Rollback report only.
+
+### T015
+- depends_on: [T014]
+- scope: review-loop/README.md, review-loop/strategy.md, workflows/ship.md, workflows/references/context-routing.md, commands/b3-implement.md, research/validation/v2-9-10-optimization.md, evals/commands, evals/workflows
+- read_only_deps: review-loop/hierarchical.md, review-loop/spec.md, workflows/references/static-analysis.md, src/guard/verify.rs, src/guard/inventory.rs
+- reqs: REQ12, REQ13, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Reuse identical inventory/diff, canonical instructions and valid packet where exact base/tree/options/paths/host/config match; retain delta/full risk triggers, mechanical/symbol as applicable, mandatory review, ownership and existing receipt validation.
+  - AC2: Remove confirmed redundant guidance/invocation, compare native count and wall cost before/after on equal input; targets 30–50% commands and 30% subprocesses are hypotheses, not pass gates. No new persistent cache, runtime, policy bypass or unsupported speed claims.
+- verification: cargo test --offline --locked --test eval_contracts
+- owner: Single workflow writer, independent performance and behavior reviewers. Risk HIGH. Revert route wording independently, leave native mandatory validators intact.
+
+### T016
+- depends_on: [T015]
+- scope: review-loop/README.md, review-loop/strategy.md, review-loop/hierarchical.md, agents/b3-security-reviewer.md, workflows/feature-implementation.md, skills/engineering/problem-solving/SKILL.md, README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, docs/ci-architecture.md, docs/configuration.md, evals/agents, tests/eval_contracts.rs
+- read_only_deps: docs/precedence.md, docs/evaluation.md, commands/b3-implement.md, workflows/ship.md, review-loop/spec.md
+- reqs: REQ13, INV1, INV2, INV3, INV6
+- acceptance_criteria:
+  - AC1: Resolve canonical README/strategy S/M required ledger and XXL scaled floor; security reviewer always read-only; feature/problem-solving route ownership; exact verification command guidance; current installer version pins only where exact release proof supports update, preserve historical docs and platform limitations.
+  - AC2: Positive/negative/near-miss/valid alternative controls; unchanged host-neutral semantics, 14 commands, no new roles/skills/rules/dependencies/default context growth; generated wrappers never edited.
+- verification: cargo test --offline --locked --test eval_contracts
+- Evidence / substantive verification: cargo test --offline --locked --test eval_contracts; b3 context measure --strict; cargo test --offline --locked --test guard_security_and_behavior global_install_materializes_host_models_from_config_toml; applicable existing host parity tests and link validation.
+- owner: Canonical guidance writer and independent context/routing reviewer; Risk MEDIUM. Restore only revised wording/fixtures/pins, no runtime rollback.
+
+### T017
+- depends_on: [T016]
+- scope: research/validation/v2-9-10-before-after.md
+- read_only_deps: src/guard/inventory.rs, src/guard/ledger.rs, src/guard/verify.rs, review-loop/strategy.md, research/validation/v2-9-10-workflow-overhead.md
+- reqs: REQ14, INV2, INV4, INV6
+- acceptance_criteria:
+  - AC1: Freeze old/new binaries and source; at least five matched counterbalanced observations per feasible deterministic scenario; record commands/subprocesses/wall and summary statistics, required negative controls and identical coverage. Separate fresh vs reuse and native agent vs optimized B3, unobserved telemetry UNKNOWN.
+  - AC2: Include docs/small fix/multi-module/shared dependency/verification/ledger init and reconcile/resume/inventory/concurrent work cases or exact limitations. No rerun of 270 attempt campaign; live pilot only with independently established context isolation.
+- verification: git diff --check
+- Evidence / substantive verification: freeze actual benchmark fixture script, input and binary hashes privately in JIT active task; execute b3 guard review-inventory and diff-scope against matched explicit commits, verify-run with matching receipts and changed-input controls, old/new feasibility and reconcile commands; five AB/BA repeats where practical, raw stopwatch/exit evidence, independent recomputation. Whitespace check alone is not benchmark execution proof.
+- owner: Parent benchmark runner, independent grader. Risk MEDIUM. Preserve raw private evidence; revert report if unsupported, never mutate historical data.
+
+### T018
+- depends_on: [T017]
+- scope: research/validation/v2-9-10-self-evaluation.md, research/validation/v2-9-10-final-verification.md
+- read_only_deps: research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-before-after.md, docs/roadmap.md, Cargo.toml, Cargo.lock
+- reqs: REQ15, INV1, INV2, INV3, INV4, INV5, INV6
+- acceptance_criteria:
+  - AC1: Freeze exact candidate/base/tree, plan, native inventory and actual cap feasibility; fmt, clippy, locked Windows native suite, MSRV, Node replay, context/adapter and packaging when applicable; Linux/macOS actual status; do not install environment without authorization. Record actual counts, command, exit, duration and freshness.
+  - AC2: Fresh independent cumulative review and triggered specialists, real review/ledger gates and merge-policy as applicable; no waiver, reset or fabricated PASS; update exactly one Draft PR #192 with matrix, remaining blockers and separate technical/governance readiness.
+- verification: cargo test --offline --locked
+- owner: Parent integration, independent cumulative reviewer, accounting/architecture/performance specialists as triggered. Risk HIGH. Revert individual verified commits if needed, preserve history; no merge/tag/release.
+
 ## Completion criteria
-Every authorized task has honest observed disposition, all evidence fresh for the claimed boundary, unresolved claims explicitly listed, one Draft PR only. Do not change runtime or publish a release.
+Every authorized task has honest observed disposition, all evidence fresh for the claimed boundary, unresolved claims explicitly listed, one Draft PR only. T001–T009 historical assessment stays intact; new approved production work must meet current native gates. No Ready, merge, tag or release.
 
 ## Plan changes
 - v1: Owner-authorized read-only campaign; both P0 tasks parallel after validated T001; no production change.
 - v2: Independent plan review corrected source dependency, wave ordering, explicit case expectations and paired comparison boundaries. Freeze concrete fixture commands and evidence paths in JIT approach before any replay.
 - v3: Native run-check detected mismatch between prose experiment verification and exact scoped report receipt command. Specify exact document check as the native receipt command and keep all original substantive evidence requirements separately; no behavioral obligation waived, prior completed raw experiments retained. Revalidate affected document receipts after amendment.
+
+- v4: Owner explicitly approved scope expansion from assessment to Wave 6–12; preserve T001–T009 historical contracts and raw artifacts, reconcile freshness rather than reset. Add T010–T018 (active continuation; T001–T009 frozen history), REQ8–REQ15, INV6 and exact continuation gates. Revalidate only genuinely affected evidence.
