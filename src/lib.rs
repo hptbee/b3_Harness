@@ -344,6 +344,25 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &log_path,
                     )
                 }
+                GuardSubcommand::VerifyClaimRecovery {
+                    repo_root,
+                    namespace,
+                    run_id,
+                    receipt_path,
+                    log_path,
+                    generation,
+                    preview,
+                } => {
+                    return guard::verify::recover_verification_prelaunch(
+                        &repo_root,
+                        &namespace,
+                        &run_id,
+                        &receipt_path,
+                        &log_path,
+                        &generation,
+                        preview,
+                    )
+                }
                 GuardSubcommand::StateBackup {
                     repo_root,
                     namespace,
@@ -410,6 +429,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     test_results_format,
                     test_results_file,
                     attempt_id,
+                    recoverable_prelaunch,
                 } => {
                     return guard::verify::verify_run_with_case_options(
                         &repo_root,
@@ -427,6 +447,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                             test_results_format: &test_results_format,
                             test_results_file: &test_results_file,
                             attempt_id: &attempt_id,
+                            recoverable_prelaunch,
                         },
                     );
                 }

@@ -102,10 +102,18 @@ impl RunLayout {
 }
 
 pub(crate) struct StateLockGuard {
+    // Windows keeps a non-inheritable, delete-on-close handle for the *same*
+    // sentinel path used by old binaries. No path-based cleanup can remove a
+    // successor generation. File ownership is not child-writer custody.
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(not(windows))]
     token: String,
 }
 
+#[cfg(not(windows))]
 impl Drop for StateLockGuard {
     fn drop(&mut self) {
         if let Some(raw) = read_small_nonlink_file(&self.path) {
@@ -116,8 +124,115 @@ impl Drop for StateLockGuard {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn require_local_state_lock_volume(lock_dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const DRIVE_FIXED: u32 = 3;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, size: u32) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            volume_name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            component_len: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_len: u32,
+        ) -> i32;
+    }
+
+    // Limit the crash-release guarantee to checked local fixed NTFS storage.
+    // A remote drive letter must not accidentally be treated as local.
+    let unsupported = || {
+        std::io::Error::new(
+            ErrorKind::Unsupported,
+            "state locks require a local fixed NTFS volume on Windows",
+        )
+    };
+    use std::path::{Component, Prefix};
+    if !lock_dir.is_absolute()
+        || !matches!(
+            lock_dir.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    {
+        return Err(unsupported());
+    }
+    let path: Vec<u16> = lock_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut volume = vec![0u16; 32768];
+    let mut fs_name = [0u16; 32];
+    // SAFETY: all input strings are NUL-terminated; both output buffers have
+    // exactly the provided length. Remaining optional outputs are null.
+    unsafe {
+        if GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if GetDriveTypeW(volume.as_ptr()) != DRIVE_FIXED {
+            return Err(unsupported());
+        }
+        if GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if !fs_name.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]) {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+fn create_state_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_WRITE: u32 = 0x40000000;
+        const DELETE: u32 = 0x00010000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+        // Keep token inspection possible without sharing write/delete access.
+        // Rust opens non-inheritable handles. create_new preserves exclusion
+        // with an existing V1 sentinel (including an abandoned one).
+        options
+            .access_mode(GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    options.open(path)
+}
+
 impl StateLockGuard {
     pub(crate) fn acquire(lock_dir: &Path, err_prefix: &str) -> Result<Self, B3Error> {
+        #[cfg(windows)]
+        {
+            require_local_state_lock_volume(lock_dir).map_err(|e| {
+                fail(
+                    format!("{err_prefix}: unsupported state lock storage: {e}"),
+                    1,
+                )
+            })?;
+            if find_reparse_in_path_hierarchy(lock_dir).is_some() {
+                return Err(fail(
+                    format!("{err_prefix}: unsafe state lock directory"),
+                    1,
+                ));
+            }
+        }
         let lock_path = lock_dir.join(".state.lock");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -150,13 +265,10 @@ impl StateLockGuard {
                     ));
                 }
             }
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
+            match create_state_lock_file(&lock_path) {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(lock_body.as_bytes()) {
+                        #[cfg(not(windows))]
                         let _ = fs::remove_file(&lock_path);
                         return Err(fail(
                             format!("{err_prefix}: failed writing state lock: {e}"),
@@ -164,7 +276,11 @@ impl StateLockGuard {
                         ));
                     }
                     return Ok(Self {
+                        #[cfg(windows)]
+                        _file: f,
+                        #[cfg(not(windows))]
                         path: lock_path,
+                        #[cfg(not(windows))]
                         token,
                     });
                 }
@@ -186,7 +302,7 @@ impl StateLockGuard {
         }
         Err(fail(
             format!(
-                "{err_prefix}: state lock held by another process at {}; wait for the active command to finish or remove it manually after confirming no b3 process is running",
+                "{err_prefix}: state lock held by another process at {}; wait for the active command to finish; unresolved legacy sentinels require a supported recovery procedure",
                 lock_path.display()
             ),
             1,
@@ -2685,7 +2801,8 @@ pub fn verification_claim_status(
         && dispatch == load_dispatch_records(&run_dir)
         && destinations == candidates()?;
     let mut out = vec![
-        "VERIFY_CLAIMS_STATUS: read-only; no recovery mutation available".to_string(),
+        "VERIFY_CLAIMS_STATUS: read-only; supported V3 eligibility requires explicit preview"
+            .to_string(),
         format!("repo_key_sha256={}", sha256_bytes_hex(repo_key.as_bytes())),
         format!("namespace={ns}"),
         format!("run_id={run_id}"),
@@ -2785,6 +2902,13 @@ pub fn verification_claim_status(
             row.kind, row.identity, row.digest.as_deref().unwrap_or("UNVALIDATED"), root, relation,
             attempt_id, attempt_record, destination, if valid { "ACTIVE_OR_ABANDONED" } else { "MALFORMED" }, row.reason,
         ));
+        if let (Some(digest), Some((receipt, log))) =
+            (row.digest.as_deref(), row.recorded_destinations.as_ref())
+        {
+            out.push(format!(
+                "recorded_generation={digest}|recorded_receipt={receipt:?}|recorded_log={log:?}"
+            ));
+        }
     }
     let no_claims = rows.is_empty();
     let ambiguous = first_owner.starts_with("AMBIGUOUS") || !dispatch_valid;
@@ -10065,6 +10189,306 @@ fn build_verify_next_check_hint(
 mod tests {
     use super::*;
     use crate::guard::test_support::{git_ok, init_test_repo};
+
+    // A subprocess, not a fabricated token, acquires the production lock
+    // before the parent forcibly terminates only that controlled fixture.
+    #[cfg(windows)]
+    #[test]
+    fn f16_process_holder_helper() {
+        let Ok(root) = std::env::var("B3_F16_FIXTURE_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let ns = root.join("ship");
+        assert_eq!(
+            fs::read(root.join("preserved")).unwrap(),
+            b"preexisting bytes"
+        );
+        let mode = std::env::var("B3_F16_FIXTURE_MODE").unwrap();
+        if mode == "before-metadata" {
+            require_local_state_lock_volume(&root).unwrap();
+            let _file = create_state_lock_file(&root.join(".state.lock")).unwrap();
+            fs::write(root.join("ready"), b"acquired").unwrap();
+            std::thread::sleep(Duration::from_secs(90));
+            return;
+        }
+        let (_repo, _namespace) = match mode.as_str() {
+            "repo" => (Some(StateLockGuard::acquire(&root, "TEST").unwrap()), None),
+            "namespace" => (None, Some(StateLockGuard::acquire(&ns, "TEST").unwrap())),
+            "both" | "surviving-child" => {
+                let (repo, namespace) = acquire_repo_and_ns_locks(&ns, "TEST").unwrap();
+                (Some(repo), Some(namespace))
+            }
+            _ => panic!("unknown fixture mode"),
+        };
+        // Spawn a real descendant only after both short locks are acquired.
+        // It is a controlled fixture with an independent bounded exit path.
+        let survivor = if mode == "surviving-child" {
+            use std::process::{Command, Stdio};
+            Some(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "guard::runs::tests::f16_surviving_child_helper",
+                        "--nocapture",
+                    ])
+                    .env("B3_F16_SURVIVOR_ROOT", &root)
+                    .env_remove("B3_F16_FIXTURE_ROOT")
+                    .env_remove("B3_F16_FIXTURE_MODE")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        fs::write(root.join("ready"), b"acquired").unwrap();
+        std::thread::sleep(Duration::from_secs(90));
+        if let Some(mut survivor) = survivor {
+            let _ = survivor.wait();
+        }
+    }
+
+    // This fixture has no lock or managed-artifact authority. It acknowledges a
+    // probe only after its former holder has been terminated and another
+    // generation acquired the locks. Its bounded stop path covers test panic.
+    #[cfg(windows)]
+    #[test]
+    fn f16_surviving_child_helper() {
+        use std::time::Instant;
+        let Ok(root) = std::env::var("B3_F16_SURVIVOR_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        assert_eq!(
+            fs::read(root.join("preserved")).unwrap(),
+            b"preexisting bytes"
+        );
+        fs::write(root.join("child-ready"), b"alive").unwrap();
+        let started = Instant::now();
+        while root.is_dir() && started.elapsed() < Duration::from_secs(40) {
+            if root.join("child-release").is_file() {
+                fs::write(root.join("child-done"), b"done").unwrap();
+                return;
+            }
+            if root.join("child-probe").is_file() && !root.join("child-response").is_file() {
+                let staged = root.join("child-response-staged");
+                fs::write(&staged, b"alive-after-reacquire").unwrap();
+                fs::rename(&staged, root.join("child-response")).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    #[cfg(windows)]
+    fn f16_interrupted_holder(mode: &str) {
+        use crate::guard::test_support::TempDirGuard;
+        use std::process::{Child, Command, Stdio};
+        use std::time::Instant;
+
+        struct FixtureChild(Child);
+        impl Drop for FixtureChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = TempDirGuard::new_non_git("v2910-f16-process");
+        let root = &dir.path;
+        struct FixtureSurvivor<'a>(&'a Path, bool);
+        impl Drop for FixtureSurvivor<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    return;
+                }
+                let _ = fs::write(self.0.join("child-release"), b"release");
+                let started = Instant::now();
+                while self.0.join("child-ready").is_file()
+                    && !self.0.join("child-done").is_file()
+                    && started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        let _survivor = FixtureSurvivor(root, mode == "surviving-child");
+        let ns = root.join("ship");
+        fs::create_dir_all(&ns).unwrap();
+        let sentinel = root.join("preserved");
+        fs::write(&sentinel, b"preexisting bytes").unwrap();
+        let mut child = FixtureChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "guard::runs::tests::f16_process_holder_helper",
+                    "--nocapture",
+                ])
+                .env("B3_F16_FIXTURE_ROOT", root)
+                .env("B3_F16_FIXTURE_MODE", mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        loop {
+            if root.join("ready").is_file()
+                && (mode != "surviving-child" || root.join("child-ready").is_file())
+            {
+                break;
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none()
+                    && started.elapsed() < Duration::from_secs(15),
+                "native fixture holder did not reach the acquired barrier: {mode}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let lock_dir = if mode == "namespace" { &ns } else { root };
+        let existing = fs::read(lock_dir.join(".state.lock")).unwrap();
+        let lock_path = lock_dir.join(".state.lock");
+        // The pre-V3 path-based create_new must also fail while the new
+        // process holds the same name; never rely on two lock schemes.
+        assert!(OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .is_err());
+        assert!(fs::remove_file(&lock_path).is_err());
+        assert!(OpenOptions::new().write(true).open(&lock_path).is_err());
+        let contender = StateLockGuard::acquire(lock_dir, "TEST");
+        assert!(contender.is_err(), "live holder must exclude contenders");
+        assert_eq!(fs::read(lock_dir.join(".state.lock")).unwrap(), existing);
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        // This must succeed without opening a different path or deleting a
+        // stale sentinel manually. The interrupted holder ran the real lock.
+        let recovered = acquire_repo_and_ns_locks(&ns, "TEST");
+        assert!(
+            recovered.is_ok(),
+            "interrupted {mode} lock not recoverable: {:?}",
+            recovered.err()
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"preexisting bytes");
+        if mode == "surviving-child" {
+            fs::write(root.join("child-probe"), b"probe").unwrap();
+            let started = Instant::now();
+            while !root.join("child-response").is_file() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "controlled child did not survive/reply after reacquisition"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                fs::read(root.join("child-response")).unwrap(),
+                b"alive-after-reacquire"
+            );
+            fs::write(root.join("child-release"), b"release").unwrap();
+            let started = Instant::now();
+            while !root.join("child-done").is_file() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "controlled child did not acknowledge shutdown"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_interrupted_repo_lock() {
+        f16_interrupted_holder("repo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_interrupted_namespace_lock() {
+        f16_interrupted_holder("namespace");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_interrupted_both_locks() {
+        f16_interrupted_holder("both");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_surviving_child_does_not_inherit_short_state_locks() {
+        f16_interrupted_holder("surviving-child");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_interrupted_before_metadata() {
+        f16_interrupted_holder("before-metadata");
+    }
+
+    #[test]
+    fn v2910_f16_legacy_sentinel_remains_unchanged() {
+        use crate::guard::test_support::TempDirGuard;
+
+        let dir = TempDirGuard::new_non_git("v2910-f16-legacy");
+        let lock = dir.path.join(".state.lock");
+        fs::write(&lock, b"legacy-token\n").unwrap();
+        let denied = StateLockGuard::acquire(&dir.path, "TEST");
+        assert!(denied.is_err());
+        assert!(denied
+            .err()
+            .unwrap()
+            .message
+            .contains("state lock held by another process"));
+        assert_eq!(fs::read(&lock).unwrap(), b"legacy-token\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_unsafe_storage_rejected_before_io() {
+        for path in [
+            Path::new(r"\\fixture-only\not-a-real-share\state"),
+            Path::new(r"\\?\UNC\fixture-only\not-a-real-share\state"),
+            Path::new(r"relative\state"),
+        ] {
+            let err = require_local_state_lock_volume(path).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f16_concurrent_acquisition_has_one_winner() {
+        use crate::guard::test_support::TempDirGuard;
+        use std::sync::{mpsc, Arc, Barrier};
+
+        let dir = TempDirGuard::new_non_git("v2910-f16-contenders");
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut releases = Vec::new();
+            for _ in 0..2 {
+                let start = Arc::clone(&barrier);
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                releases.push(release_tx);
+                let tx = tx.clone();
+                let root = &dir.path;
+                scope.spawn(move || {
+                    start.wait();
+                    let owner = StateLockGuard::acquire(root, "TEST");
+                    tx.send(owner.is_ok()).unwrap();
+                    // Keep any winner alive through the loser's complete
+                    // acquisition loop, not merely until it starts.
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    drop(owner);
+                });
+            }
+            let first = rx.recv_timeout(Duration::from_secs(15));
+            let second = rx.recv_timeout(Duration::from_secs(15));
+            drop(releases);
+            assert!(first.unwrap() ^ second.unwrap());
+        });
+        assert!(!dir.path.join(".state.lock").exists());
+        assert!(StateLockGuard::acquire(&dir.path, "TEST").is_ok());
+    }
 
     #[test]
     fn v299_f02_verification_admission_respects_active_writer_reservations() {
