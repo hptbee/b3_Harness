@@ -8,3 +8,5 @@ Both P0 audits admitted in one native WAVE_OK parallel partition; read-only inde
 - [Workflow overhead](v2-9-10-workflow-overhead.md): five matched deterministic A/B pairs, 20/20 RC0, actual executions 10→5, mean wall 969.99→726.72ms, 25.08% reduction on this fixture; all eight substantive invalidation/alternative controls behaved as intended. No live latency/token/cost/quality conclusion.
 
 Existing manual forecast and receipt reuse can be applied without changing production. For this report-only cumulative diff, obtain current native inventory and mandatory final review triggers before any ledger initialization. Keep prior release history separate. No default changes, no production test suite duplication, no publication or merge. Continue Wave 2 after independent review of these reports and native scoped verification; unresolved experimental gaps are carried honestly.
+
+Native scoped report receipt under Master Plan v3 checks the nonempty staged Markdown diff; substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.
