@@ -1,6 +1,6 @@
 # B3 Harness v2.9.9 — Final ten-repeat Native vs B3 benchmark
 
-**Status:** completed descriptive matched experiment; sole current benchmark report. The final cohort replaces all earlier benchmark cohorts in this PR. No earlier scores are pooled. The published v2.9.9 release is unchanged.
+**Status:** completed descriptive matched small-task experiment. The final cohort replaces earlier cohorts of this experiment only; see the [consolidated benchmark index](v2-9-9-benchmark-summary.md) for the separate later campaigns. No earlier scores are pooled. The published v2.9.9 release is unchanged.
 
 ## 1. Executive result
 

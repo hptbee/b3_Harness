@@ -1,6 +1,6 @@
 # B3 Harness v2.9.9 — HARD / VERY HARD / EXTREME benchmark
 
-**Preregistration / execution pending.** This document freezes the new benchmark before any official attempt. It is separate from PR #189; no prior benchmark result is pooled, and the published v2.9.9 release and production source are unchanged. The final report will preserve this preregistration and add all assigned outcomes, including failures and blockers.
+**Status: paused, incomplete; historical checkpoints retained.** This document preserves the preregistration, the historical pre-isolation cohort and the separately restarted epoch through checkpoint 7. The latter was paused with 1 completed, 5 blocked and 264 pending. No final 270-attempt comparison is available. See the [consolidated benchmark index](v2-9-9-benchmark-summary.md) for the distinct primary and Dot-only reports. No scores are pooled, and the published v2.9.9 release and production source are unchanged.
 
 ## Baseline and experiment
 
