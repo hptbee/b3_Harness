@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 4
+- version: 5
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -190,7 +190,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T012
 - depends_on: [T011]
-- scope: research/validation/v2-9-10-workflow-overhead.md, research/validation/v2-9-10-wave1-checkpoint.md, research/validation/v2-9-10-remediation.md, tests/guard_security_and_behavior.rs
+- scope: research/validation/v2-9-10-workflow-overhead.md, research/validation/v2-9-10-wave1-checkpoint.md, research/validation/v2-9-10-ledger-feasibility.md, tests/guard_security_and_behavior.rs
 - read_only_deps: src/guard/precommit.rs, src/guard/verify.rs, research/validation/v2-9-9-benchmark-summary.md, workflows/references/static-analysis.md
 - reqs: REQ9, REQ10, INV2, INV4, INV6
 - acceptance_criteria:
@@ -202,7 +202,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T013
 - depends_on: [T011]
-- scope: src/guard/inventory.rs, src/guard/ledger.rs, src/cli.rs, tests/review_convergence_acceptance.rs
+- scope: src/guard/inventory.rs, src/guard/ledger.rs, src/cli.rs, src/lib.rs, tests/review_convergence_acceptance.rs
 - read_only_deps: src/config.rs, src/guard/scope.rs, src/guard/runs.rs, review-loop/spec.md, review-loop/hierarchical.md
 - reqs: REQ11, INV1, INV2, INV6
 - acceptance_criteria:
@@ -237,7 +237,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T016
 - depends_on: [T015]
-- scope: review-loop/README.md, review-loop/strategy.md, review-loop/hierarchical.md, agents/b3-security-reviewer.md, workflows/feature-implementation.md, skills/engineering/problem-solving/SKILL.md, README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, docs/ci-architecture.md, docs/configuration.md, evals/agents, tests/eval_contracts.rs
+- scope: review-loop/README.md, review-loop/strategy.md, review-loop/hierarchical.md, agents/b3-security-reviewer.md, workflows/feature-implementation.md, skills/engineering/problem-solving/SKILL.md, README.md, adapters/README.md, adapters/codex/README.md, adapters/antigravity/README.md, docs/ci-architecture.md, docs/configuration.md, CHANGELOG.md, scripts/README.md, docs/evaluation.md, evals/README.md, evals/agents, tests/eval_contracts.rs
 - read_only_deps: docs/precedence.md, docs/evaluation.md, commands/b3-implement.md, workflows/ship.md, review-loop/spec.md
 - reqs: REQ13, INV1, INV2, INV3, INV6
 - acceptance_criteria:
@@ -279,3 +279,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v3: Native run-check detected mismatch between prose experiment verification and exact scoped report receipt command. Specify exact document check as the native receipt command and keep all original substantive evidence requirements separately; no behavioral obligation waived, prior completed raw experiments retained. Revalidate affected document receipts after amendment.
 
 - v4: Owner explicitly approved scope expansion from assessment to Wave 6–12; preserve T001–T009 historical contracts and raw artifacts, reconcile freshness rather than reset. Add T010–T018 (active continuation; T001–T009 frozen history), REQ8–REQ15, INV6 and exact continuation gates. Revalidate only genuinely affected evidence.
+
+- v5: JIT scope correction following independent source and release provenance review: T012 includes all three F03 report descriptions (F01 report remains immutable); T013 includes src/lib.rs for opt-in CLI dispatch; T016 includes current release/changelog and fixture-count consumer paths. No acceptance weakened. Native invalidation applies to affected pending tasks; retain all historical evidence.
