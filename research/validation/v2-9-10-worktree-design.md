@@ -27,4 +27,3 @@ Path-based worktree key remains the shared writer identity; no path+branch key t
 - Both Ship and Research Ship route explicit task intent/clean idle completed predecessor into guarded lifecycle, same-branch valid unfinished resume, explicit new independent task cannot silently overwrite unfinished; bare status read-only. Wrong-branch resume advises correct branch without changing pointer. Keep pure-FS hook advisory.
 
 Independent design review ACCEPT for these requirements, not scratch source or release acceptance. Reviewer specifically found allocation crash window, strict generation/history authority, legacy/cross-namespace direct writes, initialized PREPARED-state and historical record validation hazards; those are mandatory implementation/regression obligations, not waived. T024 must independently resolve source findings and run actual controls; T025/T018 current final proofs remain required.
-
