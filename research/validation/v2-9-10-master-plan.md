@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 16
+- version: 17
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -406,7 +406,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T028
 - depends_on: [T027,T032]
 - order_after: [T031]
-- scope: src/guard/verify.rs, src/guard/verify_recovery.rs, src/guard/cache.rs, src/guard/runs.rs, src/guard/paths.rs, src/cli.rs, src/lib.rs, src/process.rs, docs/configuration.md, scripts/README.md, workflows/references/static-analysis.md, CHANGELOG.md
+- scope: src/guard/verify.rs, src/guard/verify/recovery.rs, src/guard/cache.rs, src/guard/runs.rs, src/guard/paths.rs, src/cli.rs, src/lib.rs, src/process.rs, docs/configuration.md, scripts/README.md, workflows/references/static-analysis.md, CHANGELOG.md
 - read_only_deps: src/guard/worktree.rs, src/guard/snapshot.rs, research/validation/v2-9-10-verification-recovery-design.md
 - reqs: REQ19, REQ21, REQ25, INV1, INV2, INV7
 - acceptance_criteria:
@@ -422,19 +422,20 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T029
 - depends_on: [T028]
 - scope: tests/guard_security_and_behavior.rs, tests/run_intelligence.rs, research/validation/v2-9-10-verification-recovery-regression.md
-- read_only_deps: src/guard/verify.rs, src/guard/verify_recovery.rs, src/guard/runs.rs, src/cli.rs, src/lib.rs, research/validation/v2-9-10-state-lock-recovery.md
+- read_only_deps: src/guard/verify.rs, src/guard/verify/recovery.rs, src/guard/runs.rs, src/cli.rs, src/lib.rs, research/validation/v2-9-10-state-lock-recovery.md
 - reqs: REQ19, REQ21, REQ23, REQ24, REQ25, INV1, INV2, INV7
 - acceptance_criteria:
   - AC1: Real native positive/negative controls for owner/child liveness, malformed or changed identities, cross-run/namespace/worktree isolation, concurrent admission/recovery, interrupted transaction and old-writer publication.
   - AC2: Verify evidence preservation, repeated requests, backup compatibility and native worktree reuse; independently review full integrated behavior; no loosened checks. F15: list actual cases in both integration binaries and require nonzero execution, retain library and existing lifecycle obligations. Required named status test v2910_f10_verify_recovery_status_is_read_only; existing active-claim and F14 controls. Record per-binary counts, ignored and filtered, exit codes.
   - AC3: Actual interrupted supported verification via candidate binary, native preview then recover then fresh execution at exact fixture destinations and validated receipt. Synchronized barriers for pre-launch, post-launch and publication interruption, live contention, detached/direct writer refusal, two simultaneous coordinators/admission, old cleanup racing successor. Verify crash at each recovery phase and replay, stable audit, no premature admission, malformed/mixed/legacy failure closure, branch/worktree/namespace/peer isolation, unchanged unrelated evidence. Retain F16 focused library controls and independent full process/lock review; no simulated token swap alone satisfies recovery.
+  - AC4: Preserve established architecture and guidance invariants. Actual first v16 combined native run at 93d884f: library 262/262 and bootstrap 15/15 pass, eval 35/38 fails (two 20-module-count assertions and abandoned-claim refusal guidance); guard/run integration not executed. Preserve that failed run, move the private helper into its existing verify module hierarchy with no public module or dependency addition, and restore exact mandatory refusal wording without reducing safety. Revalidate unmodified recursive architectural fitness, guidance omission/static contracts and applicable native gates on corrected exact committed candidate. This is a corrective path mapping and text restoration, not evidence of behavioral recovery or a relaxed test.
 - verification: cargo test --offline --locked --test run_intelligence --test guard_security_and_behavior
 - owner: Independent test and concurrency reviewers. Risk CRITICAL; disposable fixtures only.
 
 ### T030
 - depends_on: [T028,T029]
 - scope: research/validation/v2-9-10-verification-recovery-outcome.md
-- read_only_deps: src/guard/verify.rs, src/guard/verify_recovery.rs, src/guard/runs.rs, src/guard/paths.rs, research/validation/v2-9-10-verification-recovery-regression.md
+- read_only_deps: src/guard/verify.rs, src/guard/verify/recovery.rs, src/guard/runs.rs, src/guard/paths.rs, research/validation/v2-9-10-verification-recovery-regression.md
 - reqs: REQ20, INV1, INV2, INV7
 - acceptance_criteria:
   - AC1: Corroborate exact original receipt and second destination from trustworthy invocation evidence and both original unchanged claims, same execution relationship and authority. Complete legacy writer termination or independently enforceable fencing covers old binaries, descendants and direct outputs, not elapsed time, missing PID, terminal wrapper RC, assertion, matching hashes or reboot alone. Require independently reviewed/tested legacy-specific native recovery, preview, durable preservation, lock recheck and interruption-safe resume. If any proof unavailable retain both claims; record missing fact and exhausted evidence sources, no substitution or guessed path.
@@ -511,3 +512,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v15: Actual frozen v14 F15 dual integration PASS 75/75 + 193/193; full library execution exposed a fixed-name temporary worktree collision (250/251, historical failure preserved). Include test-only cache fixture in T028 scope, isolate each invocation without deleting pre-existing host data; revalidate library and applicable exact source gates. No runtime change by this correction, no other scope/ledger change or acceptance waiver.
 
 - v16: Owner-approved F10-F13 completion and F16 at ef0fc2a. Add T032 with isolated short-lock lifecycle controls, preserve T031 and T029 dual integration; require T032 before T028 live implementation and all active tasks before T018. Strengthen actual custody/publication/related-set crash recovery and legacy-specific positive proof; continuous native task reconciliation, retain cap 47. No manual edits, replacement campaign or release.
+
+- v17: Integrated v16 baseline 93d884ff5637ed9b04c4842b6db749c6b7492467 exposed three actual eval failures (35/38; library 262/262, bootstrap 15/15, remaining integration not executed). Move private recovery helper from top-level src/guard/verify_recovery.rs to src/guard/verify/recovery.rs to restore exactly 20 top-level guard modules while preserving recursive architectural fitness and zero dependencies; correct abandoned-claim refusal wording under T028. Update T028 owned and T029/T030 watched helper paths; no removed task/requirement, behavioral acceptance change, test relaxation, additional capacity, real claim mutation or release. Preserve v16 failed output and run current affected gates before acceptance.

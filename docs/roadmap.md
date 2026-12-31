@@ -201,6 +201,8 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 
 **Owner-approved v16 continuation (F10-F13, F16).** Complete real native recovery for supported interrupted new-generation verification, durable related-set custody and publication/cleanup fencing, independently tested crash-consistent recovery and short state-lock crash resilience. Existing ambiguous legacy reservations remain fail-closed; the original pair may be recovered only when exact destinations, complete prior writer termination or enforceable legacy fencing, reviewed recovery and preservation are proven. Reconcile all active task evidence natively per wave; retain historical charges and cap 47. No reset, manual cleanup, alternate receipt or replacement run. T018 requires the original canonical exact committed full receipt and formal ledger acceptance. Existing Draft PR #192 only; no release authorization.
 
+**v17 corrective mapping.** Preserve the v16 static failures as historical evidence. Keep the recovery helper private under the existing verification module, retain 20 top-level guard modules and zero dependencies, and restore mandatory abandoned-claim refusal guidance. Revalidate unchanged architecture and safety gates; no completed recovery or release claim.
+
 #### v2.9.11 — Developer Experience & Product Integration
 
 | Area | Pilot or change | Evidence for adoption |

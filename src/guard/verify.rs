@@ -7097,7 +7097,6 @@ fn verify_execution_claim_key(
     Ok(hasher.finalize_hex())
 }
 
-#[path = "verify_recovery.rs"]
 mod recovery;
 
 const ACTIVE_CLAIM_PREFIX: &str = ".verify-active-";
