@@ -24167,6 +24167,57 @@ fn v2910_worktree_lifecycle_preserves_history_and_rejects_old_owner() {
         );
         assert_eq!(fs::read(&a_pointer).unwrap(), malformed);
         fs::write(&a_pointer, &pointer_original).unwrap();
+        // Missing managed metadata must not downgrade a current epoch into
+        // the legacy pointer compatibility path, even with the damaged token.
+        for remove_root in [false, true] {
+            let damaged = String::from_utf8(pointer_original.clone())
+                .unwrap()
+                .lines()
+                .filter(|s| {
+                    !s.starts_with("generation=")
+                        && (!remove_root || !s.starts_with("worktree_root="))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&a_pointer, damaged.as_bytes()).unwrap();
+            let damaged_token = b3::fs::sha256_bytes_hex(damaged.as_bytes());
+            let before = status();
+            let denied_release = transition(
+                "release",
+                &aid,
+                &damaged_token,
+                "branch-a",
+                "",
+                "damaged pointer",
+            );
+            assert_ne!(
+                denied_release.0, 0,
+                "damage remove_root={remove_root}: status={before:?}; release={denied_release:?}"
+            );
+            assert_ne!(before.0, 0, "{before:?}");
+            assert_ne!(
+                transition(
+                    "reuse",
+                    &aid,
+                    &damaged_token,
+                    "branch-a",
+                    "damaged",
+                    "damaged pointer"
+                )
+                .0,
+                0
+            );
+            assert_ne!(resolve(&aid, true).0, 0);
+            assert_ne!(manifest(&arun).0, 0);
+            assert_eq!(fs::read(&a_pointer).unwrap(), damaged.as_bytes());
+            assert!(!arun
+                .join(".worktree-lifecycle")
+                .join(format!("release-{damaged_token}"))
+                .exists());
+            assert_eq!(fs::read(arun.join("progress.md")).unwrap(), history);
+            fs::write(&a_pointer, &pointer_original).unwrap();
+        }
         // A real native verification child holds a claim while both mutation
         // paths are attempted. Releasing the barrier lets the legitimate
         // owner publish; no stale receipt or lost owner is manufactured.

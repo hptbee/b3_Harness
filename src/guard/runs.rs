@@ -1305,6 +1305,16 @@ fn inspect_lifecycle_pointer(
             2,
         ));
     }
+    // A damaged managed pointer must not be reinterpreted as an old
+    // run-only/root-only pointer by lifecycle status or transitions.
+    if is_lifecycle_managed(&layout.runs_dir.join(&p.run_id))?
+        && (p.generation.is_none() || p.worktree_root.is_none())
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: malformed managed current identity",
+            2,
+        ));
+    }
     Ok(Some(LifecyclePointer {
         id: p.run_id,
         token: p.token,

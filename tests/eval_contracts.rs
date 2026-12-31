@@ -7407,6 +7407,54 @@ fn v2910_t024_worktree_lifecycle_workflow_contract() {
             .unwrap()
             .replace("\r\n", "\n")
     };
+    for (rel, status) in [
+        ("commands/b3-ship.md", "worktree-lifecycle --action status"),
+        (
+            "adapters/command-skills/b3-ship/SKILL.md",
+            "worktree-lifecycle --action status",
+        ),
+        (
+            "commands/b3-research-ship.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+        (
+            "adapters/command-skills/b3-research-ship/SKILL.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let body = read(rel);
+        let lifecycle = body
+            .find(status)
+            .expect("frontdoor lifecycle status missing");
+        assert!(lifecycle < body.find("resolve-run --set-current").unwrap());
+        assert!(body.contains("`PREPARED` blocks resume/writes"));
+        assert!(body.contains("`status [<run_id>|--all]`/no work item → read-only"));
+        assert!(
+            !body.contains("b3 guard new-run"),
+            "{rel}: blind allocation"
+        );
+        assert!(body.contains("verify") && body.contains("--set-current"));
+    }
+    let native = read("scripts/README.md");
+    let row = native
+        .lines()
+        .find(|line| line.starts_with("| `worktree-lifecycle`"))
+        .unwrap();
+    for token in [
+        "status\\|release\\|reuse\\|recover",
+        "--expected-token",
+        "--expected-head",
+        "--expected-branch",
+        "--slug",
+        "--reason",
+        "Parent only, status read-only",
+        "../docs/configuration.md#worktree-reuse",
+    ] {
+        assert!(
+            row.contains(token),
+            "native lifecycle reference missing {token}"
+        );
+    }
     let ship = read("workflows/ship.md");
     let research = read("workflows/research-ship.md");
     let (_, ship_entry) = ship.split_once("## Input & Preflight").unwrap();
