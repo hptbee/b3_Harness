@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 9
+- version: 10
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -271,7 +271,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Parent benchmark runner, independent grader. Risk MEDIUM. Preserve raw private evidence; revert report if unsupported, never mutate historical data.
 
 ### T019
-- depends_on: [T017]
+- depends_on: []
+- order_after: [T017]
 - scope: docs/roadmap.md, research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-worktree-recovery.md
 - Historical read-only deps (frozen ff09a79): research/validation/v2-9-10-final-verification.md (blob 1e323c1dc85b8722fcf2bc922c11f5bdfbff542b), research/validation/v2-9-10-remediation.md (blob 7d0b9fb5cb7873633d425acf3f9c69ca57b1a32c); exact Git snapshot inspected, live final evidence separately verified and not reinterpreted as recovery input.
 - reqs: REQ16, REQ17, REQ18, INV1, INV2, INV5, INV7
@@ -282,7 +283,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Parent and independent planner. Risk HIGH; revert scoped edits only, retain history.
 
 ### T020
-- depends_on: [T019]
+- depends_on: []
+- order_after: [T019]
 - scope: src/config.rs, src/guard/paths.rs, src/guard/ledger.rs, tests/config_and_routing.rs, tests/review_convergence_acceptance.rs, research/validation/v2-9-10-concurrency-remediation.md
 - read_only_deps: src/fs.rs, tests/common/mod.rs, src/guard/runs.rs
 - reqs: REQ16, INV1, INV2, INV6
@@ -294,7 +296,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Parent, isolated diagnostic and independent concurrency/accounting reviewer. Risk CRITICAL; revert verified scoped fix.
 
 ### T021
-- depends_on: [T020]
+- depends_on: []
+- order_after: [T020]
 - scope: workflows/ship.md, review-loop/strategy.md, workflows/references/static-analysis.md, tests/eval_contracts.rs, tests/guard_security_and_behavior.rs, research/validation/v2-9-10-proof-freshness.md
 - read_only_deps: src/config.rs, src/guard/scope.rs, src/guard/inventory.rs, src/guard/verify.rs
 - reqs: REQ16, INV2, INV6
@@ -305,7 +308,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Canonical guidance writer, independent evidence reviewer. Risk HIGH; revert targeted wording and tests; preserve inventory/scope policy source.
 
 ### T022
-- depends_on: [T021]
+- depends_on: []
+- order_after: [T021]
 - scope: commands/b3-review-loop.md, adapters/command-skills/b3-review-loop/SKILL.md, review-loop/strategy.md, review-loop/spec.md, review-loop/hierarchical.md, workflows/ship.md, tests/eval_contracts.rs, docs/configuration.md
 - read_only_deps: src/guard/ledger.rs
 - reqs: REQ16, INV1, INV3, INV6
@@ -316,9 +320,10 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Shared guidance writer after T021 and independent routing/accounting reviewer. Risk HIGH; revert scoped wording/tests.
 
 ### T023
-- depends_on: [T022]
+- depends_on: []
+- order_after: [T022]
 - scope: research/validation/v2-9-10-worktree-design.md
-- read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/cli.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md
+- Historical read-only baseline (ff09a79 and 02fe4ed): src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/cli.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md; actual archived baseline characterization and design review are immutable evidence, not integrated implementation proof. T024 consumes the actual design report and independently validates new code; T025 tests current behavioral/ownership boundaries.
 - reqs: REQ17, INV1, INV2, INV7
 - acceptance_criteria:
   - AC1: Disposable genuine linked worktree A->B->A baseline, installed/candidate distinction, exact path/branch/cache sentinel/namespace/run/current/ownership/reservations, commands/RC; distinguish selection, admission, adoption and hook advice.
@@ -327,21 +332,22 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Parent and independent design reviewer. Risk CRITICAL; disposable fixtures only.
 
 ### T024
-- depends_on: [T020,T022,T023]
-- scope: src/cli.rs, src/lib.rs, src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, tests/run_intelligence.rs, tests/guard_security_and_behavior.rs, tests/eval_contracts.rs, docs/configuration.md, CHANGELOG.md
-- read_only_deps: src/guard/verify.rs, src/guard/ledger.rs, src/git.rs
+- depends_on: [T023]
+- order_after: [T020,T022]
+- scope: src/cli.rs, src/lib.rs, src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, tests/run_intelligence.rs, tests/guard_security_and_behavior.rs, tests/eval_contracts.rs, docs/configuration.md, CHANGELOG.md
+- read_only_deps: src/guard/verify.rs, src/git.rs, research/validation/v2-9-10-worktree-design.md
 - reqs: REQ17, INV1, INV2, INV3, INV7
 - acceptance_criteria:
-  - AC1: Native read-only status, release expected ID/idempotent explicit disposition when not PASS, atomic reuse with existing repo/namespace locks; no mutation on rejected transition, no stale writers/claims/reservations.
+  - AC1: Native read-only status, release expected ID/idempotent explicit disposition when not PASS, atomic reuse with existing repo/namespace locks; no mutation on rejected transition, no stale writers/claims/reservations. Hold existing repo/namespace admission through actual owner-only cache/evidence/ledger publication to prevent release racing a previously authorized writer; no accounting/policy changes; maintain native lock order, lawful succession and verification claim protection.
   - AC2: Real A->B->A same path, same/different SHA, cache sentinel, separate IDs/proof, history/branch/ancestry ambiguity, old state and path/links/dirty/mid-operation validation; no checkout/cleanup.
   - AC3: Consistent can_adopt/resolve/new-run/run-check: status/bare read-only without work item; valid same-branch unfinished resume; explicit new task never silently replaces unfinished; clean idle PASS permits new independent run same/different branch; wrong branch explicit resume rejects without mutation; historical exact-ID adoption when ambiguous. Non-PASS release retains reason/status/history; absence or merged PR alone is not enough. Both Ship and Research Ship; pure-FS hook unchanged; supported syntax/RC/examples.
 - verification: cargo test --offline --locked --test run_intelligence v2910_worktree
 - owner: Native single integrator and independent architecture/security/concurrency review. Risk CRITICAL; revert code only, retain state.
 
 ### T025
-- depends_on: [T024]
-- scope: research/validation/v2-9-10-worktree-reuse.md, research/validation/v2-9-10-remediation.md, docs/roadmap.md, CHANGELOG.md
-- read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/verify.rs, src/config.rs, tests/run_intelligence.rs, tests/review_convergence_acceptance.rs, workflows/ship.md, workflows/research-ship.md
+- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024]
+- scope: research/validation/v2-9-10-worktree-reuse.md
+- read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/verify.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, src/config.rs, tests/run_intelligence.rs, tests/review_convergence_acceptance.rs, workflows/ship.md, workflows/research-ship.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-worktree-recovery.md, research/validation/v2-9-10-concurrency-remediation.md, research/validation/v2-9-10-proof-freshness.md, research/validation/v2-9-10-worktree-design.md, docs/roadmap.md, CHANGELOG.md
 - reqs: REQ16, REQ17, REQ18, INV1, INV2, INV3, INV7
 - acceptance_criteria:
   - AC1: Cross-namespace, competing reuse/dispatch/verify, interruption, release idempotency and wrong/ambiguous branch, rename/delete/recreate, sibling independence; loser cannot overwrite winner; compare state and evidence.
@@ -351,9 +357,9 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 
 ### T018
-- depends_on: [T017,T025]
+- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024,T025]
 - scope: research/validation/v2-9-10-self-evaluation.md, research/validation/v2-9-10-final-verification.md
-- read_only_deps: research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-before-after.md, docs/roadmap.md, Cargo.toml, Cargo.lock
+- read_only_deps: research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-before-after.md, research/validation/v2-9-10-worktree-reuse.md, docs/roadmap.md, Cargo.toml, Cargo.lock
 - reqs: REQ15, REQ16, REQ18, INV1, INV2, INV3, INV4, INV5, INV6, INV7
 - acceptance_criteria:
   - AC1: Freeze exact candidate/base/tree, plan, native inventory and actual cap feasibility; fmt, clippy, locked Windows native suite, MSRV, Node replay, context/adapter and packaging when applicable; Linux/macOS actual status; do not install environment without authorization. Record actual counts, command, exit, duration and freshness.
@@ -381,3 +387,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v8: T016 guidance author completed and independent review ACCEPT but native result rejected because T013/T015 read_only_deps included the legitimately updated hierarchical.md. Preserve that attempt and exact patch; distinguish frozen prior guidance from live behavioral dependencies. T013 scope narrowed to actual changed source and dedicated exact-candidate proof document; inventory.rs and scope.rs explicitly read-only. Revalidate T013 native behavioral selector and T015 static suite on amended scope, T016 current canonical/full gates unchanged. No waiver, charge reset or behavior downgrade.
 
 - v9: Owner-approved Wave 13-17 continuation, F05-F09/Worktree Reuse, REQ16-18/INV7, T019-T025, T018 pending dependent on T025. Preserve historical evidence and charges; revalidate actual affected contracts, no reset or cap changes. Exact receipt mandatory.
+
+- v10: After the actual F05 commit 2ce5b5b, native run-check invalidated T013/T014/T017 on changed real watched paths and transitively revoked T015/T016/T019/T020. Preserve every live watched scope and stale proof; distinguish independent fix serialization (order_after) from genuine consumption (T024 requires reviewed T023 design). T025 and T018 hard depend on every relevant current task, revalidate all affected native receipts before final acceptance. No scope/guard bypass or global requirement/invariant change. Add minimal owner-only publication lock call sites cache/evidence/ledger to T024 because actual source analysis proves release otherwise races admitted writes; preserve native ordering and accounting. T023 baseline references are explicitly immutable historical evidence; existing old reports remain history, consolidated T025 writes only new report to avoid post-proof edits. All current gates and ledger charges remain mandatory.
