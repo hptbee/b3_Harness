@@ -3,6 +3,10 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
+## [Unreleased]
+
+- **Worktree reuse:** Ship and Research Ship share explicit native worktree lifecycle routing. Parent may reuse a clean idle PASS owner on a new branch, explicitly release reconciled unfinished work, or recover a pristine interrupted allocation using exact live identity and native ownership checks. Historical evidence and charges remain unchanged; no automatic checkout, deletion, reset or concurrent older-binary mutation. See [worktree reuse](docs/configuration.md#worktree-reuse).
+
 ## [2.9.9] — Execution Efficiency & Token Optimization (2026-12-30)
 
 Published [v2.9.9](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) at `edb9a9ce2e2a6c2deac459bf51a638800291db5d` ([PR #184](https://github.com/hptbee/b3_Harness/pull/184)). Exact merged SHA Windows 895/895 and Linux WSL2 908/908 native tests passed; canonical release proof on both platforms, Windows packaging 15/15 and post-publication remote verification 10/10. Windows x64 EXE and SHA256SUMS only; Linux/macOS build from source. macOS NOT_VERIFIED, execution deferred by owner for v2.9.9 only; optional live IDE workflows NOT_VERIFIED. Historical ledger 17/40 retained, native ledger remained BLOCKED; the owner approved a release-specific exception for unavailable native ledger custody and macOS execution. No exception transfers to future campaigns. Hosted Actions DEFERRED_BY_OWNER. Installation remains pinned to published v2.9.9, not the development candidate.

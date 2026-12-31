@@ -726,14 +726,65 @@ fn s01_resume_multiple_commits_and_ancestry_validation() {
     assert_eq!(json_str_array(&j, "eligible_candidates"), vec!["T003"]);
     assert!(json_str_array(&j, "stale_or_unproven_work").is_empty());
 
-    // Create an off-branch commit descending base_sha that is NOT an ancestor of main HEAD.
-    git_in(&h.repo, &["checkout", "-qb", "side-off-head", &base_sha]);
-    let c_side = h.commit_file("src/t3.rs", "pub fn t3() -> i32 { 3 }\n", "side: T003");
-    let (v3c, v3o, v3e) = h.verify_task(&h.repo, "T003", "echo ok", "src/t3.rs");
+    // A legitimate independently owned side-branch run verifies the off-head commit.
+    // Referencing that real receipt from the main run must still fail specifically on ancestry.
+    let side = h.tmp.path.join("side-off-head");
+    git_in(
+        &h.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "side-off-head",
+            side.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    let c_side = RunHarness::commit_file_in(
+        &side,
+        "src/t3.rs",
+        "pub fn t3() -> i32 { 3 }\n",
+        "side: T003",
+    );
+    let (side_id, side_run) = RunHarness::create_run(&side, &h.state_dir, "ship", "side");
+    let side_root = side.to_str().unwrap();
+    write_lf(
+        &side_run.join("master-plan.md"),
+        &ship_plan("Side fixture", "1", &[("T003", "", "src/t3.rs", "fixture")]),
+    );
+    write_lf(
+        &side_run.join("progress.md"),
+        &progress_header_full(
+            &side_id,
+            side_root,
+            &RunHarness::common_dir_for(&side),
+            &RunHarness::b3_home_str(),
+            "side-off-head",
+            "test-plan",
+            &base_sha,
+            "1",
+            false,
+        ),
+    );
+    let r3 = side_run
+        .join("evidence/T003.verify")
+        .to_string_lossy()
+        .into_owned();
+    let (v3c, v3o, v3e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        side_root,
+        "--task-id",
+        "T003",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r3,
+        "--relevant-paths",
+        "src/t3.rs",
+    ]);
     assert_eq!(v3c, 0, "{v3o}\n{v3e}");
-    git_in(&h.repo, &["checkout", "-q", "main"]);
-
-    let r3 = h.receipt_path("T003");
     h.write_progress(&format!(
         "{hdr}{row_t1}{row_t2}{}",
         progress_row(
@@ -23848,4 +23899,1295 @@ fn v299_f08_linked_worktree_verification_reserves_actual_root() {
         done.status.success() && receipt.exists(),
         "terminal publication failed: {done:?}"
     );
+}
+
+/// Two real linked worktree branch handoffs with isolated state, exact ownership
+/// epochs, retained history and negative owner-publication controls.
+#[test]
+fn v2910_worktree_lifecycle_preserves_history_and_rejects_old_owner() {
+    for ns in ["ship", "research-ship"] {
+        let research = ns == "research-ship";
+        let other = if research { "ship" } else { "research-ship" };
+        let h = RunHarness::new("v2910-reuse", ns);
+        let wt = h.add_worktree("worker-01", "branch-a");
+        let wr = wt.to_str().unwrap();
+        write_lf(&wt.join(".gitignore"), "build-cache/\n");
+        write_lf(&wt.join("README.md"), "fixture source\n");
+        git_in(&wt, &["add", ".gitignore", "README.md"]);
+        git_in(&wt, &["commit", "-qm", "fixture ignored cache"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        let base = git_in(&wt, &["rev-parse", "HEAD^"]);
+        git_in(&wt, &["branch", "branch-b"]);
+        fs::create_dir_all(wt.join("build-cache")).unwrap();
+        write_lf(&wt.join("build-cache/sentinel"), "same-cache\n");
+        let scope = |namespace: &str, argv: &[&str]| {
+            let mut args = vec![
+                "guard",
+                "worktree-lifecycle",
+                "--repo-root",
+                wr,
+                "--namespace",
+                namespace,
+            ];
+            args.extend_from_slice(argv);
+            h.b3(&args)
+        };
+        let status = || scope(ns, &["--action", "status"]);
+        let transition =
+            |action: &str, id: &str, token: &str, branch: &str, slug: &str, reason: &str| {
+                scope(
+                    ns,
+                    &[
+                        "--action",
+                        action,
+                        "--run-id",
+                        id,
+                        "--expected-token",
+                        token,
+                        "--expected-head",
+                        &head,
+                        "--expected-branch",
+                        branch,
+                        "--slug",
+                        slug,
+                        "--reason",
+                        reason,
+                    ],
+                )
+            };
+        let field = |raw: &str, name: &str| -> String {
+            let prefix = format!("{name}=");
+            raw.split_whitespace()
+                .find_map(|s| s.strip_prefix(&prefix))
+                .unwrap()
+                .to_string()
+        };
+        let token = |raw: &str| -> String {
+            let ns_prefix = format!("namespace={ns} ");
+            let line = raw
+                .lines()
+                .find(|line| line.starts_with(&ns_prefix))
+                .unwrap();
+            field(line, "token")
+        };
+        let resolve = |id: &str, mutate: bool| {
+            let mut args = vec![
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--run-id",
+                id,
+            ];
+            if mutate {
+                args.push("--set-current");
+            }
+            h.b3(&args)
+        };
+        let seed = |id: &str, branch: &str| -> PathBuf {
+            let (rc, out, err) = resolve(id, false);
+            assert_eq!(rc, 0, "{out}\n{err}");
+            let run = PathBuf::from(out.trim());
+            let plan = if research {
+                "# Research Plan: Reuse fixture\n- plan_id: test-plan\n- version: 1\n## Units\n### U001\n- question: Fixture?\n- depends_on: []\n- owned_files: README.md\n- acceptance_criteria: AC1: fixture\n- verification: echo check\n".into()
+            } else {
+                ship_plan(
+                    "Reuse fixture",
+                    "1",
+                    &[("T001", "", "README.md", "fixture")],
+                )
+            };
+            write_lf(
+                &run.join(if research {
+                    "research-plan.md"
+                } else {
+                    "master-plan.md"
+                }),
+                &plan,
+            );
+            let header = progress_header_full(
+                id,
+                wr,
+                &RunHarness::common_dir_for(&wt),
+                &RunHarness::b3_home_str(),
+                branch,
+                "test-plan",
+                &head,
+                "1",
+                research,
+            );
+            let task = if research { "U001" } else { "T001" };
+            let header = if research {
+                header.replace("- mode: standard", "- mode: research-only")
+            } else {
+                header
+            };
+            let prefix = if research {
+                format!("# Research Ship Progress\n- run_id: {id}\n- mode: research-only\n- b3_home: {}\n- product_root: {wr}\n- repo_common_dir: {}\n- branch: {branch}\n- plan_id: test-plan\n- plan_version: 1\n- run_base_sha: {head}\n- run_status: running\n## Units\n| id | status | phase | exec_mode | worker_root | base_sha | scope | integration | readiness | unit_spec_fingerprint | commit_shas | evidence_refs | review | impl_agent | dispatch_plan_version | dispatch_fingerprint | attempt_id |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| U001 | pending | C | SHARED_READ_ONLY | . | | | pending | draft | | | | pending | | | | |\n", RunHarness::b3_home_str(), RunHarness::common_dir_for(&wt))
+            } else {
+                format!(
+                    "{header}{}",
+                    pending_row(task, wr, &head, "README.md", "none")
+                )
+            };
+            write_lf(&run.join("progress.md"), &prefix);
+            run
+        };
+        let manifest = |run: &Path| {
+            let path = run.join("evidence/test.manifest");
+            let path = path.to_str().unwrap();
+            h.b3(&[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                wr,
+                "--source-paths",
+                "README.md",
+                "--manifest-path",
+                path,
+                "--write-manifest",
+            ])
+        };
+        let publish_paths = |run: &Path| {
+            let cache = run.join("context-cache.txt");
+            let ledger = run.join("review-loop/ledger.md");
+            let task = if research { "U001" } else { "T001" };
+            let receipt = run.join(format!("evidence/{task}.verify"));
+            vec![
+                (
+                    cache.clone(),
+                    h.b3(&[
+                        "guard",
+                        "context-cache",
+                        "--repo-root",
+                        wr,
+                        "--action",
+                        "record",
+                        "--cache-path",
+                        cache.to_str().unwrap(),
+                        "--scope-id",
+                        "reuse-fixture",
+                        "--anchor-paths",
+                        "README.md",
+                        "--scope-paths",
+                        "README.md",
+                    ]),
+                ),
+                (
+                    ledger.clone(),
+                    h.b3(&[
+                        "guard",
+                        "review-ledger",
+                        "--repo-root",
+                        wr,
+                        "--action",
+                        "init",
+                        "--ledger-path",
+                        ledger.to_str().unwrap(),
+                        "--base-sha",
+                        &base,
+                    ]),
+                ),
+                (
+                    receipt.clone(),
+                    h.b3(&[
+                        "guard",
+                        "verify-run",
+                        "--repo-root",
+                        wr,
+                        "--task-id",
+                        task,
+                        "--verify-cmd",
+                        "echo ok",
+                        "--receipt-path",
+                        receipt.to_str().unwrap(),
+                        "--relevant-paths",
+                        "README.md",
+                    ]),
+                ),
+            ]
+        };
+        let reject_paths = |run: &Path| {
+            for (path, (rc, out, err)) in publish_paths(run) {
+                assert_ne!(
+                    rc,
+                    0,
+                    "old owner published {}: {out}\n{err}",
+                    path.display()
+                );
+                assert!(
+                    format!("{out}\n{err}").contains("STATE_OWNERSHIP"),
+                    "{} denial not ownership: {out}\n{err}",
+                    path.display()
+                );
+                assert!(
+                    !path.exists(),
+                    "denied publication unexpectedly created {}",
+                    path.display()
+                );
+            }
+        };
+        let (rc, o, e) = status();
+        assert_eq!(rc, 0, "{o}\n{e}");
+        assert_eq!(token(&o), "none");
+        let (rc, o, e) = transition("reuse", "none", "none", "branch-a", "first", "");
+        assert_eq!(rc, 0, "{o}\n{e}");
+        let aid = field(&o, "run");
+        let arun = seed(&aid, "branch-a");
+        let history = fs::read(arun.join("progress.md")).unwrap();
+        let (rc, o, e) = status();
+        assert_eq!(rc, 0, "{o}\n{e}");
+        let atoken = token(&o);
+        assert!(o.contains("saved_branch=branch-a"), "{o}");
+        assert_ne!(atoken, "none");
+        let current_dir = arun.parent().unwrap().parent().unwrap().join("current");
+        let a_pointer = fs::read_dir(&current_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                fs::read_to_string(entry.path())
+                    .is_ok_and(|raw| raw.lines().next() == Some(aid.as_str()))
+            })
+            .unwrap()
+            .path();
+        let pointer_original = fs::read(&a_pointer).unwrap();
+        let mut malformed = pointer_original.clone();
+        malformed.extend_from_slice(format!("generation={}\n", "f".repeat(64)).as_bytes());
+        fs::write(&a_pointer, &malformed).unwrap(); // disposable malformed managed pointer.
+        assert_ne!(status().0, 0);
+        assert_ne!(resolve(&aid, true).0, 0);
+        let (rc, o, e) = manifest(&arun);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("STATE_OWNERSHIP"));
+        assert_ne!(
+            transition("release", &aid, &atoken, "branch-a", "", "malformed").0,
+            0
+        );
+        assert_eq!(fs::read(&a_pointer).unwrap(), malformed);
+        fs::write(&a_pointer, &pointer_original).unwrap();
+        // A real native verification child holds a claim while both mutation
+        // paths are attempted. Releasing the barrier lets the legitimate
+        // owner publish; no stale receipt or lost owner is manufactured.
+        let started = h.tmp.path.join("managed-verification-started");
+        let go = h.tmp.path.join("managed-verification-go");
+        let m = started.to_string_lossy();
+        let r = go.to_string_lossy();
+        let command = if cfg!(windows) {
+            format!("New-Item -ItemType File -Path '{}' | Out-Null; $d=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{}') -and [DateTime]::UtcNow -lt $d) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{}')) {{ exit 91 }}; echo ok",m.replace('\'', "''"),r.replace('\'', "''"),r.replace('\'', "''"))
+        } else {
+            format!("touch '{}' || exit 91; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; [ -e '{}' ] || exit 91; echo ok",m.replace('\'', "'\\''"),r.replace('\'', "'\\''"),r.replace('\'', "'\\''"))
+        };
+        let active_receipt = arun.join("evidence/owner.verify");
+        let mut verifier = std::process::Command::new(common::b3_bin())
+            .args([
+                "guard",
+                "verify-run",
+                "--repo-root",
+                wr,
+                "--verify-cmd",
+                &command,
+                "--receipt-path",
+                active_receipt.to_str().unwrap(),
+                "--scope",
+                "full",
+                "--timeout-ms",
+                "90000",
+            ])
+            .env("B3_STATE_DIR", &h.state_dir)
+            .env("B3_HOME", RunHarness::b3_home_str())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now();
+        while !started.exists()
+            && verifier.try_wait().unwrap().is_none()
+            && deadline.elapsed() < std::time::Duration::from_secs(40)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !started.exists() || verifier.try_wait().unwrap().is_some() {
+            write_lf(&go, "go");
+            panic!(
+                "managed verifier missed barrier: {:?}",
+                verifier.wait_with_output().unwrap()
+            );
+        }
+        let held_release = transition("release", &aid, &atoken, "branch-a", "", "fixture stop");
+        let held_reuse = transition("reuse", &aid, &atoken, "branch-a", "held", "fixture stop");
+        write_lf(&go, "go");
+        let done = verifier.wait_with_output().unwrap();
+        assert_ne!(held_release.0, 0, "{held_release:?}");
+        assert_ne!(held_reuse.0, 0, "{held_reuse:?}");
+        assert!(
+            format!("{held_release:?}").contains("verification claims"),
+            "{held_release:?}"
+        );
+        assert!(
+            format!("{held_reuse:?}").contains("verification claims"),
+            "{held_reuse:?}"
+        );
+        assert!(
+            done.status.success() && active_receipt.is_file(),
+            "actual owner publication failed: {done:?}"
+        );
+        let active_bytes = fs::read(&active_receipt).unwrap();
+
+        // Initialized prepared intent freezes the old current epoch until the
+        // explicit matching transition. No native publisher or adopt may resume it.
+        let root_field = String::from_utf8(pointer_original.clone())
+            .unwrap()
+            .lines()
+            .find_map(|s| s.strip_prefix("worktree_root="))
+            .unwrap()
+            .to_string();
+        let prepared = arun
+            .join(".worktree-lifecycle")
+            .join(format!("release-{atoken}"));
+        write_lf(&prepared,&format!("schema=b3-worktree-release-v1\nnamespace={ns}\nrun_id={aid}\nworktree_root={root_field}\nowner_token={atoken}\nsaved_branch=branch-a\nrun_status=running\nreason=fixture release\n"));
+        assert!(status().1.contains("transition=PREPARED"));
+        let (rc, o, e) = manifest(&arun);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("prepared release"), "{o}\n{e}");
+        for (path, (rc, o, e)) in publish_paths(&arun) {
+            assert_ne!(rc, 0);
+            assert!(format!("{o}\n{e}").contains("prepared release"), "{o}\n{e}");
+            assert!(!path.exists());
+        }
+        assert_ne!(resolve(&aid, true).0, 0);
+        assert_eq!(fs::read(&a_pointer).unwrap(), pointer_original);
+
+        git_in(&wt, &["switch", "-q", "branch-b"]);
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "run-check",
+            "--repo-root",
+            wr,
+            "--namespace",
+            ns,
+            "--run-id",
+            &aid,
+        ]);
+        assert_eq!(rc, 2, "{o}\n{e}");
+        assert!(o.contains("branch_mismatch"), "{o}");
+        assert_ne!(resolve(&aid, true).0, 0);
+        reject_paths(&arun);
+        let (rc, o, e) = manifest(&arun);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("STATE_OWNERSHIP"), "{o}\n{e}");
+        assert_ne!(
+            h.b3(&[
+                "guard",
+                "new-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--slug",
+                "legacy-bypass"
+            ])
+            .0,
+            0
+        );
+        assert_ne!(
+            transition("reuse", &aid, &atoken, "branch-b", "second", "").0,
+            0
+        );
+        write_lf(&wt.join("dirty.txt"), "not ignored");
+        assert_ne!(
+            transition(
+                "reuse",
+                &aid,
+                &atoken,
+                "branch-b",
+                "second",
+                "fixture release"
+            )
+            .0,
+            0
+        );
+        fs::remove_file(wt.join("dirty.txt")).unwrap();
+        let source = fs::read(wt.join("README.md")).unwrap();
+        write_lf(&wt.join("README.md"), "tracked dirty\n");
+        assert_ne!(
+            transition(
+                "reuse",
+                &aid,
+                &atoken,
+                "branch-b",
+                "tracked",
+                "fixture release"
+            )
+            .0,
+            0
+        );
+        git_in(&wt, &["add", "README.md"]);
+        assert_ne!(
+            transition(
+                "reuse",
+                &aid,
+                &atoken,
+                "branch-b",
+                "staged",
+                "fixture release"
+            )
+            .0,
+            0
+        );
+        git_in(&wt, &["restore", "--staged", "README.md"]);
+        fs::write(wt.join("README.md"), source).unwrap();
+        assert_eq!(token(&status().1), atoken);
+        let (rc, o, e) = transition(
+            "reuse",
+            &aid,
+            &atoken,
+            "branch-b",
+            "second",
+            "fixture release",
+        );
+        assert_eq!(rc, 0, "{ns}: {o}\n{e}");
+        let bid = field(&o, "run");
+        assert_ne!(aid, bid);
+        let brun = seed(&bid, "branch-b");
+        assert_eq!(fs::read(arun.join("progress.md")).unwrap(), history);
+        assert!(arun
+            .join(".worktree-lifecycle")
+            .join(format!("release-{atoken}"))
+            .is_file());
+        let (rc, o, e) = manifest(&arun);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("STATE_OWNERSHIP"), "{o}\n{e}");
+        reject_paths(&arun);
+        let bt = token(&status().1);
+        let (rc, o, e) = transition("release", &bid, &bt, "branch-b", "", "fixture stop");
+        assert_eq!(rc, 0, "{ns}: {o}\n{e}");
+        assert_eq!(
+            transition("release", &bid, &bt, "branch-b", "", "fixture stop").0,
+            0
+        );
+        assert_eq!(token(&status().1), "none");
+        let (rc, o, e) = manifest(&brun);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("STATE_OWNERSHIP"), "{o}\n{e}");
+        reject_paths(&brun);
+        git_in(&wt, &["switch", "-q", "branch-a"]);
+        assert!(status()
+            .1
+            .contains(&format!("candidate|namespace={ns}|run={aid}|")));
+        let (rc, o, e) = resolve(&aid, true);
+        assert_eq!(rc, 0, "{ns}: {o}\n{e}");
+        let new_at = token(&status().1);
+        assert_ne!(atoken, new_at);
+        assert_ne!(
+            transition("release", &aid, &atoken, "branch-a", "", "old replay").0,
+            0
+        );
+        assert_eq!(token(&status().1), new_at);
+        let prior_record = arun
+            .join(".worktree-lifecycle")
+            .join(format!("release-{atoken}"));
+        let prior_bytes = fs::read(&prior_record).unwrap();
+        let mut corrupt_prior = prior_bytes.clone();
+        corrupt_prior.extend_from_slice(b"reason=duplicate\n");
+        fs::write(&prior_record, &corrupt_prior).unwrap();
+        assert_ne!(status().0, 0);
+        assert_ne!(resolve(&aid, true).0, 0);
+        assert_ne!(manifest(&arun).0, 0);
+        assert_eq!(fs::read(&prior_record).unwrap(), corrupt_prior);
+        fs::write(&prior_record, &prior_bytes).unwrap();
+        let (rc, o, e) = manifest(&arun);
+        assert_eq!(rc, 0, "{ns}: {o}\n{e}");
+        for (path, (rc, out, err)) in publish_paths(&arun) {
+            assert_eq!(rc, 0, "valid owner {} failed: {out}\n{err}", path.display());
+            assert!(
+                path.exists(),
+                "valid owner did not publish {}",
+                path.display()
+            );
+        }
+        assert_ne!(
+            scope(
+                other,
+                &[
+                    "--action",
+                    "reuse",
+                    "--run-id",
+                    "none",
+                    "--expected-token",
+                    "none",
+                    "--expected-head",
+                    &head,
+                    "--expected-branch",
+                    "branch-a",
+                    "--slug",
+                    "other"
+                ]
+            )
+            .0,
+            0
+        );
+        // Branch recreation with the identical name but an unrelated HEAD to
+        // the recorded baseline cannot grant managed owner writes.
+        git_in(&wt, &["branch", "-m", "branch-a-history"]);
+        // A rename is a distinct symbolic branch even before any commit changes.
+        assert_ne!(resolve(&aid, true).0, 0);
+        assert_ne!(manifest(&arun).0, 0);
+        assert_eq!(token(&status().1), new_at);
+        git_in(&wt, &["switch", "-qc", "branch-a", &base]);
+        let denial = arun.join("evidence/ancestry-denied.manifest");
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            wr,
+            "--source-paths",
+            "README.md",
+            "--manifest-path",
+            denial.to_str().unwrap(),
+            "--write-manifest",
+        ]);
+        assert_ne!(rc, 0);
+        assert!(format!("{o}\n{e}").contains("not an ancestor"), "{o}\n{e}");
+        assert!(!denial.exists());
+        assert_ne!(resolve(&aid, true).0, 0);
+        git_in(&wt, &["switch", "-q", "branch-a-history"]);
+        git_in(&wt, &["branch", "-D", "branch-a"]);
+        git_in(&wt, &["branch", "-m", "branch-a"]);
+        assert_eq!(
+            fs::read_to_string(wt.join("build-cache/sentinel"))
+                .unwrap()
+                .trim(),
+            "same-cache"
+        );
+        assert!(git_in(&wt, &["status", "--porcelain"]).is_empty());
+        assert_eq!(fs::read(arun.join("progress.md")).unwrap(), history);
+        assert_eq!(fs::read(active_receipt).unwrap(), active_bytes);
+    }
+}
+
+#[test]
+fn v2910_worktree_lifecycle_pristine_crash_recovery_and_prepared_release() {
+    for ns in ["ship", "research-ship"] {
+        let h = RunHarness::new("v2910-pristine", ns);
+        let wt = h.add_worktree("worker-01", "alloc-a");
+        let wr = wt.to_str().unwrap();
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        git_in(&wt, &["branch", "alloc-b"]);
+        let call = |namespace: &str, argv: &[&str]| {
+            let mut args = vec![
+                "guard",
+                "worktree-lifecycle",
+                "--repo-root",
+                wr,
+                "--namespace",
+                namespace,
+            ];
+            args.extend_from_slice(argv);
+            h.b3(&args)
+        };
+        let status = || call(ns, &["--action", "status"]);
+        let transition = |action: &str, id: &str, token: &str, branch: &str, reason: &str| {
+            call(
+                ns,
+                &[
+                    "--action",
+                    action,
+                    "--run-id",
+                    id,
+                    "--expected-token",
+                    token,
+                    "--expected-head",
+                    &head,
+                    "--expected-branch",
+                    branch,
+                    "--slug",
+                    "pristine",
+                    "--reason",
+                    reason,
+                ],
+            )
+        };
+        let field = |raw: &str, key: &str| -> String {
+            let prefix = format!("{key}=");
+            raw.split_whitespace()
+                .find_map(|s| s.strip_prefix(&prefix))
+                .unwrap()
+                .into()
+        };
+        let namespace_line = |raw: &str| -> String {
+            raw.lines()
+                .find(|line| line.starts_with(&format!("namespace={ns} ")))
+                .unwrap()
+                .into()
+        };
+        let (c, o, e) = call(&format!(" {ns} "), &["--action", "status"]);
+        assert_eq!(c, 0, "{o}\n{e}");
+        assert!(o.contains(&format!("namespace={ns} current=none")));
+        assert_ne!(call("invalid", &["--action", "status"]).0, 0);
+        let (c, o, e) = transition("reuse", "none", "none", "alloc-a", "");
+        assert_eq!(c, 0, "{o}\n{e}");
+        let first = field(&o, "run");
+        let cstate = namespace_line(&status().1);
+        let ft = field(&cstate, "token");
+        assert!(cstate.contains("run_status=UNINITIALIZED"), "{cstate}");
+        let resolve = |id: &str| {
+            let (c, o, e) = h.b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--run-id",
+                id,
+            ]);
+            assert_eq!(c, 0, "{o}\n{e}");
+            PathBuf::from(o.trim())
+        };
+        let first_dir = resolve(&first);
+        assert!(first_dir.join(".worktree-allocation").is_file());
+        assert!(!first_dir.join("progress.md").exists());
+        assert!(!first_dir
+            .join(if ns == "ship" {
+                "master-plan.md"
+            } else {
+                "research-plan.md"
+            })
+            .exists());
+        let (c, o, e) = transition("release", &first, &ft, "alloc-a", "never initialized");
+        assert_eq!(c, 0, "{o}\n{e}");
+        assert!(o.contains("historical_status=UNINITIALIZED"), "{o}");
+        assert_eq!(
+            transition("release", &first, &ft, "alloc-a", "never initialized").0,
+            0
+        );
+        assert!(!first_dir.join("progress.md").exists());
+
+        let (c, o, e) = transition("reuse", "none", "none", "alloc-a", "");
+        assert_eq!(c, 0, "{o}\n{e}");
+        let orphan_id = field(&o, "run");
+        let orphan = resolve(&orphan_id);
+        let current_dir = orphan.parent().unwrap().parent().unwrap().join("current");
+        let ptr = fs::read_dir(&current_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                fs::read_to_string(entry.path())
+                    .is_ok_and(|raw| raw.lines().next() == Some(orphan_id.as_str()))
+            })
+            .unwrap()
+            .path();
+        let byte = fs::read(&ptr).unwrap();
+        let status_text = status().1;
+        let allocation_line = status_text
+            .lines()
+            .find(|line| {
+                line.starts_with(&format!(
+                    "initialization_candidate|namespace={ns}|run={orphan_id}|"
+                ))
+            })
+            .unwrap();
+        let allocation_token = allocation_line
+            .split('|')
+            .find_map(|s| s.strip_prefix("allocation_token="))
+            .unwrap()
+            .to_string();
+        fs::remove_file(&ptr).unwrap(); // disposable crash window: canonical identity published, no pointer.
+        assert_eq!(field(&namespace_line(&status().1), "token"), "none");
+        assert_ne!(
+            transition(
+                "recover",
+                &orphan_id,
+                &"0".repeat(64),
+                "alloc-a",
+                "wrong token"
+            )
+            .0,
+            0
+        );
+        write_lf(&orphan.join("unknown-artifact"), "fixture");
+        assert_ne!(
+            transition(
+                "recover",
+                &orphan_id,
+                &allocation_token,
+                "alloc-a",
+                "unknown artifact"
+            )
+            .0,
+            0
+        );
+        assert!(!ptr.exists());
+        fs::remove_file(orphan.join("unknown-artifact")).unwrap();
+        git_in(&wt, &["switch", "-q", "alloc-b"]);
+        assert_ne!(
+            transition(
+                "recover",
+                &orphan_id,
+                &allocation_token,
+                "alloc-b",
+                "wrong branch"
+            )
+            .0,
+            0
+        );
+        git_in(&wt, &["switch", "-q", "alloc-a"]);
+        let (c, o, e) = transition(
+            "recover",
+            &orphan_id,
+            &allocation_token,
+            "alloc-a",
+            "exact orphan",
+        );
+        assert_eq!(c, 0, "{o}\n{e}");
+        assert_eq!(
+            fs::read(&ptr).unwrap(),
+            byte,
+            "recover must publish original allocation epoch"
+        );
+        assert_eq!(
+            transition(
+                "recover",
+                &orphan_id,
+                &allocation_token,
+                "alloc-a",
+                "exact orphan"
+            )
+            .0,
+            0
+        );
+        assert!(!orphan.join("progress.md").exists());
+        let tok = field(&namespace_line(&status().1), "token");
+        let saved_root = String::from_utf8(byte.clone())
+            .unwrap()
+            .lines()
+            .find_map(|s| s.strip_prefix("worktree_root="))
+            .unwrap()
+            .to_string();
+        let record = orphan
+            .join(".worktree-lifecycle")
+            .join(format!("release-{tok}"));
+        write_lf(&record,&format!("schema=b3-worktree-release-v1\nnamespace={ns}\nrun_id={orphan_id}\nworktree_root={saved_root}\nowner_token={tok}\nsaved_branch=alloc-a\nrun_status=UNINITIALIZED\nreason=prepared fixture\n"));
+        assert!(namespace_line(&status().1).contains("transition=PREPARED"));
+        assert!(ptr.exists(), "prepared marker must not remove owner");
+        let record_bytes = fs::read(&record).unwrap();
+        let mut corrupt = record_bytes.clone();
+        corrupt.extend_from_slice(b"reason=duplicate\n");
+        fs::write(&record, &corrupt).unwrap(); // disposable malformed record fixture.
+        assert_ne!(status().0, 0);
+        assert_ne!(
+            transition("release", &orphan_id, &tok, "alloc-a", "prepared fixture").0,
+            0
+        );
+        assert!(ptr.exists());
+        assert_eq!(fs::read(&record).unwrap(), corrupt);
+        fs::write(&record, &record_bytes).unwrap();
+        let (c, o, e) = transition("release", &orphan_id, &tok, "alloc-a", "prepared fixture");
+        assert_eq!(c, 0, "{o}\n{e}");
+        assert!(!ptr.exists());
+        assert!(record.exists());
+        assert_ne!(
+            transition(
+                "recover",
+                &orphan_id,
+                &allocation_token,
+                "alloc-a",
+                "released replay"
+            )
+            .0,
+            0
+        );
+        assert!(!ptr.exists(), "released replay cannot grant ownership");
+    }
+}
+
+#[test]
+fn v2910_worktree_lifecycle_legacy_branch_and_cross_namespace_owner_denial() {
+    let h = RunHarness::new("v2910-legacy-current", "ship");
+    let wt = h.add_worktree("worker-01", "legacy-a");
+    let wr = wt.to_str().unwrap();
+    write_lf(&wt.join("README.md"), "fixture source\n");
+    git_in(&wt, &["add", "README.md"]);
+    git_in(&wt, &["commit", "-qm", "fixture source"]);
+    let head = git_in(&wt, &["rev-parse", "HEAD"]);
+    git_in(&wt, &["branch", "legacy-b"]);
+    let (old_id, old) = RunHarness::create_run(&wt, &h.state_dir, "ship", "legacy");
+    write_lf(
+        &old.join("master-plan.md"),
+        &ship_plan(
+            "Legacy fixture",
+            "1",
+            &[("T001", "", "README.md", "fixture")],
+        ),
+    );
+    write_lf(
+        &old.join("progress.md"),
+        &format!(
+            "{}{}",
+            progress_header_full(
+                &old_id,
+                wr,
+                &RunHarness::common_dir_for(&wt),
+                &RunHarness::b3_home_str(),
+                "legacy-a",
+                "test-plan",
+                &head,
+                "1",
+                false
+            ),
+            pending_row("T001", wr, &head, "README.md", "none")
+        ),
+    );
+    let manifest = |run: &Path, name: &str| {
+        let path = run.join(format!("evidence/{name}.manifest"));
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "evidence-check",
+            "--repo-root",
+            wr,
+            "--source-paths",
+            "README.md",
+            "--manifest-path",
+            path.to_str().unwrap(),
+            "--write-manifest",
+        ]);
+        (rc, o, e, path)
+    };
+    let (rc, o, e, path) = manifest(&old, "positive");
+    assert_eq!(rc, 0, "{o}\n{e}");
+    assert!(path.is_file());
+    git_in(&wt, &["switch", "-q", "legacy-b"]);
+    let (rc, o, e, path) = manifest(&old, "wrong-branch");
+    assert_ne!(rc, 0);
+    assert!(format!("{o}\n{e}").contains("branch_mismatch"));
+    assert!(!path.exists());
+    git_in(&wt, &["switch", "-q", "legacy-a"]);
+
+    // A legacy pointerless target remains inspectable. A managed current run
+    // in the sibling namespace must deny parent publication to that target.
+    let rd = old.parent().unwrap().parent().unwrap().join("current");
+    let ptr = fs::read_dir(rd)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            fs::read_to_string(entry.path())
+                .is_ok_and(|raw| raw.lines().next() == Some(old_id.as_str()))
+        })
+        .unwrap()
+        .path();
+    fs::remove_file(ptr).unwrap(); // disposable legacy ownerless fixture.
+    let (rc, o, e, path) = manifest(&old, "before-managed");
+    assert_eq!(rc, 0, "{o}\n{e}");
+    assert!(path.is_file());
+    let (rc, o, e) = h.b3(&[
+        "guard",
+        "worktree-lifecycle",
+        "--repo-root",
+        wr,
+        "--namespace",
+        "research-ship",
+        "--action",
+        "reuse",
+        "--run-id",
+        "none",
+        "--expected-token",
+        "none",
+        "--expected-head",
+        &head,
+        "--expected-branch",
+        "legacy-a",
+        "--slug",
+        "managed",
+    ]);
+    assert_eq!(rc, 0, "{o}\n{e}");
+    let (rc, o, e, path) = manifest(&old, "cross-ns-denied");
+    assert_ne!(rc, 0);
+    assert!(format!("{o}\n{e}").contains("managed owner in other namespace"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn v2910_managed_allocation_anchor_rejects_preinit_branch_switch_and_missing_anchor() {
+    for ns in ["ship", "research-ship"] {
+        let research = ns == "research-ship";
+        let h = RunHarness::new("v2910-alloc-anchor", ns);
+        let wt = h.add_worktree("worker-01", "anchor-a");
+        let wr = wt.to_str().unwrap();
+        write_lf(&wt.join("README.md"), "allocation source\n");
+        git_in(&wt, &["add", "README.md"]);
+        git_in(&wt, &["commit", "-qm", "allocation base"]);
+        let base = git_in(&wt, &["rev-parse", "HEAD"]);
+        git_in(&wt, &["branch", "anchor-b"]);
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "worktree-lifecycle",
+            "--repo-root",
+            wr,
+            "--namespace",
+            ns,
+            "--action",
+            "reuse",
+            "--run-id",
+            "none",
+            "--expected-token",
+            "none",
+            "--expected-head",
+            &base,
+            "--expected-branch",
+            "anchor-a",
+            "--slug",
+            "anchor",
+        ]);
+        assert_eq!(rc, 0, "{o}\n{e}");
+        let id = o
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("run="))
+            .unwrap()
+            .to_string();
+        let (rc, o, e) = h.b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wr,
+            "--namespace",
+            ns,
+            "--run-id",
+            &id,
+        ]);
+        assert_eq!(rc, 0, "{o}\n{e}");
+        let run = PathBuf::from(o.trim());
+        let anchor = run.join(".worktree-allocation");
+        let original = fs::read(&anchor).unwrap();
+        let task = if research { "U001" } else { "T001" };
+        let plan_name = if research {
+            "research-plan.md"
+        } else {
+            "master-plan.md"
+        };
+        let plan = if research {
+            "# Research Plan: Allocation fixture\n- plan_id: test-plan\n- version: 1\n## Units\n### U001\n- question: Fixture?\n- depends_on: []\n- owned_files: README.md\n- acceptance_criteria: AC1: fixture\n- verification: echo check\n".into()
+        } else {
+            ship_plan(
+                "Anchor fixture",
+                "1",
+                &[("T001", "", "README.md", "fixture")],
+            )
+        };
+        write_lf(&run.join(plan_name), &plan);
+        let progress = |branch: &str| {
+            let hdr = progress_header_full(
+                &id,
+                wr,
+                &RunHarness::common_dir_for(&wt),
+                &RunHarness::b3_home_str(),
+                branch,
+                "test-plan",
+                &base,
+                "1",
+                research,
+            );
+            // A valid header alone is sufficient for this owner-publication anchor witness.
+            write_lf(&run.join("progress.md"), &hdr);
+        };
+        let manifest = |name: &str| {
+            let path = run.join(format!("evidence/{name}.manifest"));
+            let (rc, o, e) = h.b3(&[
+                "guard",
+                "evidence-check",
+                "--repo-root",
+                wr,
+                "--source-paths",
+                "README.md",
+                "--manifest-path",
+                path.to_str().unwrap(),
+                "--write-manifest",
+            ]);
+            (rc, o, e, path)
+        };
+        git_in(&wt, &["switch", "-q", "anchor-b"]);
+        progress("anchor-b"); // disposable false init identity, not real writing authority.
+        let (rc, o, e, path) = manifest("wrong-branch");
+        assert_ne!(rc, 0);
+        assert!(
+            format!("{o}\n{e}").contains("immutable allocation anchor"),
+            "{o}\n{e}"
+        );
+        assert!(!path.exists());
+        assert_ne!(
+            h.b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--run-id",
+                &id,
+                "--set-current"
+            ])
+            .0,
+            0
+        );
+        git_in(&wt, &["switch", "-q", "anchor-a"]);
+        write_lf(&wt.join("descendant.txt"), "valid descendant\n");
+        git_in(&wt, &["add", "descendant.txt"]);
+        git_in(&wt, &["commit", "-qm", "descendant"]);
+        progress("anchor-a"); // exact allocation base, current HEAD is a descendant.
+        let (rc, o, e, path) = manifest("descendant");
+        assert_eq!(rc, 0, "{o}\n{e}");
+        assert!(path.is_file());
+        fs::remove_file(&anchor).unwrap(); // disposable corrupt allocated anchor.
+        let (rc, _, _, path) = manifest("missing-anchor");
+        assert_ne!(rc, 0);
+        assert!(!path.exists());
+        assert_ne!(
+            h.b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--run-id",
+                &id,
+                "--set-current"
+            ])
+            .0,
+            0
+        );
+        fs::write(&anchor, &original).unwrap();
+        let marker = run.join(".worktree-lifecycle");
+        let moved = run.join(".worktree-lifecycle-fixture-lost");
+        fs::rename(&marker, &moved).unwrap(); // disposable partial-loss witness, anchor remains.
+        let (rc, _, _, path) = manifest("missing-marker");
+        assert_ne!(rc, 0);
+        assert!(!path.exists());
+        assert_ne!(
+            h.b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+                "--run-id",
+                &id,
+                "--set-current"
+            ])
+            .0,
+            0
+        );
+        fs::rename(&moved, &marker).unwrap();
+        let (rc, o, e, path) = manifest("restored");
+        assert_eq!(rc, 0, "{o}\n{e}");
+        assert!(path.is_file());
+        assert!(run.join(".worktree-lifecycle/.origin").is_file());
+        assert!(task == "T001" || task == "U001");
+    }
+}
+
+#[test]
+fn v2910_worktree_lifecycle_pass_idle_and_dispatch_reuse_race() {
+    // Use the existing fully verified XS/LOW positive fixture, not merely a
+    // pending checkpoint with a manually changed run_status.
+    let mut h = RunHarness::new("v2910-pass-race", "ship");
+    let root = h.repo_str();
+    let branch = RunHarness::branch_for(&h.repo);
+    let base = h.head_sha();
+    h.write_plan(S28_ONE_TASK_PLAN);
+    let head = h.commit_file("src/t1.rs", "pub fn t1() -> i32 { 1 }\n", "T001");
+    let check = h.verify_task(&h.repo, "T001", "echo ok_done", "src/t1.rs");
+    assert_eq!(check.0, 0, "{check:?}");
+    let fp = h.task_fp("T001");
+    let receipt = h.receipt_path("T001");
+    let header = h
+        .progress_header(&base, "1")
+        .replace("- run_status: running", "- run_status: PASS");
+    h.write_progress(&format!(
+        "{header}{}",
+        done_row(
+            "T001",
+            &root,
+            &base,
+            "src/t1.rs",
+            &head,
+            &receipt,
+            &fp,
+            "a1"
+        )
+    ));
+    let (rc, j, raw) = h.run_check_json(&[]);
+    assert_eq!(rc, 0, "{raw}");
+    assert_eq!(
+        json_str(j.get("governance").unwrap(), "release"),
+        "CANDIDATE_READY",
+        "{raw}"
+    );
+    let prior_progress = fs::read(h.run_dir.join("progress.md")).unwrap();
+    let prior_receipt = fs::read(&receipt).unwrap();
+    let prior_dir = h.run_dir.clone();
+    let prior_id = h.run_id.clone();
+    fn field(raw: &str, name: &str) -> String {
+        let p = format!("{name}=");
+        raw.split_whitespace()
+            .find_map(|s| s.strip_prefix(&p))
+            .unwrap()
+            .to_string()
+    }
+    let status = |h: &RunHarness| {
+        h.b3(&[
+            "guard",
+            "worktree-lifecycle",
+            "--action",
+            "status",
+            "--namespace",
+            "ship",
+            "--repo-root",
+            &root,
+        ])
+    };
+    let token = |h: &RunHarness| {
+        let r = status(h);
+        assert_eq!(r.0, 0, "{r:?}");
+        field(
+            r.1.lines()
+                .find(|s| s.starts_with("namespace=ship "))
+                .unwrap(),
+            "token",
+        )
+    };
+    let old_token = token(&h);
+    let reuse = |h: &RunHarness, id: &str, tok: &str, slug: &str, reason: Option<&str>| {
+        let mut args = vec![
+            "guard",
+            "worktree-lifecycle",
+            "--action",
+            "reuse",
+            "--namespace",
+            "ship",
+            "--repo-root",
+            &root,
+            "--run-id",
+            id,
+            "--expected-token",
+            tok,
+            "--expected-head",
+            &head,
+            "--expected-branch",
+            &branch,
+            "--slug",
+            slug,
+        ];
+        if let Some(reason) = reason {
+            args.extend(["--reason", reason]);
+        }
+        h.b3(&args)
+    };
+    let automatic = reuse(&h, &prior_id, &old_token, "automatic", None);
+    assert_eq!(automatic.0, 0, "{automatic:?}");
+    h.run_id = field(&automatic.1, "run");
+    let new = h.b3(&[
+        "guard",
+        "resolve-run",
+        "--repo-root",
+        &root,
+        "--run-id",
+        &h.run_id,
+    ]);
+    assert_eq!(new.0, 0, "{new:?}");
+    h.run_dir = PathBuf::from(new.1.trim());
+    assert_ne!(h.run_id, prior_id);
+    assert_eq!(
+        fs::read(prior_dir.join("progress.md")).unwrap(),
+        prior_progress
+    );
+    assert_eq!(fs::read(&receipt).unwrap(), prior_receipt);
+    assert!(fs::read_to_string(
+        prior_dir
+            .join(".worktree-lifecycle")
+            .join(format!("release-{old_token}"))
+    )
+    .unwrap()
+    .contains("reason=PASS_IDLE_REUSE"));
+    h.write_plan(S28_ONE_TASK_PLAN);
+    h.write_progress(&format!(
+        "{}{}",
+        h.progress_header(&head, "1"),
+        pending_row("T001", &root, &head, "src/t1.rs", "none")
+    ));
+    let active_fp = h.task_fp("T001");
+    let active_token = token(&h);
+    let active_history = fs::read(h.run_dir.join("progress.md")).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let (dispatch, replacement) = std::thread::scope(|s| {
+        let d = s.spawn(|| {
+            gate.wait();
+            h.dispatch_record(
+                "T001",
+                "race-worker",
+                "1",
+                &active_fp,
+                "SHARED_READ_ONLY",
+                &h.repo,
+                "",
+                "src/t1.rs",
+            )
+        });
+        let r = s.spawn(|| {
+            gate.wait();
+            reuse(
+                &h,
+                &h.run_id,
+                &active_token,
+                "race",
+                Some("reconciled fixture end"),
+            )
+        });
+        (d.join().unwrap(), r.join().unwrap())
+    });
+    assert_ne!(
+        dispatch.0 == 0,
+        replacement.0 == 0,
+        "dispatch={dispatch:?}, reuse={replacement:?}"
+    );
+    assert_eq!(
+        fs::read(h.run_dir.join("progress.md")).unwrap(),
+        active_history
+    );
+    if dispatch.0 == 0 {
+        assert_eq!(token(&h), active_token, "lost dispatch owner");
+        assert!(!h
+            .run_dir
+            .join(".worktree-lifecycle")
+            .join(format!("release-{active_token}"))
+            .exists());
+        let exit = h.dispatch_exit("T001", "race-worker", true, "completed");
+        assert_eq!(exit.0, 0, "{exit:?}");
+        assert_eq!(
+            reuse(
+                &h,
+                &h.run_id,
+                &active_token,
+                "after-dispatch",
+                Some("reconciled fixture end")
+            )
+            .0,
+            0
+        );
+    } else {
+        assert_ne!(token(&h), active_token);
+        assert_eq!(
+            field(&replacement.1, "run"),
+            field(
+                status(&h)
+                    .1
+                    .lines()
+                    .find(|s| s.starts_with("namespace=ship "))
+                    .unwrap(),
+                "current"
+            )
+        );
+    }
 }

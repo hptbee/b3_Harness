@@ -3544,6 +3544,139 @@ pub(crate) fn authorize_verify_write_target_with_attempt(
     Ok(auth.lease)
 }
 
+/// Holds the lifecycle exclusion locks until a registered owner-only publication completes.
+/// Acquire before local artifact or coordination locks, never after them.
+pub(crate) fn acquire_owner_publication_locks(
+    repo_root: &Path,
+    full_path: &Path,
+    prefix: &str,
+) -> Result<Option<(super::runs::StateLockGuard, super::runs::StateLockGuard)>, B3Error> {
+    verify_run_lock_dir(repo_root, full_path)?
+        .map(|ns_dir| super::runs::acquire_repo_and_ns_locks(&ns_dir, prefix))
+        .transpose()
+}
+
+/// A managed run (including historical release records) requires a current owner
+/// or a proven active worker lease, never the absence of a pointer alone.
+pub(crate) fn is_lifecycle_managed(run_dir: &Path) -> Result<bool, B3Error> {
+    match fs::symlink_metadata(run_dir.join(".worktree-lifecycle")) {
+        Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => Ok(true),
+        Ok(_) => Err(fail(
+            "STATE_OWNERSHIP: unsafe lifecycle record directory",
+            1,
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::symlink_metadata(run_dir.join(".worktree-allocation")) {
+            Err(e) if e.kind()==ErrorKind::NotFound => Ok(false),
+            _ => Err(fail("STATE_OWNERSHIP: allocation exists or is unreadable without managed lifecycle record",1)),
+        },
+        Err(e) => Err(fail(
+            format!("STATE_OWNERSHIP: cannot inspect lifecycle: {e}"),
+            1,
+        )),
+    }
+}
+
+/// Branch-aware owner mutation validation. Legacy checkpoints without a
+/// branch retain their prior contract; managed runs require a saved identity
+/// once progress exists. Worker leases may intentionally target other branches.
+pub(crate) fn validate_saved_owner_branch(
+    wt_root: &Path,
+    run_dir: &Path,
+    is_research: bool,
+    strict: bool,
+) -> Result<(), B3Error> {
+    let progress = run_dir.join("progress.md");
+    match fs::symlink_metadata(&progress) {
+        Err(e) if e.kind() == ErrorKind::NotFound && !strict => return Ok(()),
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect progress: {e}"),
+                1,
+            ))
+        }
+        Ok(_) => {}
+    }
+    let raw = read_nonlink_file_checked(&progress, "progress.md", "STATE_OWNERSHIP")?;
+    let saved = parse_progress_markdown(&raw, is_research);
+    if saved.branch.is_empty() && !strict {
+        return Ok(());
+    }
+    if saved.branch.is_empty() || (strict && !saved.malformed_reasons.is_empty()) {
+        return Err(fail(
+            "STATE_OWNERSHIP: missing or malformed saved branch",
+            1,
+        ));
+    }
+    let out = crate::git::run_git(
+        wt_root,
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+        &[] as &[(&str, &str)],
+        None,
+    )?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.exit_code != 0 || branch != saved.branch {
+        return Err(fail(
+            format!(
+                "STATE_OWNERSHIP: branch_mismatch(expected={},actual={})",
+                saved.branch,
+                if branch.is_empty() {
+                    "DETACHED_HEAD"
+                } else {
+                    &branch
+                }
+            ),
+            2,
+        ));
+    }
+    if strict {
+        super::runs::validate_managed_allocation_progress(run_dir, &saved)?;
+        let live = super::worktree::resolve_safe_worktree_identity(
+            &wt_root.to_string_lossy(),
+            "missing_worktree",
+            "not_a_git_repo",
+            true,
+        )?;
+        let ci = test_repo_case_insensitive(wt_root);
+        let id_matches = run_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|id| run_id_eq(id, &saved.run_id));
+        if !id_matches
+            || !crate::git::is_hex40(&saved.run_base_sha)
+            || !is_safe_abs_worker_root(&saved.repo_common_dir)
+            || !paths_equal_fs(
+                &canonical_norm_path(&saved.repo_common_dir),
+                &canonical_norm_path(&live.common_dir),
+                ci,
+            )
+            || crate::git::test_git_dir_mid_operation(&live.git_dir_path).is_some()
+        {
+            return Err(fail(
+                "STATE_OWNERSHIP: managed run identity or Git operation changed",
+                2,
+            ));
+        }
+        let a = crate::git::run_git(
+            wt_root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &saved.run_base_sha,
+                &live.head,
+            ],
+            &[] as &[(&str, &str)],
+            None,
+        )?;
+        if a.exit_code != 0 {
+            return Err(fail(
+                "STATE_OWNERSHIP: managed run base is not an ancestor of live HEAD",
+                2,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Ensures native writes target an existing run directory and obey ownership policy.
 pub(crate) fn check_run_write_target(
     repo_root: &Path,
@@ -3643,6 +3776,59 @@ fn check_run_write_target_inner(
     let scan = scan_current_pointers(&current_dir, &own_key, wt_root, "STATE_OWNERSHIP")?;
     let peer_owns_target = scan.live_peer_ids.contains(&run_id_key(run_id));
     let worker_ctx = is_worker_mutation_env();
+    let managed = is_lifecycle_managed(&run_dir)?;
+    let owns_target = own_cur_id.as_ref().is_some_and(|id| run_id_eq(id, run_id));
+    if let Some(own_id) = own_cur_id.as_ref() {
+        if managed || is_lifecycle_managed(&ns_dir.join("runs").join(own_id))? {
+            let ptr = read_current_pointer_fields(&cur_file)
+                .filter(|p| {
+                    run_id_eq(&p.run_id, own_id)
+                        && p.worktree_root
+                            .as_ref()
+                            .is_some_and(|r| pointer_wt_matches(r, wt_root))
+                })
+                .ok_or_else(|| fail("STATE_OWNERSHIP: malformed managed current pointer", 1))?;
+            if ptr.generation.is_none() {
+                return Err(fail(
+                    "STATE_OWNERSHIP: managed current generation missing",
+                    1,
+                ));
+            }
+            super::runs::validate_managed_owner_epoch(
+                &ns_dir.join("runs").join(own_id),
+                own_id,
+                &ptr.token,
+            )?;
+        }
+    }
+    if managed && peer_owns_target {
+        let owner_root = scan
+            .live_owners
+            .get(&run_id_key(run_id))
+            .ok_or_else(|| fail("STATE_OWNERSHIP: managed peer owner missing", 1))?;
+        let peer_ptr = current_dir.join(worktree_key_for_wt(Path::new(owner_root)));
+        let peer = read_current_pointer_fields(&peer_ptr)
+            .filter(|p| {
+                run_id_eq(&p.run_id, run_id)
+                    && p.worktree_root
+                        .as_ref()
+                        .is_some_and(|r| pointer_wt_matches(r, Path::new(owner_root)))
+            })
+            .ok_or_else(|| fail("STATE_OWNERSHIP: malformed managed peer pointer", 1))?;
+        if peer.generation.is_none() {
+            return Err(fail("STATE_OWNERSHIP: managed peer generation missing", 1));
+        }
+        super::runs::validate_managed_owner_epoch(&run_dir, run_id, &peer.token)?;
+    }
+    if managed && !owns_target && !peer_owns_target {
+        return Err(fail(
+            format!("STATE_OWNERSHIP: managed run '{run_id}' requires explicit current ownership"),
+            1,
+        ));
+    }
+    if !peer_owns_target && !worker_ctx && owns_target {
+        validate_saved_owner_branch(wt_root, &run_dir, ns_lower == "research-ship", managed)?;
+    }
     if let Some(ref own_id) = own_cur_id {
         if !run_id_eq(own_id, run_id) {
             let reusable_idle_worker = matches!(access, RunWriteAccess::VerifyArtifact { .. })
@@ -3658,7 +3844,47 @@ fn check_run_write_target_inner(
             }
         }
     }
-    if peer_owns_target {
+    // A current managed run in the other namespace owns this checkout even
+    // when this target is a pointerless legacy run. Genuine worker writes
+    // still use the independently validated peer dispatch lease below.
+    if !peer_owns_target && !worker_ctx {
+        let other = if ns_lower == "ship" {
+            "research-ship"
+        } else {
+            "ship"
+        };
+        let other_dir = state_root.join(other);
+        let other_current = other_dir.join("current");
+        if is_reparse_or_symlink(&other_dir) || is_reparse_or_symlink(&other_current) {
+            return Err(fail("STATE_OWNERSHIP: unsafe other namespace directory", 1));
+        }
+        let other_ptr = other_current.join(&own_key);
+        match fs::symlink_metadata(&other_ptr) {
+            Ok(_) => {
+                let p = read_current_pointer_fields(&other_ptr)
+                    .filter(|p| {
+                        p.worktree_root
+                            .as_ref()
+                            .map_or(true, |root| pointer_wt_matches(root, wt_root))
+                    })
+                    .ok_or_else(|| fail("STATE_OWNERSHIP: unsafe other namespace pointer", 1))?;
+                if is_lifecycle_managed(&other_dir.join("runs").join(&p.run_id))? {
+                    return Err(fail(
+                        "STATE_OWNERSHIP: worktree has managed owner in other namespace",
+                        2,
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("STATE_OWNERSHIP: other namespace pointer: {e}"),
+                    1,
+                ))
+            }
+        }
+    }
+    if peer_owns_target || worker_ctx {
         let other_ns = if ns_lower == "ship" {
             "research-ship"
         } else {
@@ -3683,7 +3909,22 @@ fn check_run_write_target_inner(
                         1,
                     ));
                 };
-                if !is_run_completed_idle(&other_ns_dir.join("runs").join(&other_own_id)) {
+                let other_run = other_ns_dir.join("runs").join(&other_own_id);
+                if is_lifecycle_managed(&other_run)?
+                    && !read_current_pointer_fields(&other_cur_file).is_some_and(|p| {
+                        p.generation.is_some()
+                            && run_id_eq(&p.run_id, &other_own_id)
+                            && p.worktree_root
+                                .as_ref()
+                                .is_some_and(|r| pointer_wt_matches(r, wt_root))
+                    })
+                {
+                    return Err(fail(
+                        "STATE_OWNERSHIP: malformed other namespace managed owner",
+                        1,
+                    ));
+                }
+                if !is_run_completed_idle(&other_run) {
                     return Err(fail(
                         format!(
                             "STATE_OWNERSHIP: worktree actively owns live run '{other_own_id}' ({other_ns})"
@@ -4166,6 +4407,55 @@ pub(crate) fn run_id_eq(a: &str, b: &str) -> bool {
     }
 }
 
+/// One strict parser for all current pointer consumers. The two historical
+/// forms (run-id only, run-id + exact root) remain readable; generated pointers
+/// carry one generation field and must also carry their root.
+pub(crate) struct CurrentPointerFields {
+    pub(crate) run_id: String,
+    pub(crate) worktree_root: Option<String>,
+    pub(crate) generation: Option<String>,
+    pub(crate) token: String,
+}
+
+pub(crate) fn read_current_pointer_fields(cur_file: &Path) -> Option<CurrentPointerFields> {
+    let meta = fs::symlink_metadata(cur_file).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return None;
+    }
+    let raw = read_small_nonlink_file(cur_file)?;
+    let mut lines = raw.lines();
+    let run_id = lines.next()?.to_string();
+    if !valid_run_id(&run_id) {
+        return None;
+    }
+    let mut root = None;
+    let mut generation = None;
+    for line in lines {
+        if let Some(value) = line.strip_prefix("worktree_root=") {
+            if root.is_some() || !is_safe_abs_worker_root(value) {
+                return None;
+            }
+            root = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("generation=") {
+            if generation.is_some() || !is_hex64_lower(value) {
+                return None;
+            }
+            generation = Some(value.to_string());
+        } else if !line.is_empty() {
+            return None;
+        }
+    }
+    if generation.is_some() && root.is_none() {
+        return None;
+    }
+    Some(CurrentPointerFields {
+        run_id,
+        worktree_root: root,
+        generation,
+        token: sha256_bytes_hex(raw.as_bytes()),
+    })
+}
+
 pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<String>)> {
     let meta = fs::symlink_metadata(cur_file).ok()?;
     if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
@@ -4183,7 +4473,6 @@ pub(crate) fn read_current_pointer(cur_file: &Path) -> Option<(String, Option<St
         .map(str::to_string);
     Some((run_id, wt_root))
 }
-
 pub(crate) fn read_current_run_id_file(cur_file: &Path) -> Option<String> {
     read_current_pointer(cur_file).map(|(id, _)| id)
 }

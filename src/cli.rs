@@ -228,6 +228,17 @@ pub enum GuardSubcommand {
         timestamp: String,
         namespace: String,
     },
+    WorktreeLifecycle {
+        repo_root: String,
+        namespace: String,
+        action: String,
+        run_id: String,
+        token: String,
+        head: String,
+        branch: String,
+        slug: String,
+        reason: String,
+    },
     StateBackup {
         repo_root: String,
         namespace: String,
@@ -484,6 +495,7 @@ GUARD SUBCOMMANDS:
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
   state-backup      Snapshot, verify or quarantine terminal idle native run state
   new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
+  worktree-lifecycle Inspect, release, or atomically reuse a worktree's run ownership
   resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N
@@ -1803,6 +1815,33 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 slug,
                 timestamp,
                 namespace,
+            })
+        }
+        "worktree-lifecycle" => {
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut action, mut run_id, mut token, mut head, mut branch, mut slug, mut reason) =
+                Default::default();
+            parse_flags!("WORKTREE_LIFECYCLE_FAIL"; str: {
+                "--repo-root" => repo_root,
+                "--namespace" => namespace,
+                "--action" => action,
+                "--run-id" => run_id,
+                "--expected-token" => token,
+                "--expected-head" => head,
+                "--expected-branch" => branch,
+                "--slug" => slug,
+                "--reason" => reason,
+            });
+            Ok(GuardSubcommand::WorktreeLifecycle {
+                repo_root,
+                namespace,
+                action,
+                run_id,
+                token,
+                head,
+                branch,
+                slug,
+                reason,
             })
         }
         "state-backup" => {

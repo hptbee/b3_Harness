@@ -341,6 +341,8 @@ pub fn run(
     )?;
 
     if write_manifest {
+        let _owner_locks =
+            super::paths::acquire_owner_publication_locks(&repo_root, &m_full, "EVIDENCE_MISSING")?;
         check_run_write_target(&repo_root, &m_full, RunWriteAccess::OwnerOnly)?;
         if src_list.is_empty() {
             return Err(fail("EVIDENCE_MISSING: missing --source-paths", 1));

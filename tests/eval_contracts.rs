@@ -7398,3 +7398,89 @@ fn v299_t021_workflow_activation_and_omission_controls() {
         assert!(missing.contains(&expected), "{doc}/{clause}: {missing:?}");
     }
 }
+
+#[test]
+fn v2910_t024_worktree_lifecycle_workflow_contract() {
+    let root = repo_root();
+    let read = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let ship = read("workflows/ship.md");
+    let research = read("workflows/research-ship.md");
+    let (_, ship_entry) = ship.split_once("## Input & Preflight").unwrap();
+    let (ship_entry, _) = ship_entry.split_once("## Execution").unwrap();
+    let (_, research_entry) = research.split_once("## A. Preflight").unwrap();
+    let (research_entry, _) = research_entry.split_once("## B. Plan").unwrap();
+    for body in [ship_entry, research_entry] {
+        assert!(body.contains("../docs/configuration.md#worktree-reuse"));
+        assert!(!body.contains("guard new-run"), "blind allocation bypass");
+    }
+    for (body, status) in [
+        (ship_entry, "worktree-lifecycle --action status"),
+        (
+            research.as_str(),
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let status_line = body
+            .lines()
+            .find(|line| line.contains("Status/no work item: read-only"))
+            .expect("missing read-only status route");
+        assert!(status_line.contains(status));
+        assert!(status_line.contains("no allocate/adopt"));
+    }
+    for (rel, status) in [
+        (
+            "workflows/references/ship-resume.md",
+            "worktree-lifecycle --action status",
+        ),
+        (
+            "workflows/references/research-ship-resume.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let body = read(rel);
+        assert!(body.find(status).unwrap() < body.find("--set-current").unwrap());
+        assert!(body.contains("`PREPARED`→BLOCKED"));
+    }
+    assert!(ship_entry.contains("same-branch unfinished"));
+    assert!(ship_entry.contains("verify before `--set-current`"));
+    assert!(research.contains("`resume [<run_id>]`: [reconcile]"));
+    let doc = read("docs/configuration.md");
+    let (_, section) = doc.split_once("#### Worktree reuse").unwrap();
+    let (section, _) = section.split_once("### 2.2").unwrap();
+    for required in [
+        "--action status",
+        "--action reuse",
+        "--action release",
+        "--action recover",
+        "--expected-token",
+        "--expected-head",
+        "--expected-branch",
+        "wrong-branch resume blocks",
+        "clean idle PASS",
+        "both namespaces",
+        "owner-free first allocation",
+        "before reuse",
+        "initialization_candidate",
+        "pristine allocation",
+        "A→B→A",
+        "not an authorization",
+        "older binaries concurrently",
+        "binary lacking the lifecycle guard MUST NOT mutate managed state",
+        "Status-only or no clear work item is read-only",
+        "`transition=PREPARED` blocks normal resume and writes",
+        "explicit validated retry or recovery",
+        "caches, dependencies or build outputs",
+        "automatically checkout branches",
+        "preserve its actual historical status",
+    ] {
+        assert!(
+            section.contains(required),
+            "lifecycle guidance missing {required}"
+        );
+    }
+    assert!(read("CHANGELOG.md").contains("## [Unreleased]"));
+}

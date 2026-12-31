@@ -343,9 +343,163 @@ fn current_local_timestamp() -> Result<String, B3Error> {
     }
 }
 
+/// Release records are append-only through native lifecycle transitions. Bind a
+/// newly published epoch to that history, so a former token cannot recur on
+/// re-adoption even if a later process/clock nonce were repeated.
+fn lifecycle_origin(run_dir: &Path) -> Result<Option<&'static str>, B3Error> {
+    if !is_lifecycle_managed(run_dir)? {
+        return Ok(None);
+    }
+    let raw = read_nonlink_file_checked(
+        &run_dir.join(".worktree-lifecycle/.origin"),
+        "managed origin",
+        "STATE_OWNERSHIP",
+    )?;
+    match raw.as_str() {
+        "allocated\n" => Ok(Some("allocated")),
+        "legacy\n" => match fs::symlink_metadata(run_dir.join(ALLOCATION_FILE)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some("legacy")),
+            _ => Err(fail(
+                "STATE_OWNERSHIP: legacy origin has unexpected allocation anchor",
+                1,
+            )),
+        },
+        _ => Err(fail("STATE_OWNERSHIP: malformed managed origin", 1)),
+    }
+}
+
+fn lifecycle_history_digest(run_dir: &Path, run_id: &str) -> Result<String, B3Error> {
+    let Some(origin) = lifecycle_origin(run_dir)? else {
+        return Ok("unmanaged-legacy".into());
+    };
+    let dir = run_dir.join(".worktree-lifecycle");
+    let namespace = run_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| fail("STATE_OWNERSHIP: missing lifecycle namespace", 1))?;
+    if origin == "allocated" {
+        read_allocation_dir(run_dir, namespace, run_id)?;
+    }
+    let entries = fs::read_dir(&dir)
+        .map_err(|e| fail(format!("STATE_OWNERSHIP: lifecycle history: {e}"), 1))?;
+    let mut tokens = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| fail(format!("STATE_OWNERSHIP: lifecycle entry: {e}"), 1))?;
+        let name = entry.file_name();
+        if name.to_str() == Some(".origin") {
+            continue;
+        }
+        let suffix = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("release-"))
+            .ok_or_else(|| fail("STATE_OWNERSHIP: malformed lifecycle history entry", 1))?;
+        if let Some((token, temp)) = suffix.split_once(".tmp.") {
+            // Interrupted atomic staging is non-proof and never contributes an epoch.
+            let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+                fail(
+                    format!("STATE_OWNERSHIP: interrupted release staging: {e}"),
+                    1,
+                )
+            })?;
+            if !is_hex64_lower(token)
+                || temp.is_empty()
+                || !meta.is_file()
+                || is_reparse_or_symlink_meta(&meta)
+            {
+                return Err(fail("STATE_OWNERSHIP: unsafe release staging", 1));
+            }
+            continue;
+        }
+        if !is_hex64_lower(suffix) {
+            return Err(fail("STATE_OWNERSHIP: malformed release token", 1));
+        }
+        read_release_record(&entry.path(), namespace, run_id, suffix, None)?;
+        tokens.push(suffix.to_string());
+    }
+    tokens.sort();
+    Ok(sha256_bytes_hex(tokens.join("\n").as_bytes()))
+}
+/// The prepared record freezes authority until the matching explicit
+/// lifecycle transition commits. A historical corrupt record is likewise
+/// never a basis for an owner/worker mutation.
+pub(crate) fn validate_managed_owner_epoch(
+    run_dir: &Path,
+    run_id: &str,
+    token: &str,
+) -> Result<(), B3Error> {
+    if !is_lifecycle_managed(run_dir)? {
+        return Ok(());
+    }
+    lifecycle_history_digest(run_dir, run_id)?;
+    let prepared = run_dir
+        .join(".worktree-lifecycle")
+        .join(format!("release-{token}"));
+    match fs::symlink_metadata(&prepared) {
+        Ok(_) => {
+            return Err(fail(
+                "STATE_OWNERSHIP: prepared release must finish explicitly; owner mutation blocked",
+                2,
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fail(
+                format!("STATE_OWNERSHIP: cannot inspect prepared release: {e}"),
+                1,
+            ))
+        }
+    }
+    if lifecycle_origin(run_dir)? == Some("allocated") {
+        let ns = run_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| fail("STATE_OWNERSHIP: managed namespace missing", 1))?;
+        let raw = read_nonlink_file_checked(
+            &run_dir.join("progress.md"),
+            "managed progress",
+            "STATE_OWNERSHIP",
+        )?;
+        let p = parse_progress_markdown(&raw, ns == "research-ship");
+        if !p.malformed_reasons.is_empty() {
+            return Err(fail("STATE_OWNERSHIP: malformed managed progress", 1));
+        }
+        validate_managed_allocation_progress(run_dir, &p)?;
+    }
+    Ok(())
+}
+
 fn write_current_pointer(layout: &RunLayout, wt_root: &Path, run_id: &str) -> Result<(), B3Error> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| fail("STATE_OWNERSHIP: clock unavailable", 1))?
+        .as_nanos();
+    let history = lifecycle_history_digest(&layout.runs_dir.join(run_id), run_id)?;
+    let generation = sha256_bytes_hex(
+        format!(
+            "{nanos}:{}:{}:{run_id}:{history}",
+            std::process::id(),
+            LOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+        .as_bytes(),
+    );
+    write_current_pointer_generation(layout, wt_root, run_id, &generation)
+}
+
+fn write_current_pointer_generation(
+    layout: &RunLayout,
+    wt_root: &Path,
+    run_id: &str,
+    generation: &str,
+) -> Result<(), B3Error> {
+    if !is_hex64_lower(generation) {
+        return Err(fail("STATE_OWNERSHIP: invalid ownership generation", 1));
+    }
     let content = format!(
-        "{run_id}\nworktree_root={}\n",
+        "{run_id}\nworktree_root={}\ngeneration={generation}\n",
         exact_worker_root_path(&wt_root.to_string_lossy())
     );
     write_atomic_lf(&layout.current_file, &content)
@@ -378,6 +532,7 @@ fn ensure_previous_current_replaceable(
     layout: &RunLayout,
     wt_root: &Path,
     target_run_id: Option<&str>,
+    allow_managed_transition: bool,
     err_prefix: &str,
 ) -> Result<(), B3Error> {
     match fs::symlink_metadata(&layout.current_file) {
@@ -444,6 +599,9 @@ fn ensure_previous_current_replaceable(
                 1,
             ));
         }
+    }
+    if is_lifecycle_managed(&prev_dir)? && !allow_managed_transition {
+        return Err(fail(format!("{err_prefix}: managed current run '{prev_id}' must be released or reused explicitly"), 2));
     }
     if !super::verify::active_verification_claims(&prev_dir)?.is_empty() {
         return Err(fail(
@@ -894,7 +1052,8 @@ pub fn new_run(
     let base_id = format!("{ts}-{clean_slug}");
 
     let (_repo_lock, _lock) = acquire_repo_and_ns_locks(&layout.ns_dir, "NEW_RUN_FAIL")?;
-    ensure_previous_current_replaceable(&layout, &wt_root, None, "NEW_RUN_FAIL")?;
+    ensure_previous_current_replaceable(&layout, &wt_root, None, false, "NEW_RUN_FAIL")?;
+    ensure_other_namespace_no_managed_current(&layout, &wt_root)?;
     if let Some(state_root) = layout.ns_dir.parent() {
         ensure_worktree_not_reserved_by_active_dispatch(
             state_root,
@@ -938,7 +1097,7 @@ fn validate_adopt_run(
     run_id: &str,
 ) -> Result<(bool, Vec<PathBuf>), B3Error> {
     crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
-    ensure_previous_current_replaceable(layout, wt_root, Some(run_id), "RESOLVE_FAIL")?;
+    ensure_previous_current_replaceable(layout, wt_root, Some(run_id), false, "RESOLVE_FAIL")?;
     let cur_ns = layout
         .ns_dir
         .file_name()
@@ -956,6 +1115,49 @@ fn validate_adopt_run(
     }
     if !target.is_dir() || is_reparse_or_symlink(target) {
         return Err(fail(format!("RESOLVE_FAIL: run not found '{run_id}'"), 1));
+    }
+    ensure_other_namespace_no_managed_current(layout, wt_root)?;
+    let managed = is_lifecycle_managed(target)?;
+    validate_saved_owner_branch(wt_root, target, cur_ns == "research-ship", managed)?;
+    if managed {
+        lifecycle_history_digest(target, run_id)?;
+        if let Some(current) = inspect_lifecycle_pointer(layout, wt_root)? {
+            if run_id_eq(&current.id, run_id) {
+                validate_managed_owner_epoch(target, run_id, &current.token)?;
+            }
+            if run_id_eq(&current.id, run_id) && current.generation.is_none() {
+                return Err(fail(
+                    "RESOLVE_FAIL: malformed managed current generation; finish explicit release",
+                    2,
+                ));
+            }
+        }
+        let (live, _, _) = lifecycle_live_identity(wt_root)?;
+        let pointer = LifecyclePointer {
+            id: run_id.to_string(),
+            token: String::new(),
+            explicit_root: true,
+            generation: None,
+        };
+        let p = validate_lifecycle_checkpoint(
+            layout,
+            wt_root,
+            &live,
+            &pointer,
+            cur_ns == "research-ship",
+        )?;
+        let ancestor = run_git(
+            wt_root,
+            &["merge-base", "--is-ancestor", &p.run_base_sha, &live.head],
+            &[] as &[(&str, &str)],
+            None,
+        )?;
+        if ancestor.exit_code != 0 {
+            return Err(fail(
+                "RESOLVE_FAIL: managed run base is not an ancestor of live HEAD",
+                2,
+            ));
+        }
     }
     let has_verification_claims = !super::verify::active_verification_claims(target)?.is_empty();
     // A legacy pointer without its recorded root cannot prove the owner
@@ -1022,8 +1224,13 @@ fn adopt_run(
     crate::guard::paths::ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
     let (_repo_lock, _lock) = acquire_repo_and_ns_locks(&layout.ns_dir, "RESOLVE_FAIL")?;
     let (same_claim_owner, stale_pointers) = validate_adopt_run(layout, wt_root, target, run_id)?;
-    if same_claim_owner {
-        // Idempotent same-run resolution must not rewrite owner state.
+    if same_claim_owner
+        || (stale_pointers.is_empty()
+            && read_current_pointer(&layout.current_file).is_some_and(|(id, root)| {
+                run_id_eq(&id, run_id) && root.is_some_and(|r| pointer_wt_matches(&r, wt_root))
+            }))
+    {
+        // Idempotent same-run resolution must not rewrite ownership epoch.
         return Ok(());
     }
     fs::create_dir_all(&layout.current_dir).map_err(|e| {
@@ -1038,6 +1245,938 @@ fn adopt_run(
     write_current_pointer(layout, wt_root, run_id)
 }
 
+fn ensure_other_namespace_no_managed_current(layout: &RunLayout, wt: &Path) -> Result<(), B3Error> {
+    let other_ns = if layout.ns_dir.file_name().and_then(|n| n.to_str()) == Some("research-ship") {
+        "ship"
+    } else {
+        "research-ship"
+    };
+    let other = RunLayout::resolve_wt(wt, other_ns, "STATE_OWNERSHIP")?;
+    if let Some(ptr) = inspect_lifecycle_pointer(&other, wt)? {
+        if is_lifecycle_managed(&other.runs_dir.join(&ptr.id))? {
+            return Err(fail(
+                format!(
+                    "STATE_OWNERSHIP: other namespace has managed current run '{}' ({other_ns})",
+                    ptr.id
+                ),
+                2,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub struct WorktreeLifecycleOptions<'a> {
+    pub repo_root: &'a str,
+    pub namespace: &'a str,
+    pub action: &'a str,
+    pub run_id: &'a str,
+    pub token: &'a str,
+    pub head: &'a str,
+    pub branch: &'a str,
+    pub slug: &'a str,
+    pub reason: &'a str,
+}
+
+struct LifecyclePointer {
+    id: String,
+    token: String,
+    explicit_root: bool,
+    generation: Option<String>,
+}
+
+fn inspect_lifecycle_pointer(
+    layout: &RunLayout,
+    wt: &Path,
+) -> Result<Option<LifecyclePointer>, B3Error> {
+    match fs::symlink_metadata(&layout.current_file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_file() && !is_reparse_or_symlink_meta(&m) => {}
+        _ => return Err(fail("WORKTREE_LIFECYCLE_FAIL: unsafe current pointer", 1)),
+    }
+    let p = read_current_pointer_fields(&layout.current_file)
+        .ok_or_else(|| fail("WORKTREE_LIFECYCLE_FAIL: malformed current pointer", 1))?;
+    if p.worktree_root
+        .as_ref()
+        .is_some_and(|r| !pointer_wt_matches(r, wt))
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: pointer belongs to another worktree",
+            2,
+        ));
+    }
+    Ok(Some(LifecyclePointer {
+        id: p.run_id,
+        token: p.token,
+        explicit_root: p.worktree_root.is_some(),
+        generation: p.generation,
+    }))
+}
+fn lifecycle_live_identity(wt: &Path) -> Result<(WorktreeIdentity, String, bool), B3Error> {
+    let id = resolve_safe_worktree_identity(
+        &wt.to_string_lossy(),
+        "missing_worktree",
+        "not_a_git_repo",
+        true,
+    )?;
+    let out = run_git(
+        wt,
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+        &[] as &[(&str, &str)],
+        None,
+    )?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.exit_code != 0 || branch.is_empty() {
+        return Err(fail("WORKTREE_LIFECYCLE_FAIL: detached or invalid HEAD", 2));
+    }
+    if let Some(op) = crate::git::test_git_dir_mid_operation(&id.git_dir_path) {
+        return Err(fail(
+            format!("WORKTREE_LIFECYCLE_FAIL: git_mid_operation({op})"),
+            2,
+        ));
+    }
+    let dirty =
+        !crate::git::collect_dirty_paths_z(wt, &id.head, &[], true, "WORKTREE_LIFECYCLE_FAIL")?
+            .is_empty();
+    Ok((id, branch, dirty))
+}
+
+fn validate_lifecycle_checkpoint(
+    layout: &RunLayout,
+    wt: &Path,
+    live: &WorktreeIdentity,
+    pointer: &LifecyclePointer,
+    is_research: bool,
+) -> Result<ParsedProgress, B3Error> {
+    let dir = layout.runs_dir.join(&pointer.id);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !is_reparse_or_symlink_meta(&m) => {}
+        _ => {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: missing/unsafe run directory",
+                1,
+            ))
+        }
+    }
+    let raw = read_nonlink_file_checked(
+        &dir.join("progress.md"),
+        "progress.md",
+        "WORKTREE_LIFECYCLE_FAIL",
+    )?;
+    let p = parse_progress_markdown(&raw, is_research);
+    lifecycle_history_digest(&dir, &pointer.id)?;
+    validate_managed_allocation_progress(&dir, &p)?;
+    let ci = test_repo_case_insensitive(wt);
+    if !is_safe_abs_worker_root(&p.product_root)
+        || !is_safe_abs_worker_root(&p.repo_common_dir)
+        || !is_safe_abs_worker_root(&p.b3_home)
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: unsafe saved identity paths",
+            2,
+        ));
+    }
+    let root_matches = pointer_wt_matches(&p.product_root, wt);
+    let same_repo = resolve_repo_name_and_common_key_for_wt(Path::new(&p.product_root))
+        .ok()
+        .zip(resolve_repo_name_and_common_key_for_wt(wt).ok())
+        .is_some_and(|(a, b)| a.1 == b.1);
+    let same_home = crate::fs::resolve_b3_home_for_repo(wt)
+        .ok()
+        .is_some_and(|home| {
+            paths_equal_fs(
+                &canonical_norm_path(&p.b3_home),
+                &canonical_norm_path(&home.to_string_lossy()),
+                ci,
+            )
+        });
+    if !p.malformed_reasons.is_empty() {
+        return Err(fail(
+            format!(
+                "WORKTREE_LIFECYCLE_FAIL: malformed saved progress ({})",
+                p.malformed_reasons.join(",")
+            ),
+            2,
+        ));
+    }
+    if p.run_id != pointer.id
+        || p.branch.is_empty()
+        || p.run_status.is_empty()
+        || !is_hex40(&p.run_base_sha)
+        || try_rev_parse_commit(wt, &p.run_base_sha)?.is_none()
+        || !paths_equal_fs(
+            &canonical_norm_path(&p.repo_common_dir),
+            &canonical_norm_path(&live.common_dir),
+            ci,
+        )
+        || !same_repo
+        || !same_home
+        || (!pointer.explicit_root && !root_matches)
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: saved checkpoint identity missing or incompatible",
+            2,
+        ));
+    }
+    let plan_path = dir.join(if is_research {
+        "research-plan.md"
+    } else {
+        "master-plan.md"
+    });
+    let plan_raw = read_nonlink_file_checked(&plan_path, "plan", "WORKTREE_LIFECYCLE_FAIL")?;
+    let evidence_path = dir.join("evidence-index.md");
+    let evidence = match fs::symlink_metadata(&evidence_path) {
+        Ok(_) => Some(read_nonlink_file_checked(
+            &evidence_path,
+            "evidence-index",
+            "WORKTREE_LIFECYCLE_FAIL",
+        )?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(fail(
+                format!("WORKTREE_LIFECYCLE_FAIL: evidence index: {e}"),
+                1,
+            ))
+        }
+    };
+    let plan = parse_plan_markdown(&plan_raw, evidence.as_deref());
+    if plan.plan_id != p.plan_id
+        || plan.version != p.plan_version
+        || (plan.kind == PlanKind::ResearchShip) != is_research
+    {
+        return Err(fail("WORKTREE_LIFECYCLE_FAIL: plan identity mismatch", 2));
+    }
+    validate_plan(&plan, &p.mode)?;
+    Ok(p)
+}
+
+fn lifecycle_fields<'a>(
+    raw: &'a str,
+    expected: &[&str],
+) -> Result<HashMap<&'a str, &'a str>, B3Error> {
+    let mut result = HashMap::new();
+    for line in raw.lines() {
+        let (k, v) = line.split_once('=').ok_or_else(|| {
+            fail(
+                "WORKTREE_LIFECYCLE_FAIL: malformed lifecycle record line",
+                1,
+            )
+        })?;
+        if !expected.contains(&k)
+            || v.is_empty()
+            || has_control_chars(v)
+            || result.insert(k, v).is_some()
+        {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: invalid lifecycle record field",
+                1,
+            ));
+        }
+    }
+    if result.len() != expected.len() {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: incomplete lifecycle record",
+            1,
+        ));
+    }
+    Ok(result)
+}
+
+const ALLOCATION_FILE: &str = ".worktree-allocation";
+struct AllocationIdentity {
+    branch: String,
+    head: String,
+    generation: String,
+    token: String,
+    root: String,
+    common: String,
+}
+
+fn read_allocation_dir(dir: &Path, ns: &str, run_id: &str) -> Result<AllocationIdentity, B3Error> {
+    if !valid_run_id(run_id)
+        || !dir.is_dir()
+        || is_reparse_or_symlink(dir)
+        || lifecycle_origin(dir)? != Some("allocated")
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: unsafe or non-allocated managed run",
+            1,
+        ));
+    }
+    let raw = read_nonlink_file_checked(
+        &dir.join(ALLOCATION_FILE),
+        "allocation record",
+        "WORKTREE_LIFECYCLE_FAIL",
+    )?;
+    let f = lifecycle_fields(
+        &raw,
+        &[
+            "schema",
+            "namespace",
+            "run_id",
+            "worktree_root",
+            "repo_common_dir",
+            "branch",
+            "base_head",
+            "generation",
+        ],
+    )?;
+    if f["schema"] != "b3-worktree-allocation-v1"
+        || f["namespace"] != ns
+        || f["run_id"] != run_id
+        || !is_safe_abs_worker_root(f["worktree_root"])
+        || !is_safe_abs_worker_root(f["repo_common_dir"])
+        || !is_hex40(f["base_head"])
+        || !is_hex64_lower(f["generation"])
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: allocation identity corrupt",
+            1,
+        ));
+    }
+    Ok(AllocationIdentity {
+        branch: f["branch"].into(),
+        head: f["base_head"].into(),
+        generation: f["generation"].into(),
+        token: sha256_bytes_hex(raw.as_bytes()),
+        root: f["worktree_root"].into(),
+        common: f["repo_common_dir"].into(),
+    })
+}
+fn read_allocation(layout: &RunLayout, run_id: &str) -> Result<AllocationIdentity, B3Error> {
+    let ns = layout
+        .ns_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    read_allocation_dir(&layout.runs_dir.join(run_id), ns, run_id)
+}
+pub(crate) fn validate_managed_allocation_progress(
+    run_dir: &Path,
+    p: &ParsedProgress,
+) -> Result<(), B3Error> {
+    if lifecycle_origin(run_dir)? != Some("allocated") {
+        return Ok(());
+    }
+    let ns = run_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| fail("STATE_OWNERSHIP: allocation namespace missing", 1))?;
+    let id = run_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| fail("STATE_OWNERSHIP: allocation run id missing", 1))?;
+    let a = read_allocation_dir(run_dir, ns, id)?;
+    if p.run_id != id
+        || p.branch != a.branch
+        || p.run_base_sha != a.head
+        || !pointer_wt_matches(&p.product_root, Path::new(&a.root))
+        || !paths_equal_fs(
+            &canonical_norm_path(&p.repo_common_dir),
+            &canonical_norm_path(&a.common),
+            cfg!(any(windows, target_os = "macos")),
+        )
+    {
+        return Err(fail(
+            "STATE_OWNERSHIP: initialized checkpoint conflicts with immutable allocation anchor",
+            2,
+        ));
+    }
+    Ok(())
+}
+fn pristine_allocation(
+    layout: &RunLayout,
+    run_id: &str,
+    prepared: Option<&str>,
+) -> Result<AllocationIdentity, B3Error> {
+    let a = read_allocation(layout, run_id)?;
+    let dir = layout.runs_dir.join(run_id);
+    let entries = fs::read_dir(&dir).map_err(|e| {
+        fail(
+            format!("WORKTREE_LIFECYCLE_FAIL: allocation entries: {e}"),
+            1,
+        )
+    })?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: allocation entry: {e}"), 1))?;
+        let name = entry.file_name();
+        if !matches!(
+            name.to_str(),
+            Some(ALLOCATION_FILE | RUN_SCHEMA_FILENAME | ".worktree-lifecycle")
+        ) {
+            return Err(fail("WORKTREE_LIFECYCLE_FAIL: initialized or unknown allocation state; reconcile checkpoint",2));
+        }
+    }
+    if read_run_schema_mode(&dir)? != RunSchemaMode::AttemptAwareV2 {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: allocation schema invalid",
+            2,
+        ));
+    }
+    let ns = layout
+        .ns_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    for entry in fs::read_dir(dir.join(".worktree-lifecycle")).map_err(|e| {
+        fail(
+            format!("WORKTREE_LIFECYCLE_FAIL: allocation history: {e}"),
+            1,
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            fail(
+                format!("WORKTREE_LIFECYCLE_FAIL: allocation history entry: {e}"),
+                1,
+            )
+        })?;
+        if entry.file_name().to_str() == Some(".origin") {
+            continue;
+        }
+        let Some(token) = prepared else {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: allocation has release history",
+                2,
+            ));
+        };
+        let name = entry.file_name();
+        let expected = format!("release-{token}");
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&format!("{expected}.tmp.")))
+        {
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: release staging: {e}"), 1))?;
+            if !meta.is_file() || is_reparse_or_symlink_meta(&meta) {
+                return Err(fail("WORKTREE_LIFECYCLE_FAIL: unsafe release staging", 1));
+            }
+            continue;
+        }
+        if name.to_str() != Some(expected.as_str()) {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: allocation has unrelated release history",
+                2,
+            ));
+        }
+        read_release_record(&entry.path(), ns, run_id, token, None)?;
+    }
+    Ok(a)
+}
+fn allocation_matches_live(
+    a: &AllocationIdentity,
+    wt: &Path,
+    live: &WorktreeIdentity,
+    branch: &str,
+) -> bool {
+    pointer_wt_matches(&a.root, wt)
+        && a.branch == branch
+        && a.head == live.head
+        && paths_equal_fs(
+            &canonical_norm_path(&a.common),
+            &canonical_norm_path(&live.common_dir),
+            test_repo_case_insensitive(wt),
+        )
+}
+
+/// Publish a fully initialized managed directory, never an unmarked canonical
+/// run directory. Repository + namespace locks serialize native allocators.
+fn allocate_lifecycle_run(
+    layout: &RunLayout,
+    base_id: &str,
+    wt: &Path,
+    live: &WorktreeIdentity,
+    branch: &str,
+) -> Result<(String, String), B3Error> {
+    let nonce = sha256_bytes_hex(
+        format!(
+            "{}:{}:{}",
+            base_id,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| fail("WORKTREE_LIFECYCLE_FAIL: clock unavailable", 1))?
+                .as_nanos()
+        )
+        .as_bytes(),
+    );
+    let stage = layout.ns_dir.join(format!(".worktree-transition-{nonce}"));
+    fs::create_dir(&stage)
+        .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: stage create: {e}"), 1))?;
+    lifecycle_record_dir(&stage, "allocated")?;
+    write_run_schema_v2(&stage)?;
+    for suffix in 1..=MAX_RUN_SUFFIX {
+        let id = if suffix == 1 {
+            base_id.to_string()
+        } else {
+            format!("{base_id}-{suffix}")
+        };
+        let dir = layout.runs_dir.join(&id);
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(fail(
+                    format!("WORKTREE_LIFECYCLE_FAIL: inspect candidate: {e}"),
+                    1,
+                ))
+            }
+        }
+        let generation = sha256_bytes_hex(format!("{nonce}:{id}").as_bytes());
+        let ns = layout
+            .ns_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let body = format!("schema=b3-worktree-allocation-v1\nnamespace={ns}\nrun_id={id}\nworktree_root={}\nrepo_common_dir={}\nbranch={branch}\nbase_head={}\ngeneration={generation}\n",
+            exact_worker_root_path(&wt.to_string_lossy()), live.common_dir, live.head);
+        // Identity and the managed marker are durable before canonical rename.
+        write_atomic_lf(&stage.join(ALLOCATION_FILE), &body)?;
+        fs::rename(&stage, &dir)
+            .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: stage publish: {e}"), 1))?;
+        return Ok((id, generation));
+    }
+    Err(fail(
+        "WORKTREE_LIFECYCLE_FAIL: exhausted run suffix attempts",
+        1,
+    ))
+}
+fn lifecycle_record_dir(run_dir: &Path, new_origin: &str) -> Result<PathBuf, B3Error> {
+    let dir = run_dir.join(".worktree-lifecycle");
+    if lifecycle_origin(run_dir)?.is_some() {
+        return Ok(dir);
+    }
+    let nonce = sha256_bytes_hex(
+        format!(
+            "{}:{}:{}",
+            run_dir.display(),
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| fail("WORKTREE_LIFECYCLE_FAIL: clock unavailable", 1))?
+                .as_nanos()
+        )
+        .as_bytes(),
+    );
+    let pending = run_dir.join(format!(".worktree-lifecycle-pending-{nonce}"));
+    fs::create_dir(&pending)
+        .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: origin staging: {e}"), 1))?;
+    write_atomic_lf(&pending.join(".origin"), &format!("{new_origin}\n"))?;
+    fs::rename(&pending, &dir).map_err(|e| {
+        fail(
+            format!("WORKTREE_LIFECYCLE_FAIL: origin publication: {e}"),
+            1,
+        )
+    })?;
+    Ok(dir)
+}
+fn read_release_record(
+    path: &Path,
+    namespace: &str,
+    run_id: &str,
+    token: &str,
+    expected_root: Option<&Path>,
+) -> Result<String, B3Error> {
+    let raw = read_nonlink_file_checked(path, "release record", "WORKTREE_LIFECYCLE_FAIL")?;
+    let f = lifecycle_fields(
+        &raw,
+        &[
+            "schema",
+            "namespace",
+            "run_id",
+            "worktree_root",
+            "owner_token",
+            "saved_branch",
+            "run_status",
+            "reason",
+        ],
+    )?;
+    if f["schema"] != "b3-worktree-release-v1"
+        || f["namespace"] != namespace
+        || f["run_id"] != run_id
+        || f["owner_token"] != token
+        || !is_hex64_lower(token)
+        || !is_safe_abs_worker_root(f["worktree_root"])
+        || expected_root.is_some_and(|wt| !pointer_wt_matches(f["worktree_root"], wt))
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: malformed release record identity",
+            1,
+        ));
+    }
+    Ok(raw)
+}
+fn record_lifecycle_release(
+    run_dir: &Path,
+    namespace: &str,
+    wt: &Path,
+    pointer: &LifecyclePointer,
+    saved_branch: &str,
+    run_status: &str,
+    reason: &str,
+) -> Result<(), B3Error> {
+    let dir = lifecycle_record_dir(run_dir, "legacy")?;
+    let path = dir.join(format!("release-{}", pointer.token));
+    let record = format!("schema=b3-worktree-release-v1\nnamespace={namespace}\nrun_id={}\nworktree_root={}\nowner_token={}\nsaved_branch={saved_branch}\nrun_status={run_status}\nreason={reason}\n",
+        pointer.id,exact_worker_root_path(&wt.to_string_lossy()), pointer.token);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            if read_release_record(&path, namespace, &pointer.id, &pointer.token, Some(wt))?
+                != record
+            {
+                return Err(fail(
+                    "WORKTREE_LIFECYCLE_FAIL: conflicting prepared release record",
+                    2,
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => write_atomic_lf(&path, &record)?,
+        Err(e) => {
+            return Err(fail(
+                format!("WORKTREE_LIFECYCLE_FAIL: release record: {e}"),
+                1,
+            ))
+        }
+    }
+    Ok(())
+}
+pub fn worktree_lifecycle(opts: &WorktreeLifecycleOptions<'_>) -> Result<String, B3Error> {
+    let wt = checked_wt_root(&normalize_repo_root(opts.repo_root)?)?;
+    let namespace = if opts.namespace.trim().is_empty() {
+        "ship"
+    } else {
+        opts.namespace.trim()
+    };
+    let layout = RunLayout::resolve_wt(&wt, namespace, "WORKTREE_LIFECYCLE_FAIL")?;
+    let is_research = namespace == "research-ship";
+    let other_ns = if is_research { "ship" } else { "research-ship" };
+    let other = RunLayout::resolve_wt(&wt, other_ns, "WORKTREE_LIFECYCLE_FAIL")?;
+    if opts.action == "status" {
+        let identity = lifecycle_live_identity(&wt);
+        let mut lines = match identity.as_ref() {
+            Ok((live, branch, dirty)) => vec![format!(
+                "WORKTREE_STATUS: branch={branch} head={} dirty={dirty}",
+                live.head
+            )],
+            Err(err) => vec![format!("WORKTREE_STATUS: blocked={}", err.message)],
+        };
+        for (ns, l) in [(namespace, &layout), (other_ns, &other)] {
+            let current = inspect_lifecycle_pointer(l, &wt)?;
+            if let Some(ptr) = current.as_ref() {
+                lifecycle_history_digest(&l.runs_dir.join(&ptr.id), &ptr.id)?;
+                let checkpoint = identity.as_ref().ok().map(|(live, _, _)| {
+                    validate_lifecycle_checkpoint(l, &wt, live, ptr, ns == "research-ship")
+                });
+                let allocation = pristine_allocation(l, &ptr.id, Some(&ptr.token)).ok();
+                let (saved, st) = match (&checkpoint, &allocation) {
+                    (Some(Ok(p)), _) => (p.branch.as_str(), p.run_status.as_str()),
+                    (_, Some(a)) => (a.branch.as_str(), "UNINITIALIZED"),
+                    _ => ("UNKNOWN", "UNKNOWN"),
+                };
+                let idle = ensure_previous_current_replaceable(
+                    l,
+                    &wt,
+                    None,
+                    true,
+                    "WORKTREE_LIFECYCLE_FAIL",
+                )
+                .is_ok();
+                let marker = l
+                    .runs_dir
+                    .join(&ptr.id)
+                    .join(".worktree-lifecycle")
+                    .join(format!("release-{}", ptr.token));
+                let transition = match fs::symlink_metadata(&marker) {
+                    Ok(_) => {
+                        read_release_record(&marker, ns, &ptr.id, &ptr.token, Some(&wt))?;
+                        "PREPARED"
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => "NONE",
+                    Err(e) => {
+                        return Err(fail(format!("WORKTREE_LIFECYCLE_FAIL: transition: {e}"), 1))
+                    }
+                };
+                lines.push(format!("namespace={ns} current={} token={} saved_branch={saved} run_status={st} idle={idle} transition={transition}",ptr.id,ptr.token));
+                if allocation.is_none() {
+                    if let Some(Err(err)) = checkpoint {
+                        lines.push(format!("checkpoint_blocker={}", err.message));
+                    }
+                }
+            } else {
+                lines.push(format!("namespace={ns} current=none token=none"));
+            }
+            for stage in list_non_link_dir_names_desc(&l.ns_dir)
+                .iter()
+                .filter(|name| name.starts_with(".worktree-transition-"))
+            {
+                lines.push(format!("pending_transition|namespace={ns}|record={stage}"));
+            }
+            for id in list_non_link_dir_names_desc(&l.runs_dir) {
+                if !valid_run_id(&id) {
+                    continue;
+                }
+                if let Err(err) = lifecycle_history_digest(&l.runs_dir.join(&id), &id) {
+                    lines.push(format!(
+                        "history_blocker|namespace={ns}|run={id}|reason={}",
+                        err.message
+                    ));
+                    continue;
+                }
+                if let Ok(a) = pristine_allocation(l, &id, None) {
+                    lines.push(format!("initialization_candidate|namespace={ns}|run={id}|allocation_token={}|saved_branch={}|saved_head={}",a.token,a.branch,a.head));
+                }
+                let path = l.runs_dir.join(&id).join("progress.md");
+                if let Ok(raw) =
+                    read_nonlink_file_checked(&path, "progress.md", "WORKTREE_LIFECYCLE_FAIL")
+                {
+                    let p = parse_progress_markdown(&raw, ns == "research-ship");
+                    if p.malformed_reasons.is_empty()
+                        && p.run_id == id
+                        && identity.as_ref().is_ok_and(|(_, br, _)| *br == p.branch)
+                    {
+                        lines.push(format!(
+                            "candidate|namespace={ns}|run={id}|saved_branch={}|run_status={}",
+                            p.branch, p.run_status
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(lines.join("\n"));
+    }
+    if !matches!(opts.action, "release" | "reuse" | "recover")
+        || opts.run_id.is_empty()
+        || opts.head.is_empty()
+        || opts.branch.is_empty()
+        || opts.token.is_empty()
+        || has_control_chars(opts.reason)
+        || opts.reason.len() > 512
+    {
+        return Err(fail("WORKTREE_LIFECYCLE_FAIL: require release|reuse|recover and expected run/token/HEAD/branch",1));
+    }
+    ensure_parent_mutation_allowed("STATE_OWNERSHIP")?;
+    let (_repo_lock, _ns_lock) =
+        acquire_repo_and_ns_locks(&layout.ns_dir, "WORKTREE_LIFECYCLE_FAIL")?;
+    let (live, branch, dirty) = lifecycle_live_identity(&wt)?;
+    if live.head != opts.head || branch != opts.branch || dirty {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: live branch/HEAD changed or worktree dirty",
+            2,
+        ));
+    }
+    let previous = inspect_lifecycle_pointer(&layout, &wt)?;
+    if opts.action == "recover" {
+        if opts.reason.trim().is_empty() {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: explicit recovery reason required",
+                1,
+            ));
+        }
+        let a = pristine_allocation(&layout, opts.run_id, None)?;
+        if a.token != opts.token || !allocation_matches_live(&a, &wt, &live, &branch) {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: allocation token/live identity mismatch",
+                2,
+            ));
+        }
+        if let Some(p) = previous.as_ref() {
+            if p.id == opts.run_id && p.generation.as_deref() == Some(&a.generation) {
+                return Ok("WORKTREE_RECOVERED: already current; initialize checkpoint".into());
+            }
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: current owner exists; not pristine recovery",
+                2,
+            ));
+        }
+        if inspect_lifecycle_pointer(&other, &wt)?.is_some()
+            || current_dir_references_run(&layout.current_dir, opts.run_id)?
+        {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: allocation already has an owner",
+                2,
+            ));
+        }
+        if let Some(sr) = layout.ns_dir.parent() {
+            ensure_worktree_not_reserved_by_active_dispatch(
+                sr,
+                &wt,
+                None,
+                false,
+                true,
+                "WORKTREE_LIFECYCLE_FAIL",
+            )?;
+        }
+        let (now, br, dirty_now) = lifecycle_live_identity(&wt)?;
+        let again = pristine_allocation(&layout, opts.run_id, None)?;
+        if dirty_now
+            || !allocation_matches_live(&a, &wt, &now, &br)
+            || again.token != a.token
+            || inspect_lifecycle_pointer(&layout, &wt)?.is_some()
+        {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: allocation changed during recovery",
+                2,
+            ));
+        }
+        fs::create_dir_all(&layout.current_dir)
+            .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: current: {e}"), 1))?;
+        write_current_pointer_generation(&layout, &wt, opts.run_id, &a.generation)?;
+        return Ok(format!(
+            "WORKTREE_RECOVERED: run={} status=UNINITIALIZED; initialize checkpoint",
+            opts.run_id
+        ));
+    }
+    if previous.is_none()
+        && opts.action == "release"
+        && valid_run_id(opts.run_id)
+        && is_hex64_lower(opts.token)
+    {
+        let prior = layout.runs_dir.join(opts.run_id);
+        if is_lifecycle_managed(&prior)? {
+            lifecycle_history_digest(&prior, opts.run_id)?;
+            let old = prior
+                .join(".worktree-lifecycle")
+                .join(format!("release-{}", opts.token));
+            if read_release_record(&old, namespace, opts.run_id, opts.token, Some(&wt)).is_ok() {
+                return Ok("WORKTREE_RELEASED: already released".into());
+            }
+        }
+    }
+    match previous.as_ref() {
+        Some(p) if p.id == opts.run_id && p.token == opts.token => {}
+        None if opts.action == "reuse" && opts.run_id == "none" && opts.token == "none" => {}
+        _ => {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: current run or owner token changed",
+                2,
+            ))
+        }
+    }
+    if opts.action == "release" && opts.reason.trim().is_empty() {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: explicit release reason required",
+            1,
+        ));
+    }
+    ensure_previous_current_replaceable(&layout, &wt, None, true, "WORKTREE_LIFECYCLE_FAIL")?;
+    if let Some(sr) = layout.ns_dir.parent() {
+        ensure_worktree_not_reserved_by_active_dispatch(
+            sr,
+            &wt,
+            None,
+            false,
+            true,
+            "WORKTREE_LIFECYCLE_FAIL",
+        )?;
+    }
+    if opts.action == "reuse" && inspect_lifecycle_pointer(&other, &wt)?.is_some() {
+        return Err(fail(format!("WORKTREE_LIFECYCLE_FAIL: other namespace owns current worktree ({other_ns}); release explicitly"),2));
+    }
+    let old = previous
+        .as_ref()
+        .map(|ptr| {
+            match validate_lifecycle_checkpoint(&layout, &wt, &live, ptr, is_research) {
+                Ok(p) => Ok((p.branch, p.run_status)),
+                Err(err) => {
+                    // A run allocated before its first checkpoint can only be
+                    // explicitly ended at its exact saved allocation identity.
+                    let a =
+                        pristine_allocation(&layout, &ptr.id, Some(&ptr.token)).map_err(|_| err)?;
+                    if !allocation_matches_live(&a, &wt, &live, &branch)
+                        || ptr.generation.as_deref() != Some(&a.generation)
+                    {
+                        return Err(fail(
+                            "WORKTREE_LIFECYCLE_FAIL: uninitialized allocation identity mismatch",
+                            2,
+                        ));
+                    }
+                    Ok((a.branch, "UNINITIALIZED".into()))
+                }
+            }
+        })
+        .transpose()?;
+    if opts.action == "reuse"
+        && old.as_ref().is_some_and(|(_, st)| st != "PASS")
+        && opts.reason.trim().is_empty()
+    {
+        return Err(fail(
+            "WORKTREE_LIFECYCLE_FAIL: non-PASS run requires explicit reconciled release reason",
+            2,
+        ));
+    }
+    let reason = if opts.reason.trim().is_empty() {
+        "PASS_IDLE_REUSE"
+    } else {
+        opts.reason.trim()
+    };
+    let revalidate = || -> Result<(), B3Error> {
+        let (now, br, dirty_now) = lifecycle_live_identity(&wt)?;
+        let current = inspect_lifecycle_pointer(&layout, &wt)?;
+        if now.head != live.head
+            || br != branch
+            || dirty_now
+            || current.as_ref().map(|p| &p.token) != previous.as_ref().map(|p| &p.token)
+        {
+            return Err(fail(
+                "WORKTREE_LIFECYCLE_FAIL: concurrent worktree or pointer change",
+                2,
+            ));
+        }
+        Ok(())
+    };
+    if opts.action == "release" {
+        let ptr = previous.as_ref().expect("validated current");
+        let (saved, st) = old.as_ref().expect("validated checkpoint");
+        revalidate()?;
+        record_lifecycle_release(
+            &layout.runs_dir.join(&ptr.id),
+            namespace,
+            &wt,
+            ptr,
+            saved,
+            st,
+            reason,
+        )?;
+        revalidate()?;
+        remove_stale_pointer_file(&layout.current_file, "WORKTREE_LIFECYCLE_FAIL")?;
+        return Ok(format!(
+            "WORKTREE_RELEASED: run={} historical_status={st}",
+            ptr.id
+        ));
+    }
+    let slug = sanitized_slug(opts.slug);
+    if slug.is_empty() {
+        return Err(fail("WORKTREE_LIFECYCLE_FAIL: missing slug", 1));
+    }
+    let base_id = format!("{}-{slug}", current_local_timestamp()?);
+    fs::create_dir_all(&layout.runs_dir)
+        .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: runs: {e}"), 1))?;
+    fs::create_dir_all(&layout.current_dir)
+        .map_err(|e| fail(format!("WORKTREE_LIFECYCLE_FAIL: current: {e}"), 1))?;
+    let (candidate, generation) = allocate_lifecycle_run(&layout, &base_id, &wt, &live, &branch)?;
+    revalidate()?;
+    if let (Some(ptr), Some((saved, st))) = (previous.as_ref(), old.as_ref()) {
+        record_lifecycle_release(
+            &layout.runs_dir.join(&ptr.id),
+            namespace,
+            &wt,
+            ptr,
+            saved,
+            st,
+            reason,
+        )?;
+    }
+    revalidate()?;
+    // The canonical orphan remains explicitly recoverable if publication
+    // fails before this final atomic pointer update.
+    write_current_pointer_generation(&layout, &wt, &candidate, &generation)?;
+    Ok(format!(
+        "WORKTREE_REUSED: run={candidate} previous={}",
+        previous.as_ref().map(|p| p.id.as_str()).unwrap_or("none")
+    ))
+}
 /// Resolves the run directory path (from `current/<wt-key>` or `--run-id`).
 /// When `set_current` is true (requires `--run-id`), adopts the run as the current
 /// worktree's active run after verifying compatibility and confirming no live peer owns it.

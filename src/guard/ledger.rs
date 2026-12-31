@@ -6468,12 +6468,17 @@ pub fn run(
             2,
         ));
     }
-    if matches!(
+    let _owner_locks = if matches!(
         act.as_str(),
         "init" | "update" | "reconcile" | "adapt-capacity"
     ) {
+        let locks =
+            super::paths::acquire_owner_publication_locks(&repo_root, &ledger_full, "LEDGER_FAIL")?;
         check_run_write_target(&repo_root, &ledger_full, RunWriteAccess::OwnerOnly)?;
-    }
+        locks
+    } else {
+        None
+    };
     let ignored = split_path_csv_checked(ignore_dirty_paths, "LEDGER_FAIL", true, None)?;
 
     if matches!(

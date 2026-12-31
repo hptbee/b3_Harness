@@ -4,7 +4,7 @@
 Preflight → Plan → continuous Scope/Build/Verify/Review/Commit → Finalize
 ```
 
-Links: [impl](feature-implementation.md), [resume](references/ship-resume.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
+Links: [impl](feature-implementation.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
 
 ## Roots & hosts
 
@@ -19,9 +19,9 @@ Links: [impl](feature-implementation.md), [resume](references/ship-resume.md), [
 
 ## Input & Preflight
 
-1. `status [<run_id>|--all]`→`list-runs`/`run-check --include-worktrees` (0 edits); empty+no checkpoint→`BLOCKED`.
-2. `resume [<run_id>]` or bare `/b3-ship` (`run_status!=PASS`)→**Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
-3. `new-run`. Record `initial_dirty_paths`; discover checks 1x. Verify failure: run `run_base_sha` checks (`baseline_status: PASS|FAIL(...)|NOT_RUN(verify_green)`). Reuse/write [master-plan.md](references/ship-templates.md). `>=M`/`>=MEDIUM`: `planning` + `specification-engineering` + `simplest-correct`; read-only `b3-planner` preferred for material gaps. `XS`/`S`+`LOW` can skip spec/planner. [Clarify](references/clarification-gate.md); block dirty overlap/unauthorized ops/unasked breaking changes.
+1. Status/no work item: read-only `worktree-lifecycle --action status` + `list-runs`/`run-check --include-worktrees`; no allocate/adopt; empty→BLOCKED.
+2. [Lifecycle](../docs/configuration.md#worktree-reuse) first; same-branch unfinished/resume→**Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
+3. Record `initial_dirty_paths`; discover checks 1x. Verify fail: check `run_base_sha` (`baseline_status: PASS|FAIL(...)|NOT_RUN(verify_green)`). Reuse/write [plan](references/ship-templates.md). `>=M`/`>=MEDIUM`: `planning` + `specification-engineering` + `simplest-correct`; prefer read-only `b3-planner` for material gaps. `XS`/`S`+`LOW` may skip spec/planner. [Clarify](references/clarification-gate.md); block dirty overlap/unauthorized ops/unasked breaking changes.
 
 ## Execution
 

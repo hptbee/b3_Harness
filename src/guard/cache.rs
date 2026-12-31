@@ -1355,6 +1355,11 @@ pub fn run(
         else {
             return Err(fail("CONTEXT_ERROR: invalid cache_path", 1));
         };
+        let _owner_locks = super::paths::acquire_owner_publication_locks(
+            &repo_root,
+            &cache_full,
+            "CONTEXT_ERROR",
+        )?;
         check_run_write_target(&repo_root, &cache_full, RunWriteAccess::OwnerOnly)?;
         let scope_val = scope_id.trim();
         if !is_valid_context_scope_id(scope_val) {
