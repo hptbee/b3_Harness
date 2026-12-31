@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 11
+- version: 12
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -332,7 +332,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - owner: Parent and independent design reviewer. Risk CRITICAL; disposable fixtures only.
 
 ### T024
-- depends_on: [T023]
+- depends_on: [T023,T026]
 - order_after: [T020,T022]
 - scope: src/cli.rs, src/lib.rs, src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, tests/run_intelligence.rs, tests/guard_security_and_behavior.rs, tests/eval_contracts.rs, docs/configuration.md, CHANGELOG.md, research/validation/v2-9-10-worktree-native.md
 - read_only_deps: src/guard/verify.rs, src/git.rs, research/validation/v2-9-10-worktree-design.md
@@ -344,8 +344,20 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 - verification: cargo test --offline --locked --test run_intelligence v2910_worktree
 - owner: Native single integrator and independent architecture/security/concurrency review. Risk CRITICAL; revert code only, retain state.
 
+### T026
+- depends_on: [T023]
+- scope: src/guard/runs.rs, tests/run_intelligence.rs, commands/b3-ship.md, adapters/command-skills/b3-ship/SKILL.md, commands/b3-research-ship.md, adapters/command-skills/b3-research-ship/SKILL.md, scripts/README.md, tests/eval_contracts.rs, research/validation/v2-9-10-worktree-correction.md
+- read_only_deps: src/guard/paths.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, research/validation/v2-9-10-worktree-design.md
+- reqs: REQ17, REQ18, INV1, INV2, INV3, INV7
+- acceptance_criteria:
+  - AC1: Correct the independently reproduced partial managed-pointer defect in existing integrated T024 source at b2e064e. Missing explicit root or generation denies status, release and reuse even with an exact observed damaged token, preserving owner/history and genuine legacy compatibility. Both namespaces; no new operation or policy.
+  - AC2: Align the four existing canonical/adapter frontdoors and native command table with lifecycle status, PREPARED recovery and explicit historical adoption. Static parity/omission controls and strict context.
+  - AC3: Actual RED/GREEN and integrated native controls; fresh independent correction review. T024 existing implementation is historical input, not a prerequisite for correction; its current native acceptance is mandatory after T026. All prior affected task receipts and final gates remain required.
+- verification: cargo test --offline --locked --test run_intelligence v2910_worktree_lifecycle
+- owner: Single integrator and independent architecture/canonical review. Risk HIGH; revert scoped corrections only, retain state/history.
+
 ### T025
-- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024]
+- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024,T026]
 - scope: research/validation/v2-9-10-worktree-reuse.md
 - read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/verify.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, src/config.rs, tests/run_intelligence.rs, tests/review_convergence_acceptance.rs, workflows/ship.md, workflows/research-ship.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-worktree-recovery.md, research/validation/v2-9-10-concurrency-remediation.md, research/validation/v2-9-10-proof-freshness.md, research/validation/v2-9-10-ledger-preflight.md, research/validation/v2-9-10-worktree-design.md, research/validation/v2-9-10-worktree-native.md, docs/roadmap.md, CHANGELOG.md
 - reqs: REQ16, REQ17, REQ18, INV1, INV2, INV3, INV7
@@ -357,7 +369,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 
 ### T018
-- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024,T025]
+- depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024,T025,T026]
 - scope: research/validation/v2-9-10-self-evaluation.md, research/validation/v2-9-10-final-verification.md
 - read_only_deps: research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-before-after.md, research/validation/v2-9-10-worktree-reuse.md, docs/roadmap.md, Cargo.toml, Cargo.lock
 - reqs: REQ15, REQ16, REQ18, INV1, INV2, INV3, INV4, INV5, INV6, INV7
@@ -391,3 +403,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v10: After the actual F05 commit 2ce5b5b, native run-check invalidated T013/T014/T017 on changed real watched paths and transitively revoked T015/T016/T019/T020. Preserve every live watched scope and stale proof; distinguish independent fix serialization (order_after) from genuine consumption (T024 requires reviewed T023 design). T025 and T018 hard depend on every relevant current task, revalidate all affected native receipts before final acceptance. No scope/guard bypass or global requirement/invariant change. Add minimal owner-only publication lock call sites cache/evidence/ledger to T024 because actual source analysis proves release otherwise races admitted writes; preserve native ordering and accounting. T023 baseline references are explicitly immutable historical evidence; existing old reports remain history, consolidated T025 writes only new report to avoid post-proof edits. All current gates and ledger charges remain mandatory.
 
 - v11: Add dedicated substantive T022 preflight and T024 native lifecycle proof reports, plus T025 read dependencies. Actual T022/T024 shared guidance/source watch paths remain unchanged. Native requires current task-commit-bound verification; separate evidence reports prevent gratuitous edits to canonical guidance merely to create a revalidation commit. Keep v10 ordering and hard final gates, all existing verification commands/invariants, historic receipts/charges; revalidate actual invalidated contracts and live scope.
+
+- v12: Fresh independent cumulative review found a managed pointer metadata-loss defect in integrated T024 source and stale existing Ship/Research-Ship frontdoors. Actual disposable RED and scoped GREEN, independent correction plan and patch review. T026 is bounded corrective successor to immutable b2e064e implementation; T024 current acceptance now hard-depends on T026, and T025/T018 require both. Preserve original evidence and live watch sets; no ledger reset, capacity change or future scope.
