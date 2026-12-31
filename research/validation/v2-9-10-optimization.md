@@ -22,3 +22,6 @@ F08/F09 and Worktree Reuse update the shared workflow routes without altering th
 
 ### v12 final tier-contract revalidation
 Actual native full RED exposed over-compressed wording in the on-demand static-analysis reference. Final T021 6498 B correction preserves all lifecycle/equivalence/F01/F08 invariants and unchanged always-on context. Actual 1/1 targeted tier and 1/1 cap/guard controls, independent canonical ACCEPT. Rerun current static suite for changed watched guidance; no new route-level timing or quality claim.
+
+### Formal U15 follow-up
+Independent formal review confirmed that the final small/medium full-PR skip shorthand RC0/no edits was weaker than proof-specific F08 input equivalence. T022 replaced it with RC0 plus §6 input proof at normalized 5200 B unchanged cap; direct prior/current witness and native static38/38 passed. Actual watched strategy changed; current native suite reruns. No measured route or runtime changes or weakened mandatory verification.
