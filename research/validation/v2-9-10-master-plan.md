@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 10
+- version: 11
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -310,7 +310,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T022
 - depends_on: []
 - order_after: [T021]
-- scope: commands/b3-review-loop.md, adapters/command-skills/b3-review-loop/SKILL.md, review-loop/strategy.md, review-loop/spec.md, review-loop/hierarchical.md, workflows/ship.md, tests/eval_contracts.rs, docs/configuration.md
+- scope: commands/b3-review-loop.md, adapters/command-skills/b3-review-loop/SKILL.md, review-loop/strategy.md, review-loop/spec.md, review-loop/hierarchical.md, workflows/ship.md, tests/eval_contracts.rs, docs/configuration.md, research/validation/v2-9-10-ledger-preflight.md
 - read_only_deps: src/guard/ledger.rs
 - reqs: REQ16, INV1, INV3, INV6
 - acceptance_criteria:
@@ -334,7 +334,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T024
 - depends_on: [T023]
 - order_after: [T020,T022]
-- scope: src/cli.rs, src/lib.rs, src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, tests/run_intelligence.rs, tests/guard_security_and_behavior.rs, tests/eval_contracts.rs, docs/configuration.md, CHANGELOG.md
+- scope: src/cli.rs, src/lib.rs, src/guard/runs.rs, src/guard/paths.rs, src/guard/worktree.rs, src/guard/packets.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, workflows/ship.md, workflows/research-ship.md, workflows/references/ship-resume.md, workflows/references/research-ship-resume.md, tests/run_intelligence.rs, tests/guard_security_and_behavior.rs, tests/eval_contracts.rs, docs/configuration.md, CHANGELOG.md, research/validation/v2-9-10-worktree-native.md
 - read_only_deps: src/guard/verify.rs, src/git.rs, research/validation/v2-9-10-worktree-design.md
 - reqs: REQ17, INV1, INV2, INV3, INV7
 - acceptance_criteria:
@@ -347,7 +347,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T025
 - depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024]
 - scope: research/validation/v2-9-10-worktree-reuse.md
-- read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/verify.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, src/config.rs, tests/run_intelligence.rs, tests/review_convergence_acceptance.rs, workflows/ship.md, workflows/research-ship.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-worktree-recovery.md, research/validation/v2-9-10-concurrency-remediation.md, research/validation/v2-9-10-proof-freshness.md, research/validation/v2-9-10-worktree-design.md, docs/roadmap.md, CHANGELOG.md
+- read_only_deps: src/guard/runs.rs, src/guard/paths.rs, src/guard/verify.rs, src/guard/cache.rs, src/guard/evidence.rs, src/guard/ledger.rs, src/config.rs, tests/run_intelligence.rs, tests/review_convergence_acceptance.rs, workflows/ship.md, workflows/research-ship.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-worktree-recovery.md, research/validation/v2-9-10-concurrency-remediation.md, research/validation/v2-9-10-proof-freshness.md, research/validation/v2-9-10-ledger-preflight.md, research/validation/v2-9-10-worktree-design.md, research/validation/v2-9-10-worktree-native.md, docs/roadmap.md, CHANGELOG.md
 - reqs: REQ16, REQ17, REQ18, INV1, INV2, INV3, INV7
 - acceptance_criteria:
   - AC1: Cross-namespace, competing reuse/dispatch/verify, interruption, release idempotency and wrong/ambiguous branch, rename/delete/recreate, sibling independence; loser cannot overwrite winner; compare state and evidence.
@@ -389,3 +389,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v9: Owner-approved Wave 13-17 continuation, F05-F09/Worktree Reuse, REQ16-18/INV7, T019-T025, T018 pending dependent on T025. Preserve historical evidence and charges; revalidate actual affected contracts, no reset or cap changes. Exact receipt mandatory.
 
 - v10: After the actual F05 commit 2ce5b5b, native run-check invalidated T013/T014/T017 on changed real watched paths and transitively revoked T015/T016/T019/T020. Preserve every live watched scope and stale proof; distinguish independent fix serialization (order_after) from genuine consumption (T024 requires reviewed T023 design). T025 and T018 hard depend on every relevant current task, revalidate all affected native receipts before final acceptance. No scope/guard bypass or global requirement/invariant change. Add minimal owner-only publication lock call sites cache/evidence/ledger to T024 because actual source analysis proves release otherwise races admitted writes; preserve native ordering and accounting. T023 baseline references are explicitly immutable historical evidence; existing old reports remain history, consolidated T025 writes only new report to avoid post-proof edits. All current gates and ledger charges remain mandatory.
+
+- v11: Add dedicated substantive T022 preflight and T024 native lifecycle proof reports, plus T025 read dependencies. Actual T022/T024 shared guidance/source watch paths remain unchanged. Native requires current task-commit-bound verification; separate evidence reports prevent gratuitous edits to canonical guidance merely to create a revalidation commit. Keep v10 ordering and hard final gates, all existing verification commands/invariants, historic receipts/charges; revalidate actual invalidated contracts and live scope.
