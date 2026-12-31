@@ -27,3 +27,6 @@ The prior reconciliation evidence remains separately identified. Independent cur
 
 ### F05 delta revalidation (v10)
 The integrated F05 change affects configuration locking and adds a test-only native ledger contention control; the previous report boundary and conservative review invalidation remain unchanged. Rerun the actual reconciliation selector for the changed watched ledger source; keep original v9 receipt separate.
+
+### Worktree lifecycle delta revalidation (v11)
+Owner-only publication now uses lifecycle admission locks; existing reconciliation, receipt distinction, charge/approval policy and conservative material invalidation preserved. Independent scoped review ACCEPT. Rerun actual current native reconciliation selector; do not infer completion from same-tree history or old review.
