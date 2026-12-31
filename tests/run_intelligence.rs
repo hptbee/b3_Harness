@@ -25242,3 +25242,135 @@ fn v2910_worktree_lifecycle_pass_idle_and_dispatch_reuse_race() {
         );
     }
 }
+
+#[test]
+fn v2910_worktree_lifecycle_genuine_legacy_pointer_transition() {
+    for (reuse, interrupted, root_bearing) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let h = RunHarness::new("v2910-old-pointer", "ship");
+        let root = h.repo_str();
+        let branch = RunHarness::branch_for(&h.repo);
+        let head = h.head_sha();
+        h.write_plan(S28_ONE_TASK_PLAN);
+        h.write_progress(&format!(
+            "{}{}",
+            h.progress_header(&head, "1"),
+            pending_row("T001", &root, &head, "src/t1.rs", "none")
+        ));
+        let pointer = fs::read_dir(
+            h.run_dir
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("current"),
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+        let current_raw = fs::read_to_string(&pointer).unwrap();
+        let root_record = current_raw
+            .lines()
+            .find(|line| line.starts_with("worktree_root="))
+            .unwrap();
+        let old = if root_bearing {
+            format!("{}\n{root_record}\n", h.run_id)
+        } else {
+            format!("{}\n", h.run_id)
+        };
+        write_lf(&pointer, &old);
+        let token = b3::fs::sha256_bytes_hex(old.as_bytes());
+        let status = || {
+            h.b3(&[
+                "guard",
+                "worktree-lifecycle",
+                "--repo-root",
+                &root,
+                "--action",
+                "status",
+            ])
+        };
+        let transition = || {
+            h.b3(&[
+                "guard",
+                "worktree-lifecycle",
+                "--repo-root",
+                &root,
+                "--action",
+                if reuse { "reuse" } else { "release" },
+                "--run-id",
+                &h.run_id,
+                "--expected-token",
+                &token,
+                "--expected-head",
+                &head,
+                "--expected-branch",
+                &branch,
+                "--reason",
+                "legacy fixture",
+                "--slug",
+                "next",
+            ])
+        };
+        if interrupted {
+            // Disposable crash witness: durable exact old token before record publication.
+            let lifecycle = h.run_dir.join(".worktree-lifecycle");
+            fs::create_dir(&lifecycle).unwrap();
+            write_lf(
+                &lifecycle.join(".origin"),
+                &format!("legacy-pending:{token}\n"),
+            );
+            if reuse {
+                write_lf(&lifecycle.join(format!("release-{token}")), &format!("schema=b3-worktree-release-v1\nnamespace=ship\nrun_id={}\nworktree_root={}\nowner_token={token}\nsaved_branch={branch}\nrun_status=running\nreason=legacy fixture\n", h.run_id, root.replace('\\', "/")));
+                assert!(status().1.contains("transition=PREPARED"));
+            }
+        }
+        assert_eq!(status().0, 0);
+        if interrupted {
+            assert!(status().1.contains("transition=PREPARED"));
+        }
+        let r = transition();
+        assert_eq!(r.0, 0, "legacy reuse={reuse}: {r:?}");
+        assert_ne!(
+            status()
+                .1
+                .lines()
+                .find(|s| s.starts_with("namespace=ship "))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap(),
+            format!("current={}", h.run_id)
+        );
+        if !reuse {
+            assert_eq!(transition().0, 0, "old release retry must be idempotent");
+            let adopted = h.b3(&[
+                "guard",
+                "resolve-run",
+                "--repo-root",
+                &root,
+                "--run-id",
+                &h.run_id,
+                "--set-current",
+            ]);
+            assert_eq!(adopted.0, 0, "{adopted:?}");
+            let modern = fs::read(&pointer).unwrap();
+            write_lf(&pointer, &old);
+            assert_ne!(status().0, 0);
+            assert_ne!(transition().0, 0);
+            assert_eq!(fs::read_to_string(&pointer).unwrap(), old);
+            fs::write(&pointer, modern).unwrap();
+            assert_eq!(status().0, 0);
+        }
+    }
+}

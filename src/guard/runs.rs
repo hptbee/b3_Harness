@@ -357,17 +357,39 @@ fn lifecycle_origin(run_dir: &Path) -> Result<Option<&'static str>, B3Error> {
     )?;
     match raw.as_str() {
         "allocated\n" => Ok(Some("allocated")),
-        "legacy\n" => match fs::symlink_metadata(run_dir.join(ALLOCATION_FILE)) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some("legacy")),
-            _ => Err(fail(
-                "STATE_OWNERSHIP: legacy origin has unexpected allocation anchor",
-                1,
-            )),
-        },
+        v if v == "legacy\n"
+            || v.strip_prefix("legacy-pending:")
+                .and_then(|s| s.strip_suffix('\n'))
+                .is_some_and(is_hex64_lower) =>
+        {
+            match fs::symlink_metadata(run_dir.join(ALLOCATION_FILE)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some("legacy")),
+                _ => Err(fail(
+                    "STATE_OWNERSHIP: legacy origin has unexpected allocation anchor",
+                    1,
+                )),
+            }
+        }
         _ => Err(fail("STATE_OWNERSHIP: malformed managed origin", 1)),
     }
 }
 
+/// Genuine old-format transitions retain the exact pre-publication token so
+/// an interrupted first release can finish but damaged modern epochs cannot.
+fn legacy_pending_token(run_dir: &Path) -> Result<Option<String>, B3Error> {
+    if lifecycle_origin(run_dir)? != Some("legacy") {
+        return Ok(None);
+    }
+    let raw = read_nonlink_file_checked(
+        &run_dir.join(".worktree-lifecycle/.origin"),
+        "managed origin",
+        "STATE_OWNERSHIP",
+    )?;
+    Ok(raw
+        .strip_prefix("legacy-pending:")
+        .and_then(|s| s.strip_suffix('\n'))
+        .map(str::to_string))
+}
 fn lifecycle_history_digest(run_dir: &Path, run_id: &str) -> Result<String, B3Error> {
     let Some(origin) = lifecycle_origin(run_dir)? else {
         return Ok("unmanaged-legacy".into());
@@ -417,6 +439,14 @@ fn lifecycle_history_digest(run_dir: &Path, run_id: &str) -> Result<String, B3Er
         }
         read_release_record(&entry.path(), namespace, run_id, suffix, None)?;
         tokens.push(suffix.to_string());
+    }
+    if let Some(pending) = legacy_pending_token(run_dir)? {
+        if tokens.iter().any(|token| token != &pending) {
+            return Err(fail(
+                "STATE_OWNERSHIP: conflicting legacy pending history",
+                2,
+            ));
+        }
     }
     tokens.sort();
     Ok(sha256_bytes_hex(tokens.join("\n").as_bytes()))
@@ -497,6 +527,12 @@ fn write_current_pointer_generation(
 ) -> Result<(), B3Error> {
     if !is_hex64_lower(generation) {
         return Err(fail("STATE_OWNERSHIP: invalid ownership generation", 1));
+    }
+    let target = layout.runs_dir.join(run_id);
+    if legacy_pending_token(&target)?.is_some() {
+        // Seal old-format compatibility before a modern epoch is issued.
+        // An interrupted publication can retry, but the old token cannot recur.
+        write_atomic_lf(&target.join(".worktree-lifecycle/.origin"), "legacy\n")?;
     }
     let content = format!(
         "{run_id}\nworktree_root={}\ngeneration={generation}\n",
@@ -1309,6 +1345,9 @@ fn inspect_lifecycle_pointer(
     // run-only/root-only pointer by lifecycle status or transitions.
     if is_lifecycle_managed(&layout.runs_dir.join(&p.run_id))?
         && (p.generation.is_none() || p.worktree_root.is_none())
+        && !(p.generation.is_none()
+            && legacy_pending_token(&layout.runs_dir.join(&p.run_id))?.as_deref()
+                == Some(p.token.as_str()))
     {
         return Err(fail(
             "WORKTREE_LIFECYCLE_FAIL: malformed managed current identity",
@@ -1421,7 +1460,8 @@ fn validate_lifecycle_checkpoint(
         )
         || !same_repo
         || !same_home
-        || (!pointer.explicit_root && !root_matches)
+        || ((!pointer.explicit_root || (pointer.generation.is_none() && !pointer.token.is_empty()))
+            && !root_matches)
     {
         return Err(fail(
             "WORKTREE_LIFECYCLE_FAIL: saved checkpoint identity missing or incompatible",
@@ -1827,7 +1867,12 @@ fn record_lifecycle_release(
     run_status: &str,
     reason: &str,
 ) -> Result<(), B3Error> {
-    let dir = lifecycle_record_dir(run_dir, "legacy")?;
+    let new_origin = if pointer.generation.is_none() {
+        format!("legacy-pending:{}", pointer.token)
+    } else {
+        "legacy".into()
+    };
+    let dir = lifecycle_record_dir(run_dir, &new_origin)?;
     let path = dir.join(format!("release-{}", pointer.token));
     let record = format!("schema=b3-worktree-release-v1\nnamespace={namespace}\nrun_id={}\nworktree_root={}\nowner_token={}\nsaved_branch={saved_branch}\nrun_status={run_status}\nreason={reason}\n",
         pointer.id,exact_worker_root_path(&wt.to_string_lossy()), pointer.token);
@@ -1903,7 +1948,15 @@ pub fn worktree_lifecycle(opts: &WorktreeLifecycleOptions<'_>) -> Result<String,
                         read_release_record(&marker, ns, &ptr.id, &ptr.token, Some(&wt))?;
                         "PREPARED"
                     }
-                    Err(e) if e.kind() == ErrorKind::NotFound => "NONE",
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        if legacy_pending_token(&l.runs_dir.join(&ptr.id))?.as_deref()
+                            == Some(ptr.token.as_str())
+                        {
+                            "PREPARED"
+                        } else {
+                            "NONE"
+                        }
+                    }
                     Err(e) => {
                         return Err(fail(format!("WORKTREE_LIFECYCLE_FAIL: transition: {e}"), 1))
                     }

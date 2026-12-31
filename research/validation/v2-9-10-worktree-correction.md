@@ -38,3 +38,30 @@ integrated native lifecycle testing, static contracts and strict context; T024
 must subsequently revalidate its complete original obligations, followed by T025
 and exact committed T018. No ledger, historical charge, ownership state, release
 policy or version was changed to obtain acceptance.
+
+## Legacy transition compatibility — independent follow-up
+
+Fresh security review of first integrated correction 6164232 identified a
+real legacy compatibility regression: after first release creates a lifecycle
+origin, revalidation rejects a genuine generation-less pointer. The released
+v2.9.9 pointer format contains a run identifier and explicit root but no
+generation. Disposable RED reproduced release RC2 after origin creation
+(0/1, 1.77 s), without modifying actual campaign state.
+
+The final narrow correction binds the exact genuine old token to a pending
+legacy origin, validates expected history/root, reports PREPARED during
+interruption, and seals that origin before publication of a modern epoch.
+It preserves denial of missing managed metadata and subsequent old-token
+replay. The independently reviewed production patch passed the five affected
+lifecycle selectors (5/5, 45.12 s). A final expanded exact selector (1/1,
+17.69 s) covers eight actual scenarios spanning run-ID-only and the actual
+v2.9.9 root-bearing formats, normal release/reuse, both interruption stages,
+idempotence and historical pointer replay denial after re-adoption.
+
+Independent security and architecture ACCEPT the production patch; final
+both-format test expansion independently verified production-identical and
+no weakened assertions. Final patch SHA-256
+BD2AD93DC8FFD0F12EE35A6C3C68FF8A0060C45F9B528F3FC7460AA648AECCE9.
+Earlier T026 receipt and static 38/38 remain historical; next integrated
+native lifecycle receipt verifies this exact scoped source, and T024/T025/T018
+retain their own current mandatory obligations.
