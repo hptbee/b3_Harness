@@ -7337,6 +7337,11 @@ struct VerifyExecutionClaim {
 }
 
 impl VerifyExecutionClaim {
+    fn is_current(&self) -> bool {
+        !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
+            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
+    }
+
     fn acquire(run_dir: &Path, key: &str, root: &Path) -> Result<Self, B3Error> {
         Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key, Some(root))
     }
@@ -7522,12 +7527,38 @@ impl VerifyExecutionClaim {
 
 impl Drop for VerifyExecutionClaim {
     fn drop(&mut self) {
-        if !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
-            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
-        {
+        if self.is_current() {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Recheck the exact reservation cohort acquired at admission, not merely the
+/// current run or attempt identity. Call under the namespace mutation lock
+/// before managed artifact mutation; no claim replacement or recovery occurs.
+fn validate_verify_reservations(
+    managed: bool,
+    coordinated: bool,
+    destinations: Option<&(VerifyExecutionClaim, VerifyExecutionClaim)>,
+    execution: Option<&VerifyExecutionClaim>,
+) -> Result<(), B3Error> {
+    let valid = match (managed, destinations) {
+        (false, None) => !coordinated && execution.is_none(),
+        (true, Some((receipt, log))) => {
+            coordinated == execution.is_some()
+                && receipt.is_current()
+                && log.is_current()
+                && execution.map_or(true, VerifyExecutionClaim::is_current)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: exact verification reservation set changed or is unavailable",
+            1,
+        ));
+    }
+    Ok(())
 }
 
 fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
@@ -8200,7 +8231,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     // Auto-reuse additionally reserves the execution identity before scanning
     // completed evidence. A distinct command/tree may still execute in parallel
     // when its destinations are distinct, but cannot replace an active writer.
-    let (_destination_claims, _execution_claim, coordinated_key) =
+    let (destination_claims, execution_claim, coordinated_key) =
         if let Some(run_dir) = receipt_run.as_deref() {
             let key = if reuse_from.trim() == "auto" {
                 let snapshot = get_tree_fingerprint_snapshot(
@@ -8271,6 +8302,19 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         } else {
             (None, None, None)
         };
+    let coordinated = coordinated_key.is_some();
+    let recheck_reservations = || {
+        validate_verify_reservations(
+            receipt_run.is_some(),
+            coordinated,
+            destination_claims.as_ref(),
+            execution_claim.as_ref(),
+        )
+    };
+    let recheck_reserved_write_targets = || -> Result<bool, B3Error> {
+        recheck_reservations()?;
+        recheck_write_targets()
+    };
 
     // An explicit raw results destination requires fresh execution and
     // the existing path validation/lock below. A completed receipt cannot
@@ -8561,7 +8605,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             };
                             if same_run {
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
-                                recheck_write_targets()?;
+                                recheck_reserved_write_targets()?;
                                 let mut cand_log_file =
                                     match super::paths::open_nonlink_file_unbounded(
                                         &cand_log_full,
@@ -8600,7 +8644,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 // source log inside the destination run so `b3 guard prune` of
                                 // the source run never leaves the destination receipt broken.
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
-                                recheck_write_targets()?;
+                                recheck_reserved_write_targets()?;
                                 check_case_collision(&full_receipt, "receipt")?;
                                 let pre_own = check_dest_receipt_task_id(
                                     &full_receipt,
@@ -8864,11 +8908,15 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             }
                             check_case_collision(&full_receipt, "receipt")?;
                             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                            recheck_reservations()?;
                             write_atomic_lf(&full_receipt, &receipt_body)?;
                             Ok(())
                         })();
                         if let Err(e) = publish_res {
-                            if wrote_cross_run_log && !cross_run_log_existed {
+                            if wrote_cross_run_log
+                                && !cross_run_log_existed
+                                && recheck_reservations().is_ok()
+                            {
                                 rollback_created_log_if_safe(
                                     &full_log,
                                     &full_receipt,
@@ -8879,7 +8927,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         }
                         drop(reuse_ns_lock);
                     } else {
-                        recheck_write_targets()?;
+                        let _ns_lock = acquire_verify_mutation_lock()?;
+                        recheck_reserved_write_targets()?;
                     }
                     let short_tree = &kv["tree_hash"][..12];
                     return Ok((
@@ -8913,7 +8962,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        let has_registered_tasks_pre = recheck_write_targets()?;
+        let has_registered_tasks_pre = recheck_reserved_write_targets()?;
         // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
         // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
         check_case_collision(&full_receipt, "receipt")?;
@@ -9024,6 +9073,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let err_cb_sink = Arc::clone(&err_sink);
 
     if let Some(ref p) = explicit_results_path {
+        let _ns_lock = acquire_verify_mutation_lock()?;
+        recheck_reserved_write_targets()?;
         // Invalidate any pre-existing results file before execution so stale/static files cannot
         // be replayed as proof of the current run.
         match std::fs::symlink_metadata(p) {
@@ -9340,7 +9391,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     }
     let log_disp = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        let has_registered_tasks_now = recheck_write_targets()?;
+        let has_registered_tasks_now = recheck_reserved_write_targets()?;
 
         // Recheck receipt case collision and ownership before writing the sibling log so a rejected
         // destination receipt never clobbers its log file.
@@ -9476,11 +9527,12 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     )?;
                 }
             }
+            recheck_reservations()?;
             write_atomic_lf(&full_receipt, &receipt_body)?;
             Ok(())
         })();
         if let Err(e) = publish_res {
-            if wrote_fresh_log && !log_existed_now {
+            if wrote_fresh_log && !log_existed_now && recheck_reservations().is_ok() {
                 rollback_created_log_if_safe(
                     &full_log,
                     &full_receipt,
@@ -11065,6 +11117,166 @@ mod tests {
         drop(owner);
         assert!(active_verification_claims(&tmp).unwrap().is_empty());
         let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+    }
+
+    #[test]
+    fn v2910_f11_f13_exact_reservation_cohort_rejects_changed_members() {
+        use super::{validate_verify_reservations, VerifyExecutionClaim};
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-exact-reservation-cohort");
+        let receipt = tmp.join("T001.verify");
+        let log = tmp.join("T001.log");
+        let destinations = (
+            VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap(),
+            VerifyExecutionClaim::acquire_destination(&tmp, &log, None, false).unwrap(),
+        );
+        let execution_key = "a".repeat(64);
+        let execution = VerifyExecutionClaim::acquire_with_prefix(
+            &tmp,
+            super::ACTIVE_CLAIM_PREFIX,
+            &execution_key,
+            None,
+        )
+        .unwrap();
+        let validate =
+            |execution| validate_verify_reservations(true, true, Some(&destinations), execution);
+        let reject = |result: Result<(), crate::error::B3Error>| {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err
+                .message
+                .contains("exact verification reservation set changed"));
+        };
+
+        assert!(validate_verify_reservations(false, false, None, None).is_ok());
+        assert!(validate_verify_reservations(true, false, Some(&destinations), None).is_ok());
+        assert!(validate(Some(&execution)).is_ok());
+        reject(validate(None));
+        reject(validate_verify_reservations(true, false, None, None));
+        reject(validate_verify_reservations(
+            false,
+            false,
+            Some(&destinations),
+            None,
+        ));
+        reject(validate_verify_reservations(
+            true,
+            false,
+            Some(&destinations),
+            Some(&execution),
+        ));
+
+        // A valid token in the wrong reserved path is insufficient. Losing
+        // any member fences the whole cohort, even when the other two survive.
+        for (claim, different) in [
+            (&destinations.0, &destinations.1.token),
+            (&destinations.1, &execution.token),
+            (&execution, &destinations.0.token),
+        ] {
+            std::fs::remove_file(&claim.path).unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, different).unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, "malformed").unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, &claim.token).unwrap();
+            assert!(validate(Some(&execution)).is_ok());
+        }
+
+        // This simulates a later writer in a disposable fixture, not a native
+        // recovery operation. Dropping the old reservation must not remove it.
+        std::fs::remove_file(&destinations.0.path).unwrap();
+        let next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+        reject(validate(Some(&execution)));
+        drop(destinations);
+        assert!(next.is_current());
+    }
+
+    #[test]
+    fn v2910_f11_f13_late_publication_preserves_replacement_evidence() {
+        use super::{
+            active_verification_claims, read_ignored_b3_config_entry_with_mode,
+            verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode, VerifyExecutionClaim,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("verify-late-reservation-change");
+        std::fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n.b3/spawned\n").unwrap();
+        write_atomic_lf(&tmp.join("source.txt"), "seed\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "source.txt"]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        write_atomic_lf(&tmp.join(".b3/config.toml"), "[review]\nbugbot = 'off'\n").unwrap();
+        let root = tmp.as_str();
+        let id = crate::guard::runs::new_run(&root, "late-claim", "20261231-0100", "ship").unwrap();
+        let run = crate::guard::runs::resolve_run(&root, &id, "ship", false).unwrap();
+        let receipt = format!("{run}/evidence/late.verify");
+        let log = format!("{receipt}.log");
+        std::fs::create_dir_all(Path::new(&receipt).parent().unwrap()).unwrap();
+        let command = if cfg!(windows) {
+            "Set-Content -LiteralPath '.b3/spawned' 'ran'; Write-Output 'old'; exit 1"
+        } else {
+            "printf ran > .b3/spawned; printf old; exit 1"
+        };
+        let token_dir = TempDirGuard::new("verify-late-reservation-token");
+        let wt_root = crate::guard::paths::checked_wt_root(Path::new(&root)).unwrap();
+        let replacement = VerifyExecutionClaim::acquire_with_prefix(
+            &token_dir,
+            super::DESTINATION_CLAIM_PREFIX,
+            &"a".repeat(64),
+            Some(&wt_root),
+        )
+        .unwrap();
+        let mut reads = 0;
+        let mut replaced_path = None;
+        let mut reader = |repo: &Path, ignored: &[String], mode: IgnoredB3ConfigMode| {
+            reads += 1;
+            let observed = read_ignored_b3_config_entry_with_mode(repo, ignored, mode);
+            if reads == 2 {
+                assert!(tmp.join(".b3/spawned").is_file(), "command has executed");
+                let claims = active_verification_claims(Path::new(&run)).unwrap();
+                assert_eq!(claims.len(), 2);
+                let path = Path::new(&run).join(&claims[0].0);
+                // Test-only interleave in an isolated fixture after the old
+                // command exits; never a supported claim recovery operation.
+                std::fs::write(&path, &replacement.token).unwrap();
+                replaced_path = Some(path);
+                std::fs::write(&receipt, "replacement receipt").unwrap();
+                std::fs::write(&log, "replacement log").unwrap();
+            }
+            observed
+        };
+        let err = verify_run_with_options_with_cfg_reader(
+            &root,
+            command,
+            &receipt,
+            "T001",
+            "full",
+            "",
+            "",
+            "",
+            "",
+            None,
+            &mut reader,
+        )
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(err.code, 1);
+        assert!(err
+            .message
+            .contains("exact verification reservation set changed"));
+        assert_eq!(
+            std::fs::read_to_string(&receipt).unwrap(),
+            "replacement receipt"
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "replacement log");
+        assert_eq!(
+            std::fs::read_to_string(replaced_path.unwrap()).unwrap(),
+            replacement.token
+        );
     }
 
     #[test]

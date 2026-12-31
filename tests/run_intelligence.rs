@@ -13476,6 +13476,33 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     let fp3 = h.task_fp("T003");
     let fp4 = h.task_fp("T004");
 
+    // Create the non-ancestor receipt while this legacy run has no saved
+    // branch checkpoint. Later branch-bound ownership must deny new writes
+    // from this side branch, but the existing receipt still exercises the
+    // independent ancestry consumer invariant.
+    git_in(&h.repo, &["checkout", "-qb", "side-nc", &base_sha]);
+    let _c3_side = h.commit_file("src/t3.rs", "pub fn t3() -> i32 { 3 }\n", "side: T003");
+    let r3_side = h.receipt_path("T003-side");
+    let (vs_c, vs_o, vs_e) = h.b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        &wr,
+        "--task-id",
+        "T003",
+        "--scope",
+        "scoped",
+        "--verify-cmd",
+        "echo ok",
+        "--receipt-path",
+        &r3_side,
+        "--relevant-paths",
+        "src/t3.rs",
+    ]);
+    assert_eq!(vs_c, 0, "{vs_o}\n{vs_e}");
+    git_in(&h.repo, &["checkout", "-q", "main"]);
+    let side_receipt_bytes = fs::read(&r3_side).unwrap();
+
     // 1. Positive: pre-commit scoped (T001) + pre-commit full (T002) -> commit -> run-check -> resume
     //    without recreating or mutating either receipt.
     write_lf(&h.repo.join("src/t1.rs"), "pub fn t1() -> i32 { 1 }\n");
@@ -13605,9 +13632,7 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
     }
 
     // 3. Negative #1: Non-ancestor receipt with identical tree hash on T003 fails ancestry check.
-    git_in(&h.repo, &["checkout", "-qb", "side-nc", &base_sha]);
-    let _c3_side = h.commit_file("src/t3.rs", "pub fn t3() -> i32 { 3 }\n", "side: T003");
-    let r3_side = h.receipt_path("T003-side");
+    git_in(&h.repo, &["checkout", "-q", "side-nc"]);
     let (vs_c, vs_o, vs_e) = h.b3(&[
         "guard",
         "verify-run",
@@ -13624,7 +13649,12 @@ fn s40_f10_precommit_receipt_ancestor_contract_and_exact_commit_boundary() {
         "--relevant-paths",
         "src/t3.rs",
     ]);
-    assert_eq!(vs_c, 0, "{vs_o}\n{vs_e}");
+    assert_eq!(vs_c, 2, "{vs_o}\n{vs_e}");
+    assert!(
+        format!("{vs_o}\n{vs_e}").contains("branch_mismatch(expected=main,actual=side-nc)"),
+        "{vs_o}\n{vs_e}"
+    );
+    assert_eq!(fs::read(&r3_side).unwrap(), side_receipt_bytes);
     git_in(&h.repo, &["checkout", "-q", "main"]);
     let c3 = h.commit_file("src/t3.rs", "pub fn t3() -> i32 { 3 }\n", "feat: T003");
 

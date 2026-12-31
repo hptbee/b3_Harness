@@ -3580,7 +3580,15 @@ pub fn run_dispatch(opts: &RunDispatchOptions<'_>) -> Result<(String, i32), B3Er
     let schema_mode = read_run_schema_mode(&run_dir)?;
     let disp_dir = run_dir.join("dispatches");
     let legacy_disp_path = disp_dir.join(dispatch_filename(tid, aid));
-    check_run_write_target(&wt_root, &legacy_disp_path, RunWriteAccess::OwnerOnly)?;
+    check_run_write_target(&wt_root, &legacy_disp_path, RunWriteAccess::OwnerOnly).map_err(
+        |err| {
+            if err.message.starts_with("STATE_OWNERSHIP:") {
+                fail(format!("DISPATCH_FAIL: {}", err.message), err.code)
+            } else {
+                err
+            }
+        },
+    )?;
 
     if act == "exit" {
         if !opts.host_confirmed {

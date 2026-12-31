@@ -5,6 +5,8 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 ## [Unreleased]
 
+- **Verification and reuse ownership:** Revalidate exact acquired reservation identities under existing native coordination before managed receipt/log mutation and rollback; no recovery mutation or legacy quiescence inference. Reject conflicting prepared Worktree Reuse before canonical allocation in either namespace, preserving state and history.
+
 - **Verification reservation diagnosis:** Read-only native status for an explicit run reports bounded claim identities, validated digests and conservative ownership/destination observations. It never infers liveness or grants recovery; actual native recovery remains incomplete and ambiguous legacy claims stay fail-closed.
 
 - **Ledger planning and proof-gated efficiency:** Optional read-only initial capacity forecast; mandatory applicable preflight for every required ledger, including reuse/resume and drift. Actual spent charges and existing coverage remain authoritative. Reuse matching guard and verification evidence only with proof-specific execution inputs; avoid duplicate work without weakening mandatory gates.
