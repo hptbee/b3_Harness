@@ -1,4 +1,51 @@
-# v2.9.10 Wave 12 - exact final gate and readiness boundary
+# v2.9.10 T018 - exact final gate and readiness boundary
+
+## Current T018 exact-candidate contract — Master Plan v12
+
+The owner-approved F05–F09, worktree lifecycle and T026 corrections extend Wave 6–12 under the existing [Master Plan v12](v2-9-10-master-plan.md). The earlier Wave 12 report is retained below as historical evidence. This document establishes the T018 freeze and reporting contract; it is written before the final immutable commit and cannot itself embed results that depend on its own Git hash.
+
+### Current scoped evidence before freeze
+
+| Area | Observed scope-qualified result (not the final full gate) |
+| --- | --- |
+| Capacity and accounting | [Native forecast](v2-9-10-ledger-capacity-proof.md): read-only hypothetical fresh capacity, explicit cap/defaults and UNKNOWN controls; native accounting and actual resume obligations unchanged. Existing ledger history retained. |
+| F05 concurrency | [Evidence](v2-9-10-concurrency-remediation.md): actual Windows metadata race reproduced, focused corrected config 2/2, deterministic busy negative 1/1, sibling 6/6 and exact existing convergence controls PASS in scoped source evidence. Original exact failures and unconfirmed historical interleavings retained, not silently excluded. |
+| F06 exact revision and F07 platform | Full receipt must target committed immutable candidate, not parent HEAD or staged-only identity. Actual exact consumer positive and parent/identity negative documented after freeze. Linux native requires actual Rust execution, not Node evidence; no environment installation solely to manufacture a PASS. |
+| F08 proof-specific freshness | [Evidence](v2-9-10-proof-freshness.md): actual six verification attempts (four execution/two reuse) under varied config/environment and distinct guard vs native scoped receipt contracts; exact scoped static reinspection accepted. No inferred broader input equivalence. |
+| F09 required-ledger preflight | [Evidence](v2-9-10-ledger-preflight.md): static positive/negative route controls, manual fallback and native arithmetic/config/shared controls; actual spent capacity governing existing ledger, no charge mutation. |
+| T024 lifecycle | [Native source and guidance](v2-9-10-worktree-native.md): explicit status/release/reuse/recover, same branch resume, clean idle reuse, fail-closed owner/namespace/claims and history preservation, no checkout/deletion. Actual current T024 native primary PASS53,141 ms and six supplemental 1/1; T026 correction and independent current review complete. |
+| T026 correction | [Evidence](v2-9-10-worktree-correction.md): original malformed managed pointer RED; follow-up legacy transition RED; independent correction review, five affected lifecycle selectors 5/5 and expanded genuine old-format controls 1/1 on isolated corrected source; frontdoor static omissions rejected and parity retained. Actual current T026 final integrated native proof PASS59,561 ms, independent security/architecture ACCEPT. |
+| T017 replay | [Current matched results](v2-9-10-before-after.md): 65 pairs, 200 scored calls, guard-route mean -45.10% / -48.12%; existing receipt reuse -21.89% and subprocesses 10→5; same-route and forecast/growth mixed, no generalized speed/cost/quality claim. |
+
+The intermediate [recovery observation](v2-9-10-worktree-recovery.md) at 9cc677c found 18 units XXL/CRITICAL, minimum20, fresh illustrative cap47. The actual ledger remained 6/12, six remaining, unchanged bytes and RC2 LEDGER_STALE. This is not the final inventory or a capacity authorization. Reconcile actual final scope through supported native commands; preserve all charges, blockers, historical artifacts and owner restrictions.
+
+All 16 current prerequisites T010-T017/T019-T026 have actual native scoped acceptance and independent dispositions; [T025 consolidated evidence](v2-9-10-worktree-reuse.md) commit d84831a, native integrity receipt SHA256 E747D88CA3A1D4BB3697BAB7128AC4566351AAF53763D9CDFA5FE35ACD64FF44. F05 current eight supplemental target runs 14 passes, F08/F09 current static suites each 38/38, T024 six supplemental exact 1/1 plus original current native primary, T026 final legacy correction and strict context 13,567 B / 0 warnings. The current full T018 and formal ledger are pending, not inferred from these scoped results.
+
+### Immutable candidate and evidence publication method
+
+1. Confirm plan v12 and all mandatory T018 prerequisite receipts/independent dispositions; incorporate the two T018 reports in their authorized scope. Reconcile actual main and release branch, review cumulative diff, validate Markdown/links/context, and commit the complete report/code tree. Confirm clean worktree (including staged state), exact commit SHA and Git tree, actual base/merge base/clean preview and preview tree; if these drift, stop and re-establish the exact candidate.
+2. Freeze the complete committed candidate *before* the full verification receipt. Record exact command, exit code, selected/pass/fail/ignored/filtered counts, elapsed time, platform/toolchain, source/tree and output hashes. Use the existing native task contract `cargo test --offline --locked` with correct repository/run identity and explicit committed-target consumer proof. Require the parent/wrong-revision negative and exact committed-target positive. Scoped receipts, historical full results and the staged-tree result are not interchangeable with this committed receipt.
+3. Complete applicable locked metadata, formatting, release build, Clippy warnings-denied, actual Rust 1.75 MSRV gates, Windows full native, relevant Node replay/fixtures, context/adapter, mechanical/symbol and packaging checks; retain RED/interrupted results separately. Rerun affected checks only, reuse only where the native freshness and applicability contract permits, do not duplicate an equivalent full suite. Actual Linux/macOS status and evidence stay separate; neither a Bash/Node check nor a source build implies native full acceptance.
+4. Obtain fresh cumulative independent review and required specialists, behavioral/cross/final coverage. At exact committed inventory, inspect and reconcile the actual historical ledger, compute its outstanding mandatory obligations and any eligible native proposal, and record gate/merge-policy RCs. No reset, invented charge, silent increase, arbitrary cap, owner exception transfer, or assertion of merge authority.
+5. Publish actual immutable SHA/tree/base/preview, all gate outcomes and remaining blockers in the existing Draft PR #192 description and private checkpoint outside the Git tree. Do not edit tracked reports merely to insert the future SHA or full receipt; if a legitimate fix requires a new commit, freeze again and obtain all invalidated exact proofs. Verify PR readback against actual remote head and retain Draft, no automatic Ready, merge, tag, publish or release.
+
+### Post-freeze fields (record in PR, not predeclared PASS)
+
+| Evidence | Required final handoff value |
+| --- | --- |
+| Identity and scope | Actual committed SHA/tree, current main/merge base, clean preview/tree, live inventory and plan validity |
+| Native Windows full and exact receipt consumer | Actual command/RC/counts/duration/hash, negative and exact committed positive, current receipt freshness |
+| Formatting, Clippy, locked metadata/build, MSRV | Actual applicable exact candidate results and hashes, independent from earlier scoped observations |
+| Node, context, documentation, adapter and packaging | Actual applicable results and hashes, not live host proof |
+| Linux native / macOS native | NOT_VERIFIED at this pre-freeze report unless actual final-candidate execution is separately recorded; no inherited waiver |
+| Representative live IDE / runtime tokens and provider cost | NOT_VERIFIED / UNKNOWN unless observed; no unsupported performance claim |
+| Hosted GitHub Actions | DEFERRED_BY_OWNER; do not activate |
+| Native ledger and merge-policy | Actual unchanged historical accounting, reconciliation/proposal and gate RCs, independent review obligations and blockers; no waiver |
+| Final decision | Separate technical and governance readiness. No READY/PASS declared in advance. PR stays Draft; owner merge/publication decision separate. |
+
+## Historical Wave 12 readiness checkpoint
+
+The following report describes the prior Wave 12 candidate and proof boundaries. All old counts, timings and source identities remain historical, not evidence for the expanded v12 exact committed candidate.
 
 This report freezes the engineering scope before the full candidate verification. Actual final SHA/tree, native full verification receipt/log, review ledger result, merge-policy assessment and remaining blockers are recorded on [Draft PR #192](https://github.com/hptbee/b3_Harness/pull/192) after the candidate becomes immutable. Never confuse a successful scoped or historical check with final release readiness.
 
