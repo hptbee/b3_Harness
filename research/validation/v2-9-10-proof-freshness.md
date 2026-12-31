@@ -14,3 +14,6 @@ Disposable clean fixture Git HEAD 7971d859de5b2332dc972488920d09381d4ab36d, Git 
 ## Correction
 Canonical Ship and Review Loop refer to static-analysis §6 proof. It distinguishes exact guard/lint base/HEAD/tree/scope/options and resolved B3/policy inputs from native verification §1 scope/closure/command/input/consumer freshness (HEAD only when required). Relevant effective sizing/limits/concurrency, Git/index/filesystem/case/worktree/ownership and command/runner/OS/arch/toolchain/version/env/external config/dependencies/cases must be witnessed per proof. Invalid/missing/mismatch reruns affected check without reuse-from; no raw secrets, no generic cache, no widening scope or skipping mandatory gates. Independent review corrected initial overconstraint on all verification HEADs and accepted revised patch. Native static tests assert the exact distinction and reject old blanket tree-only wording. Always-on context unchanged; conditional references within existing caps.
 
+
+### F09 delta revalidation (v11)
+F09 mandatory ledger preflight changes shared Ship/strategy/static test paths, not F08 native input equivalence. Actual focused static-analysis contract selected 1/1 PASS on the integrated F09 candidate; native full static suite is rerun for current scoped task identity, prior receipts retained. This is not a new benchmark or full release proof.
