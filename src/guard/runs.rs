@@ -1858,6 +1858,48 @@ fn read_release_record(
     }
     Ok(raw)
 }
+fn lifecycle_release_record(
+    namespace: &str,
+    wt: &Path,
+    pointer: &LifecyclePointer,
+    saved_branch: &str,
+    run_status: &str,
+    reason: &str,
+) -> String {
+    format!("schema=b3-worktree-release-v1\nnamespace={namespace}\nrun_id={}\nworktree_root={}\nowner_token={}\nsaved_branch={saved_branch}\nrun_status={run_status}\nreason={reason}\n",
+        pointer.id,exact_worker_root_path(&wt.to_string_lossy()), pointer.token)
+}
+
+/// Check an existing prepared intent without creating directories or artifacts.
+/// Both preflight and publication use the same exact record comparison while
+/// the caller holds the existing repository and namespace locks.
+fn existing_lifecycle_release_matches(
+    path: &Path,
+    namespace: &str,
+    wt: &Path,
+    pointer: &LifecyclePointer,
+    record: &str,
+) -> Result<bool, B3Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            if read_release_record(path, namespace, &pointer.id, &pointer.token, Some(wt))?
+                != record
+            {
+                return Err(fail(
+                    "WORKTREE_LIFECYCLE_FAIL: conflicting prepared release record",
+                    2,
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(fail(
+            format!("WORKTREE_LIFECYCLE_FAIL: release record: {e}"),
+            1,
+        )),
+    }
+}
+
 fn record_lifecycle_release(
     run_dir: &Path,
     namespace: &str,
@@ -1874,26 +1916,9 @@ fn record_lifecycle_release(
     };
     let dir = lifecycle_record_dir(run_dir, &new_origin)?;
     let path = dir.join(format!("release-{}", pointer.token));
-    let record = format!("schema=b3-worktree-release-v1\nnamespace={namespace}\nrun_id={}\nworktree_root={}\nowner_token={}\nsaved_branch={saved_branch}\nrun_status={run_status}\nreason={reason}\n",
-        pointer.id,exact_worker_root_path(&wt.to_string_lossy()), pointer.token);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            if read_release_record(&path, namespace, &pointer.id, &pointer.token, Some(wt))?
-                != record
-            {
-                return Err(fail(
-                    "WORKTREE_LIFECYCLE_FAIL: conflicting prepared release record",
-                    2,
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => write_atomic_lf(&path, &record)?,
-        Err(e) => {
-            return Err(fail(
-                format!("WORKTREE_LIFECYCLE_FAIL: release record: {e}"),
-                1,
-            ))
-        }
+    let record = lifecycle_release_record(namespace, wt, pointer, saved_branch, run_status, reason);
+    if !existing_lifecycle_release_matches(&path, namespace, wt, pointer, &record)? {
+        write_atomic_lf(&path, &record)?;
     }
     Ok(())
 }
@@ -2212,6 +2237,19 @@ pub fn worktree_lifecycle(opts: &WorktreeLifecycleOptions<'_>) -> Result<String,
     let slug = sanitized_slug(opts.slug);
     if slug.is_empty() {
         return Err(fail("WORKTREE_LIFECYCLE_FAIL: missing slug", 1));
+    }
+    // Ordinary conflicting retries must be rejected before allocating a
+    // canonical run or even creating its staging directory. The commit path
+    // rechecks the identical record under the same native locks.
+    revalidate()?;
+    if let (Some(ptr), Some((saved, st))) = (previous.as_ref(), old.as_ref()) {
+        let old_run = layout.runs_dir.join(&ptr.id);
+        lifecycle_origin(&old_run)?;
+        let path = old_run
+            .join(".worktree-lifecycle")
+            .join(format!("release-{}", ptr.token));
+        let record = lifecycle_release_record(namespace, &wt, ptr, saved, st, reason);
+        existing_lifecycle_release_matches(&path, namespace, &wt, ptr, &record)?;
     }
     let base_id = format!("{}-{slug}", current_local_timestamp()?);
     fs::create_dir_all(&layout.runs_dir)

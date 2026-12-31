@@ -25499,3 +25499,167 @@ fn v2910_f10_verify_recovery_status_is_read_only() {
         "private malformed token"
     );
 }
+
+fn f14_rejected_prepared_reuse_preserves_managed_state(ns: &str) {
+    fn state_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        fn walk(root: &Path, at: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+            for entry in fs::read_dir(at).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                if entry.file_type().unwrap().is_dir() {
+                    out.push((rel, None));
+                    walk(root, &path, out);
+                } else {
+                    out.push((rel, Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        walk(root, root, &mut entries);
+        entries.sort();
+        entries
+    }
+
+    {
+        let h = RunHarness::new("v2910-f14-rejection", ns);
+        let wt = h.add_worktree("worker-01", "alloc-a");
+        let wr = wt.to_str().unwrap();
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        let call = |args: &[&str]| {
+            let mut prefix = vec![
+                "guard",
+                "worktree-lifecycle",
+                "--repo-root",
+                wr,
+                "--namespace",
+                ns,
+            ];
+            prefix.extend_from_slice(args);
+            h.b3(&prefix)
+        };
+        let status = || call(&["--action", "status"]);
+        let reuse = |id: &str, token: &str, reason: &str| {
+            call(&[
+                "--action",
+                "reuse",
+                "--run-id",
+                id,
+                "--expected-token",
+                token,
+                "--expected-head",
+                &head,
+                "--expected-branch",
+                "alloc-a",
+                "--slug",
+                "f14",
+                "--reason",
+                reason,
+            ])
+        };
+        let field = |raw: &str, key: &str| -> String {
+            let prefix = format!("{key}=");
+            raw.split_whitespace()
+                .find_map(|s| s.strip_prefix(&prefix))
+                .unwrap()
+                .into()
+        };
+        let first = reuse("none", "none", "");
+        assert_eq!(first.0, 0, "{first:?}");
+        let id = field(&first.1, "run");
+        let current = status();
+        assert_eq!(current.0, 0, "{current:?}");
+        let line = current
+            .1
+            .lines()
+            .find(|line| line.starts_with(&format!("namespace={ns} ")))
+            .unwrap();
+        let tok = field(line, "token");
+        assert!(line.contains("run_status=UNINITIALIZED"), "{line}");
+        let resolved = h.b3(&[
+            "guard",
+            "resolve-run",
+            "--repo-root",
+            wr,
+            "--namespace",
+            ns,
+            "--run-id",
+            &id,
+        ]);
+        assert_eq!(resolved.0, 0, "{resolved:?}");
+        let old = PathBuf::from(resolved.1.trim());
+        let ns_dir = old.parent().unwrap().parent().unwrap();
+        let pointer = fs::read_dir(ns_dir.join("current"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                fs::read_to_string(path).is_ok_and(|raw| raw.lines().next() == Some(id.as_str()))
+            })
+            .unwrap();
+        let raw_ptr = fs::read_to_string(&pointer).unwrap();
+        let root = raw_ptr
+            .lines()
+            .find_map(|s| s.strip_prefix("worktree_root="))
+            .unwrap();
+        let record = old
+            .join(".worktree-lifecycle")
+            .join(format!("release-{tok}"));
+        write_lf(&record,&format!("schema=b3-worktree-release-v1\nnamespace={ns}\nrun_id={id}\nworktree_root={root}\nowner_token={tok}\nsaved_branch=alloc-a\nrun_status=UNINITIALIZED\nreason=prepared fixture\n"));
+        let prepared = status();
+        assert_eq!(prepared.0, 0, "{prepared:?}");
+        assert!(prepared.1.contains("transition=PREPARED"), "{prepared:?}");
+        let before = state_tree(&h.state_dir);
+        for _ in 0..3 {
+            let rejected = reuse(&id, &tok, "conflicting reason");
+            assert_eq!(rejected.0, 2, "{rejected:?}");
+            assert!(
+                format!("{} {}", rejected.1, rejected.2).contains("conflicting prepared release"),
+                "{rejected:?}"
+            );
+            let after = state_tree(&h.state_dir);
+            assert_eq!(
+                before.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                after.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                "{ns}: rejected reuse added/removed managed entries"
+            );
+            assert_eq!(before, after, "{ns}: rejected reuse modified managed bytes");
+            assert_eq!(status().1, prepared.1, "{ns}: prepared snapshot changed");
+        }
+        // A matching retry is still eligible; concurrent matching requests
+        // using the same old owner token must result in exactly one allocation.
+        let count = fs::read_dir(ns_dir.join("runs")).unwrap().count();
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| reuse(&id, &tok, "prepared fixture"));
+            let b = scope.spawn(|| reuse(&id, &tok, "prepared fixture"));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.0 == 0).count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(
+            fs::read_dir(ns_dir.join("runs")).unwrap().count(),
+            count + 1
+        );
+        assert!(record.is_file());
+        assert_ne!(fs::read_to_string(&pointer).unwrap(), raw_ptr);
+        let after = state_tree(&h.state_dir);
+        assert_ne!(reuse(&id, &tok, "prepared fixture").0, 0);
+        assert_eq!(
+            state_tree(&h.state_dir),
+            after,
+            "{ns}: stale retry mutated state"
+        );
+    }
+}
+
+#[test]
+fn v2910_f14_rejected_prepared_reuse_preserves_managed_state_ship() {
+    f14_rejected_prepared_reuse_preserves_managed_state("ship");
+}
+
+#[test]
+fn v2910_f14_rejected_prepared_reuse_preserves_managed_state_research_ship() {
+    f14_rejected_prepared_reuse_preserves_managed_state("research-ship");
+}
