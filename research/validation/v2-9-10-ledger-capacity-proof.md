@@ -30,3 +30,7 @@ The Worktree Lifecycle delta adds owner-publication locking before existing ledg
 ### Wave 16 v12 scoped revalidation
 
 T026 adds a managed-pointer identity rejection in inspect_lifecycle_pointer: absent generation or worktree root is not treated as a legacy pointer for lifecycle transitions. Reinspection at 6164232 confirms the only new T013 native watched-source delta since the integrated T024 baseline is this ten-line runs.rs guard; ledger forecast arithmetic, inventory/scope inputs, cap and charge accounting, and the exact selector remain unchanged. Fresh v12 native scoped execution is recorded separately. Previous receipts remain historical and this forecast does not confer ownership or authorize ledger mutation.
+
+### Wave 16 v12 legacy-transition revalidation
+
+The actual correction at 001eb0d retains a genuine old-format pointer's exact pre-publication token during interrupted first release; managed stale epochs and incompatible identities are still rejected. The T013 shared native source delta is confined to lifecycle origin/history/checkpoint and release/status handling in runs.rs, with no change to forecast arithmetic, inventory/scope classification, cap or charge policy, or the exact capacity selector. A fresh current native scoped receipt is recorded separately; previous task receipts remain historical and no lifecycle transition or ledger grant is inferred from a forecast.
