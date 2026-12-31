@@ -203,3 +203,7 @@ Start with six anonymized tasks per comparison, one attempt per arm per task (12
 4. Report first-pass and final acceptances against all assigned tasks per arm. Show missing attempts, retries, interventions and matched ties. Include failed attempts in total cost. With zero verified completions the cost per result is undefined. Missing usage stays `UNKNOWN`.
 
 Treat a small pilot as descriptive. If live attempts are unavailable, report only what deterministic replay exercised. The [v2.9.7 pilot](#v297-public-implementation-comparison) did not measure end-to-end review rounds.
+
+### v2.9.10 canonical guidance revalidation (T016)
+
+The Wave 6-12 canonical guidance, role fixtures and release pin evidence remains historical under Master Plan v9. Current revalidation covers the native eval contract suite and declared guidance dependencies; strict native context measurement observed 13,567 bytes and zero warnings, and the exact adapter materialization fixture selected one test and passed. These are static/native checks, not live host validation. F09 (ledger-required preflight routing) remains open for T022; no new Worktree Reuse acceptance is inferred.
