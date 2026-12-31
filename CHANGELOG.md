@@ -3,9 +3,9 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [Unreleased] — v2.9.9 Execution Efficiency & Token Optimization
+## [2.9.9] — Execution Efficiency & Token Optimization (2026-12-30)
 
-Candidate package version 2.9.9; not a published release. Installation remains pinned to the actual published v2.9.8. Final cumulative review, exact-candidate verification, packaging and owner readiness decisions remain separate gates.
+Published [v2.9.9](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) at `edb9a9ce2e2a6c2deac459bf51a638800291db5d` ([PR #184](https://github.com/hptbee/b3_Harness/pull/184)). Exact merged SHA Windows 895/895 and Linux WSL2 908/908 native tests passed; canonical release proof on both platforms, Windows packaging 15/15 and post-publication remote verification 10/10. Windows x64 EXE and SHA256SUMS only; Linux/macOS build from source. macOS NOT_VERIFIED, execution deferred by owner for v2.9.9 only; optional live IDE workflows NOT_VERIFIED. Historical ledger 17/40 retained, native ledger remained BLOCKED; the owner approved a release-specific exception for unavailable native ledger custody and macOS execution. No exception transfers to future campaigns. Hosted Actions DEFERRED_BY_OWNER. Installation remains pinned to published v2.9.9, not the development candidate.
 
 - **Execution and verification:** One native execution reservation for equivalent run-local auto-reuse requests; read-only run-check/resume attention for active or abandoned claims, without PID reclamation or false proof. Preserve exact completed receipt reuse, required-case parser provenance, explicit raw result-file obligations and configuration freshness (including extensionless Cargo configuration).
 - **Review and readiness:** Preserve historical charges and blockers during native ledger continuity, mandatory review and capacity checks. Distinguish local/provider PR readiness observations, optional UNKNOWN CI, and merge authority; no automatic approval or new scheduler.
@@ -14,7 +14,7 @@ Candidate package version 2.9.9; not a published release. Installation remains p
 - **State durability:** Parent-only native snapshots, independently pinned manifest validation, and non-authoritative quarantine recovery of complete verified run subtrees at quiescent boundaries. No overwrite, activation, charge reset or historical approval transfer; original missing lineage remains blocked. See [recovery procedure](research/validation/v2-9-9-t029-state-recovery.md).
 - **Windows junction portability:** Preserve standard native long-path handling when opening the created junction, with existing no-follow access/share flags and cleanup unchanged. Actual long-path RED/GREEN and unchanged ownership control recorded in [junction evidence](research/validation/v2-9-9-junction-long-path.md).
 - **Measured parallel feedback:** A quiet matched four-case Windows review workload reduced median from 8.516 to 5.652 seconds at four versus two threads, with 16/16 parity; retain optional scoped guidance only, not a universal or full-suite speed claim. See [parallel profile](research/validation/v2-9-9-t031-parallel-test-profile.md).
-- Preserve zero Cargo dependencies, Rust MSRV 1.75, 14 slash commands, existing roles and static always-on context. No new release asset, publication or hosted CI claim.
+- Preserve zero Cargo dependencies, Rust MSRV 1.75, 14 slash commands, existing roles and static always-on context. No generalized performance, runtime token or cost savings claim.
 
 ## [2.9.8] — Reliability & Correctness Hotfix (2026-12-29)
 

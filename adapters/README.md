@@ -4,9 +4,9 @@ B3 uses a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `ag
 
 ## Release availability
 
-Use the [v2.9.8 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.8) to choose an installation path. The [release workflow](../.github/workflows/release.yml) lists four build targets. Only **Windows x64** (`x86_64-pc-windows-msvc`) has a published binary for this tag. Keep a matching canonical checkout (`B3_HOME`) for the rules, skills and workflows that `b3 sync` and `b3 install` use. The [v2.9.8 tag](https://github.com/hptbee/b3_Harness/tree/v2.9.8) resolves to `97b3ad1afb6527fdb4062861bf77936067d4a997`. Windows and Linux native verification passed; macOS native remains NOT_VERIFIED (owner-deferred for v2.9.8 only).
+Use the [v2.9.9 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) to choose an installation path. The [release workflow](../.github/workflows/release.yml) lists four build targets. Only **Windows x64** (`x86_64-pc-windows-msvc`) has a published binary for this tag. Keep a matching canonical checkout (`B3_HOME`) for the rules, skills and workflows that `b3 sync` and `b3 install` use. The [v2.9.9 tag](https://github.com/hptbee/b3_Harness/tree/v2.9.9) resolves to `edb9a9ce2e2a6c2deac459bf51a638800291db5d`. Windows and Linux native verification passed; macOS native remains NOT_VERIFIED (owner-deferred for v2.9.9 only).
 
-- **Windows x64** — from the root of the v2.9.8 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.8`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.8`.
+- **Windows x64** — from the root of the v2.9.9 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.9`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.9`.
 - **Linux and macOS** — use the source build below. Choose a download only when the release provides your native target. Stop on a failed checksum or version check.
 - **Offline** — pre-stage a trusted native build with the matching canonical checkout, or use a [verified offline bundle](#upgrade-rollback-binarycanonical-compatibility--offlineauthenticated-distribution) for the target.
 
@@ -16,7 +16,7 @@ Run this Bash block during provisioning with Git and a trusted Rust/Cargo toolch
 
 ```bash
 set -euo pipefail
-export B3_VERSION=v2.9.8
+export B3_VERSION=v2.9.9
 export B3_HOME="$HOME/.local/share/b3_Harness-$B3_VERSION"
 mkdir -p "$(dirname "$B3_HOME")"
 if [ ! -e "$B3_HOME" ]; then
@@ -26,7 +26,7 @@ fi
 head=$(git -C "$B3_HOME" rev-parse HEAD)
 tag=$(git -C "$B3_HOME" rev-parse "refs/tags/$B3_VERSION^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
-if [ "$head" != "$tag" ] || [ "$head" != "97b3ad1afb6527fdb4062861bf77936067d4a997" ] || [ -n "$source_status" ]; then
+if [ "$head" != "$tag" ] || [ "$head" != "edb9a9ce2e2a6c2deac459bf51a638800291db5d" ] || [ -n "$source_status" ]; then
   echo "Expected a clean checkout of the pinned release. Use a fresh directory." >&2
   exit 1
 fi

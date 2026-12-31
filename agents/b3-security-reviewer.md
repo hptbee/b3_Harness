@@ -1,6 +1,6 @@
 ---
 name: b3-security-reviewer
-description: Independent security review of a defined change. Use for auth, authz, tokens, trust boundaries, or OWASP API risks. Reports only; does not implement fixes unless the user merged roles.
+description: Independent security review of a defined change. Use for auth, authz, tokens, trust boundaries, or OWASP API risks. Reports only; never implements fixes.
 model: inherit
 readonly: true
 tools: Read, Glob, Grep

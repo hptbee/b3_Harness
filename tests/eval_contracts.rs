@@ -607,11 +607,37 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) + 6 (v2.9.3 PR B.1) = 473.
+    // Security-role activation designs must retain all three boundaries.
+    // These are static checks, not proof of live agent behavior.
+    let security_role = fs::read_to_string(root.join("agents/b3-security-reviewer.md"))
+        .expect("read security reviewer role");
+    assert!(security_role.contains("readonly: true"));
+    assert!(security_role.contains("tools: Read, Glob, Grep"));
+    assert!(security_role.contains("Reports only; never implements fixes."));
+    assert!(security_role.contains("**Read-only.**"));
+    for (rel, bucket) in [
+        ("should-trigger/auth-boundary-diff.yaml", "should-trigger"),
+        ("should-not-trigger/copy-only.yaml", "should-not-trigger"),
+        ("near-miss/fix-in-review.yaml", "near-miss"),
+    ] {
+        let raw = fs::read_to_string(evals_dir.join("agents/b3-security-reviewer").join(rel))
+            .expect("read security reviewer fixture");
+        let fields = parse_eval_yaml_scalars(&raw).expect("parse security reviewer fixture");
+        assert_eq!(
+            fields.get("artifact").map(String::as_str),
+            Some("agents/b3-security-reviewer.md")
+        );
+        assert_eq!(
+            fields.get("expected_bucket").map(String::as_str),
+            Some(bucket)
+        );
+    }
+
+    // 473 prior fixtures + 3 (v2.9.10 security reviewer boundaries) = 476.
     assert_eq!(
         yaml_files.len(),
-        473,
-        "expected 473 eval fixtures, found {}",
+        476,
+        "expected 476 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1437,16 +1463,16 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`473` YAML")
+        evals_readme.contains("`476` YAML")
             && evals_readme.contains("| `skills/` | 222 |")
-            && evals_readme.contains("| `agents/` | 15 |")
+            && evals_readme.contains("| `agents/` | 18 |")
             && evals_readme.contains("| `workflows/ship/` | 76 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 473 total / 222 skills / 15 agents / 76 workflows/ship"
+        "evals/README.md inventory out of sync with 476 total / 222 skills / 18 agents / 76 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.

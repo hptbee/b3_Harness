@@ -50,18 +50,18 @@ From the product root in the same shell, attach the adapter. Set `B3_STATE_DIR` 
 ```bash
 set -euo pipefail
 export B3_STATE_DIR="${B3_STATE_DIR:-$HOME/.b3/state}"
-[ "${B3_VERSION:-}" = "v2.9.8" ]
+[ "${B3_VERSION:-}" = "v2.9.9" ]
 : "${B3_HOME:?Set B3_HOME to the clean pinned canonical checkout}"
 repo_root=$(git -C "$B3_HOME" rev-parse --show-toplevel)
 [ "$(cd "$B3_HOME" && pwd -P)" = "$(cd "$repo_root" && pwd -P)" ]
 head=$(git -C "$B3_HOME" rev-parse HEAD)
-tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.8^{commit}")
+tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.9^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
 [ "$head" = "$tag" ]
-[ "$head" = "97b3ad1afb6527fdb4062861bf77936067d4a997" ]
+[ "$head" = "edb9a9ce2e2a6c2deac459bf51a638800291db5d" ]
 [ -z "$source_status" ]
 version=$(b3 --version)
-[ "$version" = "b3 2.9.8" ]
+[ "$version" = "b3 2.9.9" ]
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host codex
 ```
 
@@ -84,7 +84,7 @@ Restore the same `PATH`, `B3_VERSION`, `B3_HOME` and `B3_STATE_DIR` in the execu
 
 ### Codex Cloud smoke test
 
-1. Repeat provisioning and attachment in a disposable product checkout. For v2.9.8, expect `b3 --version` to print `b3 2.9.8` and confirm `.agents/skills/b3-ship/SKILL.md` exists.
+1. Repeat provisioning and attachment in a disposable product checkout. For v2.9.9, expect `b3 --version` to print `b3 2.9.9` and confirm `.agents/skills/b3-ship/SKILL.md` exists.
 2. Negative control: with an isolated `B3_STATE_DIR`, run `b3 config validate` and `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`. Immediately run `b3 guard run-check --repo-root . --namespace ship --resume-packet`; expect RC1 with `RUN_CHECK_FAIL: missing plan file`. This empty run is not a resumable Ship session. Positive control: in a separate fresh isolated state directory, run an actual small Ship session that persists its plan and progress, then resume that same run (same state directory, repository, product and B3 identities); validate the packet and record the actual result. If state persistence or host execution is unavailable, report NOT_VERIFIED.
 3. Separately ask Codex to invoke `$b3-plan` on a small read-only task and confirm `AGENTS.md` + `.agents/skills/` activate cleanly without `HIGH`/`CRITICAL` `PASS` fabrication if single-agent (`SINGLE_AGENT_LIMIT`). A standalone plan request does not materialize the preceding empty Ship run.
 4. Record observed results under `research/validation/`.

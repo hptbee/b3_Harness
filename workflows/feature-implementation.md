@@ -17,7 +17,7 @@ Scope → Plan → Build → Verify → Review → Fix → Verify → Commit
 | Fix / Verify | Fix root causes, add regression tests, resolve confirmed blockers, re-verify affected closure (broaden on unproven closure/cross-boundary/CI); retain fresh evidence when clean+unchanged (max 2 rounds) |
 | Commit | Commit each completed, verified unit at the earliest safe opportunity (never commit in a shared worktree while peer writers remain active; no quotas/auto-push/merge); across multiple units, cumulative final review checks cross-cutting issues without repeating review of unchanged verified work |
 
-Independent multi-iteration loop: `commands/b3-review-loop.md` → `review-loop/strategy.md`. `/b3-implement` uses the one-pass review here and does not start the review loop.
+Independent multi-iteration loop: `commands/b3-review-loop.md` → `review-loop/strategy.md`. `/b3-implement` routes directly through `problem-solving` with applicable fast-path gates, not another workflow pass; consult this table only for gate disambiguation and never start the review loop implicitly.
 
 [`ship.md`](ship.md) reuses `Scope`, `Plan`, `Build`, and `Verify` with Just-in-Time `Scope` + `Gate` (Implementation Readiness Gate). Post-code review is risk-tiered: 1 fresh `b3-reviewer` pass **only** on `inline` + `XS`/`S` + `LOW`-risk tasks (escalating to the loop on any confirmed blocker); full `review-loop` on `>=M`, `>=MEDIUM` risk, `notes`/`detailed` tasks, and `Finalize`. Ready tasks continue without stopping between Gate and Build or between tasks.
 
