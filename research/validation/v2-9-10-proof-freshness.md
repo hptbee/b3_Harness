@@ -17,3 +17,7 @@ Canonical Ship and Review Loop refer to static-analysis §6 proof. It distinguis
 
 ### F09 delta revalidation (v11)
 F09 mandatory ledger preflight changes shared Ship/strategy/static test paths, not F08 native input equivalence. Actual focused static-analysis contract selected 1/1 PASS on the integrated F09 candidate; native full static suite is rerun for current scoped task identity, prior receipts retained. This is not a new benchmark or full release proof.
+
+### v12 current F08 proof-specific reinspection
+
+Independent current canonical reinspection at 001eb0d ACCEPT: four T026 frontdoor route changes preserve exact guard/lint input obligations versus native verification scope/freshness. No new effective-config or verification algorithm change. The earlier same-Git-tree configuration/host/environment witness remains its own historical controlled evidence. The current T017 benchmark replay verifies changed-command/shared/source, failed/missing and scope-direction freshness controls with actual RC/exec outcomes; 20 scored receipt hashes and seven control receipt hashes independently matched. No generic cached proof or new approval claim. The exact current native static suite receipt revalidates this scoped guidance and source identities.
