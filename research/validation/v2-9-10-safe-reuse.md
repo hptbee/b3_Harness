@@ -24,3 +24,6 @@ Wave 6 final T012 native precommit selector initially failed three fixture cases
 
 ### Wave 13 revalidation boundary
 The prior reconciliation evidence remains separately identified. Independent current review accepted conservative material-review invalidation and the distinction between receipt reuse and authorization. Current native reconciliation selectors are rerun under v9; new cross-run worktree reuse and F08 input equivalence remain distinct open obligations, never inferred from this historical same-tree result.
+
+### F05 delta revalidation (v10)
+The integrated F05 change affects configuration locking and adds a test-only native ledger contention control; the previous report boundary and conservative review invalidation remain unchanged. Rerun the actual reconciliation selector for the changed watched ledger source; keep original v9 receipt separate.
