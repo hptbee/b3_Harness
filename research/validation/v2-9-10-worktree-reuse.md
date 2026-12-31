@@ -77,3 +77,16 @@ Exact failed full receipt retained (538P/1F, 449151ms), canonical root cause and
 - T021 duration_ms=57762 SHA256 9C64D5FE2CF0CDC6D5772F989C6901D71AC95BFD304883235B7B9298972E7D19
 
 Owner explicitly authorized native exact cap47 from the prior frozen scope; actual adapt-capacity RC0 preserved six historical charges, remaining41, no gate acceptance. Reconcile the next committed exact candidate without additional increase. Final exact T018 still pending.
+
+### Formal review findings after corrected 67a8682 candidate
+
+Actual independent U05–U10/U12–U14/U16–U22 except U15 and U11 had no confirmed blocking findings at exact 67a8682; U15 MEDIUM final gate proof-input shortcut, U11 LOW missing explicit clean lifecycle mutation. Actual bounded T022 correction 7c1da5a, independent delta ACCEPT, strategy5200B and clean requirement. T024 Unreleased complete at356ea8c, source/tests unchanged, current native scoped proof. All actual affected proofs revalidated:
+
+- T015 duration_ms=57932 SHA256 48EBE36397C7869856CC9C80420698C9E7915127C156B6978D813904C385687B
+- T016 duration_ms=58026 SHA256 67E0CBB47A47711C6196C492E78D29CF9295116F44DFC84BDB0AF57C3EFC5CFA
+- T017 duration_ms=209 SHA256 74AE1502AA1D2BDD40CA42A6826087923ECE3E6E2A6E37CC6049F7C48187BED0
+- T021 duration_ms=57466 SHA256 A37BDAA00E1BBD3AA233E44105C71EB09BE73A9227CF9D9E4D12B2FA9E64200B
+- T022 duration_ms=57934 SHA256 4CBB8A4945685C09FA6DD0D63936943FC189FDE7699FD06276DA13665AB85764
+- T024 duration_ms=55344 SHA256 6B31ABEC05C323A4706F361B99016D8CD15D8C6743BF5526C070392844AE602B
+
+The 67a8682 exact full attempt was interrupted by the parent early upon actionable findings; actual host command terminal RC1, no completed native full receipt/log. Two native bare destination verification claims remain RUNNING_OR_ABANDONED; independent source review confirms no supported inline recovery command in current CLI, retain claims, no manual delete/force/new run. Owner recovery decision pending. Prior actual static unit reviews are historical source evidence only; no formal native charges or approval fabricated without current exact receipt. Actual owner-approved cap47/spent6 preserved; no additional increase. Exact final candidate and mandatory T018 coordination/verification/governance remain blocked until supported recovery or independently authorized technical evidence; no release.
