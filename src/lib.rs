@@ -329,6 +329,21 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     slug: &slug,
                     reason: &reason,
                 })?,
+                GuardSubcommand::VerifyClaimStatus {
+                    repo_root,
+                    namespace,
+                    run_id,
+                    receipt_path,
+                    log_path,
+                } => {
+                    return guard::runs::verification_claim_status(
+                        &repo_root,
+                        &namespace,
+                        &run_id,
+                        &receipt_path,
+                        &log_path,
+                    )
+                }
                 GuardSubcommand::StateBackup {
                     repo_root,
                     namespace,

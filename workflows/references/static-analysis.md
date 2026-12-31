@@ -27,7 +27,7 @@ Parent: one equivalent full execution per repo/rev/tree/cmd/runner/inputs/config
 
 ### Ownership/resume
 
-`VERIFY_RUNNING` RC2 or `verification-coordination:RUNNING_OR_ABANDONED` ≠ liveness/proof. Parent bounded host wait: `run-check --resume-packet`, actual owner terminal result, `verify-check` exact cmd/scope/paths/cases/attempt. Confirmed live RUNNING; unresolved/absent/unproven INCOMPLETE; canceled CANCELED; failed/timeout/input-mutated COMPLETED_FAILED; stale STALE; mismatch INCOMPATIBLE; only exact VALID→COMPLETED_VALID; reuse authorized native receipt only. Disappeared claim ≠ retry permission; no PID/age reclaim; authorized coordinator recovery.
+`VERIFY_RUNNING` RC2 or `verification-coordination:RUNNING_OR_ABANDONED` ≠ liveness/proof. Parent bounded host wait: `run-check --resume-packet`, actual owner terminal result, `verify-check` exact cmd/scope/paths/cases/attempt. Confirmed live RUNNING; unresolved/absent/unproven INCOMPLETE; canceled CANCELED; failed/timeout/input-mutated COMPLETED_FAILED; stale STALE; mismatch INCOMPATIBLE; only exact VALID→COMPLETED_VALID; reuse authorized native receipt only. Disappeared claim ≠ retry permission; no PID/age reclaim; native status only; no recovery.
 
 External parser failure: [diagnostic only](../../scripts/README.md#cargo-log-comparison-diagnostic-only); keep original FAIL/actual child RC/raw logs. Not native proof; no valid receipt→rerun minimum required gate.
 

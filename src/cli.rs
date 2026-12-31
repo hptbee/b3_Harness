@@ -239,6 +239,13 @@ pub enum GuardSubcommand {
         slug: String,
         reason: String,
     },
+    VerifyClaimStatus {
+        repo_root: String,
+        namespace: String,
+        run_id: String,
+        receipt_path: String,
+        log_path: String,
+    },
     StateBackup {
         repo_root: String,
         namespace: String,
@@ -496,6 +503,7 @@ GUARD SUBCOMMANDS:
   state-backup      Snapshot, verify or quarantine terminal idle native run state
   new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
   worktree-lifecycle Inspect, release, or atomically reuse a worktree's run ownership
+  verify-recovery   Read-only verification claim status (recovery unavailable)
   resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N
@@ -1842,6 +1850,31 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 branch,
                 slug,
                 reason,
+            })
+        }
+        "verify-recovery" => {
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut action, mut run_id, mut receipt_path, mut log_path) = Default::default();
+            parse_flags!("VERIFY_RECOVERY_FAIL"; str: {
+                "--repo-root" => repo_root,
+                "--namespace" => namespace,
+                "--action" => action,
+                "--run-id" => run_id,
+                "--receipt-path" => receipt_path,
+                "--log-path" => log_path,
+            });
+            if action != "status" || run_id.trim().is_empty() {
+                return Err(fail(
+                    "VERIFY_RECOVERY_FAIL: only --action status with explicit --run-id is supported; no recovery mutation is available",
+                    1,
+                ));
+            }
+            Ok(GuardSubcommand::VerifyClaimStatus {
+                repo_root,
+                namespace,
+                run_id,
+                receipt_path,
+                log_path,
             })
         }
         "state-backup" => {

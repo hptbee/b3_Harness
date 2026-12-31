@@ -7104,6 +7104,26 @@ pub(crate) fn is_verification_claim_filename(name: &str) -> bool {
     lower.starts_with(ACTIVE_CLAIM_PREFIX) || lower.starts_with(DESTINATION_CLAIM_PREFIX)
 }
 
+/// Parse the same exact lowercase claim names used by native admission.
+fn verification_claim_filename_parts(name: &str) -> Option<(&'static str, &str, Option<&str>)> {
+    let (kind, key) = if let Some(s) = name.strip_prefix(ACTIVE_CLAIM_PREFIX) {
+        ("execution", s)
+    } else {
+        ("destination", name.strip_prefix(DESTINATION_CLAIM_PREFIX)?)
+    };
+    let key = key.strip_suffix(".lock")?;
+    if is_hex64_lower(key) {
+        return Some((kind, key, None));
+    }
+    if kind == "destination" {
+        let (path, attempt) = key.split_once('-')?;
+        if is_hex64_lower(path) && is_hex64_lower(attempt) {
+            return Some((kind, path, Some(attempt)));
+        }
+    }
+    None
+}
+
 fn verification_claim_owner(s: &str) -> Option<Option<&str>> {
     let (token, owner) = if let Some((token, owner)) = s.split_once("\nroot=") {
         if !super::paths::is_safe_abs_worker_root(owner) {
@@ -7173,24 +7193,10 @@ fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3
         let entry = entry.map_err(|_| invalid())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let lower_name = name.to_ascii_lowercase();
-        let prefix = if lower_name.starts_with(ACTIVE_CLAIM_PREFIX) {
-            ACTIVE_CLAIM_PREFIX
-        } else if lower_name.starts_with(DESTINATION_CLAIM_PREFIX) {
-            DESTINATION_CLAIM_PREFIX
-        } else {
+        if !is_verification_claim_filename(&name) {
             continue;
-        };
-        name.strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(".lock"))
-            .filter(|s| {
-                is_hex64_lower(s)
-                    || (prefix == DESTINATION_CLAIM_PREFIX
-                        && s.split_once('-').is_some_and(|(path, attempt)| {
-                            is_hex64_lower(path) && is_hex64_lower(attempt)
-                        }))
-            })
-            .ok_or_else(invalid)?;
+        }
+        verification_claim_filename_parts(&name).ok_or_else(invalid)?;
         if claims.len() >= MAX_CLAIMS {
             return Err(fail(
                 "RUN_CHECK_FAIL: active verification claim limit exceeded",
@@ -7214,6 +7220,112 @@ fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3
     }
     claims.sort_unstable();
     Ok(claims)
+}
+
+/// A read-only diagnostic. An intact token proves reservation bytes, not
+/// process identity, liveness, termination, or authority to reclaim it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerificationClaimObservation {
+    pub(crate) kind: &'static str,
+    pub(crate) identity: String,
+    pub(crate) key: Option<String>,
+    pub(crate) attempt_key: Option<String>,
+    pub(crate) digest: Option<String>,
+    pub(crate) root: Option<String>,
+    pub(crate) reason: &'static str,
+}
+
+pub(crate) fn observe_verification_claims(
+    run_dir: &Path,
+) -> Result<Vec<VerificationClaimObservation>, B3Error> {
+    const MAX_CLAIMS: usize = 4096;
+    if !is_safe_existing_nonlink_dir(run_dir) {
+        return Err(fail("VERIFY_RECOVERY_FAIL: unsafe claim directory", 2));
+    }
+    let entries = std::fs::read_dir(run_dir)
+        .map_err(|_| fail("VERIFY_RECOVERY_FAIL: cannot inspect claim directory", 2))?;
+    let mut observations = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|_| fail("VERIFY_RECOVERY_FAIL: unreadable claim directory entry", 2))?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        if !is_verification_claim_filename(&name) {
+            continue;
+        }
+        if observations.len() >= MAX_CLAIMS {
+            return Err(fail(
+                "VERIFY_RECOVERY_FAIL: claim observation limit exceeded",
+                2,
+            ));
+        }
+        let kind = if name.to_ascii_lowercase().starts_with(ACTIVE_CLAIM_PREFIX) {
+            "execution"
+        } else {
+            "destination"
+        };
+        let mut row = VerificationClaimObservation {
+            kind,
+            identity: format!(
+                "INVALID_NAME_SHA256:{}",
+                sha256_bytes_hex(raw_name.as_encoded_bytes())
+            ),
+            key: None,
+            attempt_key: None,
+            digest: None,
+            root: None,
+            reason: "MALFORMED_FILENAME",
+        };
+        if let Some((_, key, attempt_key)) = verification_claim_filename_parts(&name) {
+            row.identity = name.to_string();
+            row.key = Some(key.to_owned());
+            row.attempt_key = attempt_key.map(str::to_owned);
+            row.reason = "UNSAFE_OR_MALFORMED_TOKEN";
+            let path = entry.path();
+            if !crate::fs::has_reparse_in_path_steps(run_dir, &path) {
+                if let Some(token) = crate::fs::read_small_nonlink_file(&path) {
+                    if let Some(owner) = verification_claim_owner(&token) {
+                        row.digest = Some(sha256_bytes_hex(token.as_bytes()));
+                        row.root = owner.map(str::to_owned);
+                        row.reason = "QUIESCENCE_UNPROVEN";
+                    }
+                }
+            }
+        }
+        observations.push(row);
+    }
+    observations.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
+    Ok(observations)
+}
+
+/// Match only explicit contained receipt/log destinations, using the exact
+/// native reservation identity. No artifact is opened or created.
+pub(crate) fn observation_destination_key(
+    repo_root: &Path,
+    run_dir: &Path,
+    path: &str,
+    purpose: ArtifactPurpose,
+) -> Result<Option<(String, String)>, B3Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || {
+        fail(
+            "VERIFY_RECOVERY_FAIL: invalid destination for selected run",
+            1,
+        )
+    };
+    let (full, _) = resolve_artifact_path(repo_root, path, purpose).ok_or_else(invalid)?;
+    let case_ins = cfg!(any(windows, target_os = "macos"))
+        || crate::git::test_repo_case_insensitive(repo_root);
+    if !is_strict_descendant(&full, run_dir, case_ins) {
+        return Err(invalid());
+    }
+    let display = super::paths::canonical_display_path(&full).replace('\\', "/");
+    Ok(Some((
+        sha256_bytes_hex(display.to_lowercase().as_bytes()),
+        display,
+    )))
 }
 
 /// A fail-closed, per-run execution claim, held through terminal receipt

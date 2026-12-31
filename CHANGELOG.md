@@ -5,6 +5,8 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 ## [Unreleased]
 
+- **Verification reservation diagnosis:** Read-only native status for an explicit run reports bounded claim identities, validated digests and conservative ownership/destination observations. It never infers liveness or grants recovery; actual native recovery remains incomplete and ambiguous legacy claims stay fail-closed.
+
 - **Ledger planning and proof-gated efficiency:** Optional read-only initial capacity forecast; mandatory applicable preflight for every required ledger, including reuse/resume and drift. Actual spent charges and existing coverage remain authoritative. Reuse matching guard and verification evidence only with proof-specific execution inputs; avoid duplicate work without weakening mandatory gates.
 - **Reliability and verification:** Correct Windows optional-directory metadata race while preserving ancestor and lock ownership checks. Require exact committed candidate receipts, distinct applicable platform evidence and exact staged path scope; retain failure history. Final exact acceptance and publication remain separate.
 - **Evidence integrity and guidance:** Distinguish review approval from reusable technical receipts and duplicate work from mandatory revalidation; record actual native route/exit-code evidence, align canonical/adapters and add three static security-reviewer fixtures. No inferred token, cost, live-host or general workflow-quality improvement.

@@ -25374,3 +25374,128 @@ fn v2910_worktree_lifecycle_genuine_legacy_pointer_transition() {
         }
     }
 }
+
+#[test]
+fn v2910_f10_verify_recovery_status_is_read_only() {
+    let h = RunHarness::new("ri-f10-status", "ship");
+    let (other_id, other_dir) =
+        RunHarness::create_run(&h.repo, &h.state_dir, "research-ship", "other");
+    let query = |extra: &[&str]| {
+        let r = h.repo_str();
+        let mut args = vec![
+            "guard",
+            "verify-recovery",
+            "--action",
+            "status",
+            "--namespace",
+            "ship",
+            "--repo-root",
+            &r,
+            "--run-id",
+            &h.run_id,
+        ];
+        args.extend_from_slice(extra);
+        h.b3(&args)
+    };
+    let (rc, out, err) = query(&[]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("NO_CLAIMS_OBSERVED"), "{out}");
+    assert!(
+        out.contains("SELECTED_NAMESPACE_COARSE_NON_ATOMIC"),
+        "{out}"
+    );
+    assert!(out.contains("REPEATED_COARSE_OBSERVATION_ONLY"), "{out}");
+
+    let receipt = h.run_dir.join("evidence").join("status.verify");
+    let receipt_text = receipt.to_string_lossy().replace('\\', "/");
+    let receipt_canon = receipt_text.strip_prefix("//?/").unwrap_or(&receipt_text);
+    let receipt_key = b3::fs::sha256_bytes_hex(receipt_canon.to_lowercase().as_bytes());
+    let execution = h
+        .run_dir
+        .join(format!(".verify-active-{}.lock", "a".repeat(64)));
+    let destination = h.run_dir.join(format!(".verify-dest-{receipt_key}.lock"));
+    let token1 = "b3-verify-active-v1:1:1.1";
+    let token2 = format!("b3-verify-active-v2:1:1.1\nroot={}", h.repo_str());
+    write_lf(&execution, token1);
+    write_lf(&destination, &token2);
+    let (rc, out, err) = query(&["--receipt-path", &receipt_text]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    for expected in [
+        "claims=2",
+        "kind=execution",
+        "kind=destination",
+        "root_relation=MATCHES_CURRENT_PATH",
+        "attempt=UNKNOWN",
+        "ACTIVE_OR_ABANDONED",
+        "BLOCKED_NO_QUIESCENCE_PROOF",
+    ] {
+        assert!(out.contains(expected), "missing {expected}: {out}");
+    }
+    assert!(
+        out.contains(&b3::fs::sha256_bytes_hex(token1.as_bytes())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&b3::fs::sha256_bytes_hex(token2.as_bytes())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("destination={receipt_canon:?}")),
+        "{out}"
+    );
+    assert!(!out.contains("b3-verify-active-v"), "{out}");
+    assert!(!receipt.exists(), "read-only query created destination");
+    assert_eq!(fs::read_to_string(&execution).unwrap(), token1);
+    assert_eq!(fs::read_to_string(&destination).unwrap(), token2);
+
+    let malformed = h.run_dir.join(".verify-active-not-valid.lock");
+    write_lf(&malformed, "private malformed token");
+    let (rc, out, err) = query(&[]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("MALFORMED_FILENAME"), "{out}");
+    assert!(!out.contains("private malformed token"), "{out}");
+    assert!(!out.contains(".verify-active-not-valid.lock"), "{out}");
+    write_lf(&execution, "invalid token");
+    let (rc, out, err) = query(&[]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("UNSAFE_OR_MALFORMED_TOKEN"), "{out}");
+    assert!(!out.contains("invalid token"), "{out}");
+
+    let (rc, out, err) = h.b3(&[
+        "guard",
+        "verify-recovery",
+        "--action",
+        "status",
+        "--namespace",
+        "research-ship",
+        "--repo-root",
+        &h.repo_str(),
+        "--run-id",
+        &other_id,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("NO_CLAIMS_OBSERVED"), "{out}");
+    let other_receipt = other_dir.join("evidence").join("other.verify");
+    let (rc, out, err) = query(&["--receipt-path", &other_receipt.to_string_lossy()]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(!other_receipt.exists());
+    let (rc, out, err) = h.b3(&[
+        "guard",
+        "verify-recovery",
+        "--action",
+        "recover",
+        "--namespace",
+        "ship",
+        "--repo-root",
+        &h.repo_str(),
+        "--run-id",
+        &h.run_id,
+    ]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert_eq!(fs::read_to_string(&execution).unwrap(), "invalid token");
+    assert_eq!(fs::read_to_string(&destination).unwrap(), token2);
+    assert_eq!(
+        fs::read_to_string(&malformed).unwrap(),
+        "private malformed token"
+    );
+}

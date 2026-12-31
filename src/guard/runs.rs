@@ -2564,6 +2564,215 @@ fn resolve_run_target(
     }
 }
 
+/// Observe native claim state without taking a mutation lock or acquiring,
+/// releasing, or recovering a reservation. Repeated observations are only
+/// consistency checks; they cannot establish process quiescence.
+pub fn verification_claim_status(
+    repo_root_raw: &str,
+    namespace: &str,
+    run_id: &str,
+    receipt_path: &str,
+    log_path: &str,
+) -> Result<(String, i32), B3Error> {
+    if run_id.trim().is_empty() {
+        return Err(fail("VERIFY_RECOVERY_FAIL: explicit run id required", 1));
+    }
+    let target = resolve_run_target(
+        repo_root_raw,
+        namespace,
+        run_id,
+        "VERIFY_RECOVERY_FAIL",
+        false,
+        "VERIFY_RECOVERY_FAIL: run not found",
+    )?
+    .expect("required run target");
+    let RunTarget {
+        wt_root,
+        layout,
+        run_id,
+        run_dir,
+    } = target;
+    let (_, repo_key) = resolve_repo_name_and_common_key_for_wt(&wt_root)?;
+    let ns = layout
+        .ns_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| fail("VERIFY_RECOVERY_FAIL: invalid namespace identity", 1))?;
+    let ownership = || {
+        let pointer = match inspect_lifecycle_pointer(&layout, &wt_root) {
+            Ok(p) => p,
+            Err(_) => return "AMBIGUOUS_CURRENT_POINTER",
+        };
+        let own = pointer.as_ref().is_some_and(|p| run_id_eq(&p.id, &run_id));
+        let scan = match scan_current_pointers(
+            &layout.current_dir,
+            &worktree_key_for_wt(&wt_root),
+            &wt_root,
+            "VERIFY_RECOVERY_FAIL",
+        ) {
+            Ok(s) => s,
+            Err(_) => return "AMBIGUOUS_PEER_POINTERS",
+        };
+        let peer = scan.live_peer_ids.contains(&run_id_key(&run_id));
+        match (own, peer) {
+            (true, true) => "AMBIGUOUS_MULTIPLE_POINTERS",
+            (true, false) => "CURRENT_POINTER_OBSERVED",
+            (false, true) => "PEER_POINTER_OBSERVED",
+            (false, false) if scan.stale.iter().any(|s| run_id_eq(&s.run_id, &run_id)) => {
+                "STALE_PEER_POINTER_OBSERVED"
+            }
+            _ => "NO_POINTER_OBSERVED",
+        }
+    };
+    let candidates = || -> Result<Vec<(String, String)>, B3Error> {
+        let mut paths = Vec::new();
+        for (path, purpose) in [
+            (receipt_path, ArtifactPurpose::VerifyReceipt),
+            (log_path, ArtifactPurpose::VerifyLog),
+        ] {
+            if let Some(p) =
+                super::verify::observation_destination_key(&wt_root, &run_dir, path, purpose)?
+            {
+                paths.push(p);
+            }
+        }
+        Ok(paths)
+    };
+    let first_owner = ownership();
+    let first = super::verify::observe_verification_claims(&run_dir);
+    let dispatch = load_dispatch_records(&run_dir);
+    let destinations = candidates()?;
+    let stable = first == super::verify::observe_verification_claims(&run_dir)
+        && first_owner == ownership()
+        && dispatch == load_dispatch_records(&run_dir)
+        && destinations == candidates()?;
+    let mut out = vec![
+        "VERIFY_CLAIMS_STATUS: read-only; no recovery mutation available".to_string(),
+        format!("repo_key_sha256={}", sha256_bytes_hex(repo_key.as_bytes())),
+        format!("namespace={ns}"),
+        format!("run_id={run_id}"),
+        format!("worktree={:?}", display_clean(&wt_root)),
+        format!("ownership={first_owner}"),
+        "ownership_scope=SELECTED_NAMESPACE_COARSE_NON_ATOMIC".into(),
+        format!(
+            "snapshot={}",
+            if stable {
+                "REPEATED_COARSE_OBSERVATION_ONLY"
+            } else {
+                "UNSTABLE"
+            }
+        ),
+    ];
+    if !stable {
+        out.push("state=AMBIGUOUS_CHANGED_DURING_INSPECTION".into());
+        out.push("recovery=BLOCKED".into());
+        return Ok((out.join("\n"), 2));
+    }
+    let rows = match first {
+        Ok(rows) => rows,
+        Err(_) => {
+            out.push("state=MALFORMED_OR_UNREADABLE_CLAIM_DIRECTORY".into());
+            out.push("recovery=BLOCKED".into());
+            return Ok((out.join("\n"), 2));
+        }
+    };
+    out.push(format!("claims={}", rows.len()));
+    let dispatch_valid = dispatch.is_ok();
+    out.push(format!(
+        "dispatch_metadata={}",
+        if dispatch_valid {
+            "VALIDATED"
+        } else {
+            "AMBIGUOUS"
+        }
+    ));
+    for row in &rows {
+        let attempt = row.attempt_key.as_ref().and_then(|key| {
+            let records = dispatch.as_ref().ok()?;
+            let mut matches = records.iter().filter(|r| {
+                r.attempt_seq.is_some()
+                    && run_id_eq(&r.run_id, &run_id)
+                    && sha256_bytes_hex(r.attempt_id.as_bytes()) == *key
+            });
+            let found = matches.next()?;
+            matches.next().is_none().then_some(found)
+        });
+        let dest = row.key.as_ref().and_then(|key| {
+            if row.kind != "destination" {
+                return None;
+            }
+            let mut matches = destinations.iter().filter(|(digest, _)| digest == key);
+            let found = matches.next()?;
+            matches.next().is_none().then_some(found)
+        });
+        // Malformed tokens do not establish an authenticated root, attempt,
+        // or destination binding; expose only valid-name identity and reason.
+        let valid = row.digest.is_some();
+        let root = row.root.as_deref().unwrap_or("UNKNOWN");
+        let relation = if valid
+            && row
+                .root
+                .as_ref()
+                .is_some_and(|r| pointer_wt_matches(r, &wt_root))
+        {
+            "MATCHES_CURRENT_PATH"
+        } else if valid && row.root.is_some() {
+            "OTHER_PATH"
+        } else {
+            "UNKNOWN"
+        };
+        let (attempt_id, attempt_record) = if valid {
+            attempt
+                .map(|r| {
+                    (
+                        r.attempt_id.as_str(),
+                        if r.state.is_active() {
+                            "ACTIVE_RECORD"
+                        } else {
+                            "TERMINAL_RECORD"
+                        },
+                    )
+                })
+                .unwrap_or(("UNKNOWN", "UNKNOWN"))
+        } else {
+            ("UNKNOWN", "UNKNOWN")
+        };
+        let destination = if valid {
+            dest.map(|(_, path)| path.as_str()).unwrap_or("UNKNOWN")
+        } else {
+            "UNKNOWN"
+        };
+        out.push(format!(
+            "claim|kind={}|identity={}|digest={}|root={:?}|root_relation={}|attempt={}|attempt_record={}|destination={:?}|state={}|recovery=BLOCKED|reason={}",
+            row.kind, row.identity, row.digest.as_deref().unwrap_or("UNVALIDATED"), root, relation,
+            attempt_id, attempt_record, destination, if valid { "ACTIVE_OR_ABANDONED" } else { "MALFORMED" }, row.reason,
+        ));
+    }
+    let no_claims = rows.is_empty();
+    let ambiguous = first_owner.starts_with("AMBIGUOUS") || !dispatch_valid;
+    out.push(format!(
+        "state={}",
+        if ambiguous {
+            "AMBIGUOUS"
+        } else if no_claims {
+            "NO_CLAIMS_OBSERVED"
+        } else if rows.iter().any(|r| r.digest.is_none()) {
+            "MALFORMED_OR_AMBIGUOUS"
+        } else {
+            "ACTIVE_OR_ABANDONED"
+        }
+    ));
+    out.push(format!(
+        "recovery={}",
+        if no_claims && !ambiguous {
+            "NOT_APPLICABLE"
+        } else {
+            "BLOCKED_NO_QUIESCENCE_PROOF"
+        }
+    ));
+    Ok((out.join("\n"), if no_claims && !ambiguous { 0 } else { 2 }))
+}
+
 /// Returns active `SHARED_DISJOINT_WRITES` `(task_id, agent_id)` pairs whose `worker_root`
 /// matches `repo_root` across all live `ship` / `research-ship` runs for this repository.
 /// Fails closed on unsafe/corrupt `current/*` pointers, symlinked state dirs, or missing state
