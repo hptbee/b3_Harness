@@ -195,6 +195,8 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 
 **Exit criterion.** Deliver the historical assessment, scoped remediation, matched measurements, independent review and applicable exact-candidate verification; expose remaining technical and governance blockers honestly. Preserve gate strength, unique coverage and default context budget. No new runtime, standing role, persistent cache/telemetry store or unrelated feature.
 
+**Owner-approved Wave 13-17 continuation.** Correct verified F05-F09 (Windows lock concurrency, exact-commit receipt, Linux native availability, alternative-input freshness, ledger preflight), and implement safe native Worktree Reuse in Ship and Research Ship. Preserve branch/run identities, ownership, reservations and evidence; reuse the directory and caches, never inherit approvals. Existing Draft PR #192, exact verification and ledger acceptance mandatory. See [Master Plan](../research/validation/v2-9-10-master-plan.md).
+
 #### v2.9.11 — Developer Experience & Product Integration
 
 | Area | Pilot or change | Evidence for adoption |
