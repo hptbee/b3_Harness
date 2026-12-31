@@ -22,3 +22,7 @@ The earlier native forecast and historical proof are unchanged; independent curr
 ### Wave 14 v10 scoped revalidation
 
 The F05 delta changes config mutation lock handling and adds a ledger test-only busy/IN_FLIGHT control; forecast and historical accounting semantics remain unchanged. Independent reinspection at 07da48d accepted this boundary, and the direct exact initial-ledger-feasibility selector passed 2/2 (RC0, 14.65 s). The v10 native task receipt must be obtained separately; prior v9 evidence remains historical and is not a new cumulative ledger gate.
+
+### Wave 15 v11 scoped revalidation
+
+The Worktree Lifecycle delta adds owner-publication locking before existing ledger mutation authorization; forecast, cap, charge and approval semantics are unchanged. Independent reinspection at b2e064e accepted the scoped boundary, and the current direct initial-ledger-feasibility selector passed 2/2 (RC0, 12.57 s). Native T013 v11 task verification is recorded separately; previous receipts remain historical and no cumulative ledger acceptance is inferred.
