@@ -211,3 +211,7 @@ The Wave 6-12 canonical guidance, role fixtures and release pin evidence remains
 ### v2.9.10 integrated canonical guidance revalidation (Master Plan v11)
 
 F08 now specifies proof-specific freshness, F09 requires preflight on every ledger-required route, and Worktree Lifecycle establishes explicit status/release/reuse for both workflows. Integrated scoped native fixture checks selected 38 eval-contract tests and passed all 38; strict context remained 13,567 bytes with zero warnings, and the current exact adapter materialization fixture passed 1/1. The v11 task receipt is obtained separately. Prior results remain historical; these checks do not establish full candidate, cumulative ledger, or live host acceptance.
+
+### v2.9.10 current frontdoor revalidation (Master Plan v12)
+
+T026 aligns four existing Ship/Research-Ship command and adapter entrypoints with lifecycle status before mutation, PREPARED blocking, read-only status without a work item, and verified explicit adoption. The isolated exact contract rejected five deliberate omissions (one for each frontdoor and the native command table); restoring all content passed, with command/adapter parity retained. The native reference documents status/release/reuse/recover with expected identity and explicit reason or slug as applicable. The integrated static suite passed 38/38 and the existing 14 commands and strict context caps remain unchanged. These recorded controls are static/native evidence, not a live IDE or final-candidate acceptance; the v12 task receipt is generated separately.
