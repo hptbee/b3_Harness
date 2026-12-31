@@ -106,3 +106,6 @@ Subsequent tasks append actual route/exit/evidence history in private continuing
 ### Wave 13 revalidation boundary
 
 Independent review at 6baa716 retained this frozen descriptive cohort, actual trace and staged-path correction; no new causal claim. Native v9 revalidation reruns the existing precommit selector on the current scoped source and report. F08 config/host equivalence remains open for T021 and T025. No historical timing measurement is replaced.
+
+### F08/F09 delta revalidation (v11)
+Static-analysis guidance changed after the prior staged-proof task, so the exact current precommit test selector is rerun. Earlier raw workflow timing, path/whitespace controls and rejected attempts remain historical; no new benchmark claim. Native F08/F09 proof-specific input and capacity preflight obligations are separately recorded.
