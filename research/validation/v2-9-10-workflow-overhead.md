@@ -102,3 +102,7 @@ F04: sanitized command execution trace; prior v3 evidence remains historical, ac
 | [b3-review-loop](../../commands/b3-review-loop.md) | cumulative final candidate not yet frozen | no final review/ledger claim | NOT_APPLICABLE (pending) |
 
 Subsequent tasks append actual route/exit/evidence history in private continuing checkpoint and final report; historical logical commands not retroactively upgraded.
+
+### Wave 13 revalidation boundary
+
+Independent review at 6baa716 retained this frozen descriptive cohort, actual trace and staged-path correction; no new causal claim. Native v9 revalidation reruns the existing precommit selector on the current scoped source and report. F08 config/host equivalence remains open for T021 and T025. No historical timing measurement is replaced.
