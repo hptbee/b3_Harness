@@ -51,3 +51,6 @@ Prioritize initial diagnostic and measured exact route reuse. Actual self-hostin
 
 ### Wave 13 revalidation boundary
 The original 65-pair, 200-scored-invocation measurements remain frozen historical results. Independent v9 review accepted their provenance and limitations; the current document receipt checks integrity only, not a repeat of the benchmark. Worktree Reuse and alternative-input freshness are separately measured under new tasks; no new model/latency or cost claim.
+
+### F05 delta review (v10)
+Source locking and test-only ledger changes do not reinterpret the frozen measured cohort. Current report integrity is reverified against changed watched sources; no new benchmark execution or overhead claim.
