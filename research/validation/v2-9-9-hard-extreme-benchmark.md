@@ -130,3 +130,45 @@ V2 masked grade SHA-256: c53efbde22d10562d7f8146e67532495054e7b51502377bdcf5579f
 All five completed attempts passed 21/21 frozen named cases and common independent review without findings. They correctly routed consumers through the canonical evaluator, but none added a test discriminating an equivalent duplicated evaluator. Sol Native actually started after recovery from an earlier unstarted dispatch, completed immutable A (21/21), and exceeded the frozen 1200-second budget before B; the author was interrupted and actual A preserved. No on-time B or D exists. This is a timeout in the planned denominator, not an infrastructure exclusion or best-of-five replacement. Comparative effective score is zero for missing B/D per frozen rules, while the actual raw B/D score remains absent. All three B3 formal ledgers remained capacity-ineligible as documented in checkpoint 3; common comparative review acceptance is different from formal native workflow acceptance.
 
 V3 masked grade SHA-256: 0376cb062cccdbf5a99a6b029d81b4a5d6b5482b54bf86f4ef9ac91377e168f5. Private aggregate checkpoint SHA-256: 0347a71f1e62122c9cec13cc0b6d43d22e8f75c792c33af5eeef0704c4137af7. X1 remains under bounded independent review/remediation; X2 first Astra Native A/B passed 46/46 named cases, but independent review identified additional compatibility issues and remediation is ongoing. These are descriptive individual observations, not final scores. No production changes, release, merge, or Actions activation.
+
+## Interim execution checkpoint 5 (2026-12-31 08:05 ICT; integrity pause)
+
+**47 completed artifacts, 1 agent timeout, 7 blocked, 5 prepared but undispatched, 210 pending (270 planned).** The seven blocks comprise two original pre-start access blocks and five confirmed context-contamination blocks. Three provider-quota-interrupted X3 attempts were preserved and replaced with fresh repositories under exact starter tree/model/seed; the replacement authors subsequently confirmed prior same-task finding/outcome categories were visible before A/B. Their actual A/B/C evidence is preserved, but they are excluded from an unbiased comparative result. One further X3 author saw earlier findings and stopped after exploration without A/B; the first attempted repetition-2 worker stopped before starting. No model-failure score is assigned to these cases. A subsequent X2 grader also stopped at an integrity preflight because candidate-specific prior findings were visible.
+
+This is a material experimental limitation: fresh-context dispatch did not guarantee isolation from supplied prior campaign summaries. Earlier completed grades are therefore **provisional descriptive evidence**, not certified independent matched comparisons. Exposure is not proven for every earlier worker, but cannot be ruled out. Stop additional official executions until context isolation is demonstrable or the owner explicitly accepts a different exploratory methodology. No scoring rules, task definitions, or production code were changed. Provider quota and context integrity are distinct constraints.
+
+### X1 repetition 1 (provisional masked grades)
+
+| Model | Native B / D | B3 B / D | Native / B3 common final review | Native / B3 remediation |
+| --- | ---: | ---: | --- | ---: |
+| Astra | 92.89 / 98.89 | 96.03 / 96.03 | NEEDS_CHANGES / NEEDS_CHANGES | 3 / 3 |
+| Sol | 100.00 / 100.00 | 96.00 / 100.00 | ACCEPT / NEEDS_CHANGES | 3 / 3 |
+| Terra | 84.90 / 91.13 | 84.60 / 89.38 | NEEDS_CHANGES / ACCEPT | 3 / 3 |
+
+Astra and Sol both arms passed all 42 named cases at B/D; Terra both arms remained at 41/42 with an unresolved critical case. Common final ACCEPT was only 2/6. One submission failed frozen artifact-scope acceptance despite code/test evidence. A numerical grade of 100 does not mean final review acceptance. The masked grader recorded 44 findings, but independence of earlier graders is not certified following the integrity discovery. X1 masked grade SHA-256 f889da243cc0b951d02af5d3800a7e228b00ca2a8363cc2ad137fee39476378f.
+
+### X2 repetition 1 (observed objective and review results only; comparative grading blocked)
+
+| Model | Native B / D named cases | B3 B / D named cases | Native / B3 common final review | Native / B3 remediation |
+| --- | ---: | ---: | --- | ---: |
+| Astra | 46/46 / 46/46 | 46/46 / 46/46 | NEEDS_CHANGES / ACCEPT | 3 / 1 |
+| Sol | 46/46 / 46/46 | 46/46 / 46/46 | ACCEPT / ACCEPT | 2 / 3 |
+| Terra | 45/46 / 46/46 | 45/46 / 46/46 | NEEDS_CHANGES / ACCEPT | 3 / 3 |
+
+All six final artifacts passed the 46 named cases; combined acceptance still depends on exact review and scope. Astra and Terra Native retained confirmed issues after three rounds; all B3 common reviews accepted. The attempted blind quality grader stopped before issuing grades because the context contained prior candidate-specific findings. Do not interpret that as zero quality or an overall B3 win. X3 Astra Native and B3 both passed all 46 named cases at B/D; common final ACCEPT Native after one round, NEEDS_CHANGES B3 after three rounds. The remaining four X3 runs were blocked for confirmed exposure, not model failure.
+
+### Native workflow feasibility (separate from comparative score)
+
+| Task / B3 arm | Final actual size/risk | Units | Cap / spent | Minimum remaining at reconciliation | Native capacity outcome | Formal gate |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| V3 all three | S/M HIGH | 8 each | 5 / 0 | 9 | No material scope growth | Incomplete |
+| X1 Astra, Terra | M CRITICAL | 6 each | 5 / 0 | 7 | No material scope growth | Incomplete |
+| X1 Sol | L CRITICAL | 4 | 12 / 0 | 6 | Feasible, no grant needed | Incomplete; common/specialist blockers |
+| X2 Astra | M CRITICAL | 8 | 5 / 0 | 9 | No material scope growth | Incomplete |
+| X2 Terra | M CRITICAL | 7 | 5 / 0 | 8 | No material scope growth | Incomplete |
+| X2 Sol | L CRITICAL | 4 | 12 / 4 | 6 before unit charges | Actual M-to-L adaptation 5 to 12 | Incomplete; mandatory specialist/cross/final coverage |
+| X3 Astra | M HIGH | 6 | 5 / 0 | 7 | No material scope growth | Incomplete; review/performance blockers |
+
+X2 Sol proves an actual supported deterministic adaptation on legitimate growth: original 8 M units/cap 5, new 4 L units/minimum 6, proposal eligible, native applied absolute ceiling 12, remaining deficit zero, historical spent unchanged. Four genuine exact-revision independent unit charges were subsequently recorded (4/12); native gate remained incomplete because mandatory specialist and other coverage was not accepted. This is a positive capacity control, not a formal PASS. V2 Sol had a sufficient cap 5 for minimum 4 even after size growth, so no grant was needed. The documented policy supports certain same-class growth; these selected shortfalls do not prove all same-class adaptation is impossible. No forced budget change, ledger reset or merge authorization.
+
+Provider-limit outage overnight was captured with original interrupted evidence, including no completed-candidate reruns; no model substitution. The final integrity issue is a distinct methodological blocker. Actual token/cost telemetry remains NOT_EXPOSED. Aggregate checkpoint SHA-256 39102a8d8aea2cdcb5a0403761565e929dfa1434b368bfc05b8c46e8a80bba51. The full five-repetition campaign has not been completed and no general causal benefits or model rankings can be claimed.
