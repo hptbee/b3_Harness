@@ -34,4 +34,4 @@ Raw private result SHA-256: five-case matrix `3c2b8c9b1731703d5b5b1bee1eab884dce
 
 The historical benchmark chronology is partial; the observed shortfall could reflect missed manual steps, unclear operational guidance or authorization constraints. This audit does not establish which occurred in each historical attempt. The current plan-only candidate S/LOW, one unit, final false was ledger-free. Re-evaluate cumulative real candidate before final review.
 
-Native scoped report receipt under Master Plan v3 checks the nonempty staged Markdown diff; substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.
+Native scoped report receipt under Master Plan v3 checked whitespace in the scoped staged Markdown diff; that command alone cannot prove that a change was staged or that the expected path changed. The separate native precommit guard checked staged scope and receipt binding at delivery. Substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.

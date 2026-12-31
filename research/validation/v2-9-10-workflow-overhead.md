@@ -46,4 +46,59 @@ Raw private result hashes SHA-256: `a869e41b7cb085d7bcd75da2cfed84dc1872904c1e2a
 - **INVESTIGATE:** measure host-stage waiting/dispatch and redundant context planning using paired real tasks with equal checks and review. The historical #191 242/472 commands and 610.42/852.65s means are scheduling/coordination-confounded and not a causal baseline.
 - **KEEP:** fail-closed stale/fail/ownership controls, required cross-boundary checks, exact independent cumulative review. No production changes.
 
-Native scoped report receipt under Master Plan v3 checks the nonempty staged Markdown diff; substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.
+Native scoped report receipt under Master Plan v3 checked whitespace in the scoped staged Markdown diff; that command alone cannot prove that a change was staged or that the expected path changed. The separate native precommit guard checked staged scope and receipt binding at delivery. Substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.
+
+## Wave 6 corrections - F02, F03 and F04
+
+F02: Detailed historical instrumentation is descriptive, not causal. Independent source/evidence audit of merged [#189](https://github.com/hptbee/b3_Harness/pull/189), [#190](https://github.com/hptbee/b3_Harness/pull/190), [#191](https://github.com/hptbee/b3_Harness/pull/191) and the initial #192 Ship run delivered these observed figures:
+
+| Observation | Native | B3 | Classification |
+| --- | ---: | ---: | --- |
+| #189 prefreeze commands | 1,568 | 2,717 | mixed; +73.28% B3, individual repeated commands require freshness adjudication |
+| #189 repeated identical argv | 7 | 126 | candidate duplication, not proof of avoidability |
+| #189 test commands | 375 | 571 | required/revalidation/reuse mix UNKNOWN |
+| #189 measured wrapper subprocess ms | 23,821.493 | 29,950.582 | aggregate not host/model waiting |
+| #189 measured test subprocess ms | 20,301.061 | 21,854.812 | measured subprocess only |
+| #189 B3 context resolve calls/output | N/A | 182 / 14,742 bytes | context calls observable, context tokens unknown |
+| #191 matched B commands/repeats | 160 / 33 | 277 / 52 | descriptive, no causal comparison |
+| #191 matched D commands/repeats | 242 / 93 | 472 / 152 | descriptive |
+| #191 D mean elapsed seconds | 610.42 | 852.65 | queue/coordination/grading confounds |
+| #191 bounded remediation rounds | 10 | 12 | review quality and coverage differ |
+
+#190 had invalid worker context exposure and interrupted evidence; no matched causal result. #192 includes native command traces and nine valid historical receipts, but no complete runtime model read, repeated-discovery, dispatch/handoff, reviewer waiting, orchestration or cost telemetry. Record these as UNKNOWN rather than extrapolate subprocess durations or bytes. Required mechanical/precommit/current native gate and independent reviewer are REQUIRED; changed tree, scope, config, command, or required-case proofs are LEGITIMATE_REVALIDATION; exact compatible verification and inventory are REUSABLE; duplicate full diff-scope where current matching inventory already supplies the fields is AVOIDABLE_DUPLICATION, with actual parity/timing witness below. Do not classify all identical argv as avoidable. Rank the measured guard/subprocess opportunities ahead of live overhead hypotheses by observed direct cost; no complete critical-path attribution.
+
+Baseline deterministic route controls (released same binary SHA256 012FFD32313EE4918787B9B9D4B5B6E65D7BD061A9866ECE3C5418E786806C73, independent reviewer executed actual native calls): A diff-scope then review-inventory vs B inventory only when immutable base/target/options and required output fields match. Five paired replications, alternating order for each scenario; all 30 calls RC0.
+
+| Scenario | A ms (five values) | B ms (five values) | Mean A/B | Reduction |
+| --- | --- | --- | --- | --- |
+| M LOW, base 28f4f281 / target f76637b | 254.8784,250.1844,256.3026,241.9871,245.1969 | 124.4603,127.4449,120.8443,124.9810,123.8278 | 249.70988 / 124.31166 | 50.22% |
+| XXL CRITICAL, base 97b3ad1 / target edb9a9c | 484.7763,486.1246,484.1483,469.6360,489.5170 | 251.7984,238.9544,234.7044,236.5247,240.8135 | 482.84044 / 240.55908 | 50.18% |
+
+All five runs per scenario produced exact matching inventory outputs, 13 overlapping size/risk/specialist/verify/final/behavioral fields and identical union of unit paths versus diff review files. CRITICAL case preserves 77 review paths, 9,084 lines, 18 units, lockfile noise, full verification, nine behavioral dimensions, final and architecture/security specialists. L1 specialists come from inventory, not plain diff. Median A/B M 250.1844/124.4603, sample SD 6.1321/2.3740; XXL 484.7763/238.9544, SD 7.66775/6.69917. Across both scenarios command count 20->10; no mechanical, applicable symbol, delta or reviewer gate skipped. This is narrow route wall/command savings on same released binary, not a measured whole workflow or candidate code speedup. Iteration delta with prev-sha is distinct and not replaceable by cumulative inventory.
+
+F03: native disposable Git fixture, frozen installed v2.9.9 executable, direct commands git diff --cached --name-only, git diff --cached --check -- expected.md, b3 guard precommit --allowed-paths expected.md. Actual four controls without modifying the campaign Git index:
+
+| Case | Staged set | Whitespace RC | Native precommit RC |
+| --- | --- | ---: | ---: |
+| Empty | none | 0 | 1 (nothing staged) |
+| Wrong path | wrong.md | 0 | 1 (undeclared staged path) |
+| Valid | expected.md | 0 | 0 |
+| Trailing whitespace | expected.md | 2 | 0 |
+
+Raw fixture results SHA256 BD47E7F59BF4C6AF59C2A9185DC8AB044D49DFE561266AF0CB141CAFE6CCDBCD. Neither check substitutes for the other. For multi-file required scope, compare exact staged path set (not only allowed subset); then whitespace check; native precommit with require-verify-receipt/expected-cmd/relevant-paths binds exact staged snapshot. Existing guard is sufficient; no new enforcement layer or historical receipt fabrication.
+
+F04: sanitized command execution trace; prior v3 evidence remains historical, active continuation has its own exact evidence. All routes execute under the owner-approved outer Ship lifecycle; canonical command definition read alone is not execution.
+
+| Logical command and definition | Route / task | Actual native evidence | Status |
+| --- | --- | --- | --- |
+| [b3-ship](../../commands/b3-ship.md) | old run resume at f76637b, linked plan continuation | resolve-run 0, run-check 1 (9 valid, historical worktree attention); new-run/resolve-run 0 | EXECUTED |
+| [b3-plan](../../commands/b3-plan.md) | T010 v4/v5, independent plan review | plan-check 0; v4-v3 global invalidation; v5-v4 selective pending invalidation; verify-run/precommit 0 on plan amendments | EXECUTED |
+| [b3-audit](../../commands/b3-audit.md) / [b3-research](../../commands/b3-research.md) | F01-F04 read-only, isolated agents | source checks; exact baseline diff/inventory 0, route comparison 30/30 RC0 | EXECUTED |
+| [b3-debug](../../commands/b3-debug.md) | F01/F03 distinguish root cause from symptoms | native T011 verify-run RC1 (child RC101, linker missing, retained), corrected process env RC0 (48028 ms, receipt SHA256 8D984819896AC6C22C5259037E3760D71477B95EEF46AF9010B4861BBCA3DC4A); four native disposable F03 controls above | EXECUTED |
+| [b3-verify](../../commands/b3-verify.md) | T010/T011 | exact receipt/precommit RC0; successful T011 log not exposed; source-selected test count not represented as actual emitted count | EXECUTED |
+| [b3-review](../../commands/b3-review.md) | T010/T011 | independent plan and pre-code accounting review ACCEPT; no formal cumulative native ledger acceptance | EXECUTED |
+| [b3-implement](../../commands/b3-implement.md) | T013 eligible after v5 | check-wave RC0, native dispatch T013#1 recorded; implementation and verification pending this checkpoint | EXECUTED (admission only) |
+| [b3-refactor](../../commands/b3-refactor.md) | no demonstrated structural extraction yet | no invocation or substitute claim | NOT_APPLICABLE |
+| [b3-review-loop](../../commands/b3-review-loop.md) | cumulative final candidate not yet frozen | no final review/ledger claim | NOT_APPLICABLE (pending) |
+
+Subsequent tasks append actual route/exit/evidence history in private continuing checkpoint and final report; historical logical commands not retroactively upgraded.
