@@ -1,19 +1,19 @@
 # Static Analysis/Verification
 
-Load **only when** analysis/verify/auto-fix/review/refactor/audit/impl; skip pure plan/research/PR reply/comment. Heavy→`WORKFLOW_ONLY` ([hooks](hook-integration.md)).
+Load **only when** analysis/verify/fix/review/refactor/audit/impl; skip pure plan/research/PR reply/comment. Heavy→`WORKFLOW_ONLY` ([hooks](hook-integration.md)).
 
 ## 1. Verify
 
-Cheapest safe: risk/XS..XXL, consumers/closure/freshness/isolation/side effects/critical path & `recommended_verify_scope`: matching `review-inventory` or `diff-scope` before accepting; `diff-scope --prev-sha` delta/unmatched. No size/risk-only downgrade.
-- **REUSE:** `verify-run --reuse-from auto|<csv>` or `verify-check --expected-scope <scope>` preflight/task/review/Finalize: matching command_sha256/env_hash, scope (full>=batch>=scoped), closure, sources/config/tree. Auto: non-link sibling `evidence/*.verify`. Explicit `--test-results-format`: compatible native parser proof or fresh execution/parse; explicit `--test-results-file`: fresh execution/artifact, validated path/lock, no reconstruction.
-- **LOCAL:** worker/inline scoped check/safe auto-fix on proven closure (`recommended_verify_scope=scoped`, incl. ordinary docs >800 lines), atomic commits.
+Cheapest safe: risk/size, consumers/closure/freshness/isolation/side effects/critical path, `recommended_verify_scope`: matching `review-inventory` or `diff-scope` before accepting; `diff-scope --prev-sha` delta/unmatched. No size/risk-only downgrade.
+- **REUSE:** `verify-run --reuse-from auto|<csv>` or `verify-check --expected-scope <scope>` §6: matching command_sha256/env_hash, scope (full>=batch>=scoped), closure, sources/config/tree. Auto: non-link sibling `evidence/*.verify`. Explicit `--test-results-format`: compatible native parser proof or fresh execution/parse; explicit `--test-results-file`: fresh execution/artifact, validated path/lock, no reconstruction.
+- **LOCAL:** worker/inline scoped check/safe fix, proven closure (`recommended_verify_scope=scoped`, incl. ordinary docs >800 lines), atomic commits.
 - **BATCH:** Parent shared ports/DB/build/temp/fixtures at integration; no commit/critical-path coupling/narrow batch.
 - **FULL:** `--scope full`, `ALL` on `recommended_verify_scope=full` (CRITICAL, manifest/config/`.b3/`, contract, `instruction_contract_change`, >=L code/tests, >=3 modules regardless XS/S+LOW), unproven closure, cross-boundary or CI; proven local stays narrow.
-- Parent discovers once; sets strategy/cmd/scope/constraints, runs BATCH/FULL, validates receipts. Worker LOCAL receipt+`pending_shared_checks`, no rediscovery/false done. Read-only reuse/missing checks, no mutation.
+- Parent discovers once; sets strategy/cmd/scope/constraints, runs BATCH/FULL, checks receipts. Worker LOCAL receipt+`pending_shared_checks`; no false done. Read-only reuse/missing checks.
 
 ### Lifecycle verification tiers (L1-L5)
 
-Acceptance tiers, not new native receipt scopes.
+Acceptance tiers, not receipt scopes.
 | Boundary | Evidence |
 | --- | --- |
 | L1 Development | Affected unit/regression+meaningful negative; fmt/compile as needed. |
@@ -22,8 +22,8 @@ Acceptance tiers, not new native receipt scopes.
 | L4 Final candidate | Exact complete native+required platforms/packaging/MSRV/governance. |
 | L5 Post-merge | Actual merged SHA/tree+required SHA-bound release proof. |
 
-Proven local L1/L2 narrow; native full or unproved closure requires FULL before acceptance. Scoped never certifies a FULL gate.
-Parent: one equivalent full execution per repo/revision/tree/command/runner/inputs/config/deps/toolchain/env/inventory/selectors/obligations. Canonical preflight: actual full execution evidence and receipt; discovery/status≠proof; keep extras. Preserve distinct platform, architecture, toolchain, environment or required-case obligations; run missing/incompatible gate. Run-local only equivalent `verify-run --reuse-from auto`, not scheduler/release exception.
+L1/L2 narrow if proven; native full/unproved closure requires FULL before acceptance. Scoped never certifies FULL.
+Parent: one equivalent full execution; actual full execution evidence and receipt, not discovery/status. Distinct platform/arch/toolchain/env/cases/obligations. Run-local `verify-run --reuse-from auto` only with §6 proof; no scheduler/release exception.
 
 ### Ownership/resume
 
@@ -34,8 +34,7 @@ External parser failure: [diagnostic only](../../scripts/README.md#cargo-log-com
 ## 2. Tools
 
 1. Read configs; no unreviewed PR scripts: cargo clippy, tsc --noEmit, ruff check, go vet, dotnet build.
-2. Guards: mechanical-check/symbol-check/verify-check.
-3. REUSE tools→FALLBACK compiler/guards→BOOTSTRAP config if authorized (+audit/SAST/secrets if present).
+2. REUSE tools→FALLBACK compiler/guards→BOOTSTRAP config if authorized (+audit/SAST/secrets if present).
 - **Adaptive Scope:** XS files/S callers/M modules/L packages/XL/XXL repo-wide; CI stays enabled.
 - **Coverage-gap:** extra analyzers/`symbol-check` only on native gaps/refactors.
 
@@ -58,7 +57,7 @@ Repo tools+mechanical-check: AST/token dupes/complexity/SAST/secrets/boundaries;
 ## 6. Baseline
 
 - Exit0: Compare individual diagnostics (fingerprints), not totals; incl. consumers. Ignore only unrelated, unchanged, non-blocking PREEXISTING_BASELINE.
-- Pre-review verify-run/check/mechanical/lint/refactor symbol; digest. Iter1 reuse fresh Parent guards/lint same tree/HEAD/scope; post-fix delta_files+configs, no dupe lint. Hook Tier0 p95<10ms, Tier1 lint-free.
+- Pre-review verify-run/check/mechanical/lint/refactor symbol. Guard/lint exact base/HEAD/tree/scope/options; verify §1+HEAD if required; B3 binary/policy; scope/inventory: resolved sizing/unit limits/concurrency (`b3 config show --json`, same root/home/env); mechanical/symbol: Git/index/FS/case/worktree/ownership; lint/verify: cmd/OS/arch/runner/toolchain/version/env/config(+ext)/deps/cases. Hash valid inputs, no secrets; invalid/missing/mismatch: rerun affected check (verify-run without `--reuse-from`). Fix delta+config. Hook Tier0 p95<10ms, Tier1 lint-free.
 
 ## 7. Promote
 

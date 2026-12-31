@@ -1723,6 +1723,48 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         "workflows/references/static-analysis.md ({} B) exceeds 6500 B static cap",
         contract.len()
     );
+
+    // F08: tree equality alone is insufficient for guard/lint reuse.
+    let proof_line = contract
+        .lines()
+        .find(|line| line.starts_with("- Pre-review verify-run/check/"))
+        .expect("pre-review reuse proof");
+    for witness in [
+        "Guard/lint exact base/HEAD/tree/scope/options",
+        "verify §1+HEAD if required",
+        "B3 binary/policy",
+        "resolved sizing/unit limits/concurrency",
+        "b3 config show --json",
+        "same root/home/env",
+        "Git/index/FS/case/worktree/ownership",
+        "cmd/OS/arch/runner/toolchain/version/env/config(+ext)/deps/cases",
+        "Hash valid inputs, no secrets",
+        "invalid/missing/mismatch: rerun affected check",
+        "verify-run without `--reuse-from`",
+    ] {
+        assert!(
+            proof_line.contains(witness),
+            "reuse proof missing '{witness}'"
+        );
+    }
+    assert!(contract.contains("§6: matching"));
+    assert!(!proof_line.contains("Reuse exact base/HEAD/tree/scope"));
+    for (rel, witness, obsolete) in [
+        (
+            "workflows/ship.md",
+            "Reuse guard per static-analysis §6 input proof",
+            "Reuse guard w/ matching base/tree/scope/options",
+        ),
+        (
+            "review-loop/strategy.md",
+            "with equivalent §6 input proof",
+            "if fresh base/HEAD/tree/scope/options",
+        ),
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read reuse guidance"));
+        assert!(body.contains(witness), "{rel}: missing input proof");
+        assert!(!body.contains(obsolete), "{rel}: obsolete tree-only reuse");
+    }
     for required in [
         "REUSE",
         "FALLBACK",
