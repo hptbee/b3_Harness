@@ -2,7 +2,7 @@
 
 **Trigger:** `commands/b3-review-loop.md`/`/b3-ship` Review. **Guard->Review->Fix->Verify->fresh Review** to gate/`STUCK`/cap.
 
-**Orchestrator:** dedup; sole result; review/fix separate. `hierarchical.md` (L+) & `convergence.md` (S0/trajectories/Bugbot) on demand; defer `spec`/`sizing`/`models.md`.
+**Orchestrator:** dedup; sole result; review/fix separate. `hierarchical.md` (L+; preflight) & `convergence.md` (S0/trajectories/Bugbot) on demand; defer `spec`/`sizing`/`models.md`.
 
 ## Dispatch (`b3-*` only)
 
@@ -30,7 +30,7 @@
 
 ## 2. L / XL / XXL — hierarchical L0–L4 (`hierarchical.md`)
 
-1. Reuse matching inventory or L0 (unsafe->PARTITION_INCOMPLETE)+[init](spec.md#ledger-charge-accounting) (12 L/XL,XXL>=24 scaled); Split separable; no skipped units.
+1. Matching inventory or L0 (unsafe->PARTITION_INCOMPLETE)+[preflight/init or resume](spec.md#ledger-charge-accounting); split separable; no skipped units.
 2. **L1-L3:** L1 if `l1_specialists != none` (else `l1_skip_rationale`); L2 frozen cohorts before edits (`SHARED_READ_ONLY`, adaptive, single-writer ledger, max 3/unit); L3 cross-unit post-integration (max 2)+`verify-run` after code waves.
 3. **L4 Gate:** `review-ledger --action check`=`LEDGER_GATE_PASS`; ref drift/stale receipt/missing/oversize unit/bad CRITICAL waiver/tamper/cap->`INCOMPLETE`/`BLOCKED`.
 

@@ -4966,6 +4966,98 @@ fn v251_f07_release_proof_detects_untracked_when_show_untracked_files_no() {
 }
 
 #[test]
+fn v2910_f09_capacity_preflight_contract_all_ledger_paths() {
+    let root = repo_root();
+    let read = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    for rel in [
+        "commands/b3-review-loop.md",
+        "adapters/command-skills/b3-review-loop/SKILL.md",
+    ] {
+        let body = read(rel);
+        let lean = body
+            .lines()
+            .find(|line| line.starts_with("- **Lean state:**"))
+            .unwrap();
+        assert!(lean.contains("skip L+ procedure, not required-ledger preflight"));
+        assert!(lean.contains("hierarchical.md#manual-capacity-planning"));
+        assert!(!lean.contains("and (`XS`/`S`/`M`) `hierarchical.md`"));
+    }
+    let strategy = read("review-loop/strategy.md");
+    let (_, paths) = strategy.split_once("## 1. XS / S / M").unwrap();
+    let (small, large) = paths.split_once("## 2. L / XL / XXL").unwrap();
+    let entry = small
+        .lines()
+        .find(|line| line.starts_with("1. **Reviewer:**"))
+        .unwrap();
+    assert!(
+        entry
+            .find("hierarchical.md#manual-capacity-planning")
+            .unwrap()
+            < entry.find("review-ledger --action init").unwrap()
+    );
+    assert!(entry.contains("or resume"));
+    assert!(large.contains("[preflight/init or resume](spec.md#ledger-charge-accounting)"));
+    assert!(strategy.contains("`hierarchical.md` (L+; preflight)"));
+
+    let ship = read("workflows/ship.md");
+    let fast = ship
+        .lines()
+        .find(|line| line.starts_with("- **XS/S Low-Risk Fast Path:**"))
+        .unwrap();
+    assert!(fast.contains("any `review.bugbot`"));
+    assert!(
+        fast.find("preflight if needed")
+            .expect("Ship fast path missing required-ledger preflight")
+            < fast.find("1 `b3-reviewer`").unwrap()
+    );
+    assert!(!fast.contains("(write [task ledger]"));
+    let normal = ship
+        .lines()
+        .find(|line| line.starts_with("2. **Reviewer & Fix:**"))
+        .unwrap();
+    assert!(normal.contains("if needed: preflight"));
+    assert!(ship.contains("[committed ledger](../review-loop/spec.md#ledger-charge-accounting)"));
+
+    let spec = read("review-loop/spec.md");
+    let (_, accounting) = spec.split_once("#### Ledger charge accounting").unwrap();
+    assert!(accounting.contains("For any required ledger, including reuse/resume"));
+    assert!(accounting.contains("before init, reuse/resume or new charges after drift"));
+    assert!(accounting.contains("native initial forecast is optional"));
+    assert!(accounting.contains("manual equivalent if unavailable"));
+    assert!(accounting.contains("reconcile actual spent capacity for existing ledgers"));
+    assert!(accounting.contains("Resolve UNKNOWN or a deficit"));
+    assert!(accounting.contains("zero headroom warns, never waives coverage"));
+
+    let hierarchy = read("review-loop/hierarchical.md");
+    let (_, tail) = hierarchy.split_once("## Manual capacity planning").unwrap();
+    let (preflight, l0) = tail.split_once("## Five Hierarchical Levels").unwrap();
+    for required in [
+        "Capacity preflight is mandatory",
+        "before init, reuse or resume of a required ledger at any size",
+        "For XS/S/M load only this section, not L0-L4",
+        "hypothetical (spent=0)",
+        "use the actual spent capacity and native capacity-proposal, not the fresh forecast",
+        "Resolve UNKNOWN before init or new charges",
+        "NO_REMEDIATION_HEADROOM",
+        "INSUFFICIENT",
+        "ledger-free optional paths stay optional",
+    ] {
+        assert!(
+            preflight.contains(required),
+            "capacity preflight missing {required}"
+        );
+    }
+    assert!(!l0.contains("capacity planning above is advisory"));
+    assert!(l0.contains("resume an existing one, never re-init"));
+    assert!(read("docs/configuration.md")
+        .contains("Capacity preflight is mandatory for every required ledger at any size"));
+}
+
+#[test]
 fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
     let root = repo_root();
     let read_lf = |rel: &str| -> String {
