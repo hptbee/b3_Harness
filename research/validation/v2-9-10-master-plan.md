@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 7
+- version: 8
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -203,8 +203,9 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T013
 - depends_on: [T011]
-- scope: src/guard/inventory.rs, src/guard/ledger.rs, src/cli.rs, src/lib.rs, tests/review_convergence_acceptance.rs
-- read_only_deps: src/config.rs, src/guard/scope.rs, src/guard/runs.rs, review-loop/spec.md, review-loop/hierarchical.md
+- scope: src/guard/ledger.rs, src/cli.rs, src/lib.rs, tests/review_convergence_acceptance.rs, research/validation/v2-9-10-ledger-capacity-proof.md
+- read_only_deps: src/config.rs, src/guard/inventory.rs, src/guard/scope.rs, src/guard/runs.rs, review-loop/spec.md
+- Historical guidance dependency: review-loop/hierarchical.md at frozen T013 source baseline, implementation and behavior source identities unchanged; T016 separately validates updated guidance and T018 full current candidate.
 - reqs: REQ11, INV1, INV2, INV6
 - acceptance_criteria:
   - AC1: Read-only pre-init diagnostic using actual authoritative inventory and same resolved config, existing cap formula and shared cross-unit predicate; no extra inventory construction, no automatic cap change; distinguish ledger-free, sufficient, zero headroom, deficit, unknown; explicit planned cap only valid positive; explain cap source, mandatory local unit/cross/final charges and shared uncertainty.
@@ -228,7 +229,8 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T015
 - depends_on: [T014]
 - scope: review-loop/README.md, review-loop/strategy.md, workflows/ship.md, research/validation/v2-9-10-optimization.md
-- read_only_deps: review-loop/hierarchical.md, review-loop/spec.md, workflows/references/static-analysis.md, src/guard/verify.rs, src/guard/inventory.rs
+- read_only_deps: review-loop/spec.md, workflows/references/static-analysis.md, src/guard/verify.rs, src/guard/inventory.rs
+- Historical guidance dependency: review-loop/hierarchical.md at T015 route baseline; current T016 guidance is reviewed and verified separately; no reuse of stale current behavior.
 - reqs: REQ12, REQ13, INV1, INV2, INV6
 - acceptance_criteria:
   - AC1: Reuse identical inventory/diff, canonical instructions and valid packet where exact base/tree/options/paths/host/config match; retain delta/full risk triggers, mechanical/symbol as applicable, mandatory review, ownership and existing receipt validation.
@@ -286,3 +288,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v6: Native packet blocked after T011 baseline receipt watched production paths changed by downstream T013 and historical report changed by T012. Preserve actual baseline execution and receipt, make T011 report scope immutable and record frozen historical source dependencies; F03 report correction owned by T012. Current behavioral reconciliation reruns are mandatory at T014/T018. Additional design review caught full-source adaptive policy fingerprint: keep inventory.rs and scope.rs unchanged, opt-in forecast in ledger module via existing inventory builder, verify cross-binary continuity. Separate overlapping guidance ownership. No changes to accounting or mandatory behavior; T013#1 exited without acceptance, no prior evidence deleted.
 
 - v7: T015 integration revealed native plan-discovery freshness watched workflows/ship.md, legitimately changed later, and broad planned write scope exceeded actual changed files. Treat T010 discovery dependencies as frozen historical inputs; revalidate actual plan amendment. Narrow T015 scope to exact four justified files (no wrapper/context or fixture edits without measured need); revalidate exact static suite. All mandatory tests and native gate requirements unchanged. Prior receipts and failure attempts preserved.
+
+- v8: T016 guidance author completed and independent review ACCEPT but native result rejected because T013/T015 read_only_deps included the legitimately updated hierarchical.md. Preserve that attempt and exact patch; distinguish frozen prior guidance from live behavioral dependencies. T013 scope narrowed to actual changed source and dedicated exact-candidate proof document; inventory.rs and scope.rs explicitly read-only. Revalidate T013 native behavioral selector and T015 static suite on amended scope, T016 current canonical/full gates unchanged. No waiver, charge reset or behavior downgrade.
