@@ -370,6 +370,14 @@ pub enum GuardSubcommand {
         ignore_dirty_paths: String,
         max_concurrency: i32,
     },
+    ReviewInventoryFeasibility {
+        repo_root: String,
+        base_sha: String,
+        target_ref: String,
+        ignore_dirty_paths: String,
+        max_concurrency: i32,
+        max_passes: Option<i64>,
+    },
     ReviewLedger {
         repo_root: String,
         action: String,
@@ -2536,6 +2544,8 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut target_ref = String::new();
             let mut ignore_dirty_paths = String::new();
             let mut max_concurrency = 0i32;
+            let mut capacity_feasibility = false;
+            let mut max_passes = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2558,8 +2568,21 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             take_val(rest, &mut i, "--max-concurrency", iv, "INVENTORY_FAIL")?;
                         max_concurrency = parse_max_concurrency(&raw, "INVENTORY_FAIL")?;
                     }
+                    "--capacity-feasibility" if iv.is_none() => capacity_feasibility = true,
+                    "--max-passes" => {
+                        let raw = take_val(rest, &mut i, "--max-passes", iv, "INVENTORY_FAIL")?;
+                        let cap = raw
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|cap| *cap > 0)
+                            .ok_or_else(|| {
+                                fail("INVENTORY_FAIL: --max-passes must be a positive integer", 1)
+                            })?;
+                        max_passes = Some(cap);
+                    }
                     "-h" | "--help" if iv.is_none() => {
-                        return Err(fail("Usage: b3 guard review-inventory [flags]", 0));
+                        return Err(fail("Usage: b3 guard review-inventory [flags] [--capacity-feasibility [--max-passes <positive-integer>]]", 0));
                     }
                     other => {
                         return Err(fail(format!("INVENTORY_FAIL: unknown option '{other}'"), 1));
@@ -2567,13 +2590,29 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 }
                 i += 1;
             }
-            Ok(GuardSubcommand::ReviewInventory {
-                repo_root,
-                base_sha,
-                target_ref,
-                ignore_dirty_paths,
-                max_concurrency,
-            })
+            if capacity_feasibility {
+                Ok(GuardSubcommand::ReviewInventoryFeasibility {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                    max_passes,
+                })
+            } else if max_passes.is_some() {
+                Err(fail(
+                    "INVENTORY_FAIL: --max-passes requires --capacity-feasibility",
+                    1,
+                ))
+            } else {
+                Ok(GuardSubcommand::ReviewInventory {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                })
+            }
         }
         "review-ledger" => {
             let mut repo_root = ".".to_string();

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{resolve_config, ReviewBugbotMode};
+use crate::config::{resolve_config, ResolvedConfig, ReviewBugbotMode};
 use crate::error::{fail, B3Error};
 use crate::fs::{
     is_reparse_or_symlink_meta, normalize_path_value, normalize_repo_root, sha256_bytes_hex,
@@ -440,6 +440,262 @@ pub(crate) fn get_default_max_passes_with(
         }
         _ => standard_iterations.max(1),
     }
+}
+
+/// Cross-unit charge obligation for an inventory-defined review scope.
+fn requires_cross_unit(size_class: &str, unit_count: usize) -> bool {
+    matches!(size_class, "L" | "XL" | "XXL") && unit_count > 1
+}
+
+/// Forecasts a fresh hypothetical ledger, not the current campaign's saved
+/// ledger. This is an advisory local lower bound, never an acceptance gate.
+fn initial_ledger_feasibility(
+    size_class: &str,
+    risk_level: &str,
+    unit_count: usize,
+    final_required: bool,
+    resolved: &ResolvedConfig,
+    planned_cap: Option<i64>,
+) -> Vec<String> {
+    let cfg = &resolved.config;
+    let cross_required = requires_cross_unit(size_class, unit_count);
+    let minimum = minimum_local_review_charges(unit_count, cross_required, final_required);
+    let cap = planned_cap.unwrap_or_else(|| {
+        get_default_max_passes_with(size_class, unit_count, cfg.review.max_iterations as i64)
+    });
+    let cap_source = if planned_cap.is_some() {
+        "explicit_planned".to_string()
+    } else {
+        match size_class {
+            "L" | "XL" => "size_fixed".to_string(),
+            "XXL" => "size_scaled".to_string(),
+            _ => format!(
+                "review.max_iterations:{}",
+                resolved
+                    .sources
+                    .get("review.max_iterations")
+                    .map(|s| s.as_str())
+                    .unwrap_or("unknown")
+            ),
+        }
+    };
+    // Some invalid resolved preferences (e.g. max_iterations) are recorded as
+    // warnings rather than invalid_keys. A fallback is not a proven forecast.
+    let config_known = resolved.layer_errors.is_empty()
+        && resolved.invalid_keys.is_empty()
+        && resolved.warnings.is_empty();
+    let shared_required = cfg.review.bugbot == ReviewBugbotMode::Required;
+    // Same fresh-scope triggers as the run gate; a fresh forecast does not
+    // inspect existing ledgers or historical/effective review obligations.
+    let ledger_required = shared_required
+        || matches!(risk_level, "HIGH" | "CRITICAL")
+        || matches!(size_class, "L" | "XL" | "XXL")
+        || final_required;
+    let slack = cap - minimum;
+    let (disposition, reason) = if !config_known {
+        ("UNKNOWN", "invalid_or_ambiguous_config")
+    } else if shared_required {
+        ("UNKNOWN", "mandatory_shared_bugbot_capacity_not_evaluated")
+    } else if !ledger_required {
+        (
+            "LEDGER_NOT_REQUIRED",
+            "fresh_scope_has_no_mandatory_ledger_trigger",
+        )
+    } else if slack < 0 {
+        ("INSUFFICIENT", "local_minimum_exceeds_planned_cap")
+    } else if slack == 0 {
+        (
+            "NO_REMEDIATION_HEADROOM",
+            "local_minimum_equals_planned_cap",
+        )
+    } else {
+        ("FEASIBLE_MINIMUM", "local_minimum_fits_planned_cap")
+    };
+    vec![
+        "capacity_scope=INITIAL_HYPOTHETICAL_LOCAL_LOWER_BOUND".to_string(),
+        "capacity_gate_acceptance=NOT_EVALUATED".to_string(),
+        format!("capacity_disposition={disposition}"),
+        format!("capacity_reason={reason}"),
+        format!("capacity_config_known={config_known}"),
+        format!(
+            "capacity_ledger_required={}",
+            if config_known {
+                if ledger_required {
+                    "true"
+                } else {
+                    "false"
+                }
+            } else {
+                "unknown"
+            }
+        ),
+        format!("capacity_unit_charges={unit_count}"),
+        format!("capacity_cross_unit_required={cross_required}"),
+        format!("capacity_final_review_required={final_required}"),
+        "capacity_specialists=BUNDLED_NOT_ADDITIVE".to_string(),
+        format!("capacity_bugbot_mode={}", cfg.review.bugbot.as_str()),
+        format!(
+            "capacity_shared_budget={}",
+            if !config_known {
+                "UNKNOWN"
+            } else {
+                match cfg.review.bugbot {
+                    ReviewBugbotMode::Off => "NOT_APPLICABLE",
+                    ReviewBugbotMode::Auto => "OPTIONAL_EXCLUDED",
+                    ReviewBugbotMode::Required => "UNKNOWN",
+                }
+            }
+        ),
+        format!("capacity_cap={cap}"),
+        format!("capacity_cap_source={cap_source}"),
+        "capacity_spent=0".to_string(),
+        format!("capacity_remaining={cap}"),
+        format!("capacity_minimum_remaining_charges={minimum}"),
+        format!("capacity_deficit={}", (-slack).max(0)),
+        format!("capacity_planning_slack={slack}"),
+        format!("capacity_remediation_headroom={}", slack.max(0)),
+    ]
+}
+
+/// Executes opt-in read-only initial capacity forecasting with one native
+/// inventory. The ordinary inventory renderer is policy-hashed historical
+/// source; preserve it unchanged and check this presentation for exact parity.
+pub fn run_initial_capacity_feasibility(
+    repo_root_raw: &str,
+    base_sha_raw: &str,
+    target_ref_raw: &str,
+    ignore_dirty_paths: &str,
+    max_concurrency: i32,
+    planned_cap: Option<i64>,
+) -> Result<(String, i32), B3Error> {
+    if planned_cap.is_some_and(|cap| cap <= 0) {
+        return Err(fail(
+            "INVENTORY_FAIL: --max-passes must be a positive integer",
+            1,
+        ));
+    }
+    let ignored = split_path_csv_checked(ignore_dirty_paths, "INVENTORY_FAIL", true, None)?;
+    let repo_root = normalize_repo_root(repo_root_raw)?;
+    let scope = resolve_scope_target_and_base(
+        &repo_root,
+        target_ref_raw,
+        base_sha_raw,
+        &ignored,
+        "INVENTORY_FAIL",
+        "commit",
+    )?;
+    let resolved = resolve_config(Some(&repo_root), None, &[]);
+    let inv = crate::guard::inventory::build_inventory_with_cfg_and_untracked(
+        &repo_root,
+        &scope.base_sha,
+        &scope.target_commit_sha,
+        &ignored,
+        max_concurrency,
+        &resolved.config,
+        "INVENTORY_FAIL",
+        scope.cached_untracked,
+    )?;
+    if inv.is_empty {
+        return Err(fail("EMPTY_DIFF", 2));
+    }
+    if let Some(pe) = inv.partition_error {
+        return Err(fail(pe, 2));
+    }
+
+    let cf_out = if inv.contract_files.is_empty() {
+        "none".to_string()
+    } else {
+        inv.contract_files.join(",")
+    };
+    let gf_out = if inv.generated_files.is_empty() {
+        "none".to_string()
+    } else {
+        inv.generated_files.join(",")
+    };
+    let tf_out = if inv.test_files.is_empty() {
+        "none".to_string()
+    } else {
+        inv.test_files.join(",")
+    };
+    let nf_out = if inv.noise_files.is_empty() {
+        "none".to_string()
+    } else {
+        inv.noise_files.join(",")
+    };
+
+    let mut lines = vec![
+        format!("size_class={}", inv.size_class),
+        format!("files={}", inv.files_count),
+        format!("lines={}", inv.lines_count),
+        format!("risk_level={}", inv.risk_level),
+        format!("risk_signals={}", inv.risk_signals),
+        format!("recommended_specialists={}", inv.recommended_specialists),
+        format!("l1_specialists={}", inv.l1_specialists),
+        format!("l1_skip_rationale={}", inv.l1_skip_rationale),
+        format!("recommended_verify_scope={}", inv.recommended_verify_scope),
+        format!("verify_scope_reason={}", inv.verify_scope_reason),
+        format!("recommended_perspectives={}", inv.recommended_perspectives),
+        format!("required_behavioral_dims={}", inv.required_behavioral_dims),
+        format!("final_review_required={}", inv.final_review_required),
+        format!("final_review_triggers={}", inv.final_review_triggers),
+        format!("change_types={}", inv.change_types),
+        format!("contract_files={cf_out}"),
+        format!("generated_files={gf_out}"),
+        format!("test_files={tf_out}"),
+        format!("noise_files={nf_out}"),
+        format!("split_recommended={}", inv.split_recommended),
+        format!("max_concurrency={}", inv.max_concurrency),
+        format!("unit_count={}", inv.units.len()),
+    ];
+    lines.extend(initial_ledger_feasibility(
+        inv.size_class,
+        inv.risk_level,
+        inv.units.len(),
+        inv.final_review_required,
+        &resolved,
+        planned_cap,
+    ));
+    lines.extend([
+        format!("capacity_base_sha={}", scope.base_sha),
+        format!(
+            "capacity_target_ref={}",
+            if scope.target_ref.is_empty() {
+                "working_tree"
+            } else {
+                &scope.target_ref
+            }
+        ),
+        format!(
+            "capacity_target_sha={}",
+            if scope.target_commit_sha.is_empty() {
+                "none"
+            } else {
+                &scope.target_commit_sha
+            }
+        ),
+        format!(
+            "capacity_ignore_dirty_paths={}",
+            if ignored.is_empty() {
+                "none".to_string()
+            } else {
+                ignored.join(",")
+            }
+        ),
+    ]);
+    for u in &inv.units {
+        lines.push(format!(
+            "unit|{}|{}|{}|{}|{}|{}|{}|{}",
+            u.unit_id,
+            u.group,
+            u.files_cnt,
+            u.lines_cnt,
+            u.risk,
+            u.specialists,
+            u.signals,
+            u.files_csv
+        ));
+    }
+    Ok((lines.join("\n"), 0))
 }
 
 pub(crate) fn get_size_rank(size_class: &str) -> i32 {
@@ -1468,8 +1724,7 @@ fn reconcile_owner_blockers(
         } else {
             ledger.units.iter().all(unit_is_fresh_reviewed)
         };
-        let cross_unit_required =
-            matches!(norm_size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+        let cross_unit_required = requires_cross_unit(&norm_size, ledger.units.len());
         let cross_unit_ok = if cross_unit_required {
             cu_is_fresh_reviewed
         } else {
@@ -3387,7 +3642,7 @@ fn invoke_review_ledger_check_inner(
             }
         }
         "N_A" => {
-            if matches!(eff_size, "L" | "XL" | "XXL") && unit_count > 1 {
+            if requires_cross_unit(eff_size, unit_count) {
                 return Err(fail("LEDGER_INCOMPLETE: cross_unit_status=N_A", 2));
             }
         }
@@ -4499,22 +4754,30 @@ fn require_reconciled_candidate(
 }
 
 /// Local lower bound; specialist work bundled into a terminal review is not an extra charge.
+fn minimum_local_review_charges(
+    pending_units: usize,
+    cross_pending: bool,
+    final_pending: bool,
+) -> i64 {
+    pending_units as i64 + i64::from(cross_pending) + i64::from(final_pending)
+}
+
 fn minimum_pending_review_charges(ledger: &ReviewLedger) -> i64 {
-    ledger
-        .units
-        .iter()
-        .filter(|u| u.status != "REVIEWED")
-        .count() as i64
-        + i64::from(!matches!(
+    minimum_local_review_charges(
+        ledger
+            .units
+            .iter()
+            .filter(|u| u.status != "REVIEWED")
+            .count(),
+        !matches!(
             ledger.meta["cross_unit_status"].as_str(),
             "N_A" | "REVIEWED"
-        ))
-        + i64::from(
-            ledger
-                .meta
-                .get("final_review_status")
-                .is_some_and(|s| !matches!(s.as_str(), "N_A" | "REVIEWED")),
-        )
+        ),
+        ledger
+            .meta
+            .get("final_review_status")
+            .is_some_and(|s| !matches!(s.as_str(), "N_A" | "REVIEWED")),
+    )
 }
 
 fn proposal_inventory(
@@ -4714,9 +4977,8 @@ fn adaptive_minimum(
         &contracts,
         &inventory.noise_files,
     );
-    let cross_required = (matches!(inventory.size_class, "L" | "XL" | "XXL")
-        && inventory.units.len() > 1)
-        || historical_cross;
+    let cross_required =
+        requires_cross_unit(inventory.size_class, inventory.units.len()) || historical_cross;
     let final_required = guidance.final_review_required || historical_final;
     Ok(minimum_pending_review_charges(ledger)
         + i64::from(cross_required && ledger.meta["cross_unit_status"] == "N_A")
@@ -5926,7 +6188,7 @@ fn reconcile_review_ledger(
     ledger
         .meta
         .insert("unit_count".to_string(), ledger.units.len().to_string());
-    let need_cross = matches!(size.as_str(), "L" | "XL" | "XXL") && ledger.units.len() > 1;
+    let need_cross = requires_cross_unit(&size, ledger.units.len());
     if ledger.meta["cross_unit_status"] != "BLOCKED" {
         if need_cross && (material_change || ledger.meta["cross_unit_status"] == "N_A") {
             ledger
@@ -6621,7 +6883,7 @@ pub fn run(
             });
         }
 
-        let need_cross = matches!(inv.size_class, "L" | "XL" | "XXL") && unit_rows.len() > 1;
+        let need_cross = requires_cross_unit(inv.size_class, unit_rows.len());
         let cross_status = if need_cross { "PENDING" } else { "N_A" };
         let cross_hash = if need_cross {
             let cu_tracked = if let Some(ref sc_init) = init_scope_opt {
@@ -9045,12 +9307,179 @@ fn replace_run_chars(input: &str, targets: &[char], replacement: &str) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::{invoke_review_ledger_check_for_commit, run as ledger_run};
+    use super::{
+        initial_ledger_feasibility, invoke_review_ledger_check_for_commit, run as ledger_run,
+        ResolvedConfig, ReviewBugbotMode,
+    };
     use crate::fs::write_atomic_lf;
     use crate::guard::runs::{new_run, resolve_artifact_path, resolve_run, ArtifactPurpose};
     use crate::guard::test_support::{git_ok, init_test_repo};
     use crate::guard::verify::verify_run;
     use std::fs;
+
+    fn capacity_test_config() -> ResolvedConfig {
+        ResolvedConfig {
+            config: crate::config::B3Config::default(),
+            sources: std::collections::BTreeMap::from([(
+                "review.max_iterations".to_string(),
+                crate::config::ConfigSource::Default,
+            )]),
+            warnings: Vec::new(),
+            invalid_keys: std::collections::BTreeMap::new(),
+            layer_errors: Vec::new(),
+            personal_path: std::path::PathBuf::new(),
+            project_path: None,
+            files_read: 0,
+        }
+    }
+
+    fn capacity_fields(lines: &[String]) -> std::collections::HashMap<&str, &str> {
+        lines
+            .iter()
+            .map(|line| line.split_once('=').unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn initial_ledger_feasibility_arithmetic_matrix() {
+        let cfg = capacity_test_config();
+        for size in ["XS", "S", "M", "L", "XL", "XXL"] {
+            for risk in ["LOW", "MEDIUM", "HIGH", "CRITICAL"] {
+                for count in [0usize, 1, 4, 5, 6, 8, 12, 18] {
+                    for dynamic_trigger in [false, true] {
+                        let broad = ["L", "XL", "XXL"].contains(&size);
+                        let cross = broad && count > 1;
+                        let final_required =
+                            dynamic_trigger || broad || ["HIGH", "CRITICAL"].contains(&risk);
+                        let minimum = count as i64 + i64::from(cross) + i64::from(final_required);
+                        let default_cap = match size {
+                            "L" | "XL" => 12,
+                            "XXL" => (24i64).max(2 + (count.max(1) as i64 * 5 + 1) / 2),
+                            _ => 5,
+                        };
+                        for explicit in [None, Some(1), Some(5), Some(i64::MAX)] {
+                            let result = initial_ledger_feasibility(
+                                size,
+                                risk,
+                                count,
+                                final_required,
+                                &cfg,
+                                explicit,
+                            );
+                            let fields = capacity_fields(&result);
+                            let cap = explicit.unwrap_or(default_cap);
+                            let slack = cap - minimum;
+                            assert_eq!(fields["capacity_cap"], cap.to_string());
+                            assert_eq!(fields["capacity_spent"], "0");
+                            assert_eq!(fields["capacity_remaining"], cap.to_string());
+                            assert_eq!(fields["capacity_unit_charges"], count.to_string());
+                            assert_eq!(fields["capacity_cross_unit_required"], cross.to_string());
+                            assert_eq!(
+                                fields["capacity_final_review_required"],
+                                final_required.to_string()
+                            );
+                            assert_eq!(
+                                fields["capacity_minimum_remaining_charges"],
+                                minimum.to_string()
+                            );
+                            assert_eq!(fields["capacity_planning_slack"], slack.to_string());
+                            assert_eq!(fields["capacity_deficit"], (-slack).max(0).to_string());
+                            assert_eq!(
+                                fields["capacity_remediation_headroom"],
+                                slack.max(0).to_string()
+                            );
+                            assert_eq!(fields["capacity_gate_acceptance"], "NOT_EVALUATED");
+                            assert_eq!(
+                                fields["capacity_ledger_required"],
+                                final_required.to_string()
+                            );
+                            let expected = if !final_required {
+                                "LEDGER_NOT_REQUIRED"
+                            } else if slack < 0 {
+                                "INSUFFICIENT"
+                            } else if slack == 0 {
+                                "NO_REMEDIATION_HEADROOM"
+                            } else {
+                                "FEASIBLE_MINIMUM"
+                            };
+                            assert_eq!(
+                                fields["capacity_disposition"], expected,
+                                "{size}/{risk}/{count}/{explicit:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_ledger_feasibility_config_and_shared_budget_unknown() {
+        let mut cfg = capacity_test_config();
+        cfg.config.review.max_iterations = 7;
+        cfg.sources.insert(
+            "review.max_iterations".to_string(),
+            crate::config::ConfigSource::Project,
+        );
+        let result = initial_ledger_feasibility("S", "HIGH", 6, true, &cfg, None);
+        let fields = capacity_fields(&result);
+        assert_eq!(fields["capacity_cap"], "7");
+        assert_eq!(
+            fields["capacity_cap_source"],
+            "review.max_iterations:project"
+        );
+        assert_eq!(fields["capacity_disposition"], "NO_REMEDIATION_HEADROOM");
+        cfg.config.review.bugbot = ReviewBugbotMode::Auto;
+        let result = initial_ledger_feasibility("S", "LOW", 1, false, &cfg, None);
+        assert_eq!(
+            capacity_fields(&result)["capacity_shared_budget"],
+            "OPTIONAL_EXCLUDED"
+        );
+        assert_eq!(
+            capacity_fields(&result)["capacity_disposition"],
+            "LEDGER_NOT_REQUIRED"
+        );
+        cfg.config.review.bugbot = ReviewBugbotMode::Required;
+        let result = initial_ledger_feasibility("S", "LOW", 1, false, &cfg, Some(20));
+        let fields = capacity_fields(&result);
+        assert_eq!(fields["capacity_disposition"], "UNKNOWN");
+        assert_eq!(fields["capacity_shared_budget"], "UNKNOWN");
+        assert_eq!(fields["capacity_ledger_required"], "true");
+        assert_eq!(fields["capacity_gate_acceptance"], "NOT_EVALUATED");
+        cfg.config.review.bugbot = ReviewBugbotMode::Off;
+        // Any invalid configuration leaves the overall feasibility observation unknown.
+        cfg.invalid_keys
+            .insert("models.routing".to_string(), vec!["invalid".to_string()]);
+        let result = initial_ledger_feasibility("XS", "LOW", 1, false, &cfg, None);
+        assert_eq!(capacity_fields(&result)["capacity_disposition"], "UNKNOWN");
+        cfg.invalid_keys.remove("models.routing");
+        // Relevant invalid configuration cannot be interpreted as successful feasibility
+        // using only its fallback values, even with a large explicit cap.
+        for key in [
+            "review.max_iterations",
+            "review.sizing.xs_max_loc",
+            "parallel.max_concurrency",
+        ] {
+            cfg.invalid_keys
+                .insert(key.to_string(), vec!["invalid".to_string()]);
+            let result = initial_ledger_feasibility("S", "HIGH", 5, true, &cfg, Some(20));
+            let fields = capacity_fields(&result);
+            assert_eq!(fields["capacity_disposition"], "UNKNOWN");
+            assert_eq!(fields["capacity_config_known"], "false");
+            assert_eq!(fields["capacity_ledger_required"], "unknown");
+            cfg.invalid_keys.remove(key);
+        }
+        cfg.warnings
+            .push("invalid max_iterations; keeping previous value".to_string());
+        let result = initial_ledger_feasibility("S", "HIGH", 4, true, &cfg, None);
+        let fields = capacity_fields(&result);
+        assert_eq!(fields["capacity_disposition"], "UNKNOWN");
+        assert_eq!(fields["capacity_shared_budget"], "UNKNOWN");
+        cfg.warnings.clear();
+        cfg.layer_errors.push("unreadable layer".to_string());
+        let result = initial_ledger_feasibility("S", "HIGH", 4, true, &cfg, None);
+        assert_eq!(capacity_fields(&result)["capacity_disposition"], "UNKNOWN");
+    }
 
     #[test]
     fn v295_same_snapshot_full_scope_hash_computed_once() {

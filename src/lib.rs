@@ -627,6 +627,23 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         max_concurrency,
                     );
                 }
+                GuardSubcommand::ReviewInventoryFeasibility {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                    max_passes,
+                } => {
+                    return guard::ledger::run_initial_capacity_feasibility(
+                        &repo_root,
+                        &base_sha,
+                        &target_ref,
+                        &ignore_dirty_paths,
+                        max_concurrency,
+                        max_passes,
+                    );
+                }
                 GuardSubcommand::ReviewLedger {
                     repo_root,
                     action,

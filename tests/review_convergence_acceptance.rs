@@ -17639,3 +17639,224 @@ fn v299_f07_findings_are_bound_to_review_snapshot() {
         .unwrap()
         .contains("F701 OPEN"));
 }
+
+#[test]
+fn v2910_initial_ledger_feasibility_detects_real_initial_deficits_without_writes() {
+    for count in [4usize, 5, 6, 8] {
+        let (_tmp, repo, base, rd) = setup_r0x_repo(&format!("v2910-feas-{count}"), "off", "");
+        write_lf(
+            &repo.join("src/contracts/contract.rs"),
+            "pub fn contract() -> bool { true }\n",
+        );
+        for i in 1..count {
+            write_lf(
+                &repo.join(format!("src/group{i:02}/item.rs")),
+                "pub fn item() -> bool { true }\n",
+            );
+        }
+        git_in(&repo, &["add", "src"]);
+        git_in(&repo, &["commit", "-m", "independent native review groups"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        let ledger = format!("{rd}/review-loop/final/ledger.md");
+        assert!(!Path::new(&ledger).exists());
+        let args = [
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &base,
+            "--target-ref",
+            &head,
+        ];
+        let (rc, ordinary, err) = run_in_repo(&repo, &args);
+        assert_eq!(rc, 0, "{ordinary} {err}");
+        assert!(!ordinary.contains("capacity_"));
+        let mut forecast_args = args.to_vec();
+        forecast_args.push("--capacity-feasibility");
+        let (rc, forecast, err) = run_in_repo(&repo, &forecast_args);
+        assert_eq!(rc, 0, "{forecast} {err}");
+        assert_eq!(
+            forecast
+                .lines()
+                .filter(|l| !l.starts_with("capacity_"))
+                .collect::<Vec<_>>(),
+            ordinary.lines().collect::<Vec<_>>()
+        );
+        assert_eq!(kv_val(&forecast, "size_class"), Some("S"), "{forecast}");
+        assert_eq!(kv_val(&forecast, "risk_level"), Some("HIGH"), "{forecast}");
+        assert_eq!(
+            kv_val(&forecast, "unit_count"),
+            Some(count.to_string().as_str()),
+            "{forecast}"
+        );
+        assert_eq!(kv_val(&forecast, "capacity_base_sha"), Some(base.as_str()));
+        assert_eq!(
+            kv_val(&forecast, "capacity_target_sha"),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_target_ref"),
+            Some(head.as_str())
+        );
+        assert_eq!(kv_val(&forecast, "capacity_cap"), Some("5"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cap_source"),
+            Some("review.max_iterations:default")
+        );
+        assert_eq!(kv_val(&forecast, "capacity_spent"), Some("0"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cross_unit_required"),
+            Some("false")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_final_review_required"),
+            Some("true")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_minimum_remaining_charges"),
+            Some((count + 1).to_string().as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_deficit"),
+            Some((count - 4).to_string().as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_disposition"),
+            Some(if count == 4 {
+                "NO_REMEDIATION_HEADROOM"
+            } else {
+                "INSUFFICIENT"
+            })
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_gate_acceptance"),
+            Some("NOT_EVALUATED")
+        );
+        assert!(
+            !Path::new(&ledger).exists(),
+            "forecast must not initialize a ledger"
+        );
+        assert!(git_in(&repo, &["status", "--porcelain"]).is_empty());
+
+        // Existing init and native historical accounting are unchanged.
+        init_review_ledger(&repo, &ledger, &base, "");
+        assert_eq!(ledger_kv_value(&ledger, "max_passes"), "5");
+        assert_eq!(ledger_kv_value(&ledger, "passes_used"), "0");
+        assert_eq!(ledger_kv_value(&ledger, "cross_unit_status"), "N_A");
+        assert_eq!(ledger_kv_value(&ledger, "final_review_status"), "PENDING");
+        let before = std::fs::read(&ledger).unwrap();
+        forecast_args.extend(["--max-passes", "12"]);
+        let (rc, forecast, err) = run_in_repo(&repo, &forecast_args);
+        assert_eq!(rc, 0, "{forecast} {err}");
+        assert_eq!(kv_val(&forecast, "capacity_cap"), Some("12"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cap_source"),
+            Some("explicit_planned")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_disposition"),
+            Some("FEASIBLE_MINIMUM")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_scope"),
+            Some("INITIAL_HYPOTHETICAL_LOCAL_LOWER_BOUND")
+        );
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            before,
+            "forecast must not alter an existing ledger"
+        );
+        let (rc, msg) = pr103_check(&repo, &ledger);
+        assert_eq!(rc, 2, "feasible capacity is not review acceptance: {msg}");
+    }
+}
+
+#[test]
+fn v2910_initial_ledger_feasibility_empty_low_shared_invalid_and_worktree_controls() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v2910-feas-controls", "off", "");
+    let args = [
+        "guard",
+        "review-inventory",
+        "--base-sha",
+        &base,
+        "--capacity-feasibility",
+    ];
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert!(format!("{out} {err}").contains("EMPTY_DIFF"));
+    write_lf(&repo.join("docs/notes.md"), "# note\n");
+    git_in(&repo, &["add", "docs"]);
+    git_in(&repo, &["commit", "-m", "ordinary documentation"]);
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_target_ref"), Some("working_tree"));
+    assert_eq!(kv_val(&out, "capacity_target_sha"), Some("none"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("false"));
+    assert_eq!(
+        kv_val(&out, "capacity_disposition"),
+        Some("LEDGER_NOT_REQUIRED")
+    );
+    for invalid in ["0", "-1", "not-a-number", "9223372036854775808"] {
+        let mut bad = args.to_vec();
+        bad.extend(["--max-passes", invalid]);
+        let (rc, out, err) = run_in_repo(&repo, &bad);
+        assert_eq!(rc, 1, "{out} {err}");
+        assert!(format!("{out} {err}").contains("--max-passes must be a positive integer"));
+    }
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &base,
+            "--max-passes",
+            "5",
+        ],
+    );
+    assert_eq!(rc, 1, "{out} {err}");
+    assert!(format!("{out} {err}").contains("--max-passes requires --capacity-feasibility"));
+
+    write_bugbot_mode(&repo, "required");
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_disposition"), Some("UNKNOWN"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("true"));
+    assert_eq!(kv_val(&out, "capacity_shared_budget"), Some("UNKNOWN"));
+    let personal = repo
+        .parent()
+        .unwrap()
+        .join("fake-home/missing-personal-config.toml");
+    write_lf(
+        &personal,
+        "[review]\nbugbot = \"off\"\nmax_iterations = 0\n",
+    );
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_disposition"), Some("UNKNOWN"));
+    assert_eq!(kv_val(&out, "capacity_config_known"), Some("false"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("unknown"));
+    assert!(!Path::new(&format!("{rd}/review-loop/final/ledger.md")).exists());
+
+    write_bugbot_mode(&repo, "off");
+    let doc_head = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(&repo.join("assets/app.min.css"), "body{color:black}\n");
+    git_in(&repo, &["add", "assets"]);
+    git_in(&repo, &["commit", "-m", "noise only"]);
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &doc_head,
+            "--capacity-feasibility",
+        ],
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "unit_count"), Some("0"), "{out}");
+    assert_eq!(kv_val(&out, "capacity_unit_charges"), Some("0"));
+    assert_eq!(
+        kv_val(&out, "capacity_gate_acceptance"),
+        Some("NOT_EVALUATED")
+    );
+}
