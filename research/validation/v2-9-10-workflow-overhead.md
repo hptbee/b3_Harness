@@ -45,3 +45,5 @@ Raw private result hashes SHA-256: `a869e41b7cb085d7bcd75da2cfed84dc1872904c1e2a
 - **KEEP/APPLY NOW:** reuse exact inventory and skip immediate duplicate verify-check when unchanged; compact handoffs, one run lifecycle, independent safe partitions. Parent used T001 verify-run as receipt and precommit validated it; no separate immediate verify-check. Current source inventory was reused for plan pre-init decision. Required precommit and run-check are separate obligations, not avoidable duplicates.
 - **INVESTIGATE:** measure host-stage waiting/dispatch and redundant context planning using paired real tasks with equal checks and review. The historical #191 242/472 commands and 610.42/852.65s means are scheduling/coordination-confounded and not a causal baseline.
 - **KEEP:** fail-closed stale/fail/ownership controls, required cross-boundary checks, exact independent cumulative review. No production changes.
+
+Native scoped report receipt under Master Plan v3 checks the nonempty staged Markdown diff; substantive evidence and independent review above remain separate obligations. No prior fixture result is reclassified as a fresh production check.
