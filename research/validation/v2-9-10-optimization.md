@@ -16,3 +16,6 @@ T016 canonical guidance update exposed an additional native self-hosting cost: T
 
 ### Wave 13 revalidation boundary
 The historical matched-route comparison remains scoped and descriptive. Current static contract tests are rerun under v9; F08 now identifies an additional effective-config/host witness gap in the live workflow, and T021/T025 must resolve it. This does not claim arbitrary tree-only reuse or any new speed result.
+
+### Final canonical delta revalidation (v11)
+F08/F09 and Worktree Reuse update the shared workflow routes without altering the frozen historical timing cohort. Independent current scope review ACCEPT. Actual current static suite rechecks the canonical contract; no invented model speed, cost or review-round conclusion.
