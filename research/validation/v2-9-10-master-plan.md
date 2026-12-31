@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 14
+- version: 15
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -393,12 +393,13 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 ### T028
 - depends_on: [T027]
 - order_after: [T031]
-- scope: src/guard/verify.rs, src/guard/runs.rs, src/guard/paths.rs, src/cli.rs, src/lib.rs, src/process.rs, docs/configuration.md, scripts/README.md, workflows/references/static-analysis.md, CHANGELOG.md
+- scope: src/guard/verify.rs, src/guard/cache.rs, src/guard/runs.rs, src/guard/paths.rs, src/cli.rs, src/lib.rs, src/process.rs, docs/configuration.md, scripts/README.md, workflows/references/static-analysis.md, CHANGELOG.md
 - read_only_deps: src/guard/worktree.rs, src/guard/snapshot.rs, research/validation/v2-9-10-verification-recovery-design.md
 - reqs: REQ19, REQ21, INV1, INV2, INV7
 - acceptance_criteria:
   - AC1: Native read-only exact claim snapshot, kind, root, digest, associated attempt/destination where provable, precise ambiguity and eligibility diagnostics. No inferred liveness; retain status-only compatibility. New generation must bind run, task/attempt, worktree, owner and related destinations with affirmative process custody before launch; no secret persistence.
   - AC2: Explicit Parent recovery only with independently established termination or actual fencing of every writer, exact revalidation under repository/namespace authority, durable auditable crash-consistent transaction, idempotence and no mutation on rejection. No arbitrary force, age cleanup, PID-only reclaim or state edit. Enforce exact generation ownership before prior proof invalidation, fresh/reused publication, materialization, rollback and cleanup; unsupported or legacy writers remain fail-closed. Record durable exact related-set terminal proof and audit before recovery; interrupt/retry safely.
+  - AC3: Correct the actual library fixture collision with a unique owned temporary worktree; no deletion of pre-existing paths, no production behavior or assertion weakening. Preserve the first full failure and rerun the affected library obligation.
 - verification: cargo test --offline --locked --lib
 - owner: Single integration writer; independent safety and architecture review; revert scoped source only, retain all evidence. Risk CRITICAL. Mutation remains blocked if prerequisite cannot be established.
 
@@ -474,3 +475,5 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 - v13: Owner-approved F10 scope and T027-T030; T018 remains final. Actual legacy claim quiescence and recovery are conditional, not assumed. Keep previous charges, cap 47, exact receipt requirements, and historical evidence; recheck all invalidated dependencies.
 
 - v14: Owner-approved F10-F15 extension; retain F10 status and prior history, F12 original identity and process reproduction, F11/F13 new-generation custody and publication fencing, independent T031 F14 atomic rejection; F15 correct native multi-binary obligation. T018 final retains all hard dependencies. No new Ledger cap, manual recovery or release. Reconcile actual freshness and keep unavailable proof explicitly blocked.
+
+- v15: Actual frozen v14 F15 dual integration PASS 75/75 + 193/193; full library execution exposed a fixed-name temporary worktree collision (250/251, historical failure preserved). Include test-only cache fixture in T028 scope, isolate each invocation without deleting pre-existing host data; revalidate library and applicable exact source gates. No runtime change by this correction, no other scope/ledger change or acceptance waiver.
