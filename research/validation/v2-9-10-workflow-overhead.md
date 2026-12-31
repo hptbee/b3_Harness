@@ -109,3 +109,6 @@ Independent review at 6baa716 retained this frozen descriptive cohort, actual tr
 
 ### F08/F09 delta revalidation (v11)
 Static-analysis guidance changed after the prior staged-proof task, so the exact current precommit test selector is rerun. Earlier raw workflow timing, path/whitespace controls and rejected attempts remain historical; no new benchmark claim. Native F08/F09 proof-specific input and capacity preflight obligations are separately recorded.
+
+### v12 final tier-contract revalidation
+The exact full candidate found canonical wording drift; bounded T021 correction 8b4247a restores original FULL equivalence and F01/F08 safeguards within 6498/6500 B. Actual targeted tier and static controls passed, native static 38/38. The watched static-analysis reference changed; independently reviewed current scope requires actual native precommit revalidation. Earlier measured counts and receipt/path controls retain their own historical identity; no new benchmark claim.
