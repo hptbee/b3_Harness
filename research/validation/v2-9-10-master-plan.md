@@ -1,6 +1,6 @@
 # v2.9.10 Master Plan — Harness Self-Evaluation & Workflow Quality
 - plan_id: v2910-self-evaluation
-- version: 2
+- version: 3
 - source: Owner-approved campaign, 2026-12-31; [roadmap](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality)
 
 ## Original requirements
@@ -68,7 +68,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - acceptance_criteria:
   - AC1: Audit S/M HIGH min charges including cross/final, cap source, remaining and reserve; distinguish low path and unchanged shortfall from growth.
   - AC2: Disposable case matrix cap5, 4/5/6/8 units plus final => min5/6/7/9, slack 0/-1/-2/-4; LOW ledger-free; resume cap7/spent5 ->2 available/min2; unchanged shortfall ineligible; growth eligible and ineligible; missing independent coverage incomplete. Cite actual observations separately from reconstruction; no historical writes.
-- verification: b3 config get --key review.max_iterations; b3 guard review-inventory --base-sha <fixture-base> --target-ref <fixture-head>; observed native replay and recorded exit codes
+- verification: git diff --cached --check -- research/validation/v2-9-10-ledger-feasibility.md
+- Evidence / substantive verification: b3 config get --key review.max_iterations; b3 guard review-inventory --base-sha <fixture-base> --target-ref <fixture-head>; observed native replay and recorded exit codes
 - owner: ledger audit worker; independent accounting reviewer; parent executes fixtures and writes report. Discard fixture, invalidate on policy/inventory drift.
 
 ### T003
@@ -79,7 +80,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - acceptance_criteria:
   - AC1: Classify repeated reads/dispatch/checks with evidence identity and required versus eligible reuse, measure critical path without overlap.
   - AC2: Apply eligible reuse from start; report saved operations, elapsed/wait split and counterbalanced repeated measurements. Compare exact unchanged variant, changed source/dependency/scope/command/stale/failed controls and legitimate alternative; count operations and wall time, avoid causal extrapolation.
-- verification: b3 guard verify-run on disposable fixture; b3 guard verify-check for changed/stale controls; record observed runtime, receipt identities and exit codes
+- verification: git diff --cached --check -- research/validation/v2-9-10-workflow-overhead.md
+- Evidence / substantive verification: b3 guard verify-run on disposable fixture; b3 guard verify-check for changed/stale controls; record observed runtime, receipt identities and exit codes
 - owner: overhead audit worker; independent freshness reviewer; parent runs fixtures and writes. Invalidate on input/command/scope drift; discard fixtures.
 
 ### T004
@@ -88,7 +90,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - reqs: REQ2, REQ3, INV1, INV2, INV4
 - acceptance_criteria:
   - AC1: Integrate actual ledger reproduction and paired overhead observation or explicit incomplete evidence; current campaign ledger pre-init decision, avoided operations, ranked options.
-- verification: git diff --check; independent arithmetic and evidence audit; native review-inventory on named candidate
+- verification: git diff --cached --check -- research/validation/v2-9-10-wave1-checkpoint.md
+- Evidence / substantive verification: git diff --check; independent arithmetic and evidence audit; native review-inventory on named candidate
 - owner: Parent; independent reviewer; invalidate if either source report changes.
 
 ### T005
@@ -98,7 +101,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - reqs: REQ4, INV2, INV3
 - acceptance_criteria:
   - AC1: Inventory canonical surfaces and recommendation matrix with consumers, precedence, unique coverage, risks, verification, reversal; reuse Wave 1 evidence.
-- verification: b3 context measure --strict; independent audit of source mappings and conflicts
+- verification: git diff --cached --check -- research/validation/v2-9-10-canonical-audit.md
+- Evidence / substantive verification: b3 context measure --strict; independent audit of source mappings and conflicts
 - owner: audit workers, parent writer; read-only dependency drift invalidates affected assessment.
 
 ### T006
@@ -108,7 +112,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - reqs: REQ5, INV2, INV4
 - acceptance_criteria:
   - AC1: Separate three historical cohorts and observation boundaries, denominators and confounders; Separate Native/B3 from current/simplified B3. Fresh pilot only with preregistered equal model/effort/tools/budget, verified grader/participant isolation and resources; never rerun 270 campaign; otherwise explicit blocked fields.
-- verification: independent recomputation of reported pairs/counts; frozen acceptance checks for any eligible fresh pilot
+- verification: git diff --cached --check -- research/validation/v2-9-10-quality-comparison.md
+- Evidence / substantive verification: independent recomputation of reported pairs/counts; frozen acceptance checks for any eligible fresh pilot
 - owner: evidence worker; independent grader, parent writer; invalidate on cohort or protocol change.
 
 ### T007
@@ -118,7 +123,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - reqs: REQ6, INV2, INV3, INV4
 - acceptance_criteria:
   - AC1: Assess OBS-01 ordering and OBS-02 selection, positive/negative controls and historical replay compatibility; no production modifications.
-- verification: inspect existing replay/selector controls; only applicable deterministic fixture replay, record exact selectors and exit codes
+- verification: git diff --cached --check -- research/validation/v2-9-10-observations.md
+- Evidence / substantive verification: inspect existing replay/selector controls; only applicable deterministic fixture replay, record exact selectors and exit codes
 - owner: observation worker; independent reviewer; discard experiments.
 
 ### T008
@@ -128,7 +134,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - reqs: REQ6, INV2, INV3
 - acceptance_criteria:
   - AC1: Identify concrete ownership/testing friction and characterization/parity requirements; reject LOC-only split, retain no-change when unproven.
-- verification: independent source and existing test mapping audit; targeted characterization only when applicable
+- verification: git diff --cached --check -- research/validation/v2-9-10-maintainability.md
+- Evidence / substantive verification: independent source and existing test mapping audit; targeted characterization only when applicable
 - owner: architecture worker, independent reviewer; invalidate if relevant source changes.
 
 ### T009
@@ -138,7 +145,8 @@ Ledger feasibility shortfall or stale evidence; misleading paired timing; privat
 - acceptance_criteria:
   - AC1: Concise ranked backlog with observed results, residual risks and decisions; no unsubstantiated performance or release claims.
   - AC2: Exact cumulative independent review, arithmetic, links/privacy/scope, strict context, appropriate native verification and one Draft PR.
-- verification: b3 context measure --strict; git diff --check; b3 guard plan-check --plan-path research/validation/v2-9-10-master-plan.md; native final inventory/mechanical/verify/precommit gates as applicable
+- verification: git diff --cached --check -- research/validation/v2-9-10-self-evaluation.md
+- Evidence / substantive verification: b3 context measure --strict; git diff --check; b3 guard plan-check --plan-path research/validation/v2-9-10-master-plan.md; native final inventory/mechanical/verify/precommit gates as applicable
 - owner: Parent; independent cumulative reviewer; revalidate on candidate drift.
 
 ## Completion criteria
@@ -147,3 +155,4 @@ Every authorized task has honest observed disposition, all evidence fresh for th
 ## Plan changes
 - v1: Owner-authorized read-only campaign; both P0 tasks parallel after validated T001; no production change.
 - v2: Independent plan review corrected source dependency, wave ordering, explicit case expectations and paired comparison boundaries. Freeze concrete fixture commands and evidence paths in JIT approach before any replay.
+- v3: Native run-check detected mismatch between prose experiment verification and exact scoped report receipt command. Specify exact document check as the native receipt command and keep all original substantive evidence requirements separately; no behavioral obligation waived, prior completed raw experiments retained. Revalidate affected document receipts after amendment.
