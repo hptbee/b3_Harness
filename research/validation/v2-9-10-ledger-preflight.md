@@ -11,3 +11,6 @@ The old review-loop command and adapter skipped all hierarchical guidance for XS
 ## Boundaries
 This is a substantive evidence report separate from canonical guidance, for current scoped task-commit proof. V11 native revision added this report without dropping any watch paths. Previous task receipts and actual results retained. Final T025/T018 require all live scopes and mandatory independent review; no release or owner merge authorization.
 
+### v12 current F09 capacity preflight reinspection
+
+Independent current canonical reinspection at 001eb0d ACCEPT: F09 mandatory fresh/reuse/resume preflight before charges, no forced L+ load for small sizes, actual spent and UNKNOWN/deficit handling retained across all entry routes. Current T017 replay passed ordinary inventory parity 35/35 and ten actual growth ledger/archive pairs; neither the hypothetical fresh forecast nor read-only eligible proposal grants capacity. T019 actual current XXL/CRITICAL inventory 18 units/minimum20 and stale real ledger six of twelve are separate facts. Native final reconciliation/proposal and explicit owner decision remain required for real increases. Revalidate exact current static guidance; remove only the extra terminal blank identified by the cumulative docs checker.
