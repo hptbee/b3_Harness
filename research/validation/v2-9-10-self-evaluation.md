@@ -15,6 +15,8 @@ This is the owner-approved implementation continuation, not the original report-
 
 The [consolidated T025 findings and current scoped evidence](v2-9-10-worktree-reuse.md) records all 16 current native prerequisites accepted independently; the exact committed T018 and governance outcomes are not yet known.
 
+The first v12 exact full candidate ef84060 failed one pre-existing native tier contract test after 538 passes; the bounded canonical repair 8b4247a restores all tier/F01/F08 invariants within the unchanged 6500 B reference cap, with two exact targeted 1/1 and current static38/38. Actual affected scoped tasks are revalidated; prior scored cohort remains hash-bound to original measured executable/inputs. Owner native cap47 was applied on the eligible prior exact scope with historical six charges unchanged, not an acceptance or release grant. See [corrected final verification protocol](v2-9-10-final-verification.md) and [consolidated evidence](v2-9-10-worktree-reuse.md).
+
 ### Remaining evidence and readiness boundaries
 
 The prior quality cohorts remain separate: no broad B3 quality improvement, review-round reduction, independent first-pass improvement, token/cost savings, live host speedup or worktree workflow timing conclusion was demonstrated. OBS-01/02 and maintainability decisions retain their separately documented limits. Representative live IDE activation and runtime/provider usage remain NOT_VERIFIED/UNKNOWN, not PASS.
