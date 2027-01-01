@@ -10773,7 +10773,9 @@ fn s29b_resume_packet_isolated_output_ready_and_removed_worktree() {
     let rmf_a = h_rm.task_fp("A");
     let rmf_b = h_rm.task_fp("B");
     let wt_rm = h_rm.add_worktree("wt-rm", "worker-rm");
-    let wt_rm_s = wt_rm.to_string_lossy().replace('\\', "/");
+    // Record the physical worktree identity while it still exists. After
+    // cleanup, canonicalization cannot resolve an aliased temp directory.
+    let wt_rm_s = b3::fs::normalize_abs_path_str(&wt_rm.canonicalize().unwrap()).replace('\\', "/");
     assert_eq!(
         h_rm.dispatch_record(
             "A",
@@ -25361,7 +25363,7 @@ fn v2910_worktree_lifecycle_genuine_legacy_pointer_transition() {
                 &format!("legacy-pending:{token}\n"),
             );
             if reuse {
-                write_lf(&lifecycle.join(format!("release-{token}")), &format!("schema=b3-worktree-release-v1\nnamespace=ship\nrun_id={}\nworktree_root={}\nowner_token={token}\nsaved_branch={branch}\nrun_status=running\nreason=legacy fixture\n", h.run_id, root.replace('\\', "/")));
+                write_lf(&lifecycle.join(format!("release-{token}")), &format!("schema=b3-worktree-release-v1\nnamespace=ship\nrun_id={}\n{root_record}\nowner_token={token}\nsaved_branch={branch}\nrun_status=running\nreason=legacy fixture\n", h.run_id));
                 assert!(status().1.contains("transition=PREPARED"));
             }
         }
