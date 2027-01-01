@@ -2742,7 +2742,7 @@ mod tests {
         };
         assert_eq!(
             idx.find_task_receipt_candidate(&run_dir, Some(&row), "T1"),
-            Some(p_explicit),
+            Some(expand_windows_long_existing_prefix(&p_explicit)),
             "valid explicit reference must win over exact T1.verify"
         );
 

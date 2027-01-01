@@ -3756,6 +3756,18 @@ process.exit(1);
     git_in(&repo, &["add", "src/xs.rs"]);
     git_in(&repo, &["commit", "-m", "stack child"]);
     let stack_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    // Keep the original run on its recorded owner branch. Test the stacked
+    // branch with its own linked worktree and native run.
+    let primary_repo = repo;
+    git_in(&primary_repo, &["checkout", "feat/xs"]);
+    let repo = tmp.path.join("stack-wt");
+    git_in(
+        &primary_repo,
+        &["worktree", "add", repo.to_str().unwrap(), "stack/child"],
+    );
+    let r_str = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
     let led_stack = format!("{rd}/review-loop/stacked/ledger.md");
     assert_eq!(
         run_in_repo(
@@ -3907,6 +3919,7 @@ process.exit(1);
         "{out_stk_e}\n{err_stk_e}"
     );
 
+    let repo = primary_repo;
     // SEC-01B-AUTOLOC: auto_merge = "authorized" + --local-only must NOT let --base-sha overwrite trunk
     // resolved_base_sha when --target-ref/--target-branch are omitted (both diverged and descendant cases).
     git_in(&repo, &["remote", "remove", "origin"]);
@@ -3931,6 +3944,17 @@ process.exit(1);
     git_in(&repo, &["add", "src/xs.rs"]);
     git_in(&repo, &["commit", "-m", "auto stack child"]);
     let auto_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    // This branch has a separate native owner rather than inheriting feat/xs.
+    git_in(&repo, &["checkout", "main"]);
+    let auto_repo = tmp.path.join("auto-wt");
+    git_in(
+        &repo,
+        &["worktree", "add", auto_repo.to_str().unwrap(), "auto/child"],
+    );
+    let repo = auto_repo;
+    let r_str = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
     let led_auto = format!("{rd}/review-loop/auto-loc/ledger.md");
     assert_eq!(
         run_in_repo(
@@ -5766,12 +5790,15 @@ fn v245_r03_atomic_dispatch_decisions_concurrency_and_budget_enforcement() {
         0
     );
 
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let repo_c = repo.clone();
         let led_c_cl = led_c.clone();
+        let start = start.clone();
         handles.push(std::thread::spawn(move || {
             let r_s = repo_c.to_str().unwrap().to_string();
+            start.wait();
             run_in_repo(
                 &repo_c,
                 &[
@@ -5791,21 +5818,61 @@ fn v245_r03_atomic_dispatch_decisions_concurrency_and_budget_enforcement() {
     }
     let mut new_ids = Vec::new();
     let mut inflight_cnt = 0usize;
+    let mut busy_cnt = 0usize;
     for h in handles {
         let (code, out, err) = h.join().unwrap();
         let comb = format!("{out}\n{err}");
         if code == 0 {
             assert_eq!(extract_decision(&comb), "NEW");
             new_ids.push(extract_dispatch_id(&comb));
+        } else if code == 1 {
+            // The native lock has a bounded wait. On a contended CI runner
+            // this is a documented refusal, not an IN_FLIGHT decision.
+            assert!(
+                comb.contains("state lock held by another process"),
+                "{comb}"
+            );
+            assert!(!comb.contains("bugbot_decision="), "{comb}");
+            busy_cnt += 1;
         } else {
             assert_eq!(code, 2, "{comb}");
-            assert!(comb.contains("bugbot_decision=IN_FLIGHT"), "{comb}");
+            assert_eq!(extract_decision(&comb), "IN_FLIGHT", "{comb}");
             inflight_cnt += 1;
         }
     }
     assert_eq!(new_ids.len(), 1);
-    assert_eq!(inflight_cnt, 3);
+    assert_eq!(inflight_cnt + busy_cnt, 3);
     assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatches"), "1");
+    assert_eq!(ledger_kv_value(&led_c, "passes_used"), "0");
+    assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatch_id"), new_ids[0]);
+
+    // After every initial command has exited, retry only the documented
+    // busy refusals once. Every loser must observe the same reservation,
+    // with no second NEW, charge, or mutation.
+    let after_reservation = std::fs::read(&led_c).unwrap();
+    for _ in 0..busy_cnt {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_c,
+                "--bugbot-status",
+                "dispatched",
+            ],
+        );
+        let comb = format!("{out}\n{err}");
+        assert_eq!(code, 2, "{comb}");
+        assert_eq!(extract_decision(&comb), "IN_FLIGHT", "{comb}");
+        assert_eq!(std::fs::read(&led_c).unwrap(), after_reservation);
+        inflight_cnt += 1;
+    }
+    assert_eq!(inflight_cnt, 3);
 
     // SEC-01 / L01: init without --force must NOT reset active ledger while Bugbot dispatch is in-flight (passes_used=0).
     let (c_rst, out_rst, err_rst) = run_in_repo(
