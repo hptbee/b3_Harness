@@ -1,6 +1,21 @@
 # v2.9.10 T018 - exact final gate and readiness boundary
 
-## Current T018 exact-candidate contract — Master Plan v12
+## Current T018 exact-candidate contract — Master Plan v22
+
+The owner explicitly approved the v2.9.10-only Maintenance Exception on 2027-01-01 to finish existing functionality without new recovery architecture. See [Master Plan](v2-9-10-master-plan.md) and [historical claim disposition](v2-9-10-verification-recovery-outcome.md). Retain original predecessor and all four claims, original Ledger 6/47 and eight archive identities. Do not recover or alter unverifiable historical artifacts. Fresh independent verification may proceed in an appropriately isolated checkout using existing commands; record isolation and actual evidence separately. Leave PR #192 open and Ready for review; hosted Actions enabled, no macOS waiver, no version bump, merge/tag/release. Owner allows ongoing independent verification while hosted macOS runner assignment is blocked.
+
+### Pre-freeze T013/T014 technical evidence
+
+Exact committed `7e33ff49547d91e6702629d7b0b4b8a2bdb07022` / tree `64859faea6734d4ad725d9c566fd30716eb7fcd6`, clean Linux isolated checkout, Rust/Cargo 1.100.0, six build/test threads, locked offline Cargo and file-only fixture Git. Actual T013 selectors: library `initial_ledger_feasibility` 2/2; integration `v2910_initial_ledger_feasibility` 2/2, `v297_capacity` 3/3, `v297_adaptive_capacity` 3/3, `v299_t007` 3/3; T014 `v297_reconcile_` 8/8, all RC0 (21 selected, 0 fail/ignored/measured). These are scoped observed runs, not current native task receipts or final full suite. Current cumulative initial hypothetical inventory: 20 units, XXL/CRITICAL, 22 minimum including cross/final and bundled specialist. Original native ledger remains 6/47 and stale; fresh forecast spent=0 is diagnostic only, not a reset. Recompute final inventory and actual unique review charges after final freeze.
+
+### Final freeze and acceptance
+
+1. Finalize reviewed tracked changes before freezing exact committed SHA/tree and main/merge-preview identities. Verify native plan, current inventory/feasibility, clean and safely isolated verification setup, no conflicting work; preserve old failure history and source identities. Do not write results into tracked files after freeze merely to report proof.
+2. Run genuine complete `cargo test --offline --locked` on exact committed candidate, with applicable Windows/Linux native evidence and required hosted macOS CI. Separate hosted PR merge-preview result and exact-head local result; retain actual command, environment/toolchain, count, exit, durations and raw evidence hashes. Cover the existing additional fmt, Clippy, locked build/metadata, MSRV, Node/replays, context, documentation, mechanical/symbol, packaging and applicable receipt proof gates. Reuse equivalent verified evidence only with proven coverage and freshness.
+3. Obtain current independent native-inventory unit, specialist, behavioral, cross-unit and final reviews, resolve actual blocking findings, record each unique review charge. Preserve historical 6 consumed of cap 47 plus actual new charges, no fake native reconciliation or exhausted-state override. Inspect native current gate and merge-policy where available, but never claim native acceptance when blocked.
+4. Prefer `T018_NATIVE_PASS` when actually demonstrated. Use `T018_OWNER_EXCEPTION_ACCEPTED` only if remaining native blockers are solely the documented historical incident or receipt lineage and all required exact-candidate verification, applicable CI, independent review, accounting, isolation and evidence conditions genuinely pass. Missing tests, actual defects, unsafe conflicts or incomplete review still block. The exception expires with v2.9.10 and grants no merge/publish authority. Final PR evidence records technical readiness, actual native status, exception disposition and remaining limitations separately.
+
+## Historical T018 exact-candidate contract — Master Plan v12
 
 The owner-approved F05–F09, worktree lifecycle and T026 corrections extend Wave 6–12 under the existing [Master Plan v12](v2-9-10-master-plan.md). The earlier Wave 12 report is retained below as historical evidence. This document establishes the T018 freeze and reporting contract; it is written before the final immutable commit and cannot itself embed results that depend on its own Git hash.
 

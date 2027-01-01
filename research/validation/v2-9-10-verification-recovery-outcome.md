@@ -1,6 +1,10 @@
 # F10 actual interrupted claim disposition
 
-Status: BLOCKED_NO_QUIESCENCE_PROOF for the original legacy pair; T030 and T018 pending.
+Status: legacy recovery remains `BLOCKED_NO_QUIESCENCE_PROOF`; the owner approved a release-specific disposition/maintenance path (2027-01-01), not native recovery. T018 actual final acceptance remains pending.
+
+## Current read-only T030 disposition
+
+The predecessor run and native Ledger were independently inspected without mutation on 2027-01-01. All four original claim byte digests match the preserved historical identities (two T018 and two T013); original Ledger SHA-256 `4B6028199F6F71468BB6098EC76A5A9D6ABF48B4F986DD8C214931F58F6AB9EF`, spent/cap 6/47, six original pass-log rows and eight matching archive digests. Cross/final remain stale; existing coverage is not converted to reviewed. The second original T018 log destination and complete prior writer termination remain unproven. Original claims remain unresolved, with no deletion, reset or fabricated receipt. Retain raw identity evidence privately. The owner explicitly defers further legacy recovery implementation for this release; see [Master Plan v22](v2-9-10-master-plan.md) and [T018 governing contract](v2-9-10-final-verification.md). Fresh isolated technical verification and cumulative independent review may proceed under the one-time Maintenance Exception, without authority over the predecessor. Isolation and all final acceptance conditions must still be demonstrated; this disposition alone is not PASS.
 
 ## Historical v13 baseline
 

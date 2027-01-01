@@ -10,9 +10,9 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 and v2.9.9 milestones below are historical; v2.9.10 is under owner-approved Draft development and later milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 and v2.9.9 milestones below are historical; v2.9.10 is under owner-approved development in an open PR and later milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
 
-[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
+[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v2.9.12 agent autonomy](#v2912--agent-autonomy--workflow-efficiency) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
 ```mermaid
 flowchart TD
@@ -24,7 +24,8 @@ flowchart TD
     Patch --> Cost["v2.9.9 · Execution efficiency and token optimization"]
     Cost --> Evaluate["v2.9.10 · Harness self-evaluation and workflow quality"]
     Evaluate --> DX["v2.9.11 · Developer experience and product integration"]
-    DX --> RC["v3.0 Release Candidate"]
+    DX --> Autonomy["v2.9.12 · Agent autonomy and workflow efficiency"]
+    Autonomy --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
@@ -203,6 +204,8 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 
 **v17 corrective mapping.** Preserve the v16 static failures as historical evidence. Keep the recovery helper private under the existing verification module, retain 20 top-level guard modules and zero dependencies, and restore mandatory abandoned-claim refusal guidance. Revalidate unchanged architecture and safety gates; no completed recovery or release claim.
 
+**Owner scope freeze (2027-01-01).** Complete the committed v17 functionality and actual CI fixes under [Master Plan v22](../research/validation/v2-9-10-master-plan.md). The preceding recovery waves are historical scope; park uncommitted v18–v21 experiments. No additional recovery, supersession, migration, lineage, supervisor, or governance architecture in v2.9.10. The release-specific Maintenance Exception permits fresh isolated verification and reviewed maintenance commits while the four historical claims remain unresolved, but preserves the predecessor, Ledger 6/47, all required tests (including owner-enabled hosted CI), independent review, and exact-candidate proof. Keep PR #192 open in its current review state. Native status and exception acceptance are distinct; no merge/tag/release authorization.
+
 #### v2.9.11 — Developer Experience & Product Integration
 
 | Area | Pilot or change | Evidence for adoption |
@@ -213,7 +216,13 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 | Project-native proof | Reuse the [T007 Vitest experiment](../research/validation/v2-9-7-vitest-evidence.md) with a real producer and consumer and the existing `b3-test-results-v1` format. | Verify the intended failure and repair. Reject ambiguous, stale, skipped, missing and zero-selected evidence. Adopt an adapter only for a demonstrated gap. |
 | Recovery and diagnostics (F09–F10) | Exercise interrupted verification, lost sessions and cancellation. Evaluate shared redaction and bounded process output. | Distinguish requested cancellation from confirmed termination. Reject partial proof, preserve cleanup and surface truncation explicitly. Use synthetic sensitive data only. |
 
+**Adaptive governance and efficiency candidates.** Evaluate incremental review invalidation, impact-based verification, dependency-aware task reconciliation, adaptive review depth and review-budget optimization against actual correctness, freshness and measured overhead. Reuse existing contracts; adopt only evidence-backed improvements without weakening gates.
+
 **Exit criterion.** Record which changes reduce confusion, rework or recovery failures. Keep previews conditional and require executed evidence for behavioral claims. Defer unsupported integrations.
+
+#### v2.9.12 — Agent Autonomy & Workflow Efficiency
+
+Evaluate flexible model routing, adaptive planning depth, worktree lifecycle optimization and representative workflow benchmarks. Use measured independent controls to justify adoption; defer unproven or unnecessary recovery architecture. Preserve stable host-neutral contracts and existing quality gates.
 
 ### v3.0 Release Candidate → v3.0 Stable
 

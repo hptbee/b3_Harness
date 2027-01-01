@@ -1,6 +1,10 @@
 # B3 Harness v2.9.10 — Self-evaluation and workflow quality assessment
 
-## Current campaign — Master Plan v12 (T018)
+## Current campaign — Master Plan v22 (T013–T018)
+
+The owner froze feature scope on 2027-01-01: retain committed v17 implementation and verified CI fixes; park uncommitted v18–v21 experiments. See [Master Plan v22](v2-9-10-master-plan.md) and [current final verification contract](v2-9-10-final-verification.md). Keep existing [PR #192](https://github.com/hptbee/b3_Harness/pull/192) open and Ready for review, with hosted CI enabled; no merge/tag/release. The predecessor's four claims and original historical Ledger 6/47 remain preserved and unresolved. The owner-authorized one-time maintenance acceptance path does not waive tests, current independent review or accounting, and does not constitute native PASS. Historical stage receipts and benchmarks below do not establish current exact-candidate acceptance.
+
+## Historical campaign checkpoint — Master Plan v12 (T018)
 
 This is the owner-approved implementation continuation, not the original report-only assessment. See [Master Plan v12](v2-9-10-master-plan.md). The campaign remains one cumulative [Draft PR #192](https://github.com/hptbee/b3_Harness/pull/192), based on reviewed main `28f4f281c0eeb1c067c74b0947eab115312717e9`, with the published v2.9.9 baseline `edb9a9ce2e2a6c2deac459bf51a638800291db5d`. The candidate is still package version 2.9.9; v2.9.10 is the campaign label, not a published release. No new slash command, role, Cargo dependency, default context growth or host-specific agent runtime.
 
