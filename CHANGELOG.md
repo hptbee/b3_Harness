@@ -5,7 +5,7 @@ Verification scope follows B3 honesty rules: deterministic native CLI/test suite
 
 ## [Unreleased]
 
-- **CI portability:** Isolate Git fixture identity and branch ownership, retain exact lock-contention outcomes, canonicalize existing macOS worktree identities before deletion, provision Bash 4+ for release-proof tests, and resolve paired-pilot grader entrypoints through physical file identity. All platform suites and acceptance gates remain unchanged; hosted macOS verification is pending.
+- **CI portability:** Isolate Git fixture identity and branch ownership, retain exact lock-contention outcomes, canonicalize existing macOS worktree identities before deletion and verified bare/inner config fixture roots, provision Bash 4+ for release-proof tests, and resolve paired-pilot grader entrypoints through physical file identity. All platform suites and acceptance gates remain unchanged; hosted macOS verification is pending.
 
 - **Verification and reuse ownership:** Revalidate exact acquired reservation identities under native coordination before managed receipt/log mutation and rollback; reject conflicting prepared Worktree Reuse before allocation. Add narrowly bounded opt-in V3 prelaunch recovery for supported Windows inline Parent verification; preserve interrupted disposition, require fresh verification, and refuse ambiguous legacy or post-admission claims. Short state-lock holders on validated local fixed NTFS use same-path process-owned delete-on-close exclusion; no legacy reclaim or general protected-transaction/descendant termination inference.
 

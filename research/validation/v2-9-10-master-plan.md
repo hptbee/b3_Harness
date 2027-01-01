@@ -474,7 +474,7 @@ Native run 20261231-1335-v2910-self-evaluation at f76637b had all nine exact tas
 
 ### T018
 - depends_on: [T010,T011,T012,T013,T014,T015,T016,T017,T019,T020,T021,T022,T023,T024,T025,T026,T027,T028,T029,T030,T031,T032]
-- scope: research/validation/v2-9-10-self-evaluation.md, research/validation/v2-9-10-final-verification.md
+- scope: research/validation/v2-9-10-self-evaluation.md, research/validation/v2-9-10-final-verification.md, tests/state_home_worktrees.rs
 - read_only_deps: research/validation/v2-9-10-master-plan.md, research/validation/v2-9-10-remediation.md, research/validation/v2-9-10-before-after.md, research/validation/v2-9-10-worktree-reuse.md, research/validation/v2-9-10-verification-recovery-design.md, research/validation/v2-9-10-verification-recovery-regression.md, research/validation/v2-9-10-verification-recovery-outcome.md, research/validation/v2-9-10-rejected-reuse.md, research/validation/v2-9-10-state-lock-recovery.md, research/validation/v2-9-10-task-reconciliation-v16.md, docs/roadmap.md, Cargo.toml, Cargo.lock
 - reqs: REQ15, REQ16, REQ18, REQ20, REQ24, REQ25, INV1, INV2, INV3, INV4, INV5, INV6, INV7
 - acceptance_criteria:
