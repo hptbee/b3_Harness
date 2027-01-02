@@ -5958,7 +5958,15 @@ fn is_formatting_only_commit_delta(
         None,
     )?;
     if ns_out.exit_code != 0 {
-        return Ok(false);
+        return Err(fail(
+            format!(
+                "LEDGER_FAIL: failed to inspect formatting delta {}..{}: {}",
+                pre_snap,
+                post_snap,
+                String::from_utf8_lossy(&ns_out.stderr).trim()
+            ),
+            1,
+        ));
     }
     let mut toks = ns_out.stdout.split(|&b| b == 0).peekable();
     let mut modified_tracked: Vec<String> = Vec::new();
@@ -6004,7 +6012,18 @@ fn is_formatting_only_commit_delta(
         diff_args.push(p.as_str());
     }
     let diff_out = run_git(root, &diff_args, &[] as &[(&str, &str)], None)?;
-    Ok(diff_out.exit_code == 0 && diff_out.stdout.iter().all(|b| b.is_ascii_whitespace()))
+    if diff_out.exit_code != 0 {
+        return Err(fail(
+            format!(
+                "LEDGER_FAIL: failed to compute whitespace-ignored delta {}..{}: {}",
+                pre_snap,
+                post_snap,
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            ),
+            1,
+        ));
+    }
+    Ok(diff_out.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
 /// Returns `true` when `pre_rec` had a unit with unresolved findings whose own tree hash,

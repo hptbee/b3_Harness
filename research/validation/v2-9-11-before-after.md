@@ -130,7 +130,7 @@ Full raw timing & counts in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-rem
 
 ## Option C Phase 2 — 3-Arm Matched Release-Binary Benchmark (`v2.9.10` vs Phase 1 `68544c1` vs Phase 2 `8c36aac`, `W1`–`W9`)
 
-Measured on Windows with release binaries (`v2.9.10` `SHA-256: 5eb36963...`, Phase 1 `68544c1` `SHA-256: 7c0b2150...`, Phase 2 `8c36aac`/`70807df` `SHA-256: 2c97a074...`). Full per-workload mean/median/min/max/SD statistics are recorded in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-remediation.md#7-c15-3-arm-matched-release-binary-benchmark-w1w9-windows).
+Measured on Windows with release binaries (`v2.9.10` `SHA-256: 5eb36963...`, Phase 1 `68544c1` `SHA-256: 7c0b2150...`, Phase 2 `8c36aac`/`70807df` `SHA-256: 2c97a074...`). Per-workload cycle/charge/block outcomes and timing notes are recorded in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-remediation.md#7-c15-3-arm-matched-release-binary-benchmark-w1w9-windows).
 
 | Workload | `v2.9.10` | Phase 1 `68544c1` | Phase 2 `8c36aac` | Summary Delta |
 | --- | --- | --- | --- | --- |

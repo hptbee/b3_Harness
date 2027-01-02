@@ -298,15 +298,20 @@ fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
             Tok::Ident(id) if id == "impl" => {
                 // Walk impl header up to `{` or `;` to locate the target type.
                 let mut j = i + 1;
-                // Skip optional generic `<...>` after `impl`
+                // Collect generic type parameter names in `<...>` after `impl` so `impl<Foo> T for Foo`
+                // cannot shadow a local `struct Foo` and masquerade as an inherent/local impl (SEC-01).
+                let mut impl_generic_params: HashSet<&str> = HashSet::new();
                 if j < len && toks[j] == Tok::Punct('<') {
                     let mut angle = 1usize;
                     j += 1;
                     while j < len && angle > 0 {
-                        if toks[j] == Tok::Punct('<') {
-                            angle += 1;
-                        } else if toks[j] == Tok::Punct('>') {
-                            angle -= 1;
+                        match &toks[j] {
+                            Tok::Punct('<') => angle += 1,
+                            Tok::Punct('>') => angle -= 1,
+                            Tok::Ident(param) => {
+                                impl_generic_params.insert(param.as_str());
+                            }
+                            _ => {}
                         }
                         j += 1;
                     }
@@ -358,7 +363,9 @@ fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
                     return true;
                 }
                 match &toks[k] {
-                    Tok::Ident(ty_name) if local_types.contains(ty_name) => {}
+                    Tok::Ident(ty_name)
+                        if local_types.contains(ty_name)
+                            && !impl_generic_params.contains(ty_name.as_str()) => {}
                     _ => return true,
                 }
                 i = header_end.saturating_add(1);
@@ -627,6 +634,7 @@ impl CommittedTree {
         if self
             .blobs
             .keys()
+            .chain(self.non_regular_paths.iter())
             .any(|p| p == "build.rs" || p.ends_with("/build.rs"))
         {
             return CrateEligibility::Ineligible("build_script_present");
@@ -700,7 +708,7 @@ impl CommittedTree {
         let mut pkg_name: Option<String> = None;
         let mut lib_name: Option<String> = None;
         for raw_line in cargo_toml.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = strip_toml_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
@@ -749,7 +757,20 @@ impl CommittedTree {
                 if trimmed != "src/main.rs" {
                     return CrateEligibility::Ineligible("custom_bin_path");
                 }
-            } else if section.contains("dependencies")
+            } else if matches!(section.as_str(), "test" | "bench" | "example") && k == "path" {
+                let trimmed = v
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                if trimmed.starts_with("src/") {
+                    return CrateEligibility::Ineligible("custom_target_path");
+                }
+            } else if (section.contains("dependencies")
+                || section == "patch"
+                || section.starts_with("patch.")
+                || section == "replace")
                 && (k == "path" || k.ends_with(".path") || has_inline_toml_path_key(v))
             {
                 return CrateEligibility::Ineligible("local_path_dependency");
@@ -1317,6 +1338,17 @@ fn scan_rust_source(src: &str, pkg_idents: &[String]) -> RustScanResult {
                     return res;
                 }
                 // `mod foo;` (external module declaration) or `mod foo { ... }` (inline module)
+                // SEC-02: `extern crate self as alias;` / `extern crate pkg as alias;` can introduce
+                // a hidden crate root alias not tracked by lexical `crate::` / `pkg::` matching.
+                if id == "extern" && i + 1 < len {
+                    if let Tok::Ident(ref next_kw) = toks[i + 1] {
+                        if next_kw == "crate" {
+                            res.fail_reason = Some("extern_crate_alias");
+                            return res;
+                        }
+                    }
+                }
+                // `mod <name>;` or `mod <name> { ... }`
                 if id == "mod" && i + 2 < len {
                     if let Tok::Ident(ref mod_name) = toks[i + 1] {
                         if toks[i + 2] == Tok::Punct(';') {
@@ -1589,6 +1621,36 @@ fn resolve_qualified_path(
         }
     }
     None
+}
+
+fn strip_toml_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &raw_line[..idx],
+                _ => {}
+            }
+        }
+    }
+    raw_line
 }
 
 fn has_inline_toml_path_key(val: &str) -> bool {
@@ -2220,6 +2282,21 @@ mod tests {
         assert!(!changed_rs_has_macro_or_external_impl(
             "pub struct Local;\nimpl Local { pub fn f(&self) {} }\n"
         ));
+        // Final Security SEC-01/SEC-02/SEC-03 regressions:
+        assert!(changed_rs_has_macro_or_external_impl(
+            "pub struct Foo;\nimpl<Foo> crate::u2::T for Foo { fn f(&self) {} }\n"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "pub struct Foo;\nimpl<Foo> crate::u2::T for &mut Foo { fn f(&self) {} }\n"
+        ));
+        assert_eq!(
+            scan_rust_source("extern crate self as alias;\nuse alias::u1::x;\n", &pkg).fail_reason,
+            Some("extern_crate_alias")
+        );
+        assert_eq!(
+            strip_toml_comment("foo = { git = \"https://ex/r#ref\", path = \"../dep\" } # cmt"),
+            "foo = { git = \"https://ex/r#ref\", path = \"../dep\" } "
+        );
         // SEC-03 / R7 & SEC-07: crate-wide escaping path remap & inline TOML path key helpers.
         assert_eq!(
             file_has_cross_dir_or_non_mod_path_remap(
