@@ -62,3 +62,29 @@ Status: **READY_FOR_OWNER_CI_DECISION (Draft PR #193)** under authoritative Ship
 | Linux Hosted CI (GitHub Actions) | `1b0db3a` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
 | macOS Hosted CI (GitHub Actions) | `1b0db3a` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
 | Live IDE Hook/Slash Discovery & Runtime Tokens | `1b0db3a` | **NOT_VERIFIED / UNKNOWN** | Outside deterministic local CLI scope | N/A | Honesty policy |
+
+
+---
+
+## T048 — Exact Final Verification on Remediated Candidate `aaa9543` (Post-R01–R06)
+
+- **Verified Code Candidate SHA:** `aaa9543cfc4a747248e7f397ecd4795098ba05de`
+- **Verified Code Tree SHA:** `23ad06ad39a85ff7bd427d9a2f0550e846b5334c`
+- **Release Binary SHA-256:** `6F845C269EF4397FE2C93714E5513B2361B2CC1367764F950A02CEF97BA57B3F`
+- **Final Docs-Only Delta:** Updates only `CHANGELOG.md`, `adapters/README.md`, and `research/validation/v2-9-11-{master-plan,before-after,completion,final-verification}.md` (zero Rust/test/workflow logic changes after `aaa9543`).
+
+| Gate | Candidate SHA | Status | Count / Output | Duration | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| Windows Full Locked Suite (`cargo test --offline --locked`, dogfooded via new v2.9.11 binary w/ R03 zero-test guard) | `aaa9543` | **PASS** | All unit + integration suites (`exit=0`, `status=PASS`) | 905.76s | `T048_FINAL_aaa9543.verify` |
+| Rust MSRV `1.75.0` (`cargo +1.75.0 test --offline --locked --lib -- --test-threads=6`) | `aaa9543` | **PASS** | `265 passed; 0 failed; 0 ignored` | 65.02s | `task-824.log` |
+| Format (`cargo fmt --all -- --check`) | `aaa9543` | **PASS** | 0 diffs | < 1s | `task-824.log` |
+| Clippy (`cargo clippy --offline --locked --all-targets -- -D warnings`) | `aaa9543` | **PASS** | 0 warnings | 0.06s | `task-824.log` |
+| Release Build (`cargo build --release --offline --locked`) | `aaa9543` | **PASS** | SHA-256 `6F845C26...` | 202s | `task-808.log` |
+| Static Context Budget (`b3 context measure --strict`) | `aaa9543` | **PASS** | `always_on_total=13567 B`, `context_routing=2952 B`, `warnings=0` | 20.4 ms | `task-824.log` |
+| Native Plan Check (`b3 guard plan-check`) | `aaa9543` | **PASS** | `PLAN_OK: kind=ship version=3 tasks=48`, 0 cycles | 15.7 ms | `task-824.log` |
+| Native Review Ledger (`review-ledger check`) | `aaa9543` | **PASS (`LEDGER_GATE_PASS`)** | `size=XXL risk=CRITICAL units=12/12 cross_unit=REVIEWED review_independence=INDEPENDENT` (`24/32`, `0` deficit, zero exception) | 48s | `ledger.md` (`task-847.log`) |
+| Independent Code, Security, Cumulative & Statistical Reviews | `aaa9543` | **PASS (ALL ACCEPT)** | R01–R05 `b3-reviewer` ACCEPT; R01–R05 `b3-security-reviewer` ACCEPT; Final Cumulative `b3-reviewer` ACCEPT (12/12 units + `cross_unit` + 8/8 dims + `final_review`); R06 Statistical Reviewer ACCEPT (30/30 stats) | N/A | `v2-9-11-completion.md` |
+| Practical Evaluation (`S1`–`S13`) | `aaa9543` | **PASS (ACCEPT)** | `S1`–`S5` + `S6`–`S13` (`S10` `-14.86%` mean, `S8b` zero-test elimination) | ~151s | `v2-9-11-before-after.md` |
+| Linux Hosted CI (GitHub Actions) | `aaa9543` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
+| macOS Hosted CI (GitHub Actions) | `aaa9543` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
+| Live IDE Discovery & Runtime Tokens | `aaa9543` | **NOT_VERIFIED / UNKNOWN** | Outside deterministic local CLI scope | N/A | Honesty policy |

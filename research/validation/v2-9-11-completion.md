@@ -95,3 +95,31 @@ Status: **TECHNICAL & LEDGER GOVERNANCE COMPLETE; HOSTED CI WAITING OWNER READY-
 - **Native Review Ledger Governance Complete (`LEDGER_GATE_PASS`):** **BLOCKED (`GOVERNANCE_CAP_REACHED`, 10/12 spent, deficit=2, `NO_MATERIAL_SCOPE_GROWTH`)** — requires explicit owner authorization for either capacity expansion or a fresh owner-approved review cycle for the 8→13 Wave expansion.
 - **Hosted Cross-Platform CI (Linux/macOS/Windows Actions):** **WAITING_OWNER_READY_FOR_REVIEW** (PR #193 remains Draft per owner directive).
 - **Release Ready:** **NO (pending owner governance cap decision + hosted CI + release authorization)**.
+
+
+---
+
+## R01–R06 Final Remediation Completion & Native `LEDGER_GATE_PASS` (`aaa9543`)
+
+### 1. Native Review Ledger Gate — **PASS (`24/32`, ZERO Maintenance Exception)**
+| Metric | Before R01 (`1b0db3a`) | After R01 (`aaa9543`) |
+| --- | --- | --- |
+| Size / Risk / Units | `XL` / `CRITICAL` / `4` (`U05`–`U08`) | `XXL` / `CRITICAL` / `12` (`U06`, `U09`–`U19`) |
+| Capacity (`max_passes`) | `12` (default `XL` cap; `XL -> XL` ineligible per `spec.md:207`) | `32` (legitimate native `adapt-capacity` via published v2.9.10 binary on genuine `XL -> XXL` growth, `applied=true`) |
+| Historical Charges Preserved | `10` (passes 1–8 Waves 1–8 + passes 9–10 `U07`/`U08` on `1b0db3a`; 3 archives) | `10` preserved + `14` new on `aaa9543` = **`24 / 32` spent** (4 digest-linked archives preserved) |
+| Remaining / Deficit | `2` remaining / `4` mandatory → **deficit `2`** | **`8` remaining slack / `0` mandatory outstanding → deficit `0`** |
+| Independent Reviews | `U07` (`b3-security-reviewer`), `U08` (`b3-reviewer`) | `12/12` units (`U13`–`U15` w/ `b3-security-reviewer` ACCEPT), `cross_unit=REVIEWED`, `8/8` `behavioral_coverage=VERIFIED`, `final_review=REVIEWED` (`review_independence=INDEPENDENT`) |
+| Native Gate Result | `LEDGER_STALE` (`GOVERNANCE_CAP_REACHED`) | **`LEDGER_GATE_PASS: size=XXL risk=CRITICAL units=12/12 cross_unit=REVIEWED review_independence=INDEPENDENT`** |
+
+### 2. R03 — 48-Task Verification Contract Audit Summary
+- **Tasks audited:** `48 / 48` (`33` test-runner commands + `15` valid non-test commands).
+- **Broken zero-test filters detected & fixed:** `6 / 48` (`T024`, `T029`, `T030`, `T032`, `T035`, `T046`) + R05 table filter (`v2911_r05_` → `v2911_r04_r05_`).
+- **Post-fix verification (`-- --list` + executed):** ALL 6 corrected filters match `>= 1` real test (`T024`: 2, `T029`: 2, `T030`: 1, `T032`: 1, `T035`: 1, `T046`: 1) and pass under `R01_R05_v2.verify` + `T048_FINAL_aaa9543.verify`.
+- **Native zero-test guard (`src/guard/verify.rs`):** Confirmed `verify-run` previously returned `VERIFY_PASS` on RC 0 with 0 executed tests; fixed fail-closed (`UNPROVEN`, RC 1) for Cargo/Vitest/Node 0-test, all-ignored, `--list`, `--no-run`, and shell-wrapped bypasses while preserving multi-binary Cargo suites (`T048_FINAL_aaa9543.verify` dogfooded with the new release binary!) and non-test commands.
+
+### 3. Readiness State Separation (Post-R01–R06)
+- **`IMPLEMENTATION_COMPLETE`:** **YES** (`aaa9543`)
+- **`VERIFICATION_COMPLETE` (Local Windows + MSRV 1.75.0 + R06):** **YES** (`T048_FINAL_aaa9543.verify` 905.76s, MSRV `1.75.0` 265/265 PASS)
+- **`NATIVE_GOVERNANCE_COMPLETE`:** **YES** (`LEDGER_GATE_PASS` `24/32`, `0` deficit, ZERO Maintenance Exception!)
+- **`HOSTED_CI_PENDING`:** **YES (`WAITING_OWNER_READY_FOR_REVIEW` on Draft PR #193 for Linux/macOS/Windows GitHub Actions)**
+- **`READY_FOR_OWNER_CI_DECISION`:** **YES** (no version bump, merge, tag, or release performed)

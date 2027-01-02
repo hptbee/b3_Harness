@@ -88,3 +88,26 @@ Per Master Plan §5.1, where production code in `src/guard/{ledger,scope,verify,
 | 30% reduction in full verification (`T009`/`T029`) | Mandatory `FULL` preserved fail-closed; `suggested_test_targets` maps localized Rust/Vitest targets and `none` for docs-only without weakening `FULL` | **ALREADY_SUFFICIENT + IMPLEMENTED (targeted hints)** |
 | 50% reduction in task invalidation (`T011`/`T012`) | Existing native `plan-check` fingerprinting & DAG invalidation already selective (`0` false invalidations) | **ALREADY_SUFFICIENT** |
 | Runtime token / cost savings (`T044`) | Static always-on bytes `13,567 B` (`+0 B`, 0 warnings); billed runtime tokens not measured | **UNKNOWN (runtime tokens never inferred from static bytes)** |
+
+
+---
+
+## R06 — Practical Matched Evaluation (`S6`–`S13`) on Final Remediated Candidate `aaa9543`
+
+### 1. Frozen Remediated Candidate & Binary Identity
+- **Baseline (published v2.9.10):** `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, binary `C:\Users\NCPC\.local\bin\b3.exe`, SHA-256 `5EB36963C1EAF41D133898208D7F6FD22EA2CE0107EA4B327A73B4B0E34ACB8B`.
+- **Candidate (final remediated v2.9.11):** `aaa9543cfc4a747248e7f397ecd4795098ba05de` (`tree=23ad06ad39a85ff7bd427d9a2f0550e846b5334c`), binary `D:\Project\b3_Harness-v2.9.11\target\release\b3.exe`, SHA-256 `6F845C269EF4397FE2C93714E5513B2361B2CC1367764F950A02CEF97BA57B3F`.
+- **Independent Statistical Verification:** `b3-reviewer` (Statistical Evidence Reviewer) independently recomputed all 30 summary statistics across `S6`, `S10`, `S13`, `S10` percentage deltas, and `S7`–`S13` functional controls from `r06_practical_raw.json` & `r06_s10_raw.json` → **ACCEPT (30/30 exact match ≤ 0.001 ms)**.
+
+### 2. Practical Matched Results (`S6`–`S13`)
+
+| Scenario | Baseline (v2.9.10) | Candidate (`aaa9543`) | Delta / Observed Behavior | Verdict |
+| --- | --- | --- | --- | --- |
+| `S6_delta_rereview` (4-module PR, 1-module delta, `n=5`) | Mean `617.306 ms` (Med `611.980`, SD `10.214`); no delta hints | Mean `616.628 ms` (Med `609.912`, SD `12.367`); emits `delta_affected_modules=src/components`, `delta_unchanged_modules=src/api,src/hooks,src/utils`, `delta_review_hint=widen_cumulative:full_verify_scope` | `-0.678 ms` parity + advisory module hints with fail-closed widening on 4-module `cross_module_blast` (2-module localized PR emits `advisory_path_groups_only` + `vitest-related:`) | **IMPROVED (advisory + fail-closed)** |
+| `S7_finding_dedup_collision` (same-ID distinct defects + `DISMISSED (new)`) | Plain pass-through / prior `1b0db3a` dropped first `F001` | Preserves BOTH `F001:OPEN React sync` (`1`) & `F001:OPEN Missing API validation` (`1`), collapses exact duplicate, blocks `REVIEWED` on `F001:OPEN auth; F001:DISMISSED auth (new)` (`exit=1`) | `0` lost distinct defects, `0` false closures | **IMPROVED** |
+| `S8_react_vitest_targets` & `S8b_r03_zero_test_control` | No JS/TS runner detection; **false `VERIFY_PASS` (`exit=0`)** on `0 passed; 5 filtered out` | Read-only Vitest/Jest/NodeTest detection (`vitest-related:` / `jest-related:` / `jest:` / `node-test:`); **`VERIFY_CASE_UNPROVEN: reason=zero_tests_executed` (`exit=1`)** on 0-test output | 100% false-PASS elimination on 0-test filters + runner-aware JS/TS test targeting | **IMPROVED** |
+| `S9_verification_reuse` (`--reuse-from auto`) | Existing native reuse | Run 1 `VERIFY_PASS` (`213 ms`) → Run 2 `VERIFY_REUSED` (0 child exec) → Run 3 after edit `VERIFY_PASS` (`tree=13d74ce4 -> 55fb9515`) | 100% reuse on unchanged inputs; 100% invalidation on edit | **UNCHANGED (ALREADY_SUFFICIENT)** |
+| `S10_serial_vs_batched_cargo_targets` (5 executed tests/arm, `n=5`) | Serial 2 invocations: Mean `5346.164 ms` (Med `5320.351`, Min `5270.539`, Max `5439.693`, SD `78.717`) | Single batched invocation: Mean `4551.870 ms` (Med `4573.691`, Min `4469.640`, Max `4653.354`, SD `79.613`) | **-794.294 ms (-14.86% mean, -14.03% median)**, exact 5 executed tests, 0 failures, 0 skips | **IMPROVED** |
+| `S11_blocked_continuation` (4-task DAG, `T004` depends on `T001`) | Existing native DAG eligibility | `eligible=T001,T002,T003`; `T004` stays `WAITING_PREREQ(T001)` | Deterministic independent continuation validated (`exit=0`) | **UNCHANGED (ALREADY_SUFFICIENT)** |
+| `S12_lightweight_vs_full_context` | `always_on_total=13567 B`, `warnings=0` | `always_on_total=13567 B` (`+0 B`), `warnings=0`; XS/S skips `19,356 B` on-demand Ship/routing docs | `static_file_bytes_only`; **`runtime_tokens=UNKNOWN`** (never inferred from bytes) | **UNCHANGED (0 B bloat) / UNKNOWN (runtime tokens)** |
+| `S13_cross_agent_handover` (`run-check --resume-packet`, `n=5`) | Mean `6690.075 ms` (Med `6665.644`, SD `95.773`); `handover_*` absent | Mean `6592.446 ms` (Med `6585.591`, SD `131.131`); emits `handover_branch`, `handover_head=aaa9543...`, `handover_completed_tasks`, `handover_remaining_tasks`, `handover_auth_boundary=no_host_approval_transfer` | `-97.629 ms` parity + structured cross-agent handover contract | **IMPROVED (deterministic fixture)** |
