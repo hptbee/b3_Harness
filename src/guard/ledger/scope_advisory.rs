@@ -586,7 +586,7 @@ fn derive_suggested_test_targets(
                 Some("run_intelligence")
             } else if low == "src/guard/merge_policy.rs" {
                 Some("merge_policy_security")
-            } else if low == "src/guard/ledger.rs" || low == "src/guard/reconcile_dep.rs" {
+            } else if low == "src/guard/ledger.rs" || low == "src/guard/ledger/reconcile_dep.rs" {
                 Some("review_convergence_acceptance")
             } else if low == "src/guard/worktree.rs" || low == "src/guard/paths.rs" {
                 Some("state_home_worktrees")
@@ -1115,6 +1115,18 @@ mod tests {
                 &["src/components/Button.tsx".to_string()]
             ),
             "widen_cumulative:full_verify_scope"
+        );
+
+        assert_eq!(
+            derive_suggested_test_targets(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                "",
+                "scoped",
+                "",
+                &["src/guard/ledger/reconcile_dep.rs".to_string()],
+                &[]
+            ),
+            "cargo-test:review_convergence_acceptance"
         );
 
         let _ = std::fs::remove_dir_all(&base_tmp);

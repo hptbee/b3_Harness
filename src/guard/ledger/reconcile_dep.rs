@@ -177,8 +177,7 @@ fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
     let mut i = 0usize;
     while i < len {
         if let Tok::Ident(ref id) = toks[i] {
-            if matches!(id.as_str(), "struct" | "enum" | "union" | "trait" | "type") && i + 1 < len
-            {
+            if matches!(id.as_str(), "struct" | "enum" | "union" | "trait") && i + 1 < len {
                 if let Tok::Ident(ref name) = toks[i + 1] {
                     local_types.insert(name.clone());
                 }
@@ -1816,6 +1815,9 @@ mod tests {
         ));
         assert!(changed_rs_has_macro_or_external_impl(
             "use crate::alpha::Foo; impl Foo { pub fn ext() {} }"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "type Alias = crate::alpha::Foo; impl Alias { pub fn ext() {} }"
         ));
         assert!(changed_rs_has_macro_or_external_impl(
             "#[macro_export] macro_rules! m { () => {} }"
