@@ -5075,7 +5075,14 @@ fn inspect_reconciliation_history(
             let prev_ch = tracked_candidate_hash_for_historical_ledger(root, prev)?;
             prior_reconciled_candidates.insert(prev_ch);
             if is_hex40(&prev.meta["snapshot_sha"]) {
-                prior_reconciled_trees.insert(prev.meta["snapshot_sha"].clone());
+                let prev_tree = assert_valid_git_rev(
+                    root,
+                    &prev.meta["snapshot_sha"],
+                    "tree",
+                    "LEDGER_FAIL",
+                    "historical snapshot tree",
+                )?;
+                prior_reconciled_trees.insert(prev_tree);
             }
             if !last_mandatory_unresolved_keys.is_empty()
                 && unresolved_finding_keys(prev) != last_mandatory_unresolved_keys
@@ -5901,10 +5908,12 @@ fn is_whitespace_significant_path(path: &str) -> bool {
 }
 
 /// Returns `true` for strictly benign non-unit minified/sourcemap noise that cannot carry
-/// risk-bearing changes (fail closed on all other non-unit paths such as `Cargo.lock` or workflows).
+/// risk-bearing changes (fail closed on all other non-unit paths such as `Cargo.lock`, workflows,
+/// or risk-bearing minified assets like `src/auth/bundle.min.js`, R8).
 fn is_benign_non_unit_noise(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map")
+    (lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map"))
+        && !crate::guard::scope::is_risk_bearing_noise_file(path, None)
 }
 
 /// Returns `true` when the snapshot tree delta between `pre_rec` and `post_rec` consists strictly
@@ -6132,7 +6141,24 @@ fn mandatory_v2_adaptive_eligibility(
     let Some((pre_rec, post_rec)) = last_reconcile_edge else {
         return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
     };
-    if pre_rec.meta["snapshot_sha"] == post_rec.meta["snapshot_sha"] {
+    // SEC-01b: Resolve canonical Git tree OIDs (`^{tree}`) so empty commits
+    // (`git commit --allow-empty`, different commit SHA, identical tree) and `working_tree`
+    // initial-commit `A -> B -> A_revert` oscillations are detected identically across modes.
+    let pre_tree = assert_valid_git_rev(
+        root,
+        &pre_rec.meta["snapshot_sha"],
+        "tree",
+        "LEDGER_FAIL",
+        "pre-reconcile snapshot tree",
+    )?;
+    let post_tree = assert_valid_git_rev(
+        root,
+        &post_rec.meta["snapshot_sha"],
+        "tree",
+        "LEDGER_FAIL",
+        "post-reconcile snapshot tree",
+    )?;
+    if pre_tree == post_tree {
         return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
     }
     let pre_rec_hash = tracked_candidate_hash_for_historical_ledger(root, pre_rec)?;
@@ -6163,7 +6189,7 @@ fn mandatory_v2_adaptive_eligibility(
         ));
     }
     if prior_reconciled_candidates.contains(cur_candidate_hash)
-        || prior_reconciled_trees.contains(&post_rec.meta["snapshot_sha"])
+        || prior_reconciled_trees.contains(&post_tree)
     {
         return Ok((None, Some("CANDIDATE_OSCILLATION"), max_remediation_cap));
     }

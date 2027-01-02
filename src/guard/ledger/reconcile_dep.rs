@@ -78,7 +78,7 @@ pub fn inspect_git_delta_between(
         ));
     }
     let mut facts = DeltaFacts::default();
-    let mut changed_rs_paths: Vec<String> = Vec::new();
+    let mut changed_rs_paths: Vec<(String, bool)> = Vec::new();
     let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
     let mut i = 0usize;
     while i + 1 < fields.len() {
@@ -111,7 +111,7 @@ pub fn inspect_git_delta_between(
             facts.has_crate_root_change = true;
         }
         if low.ends_with(".rs") {
-            changed_rs_paths.push(path.clone());
+            changed_rs_paths.push((path.clone(), status_tok == "M"));
         } else {
             facts.changed_non_rs_paths.push(path.clone());
         }
@@ -122,7 +122,7 @@ pub fn inspect_git_delta_between(
     changed_rs_paths.sort();
     changed_rs_paths.dedup();
 
-    // Check changed Rust files in both old and new snapshots for global-impact definitions
+    // Check changed Rust files in both old (when modified) and new snapshots for global-impact definitions
     // (`#[macro_export]`, `#[macro_use]`, `macro_rules!`, or cross-module `impl` on a type not
     // declared in that file) which can affect consumers without a direct path import.
     if !facts.has_delete_or_rename
@@ -133,8 +133,11 @@ pub fn inspect_git_delta_between(
         if changed_rs_paths.len() > MAX_DELTA_RS_INSPECT {
             facts.has_macro_or_external_impl = true;
         } else {
-            'outer: for rs_path in &changed_rs_paths {
-                for rev in [old_commit, new_commit] {
+            'outer: for (rs_path, is_modified) in &changed_rs_paths {
+                let revs_mod = [old_commit, new_commit];
+                let revs_add = [new_commit];
+                let revs: &[&str] = if *is_modified { &revs_mod } else { &revs_add };
+                for rev in revs {
                     let spec = format!("{rev}:{rs_path}");
                     let blob = run_git(
                         repo_root,
@@ -143,7 +146,7 @@ pub fn inspect_git_delta_between(
                         None,
                     )?;
                     if blob.exit_code != 0 {
-                        // Fail closed when a modified `.rs` blob cannot be read (SEC-07).
+                        // Fail closed when an expected `.rs` blob cannot be read (SEC-07/R9).
                         facts.has_macro_or_external_impl = true;
                         break 'outer;
                     }
@@ -638,13 +641,16 @@ impl CommittedTree {
                 }
             }
         }
-        // SEC-03: Scan all `src/**/*.rs` files via a single NUL-delimited `git grep` for any
-        // non-ancestor `#[path = ...]` / `#[cfg_attr(..., path = ...)]` that could mount another
-        // file into a different `super::` namespace.
+        // SEC-03 / R7: Scan all `src/**/*.rs` files via a single NUL-delimited `git grep -a`
+        // for any `#[path = ...]` / `#[cfg_attr(..., path = ...)]` that could mount a file outside
+        // a module container's own directory (or inside any non-`mod.rs` file). Strictly local
+        // `#[path = "helper.rs"]` inside `*/mod.rs` is already handled locally per subtree by
+        // `ancestor_module_containers` + `scan_rust_source`, preserving unrelated sibling reuse.
         let grep_out = match run_git(
             repo_root,
             &[
                 "grep",
+                "-a",
                 "-l",
                 "-z",
                 "-E",
@@ -680,7 +686,7 @@ impl CommittedTree {
                 let Some(src) = self.read_blob_text(repo_root, &cand) else {
                     return CrateEligibility::Ineligible("unreadable_rust_source");
                 };
-                match file_has_path_remap_attr(&src) {
+                match file_has_cross_dir_or_non_mod_path_remap(&cand, &src) {
                     Ok(true) => return CrateEligibility::Ineligible("custom_mod_path_attr"),
                     Ok(false) => {}
                     Err(lex_err) => return CrateEligibility::Ineligible(lex_err),
@@ -1609,9 +1615,18 @@ fn has_inline_toml_path_key(val: &str) -> bool {
     false
 }
 
-/// Comment- and string-safe check specifically for module-remapping attributes (`#[path = ...]`,
-/// `#![path = ...]`, `#[cfg_attr(..., path = ...)]`) across any crate `.rs` file (SEC-03).
-fn file_has_path_remap_attr(src: &str) -> Result<bool, &'static str> {
+/// Comment- and string-safe check for crate-wide escaping module-remapping attributes (SEC-03/R7):
+/// - Any `#[path = ...]` / `#![path = ...]` / `#[cfg_attr(..., path = ...)]` in a non-`mod.rs` file
+///   (e.g. `src/foo.rs` or `src/lib.rs`) returns `Ok(true)`.
+/// - Inside a `*/mod.rs` file, returns `Ok(true)` if the `path = <val>` target escapes its own
+///   directory (`..`, leading `/` or `\`, `:`, empty, or non-string-literal), while allowing strictly
+///   subtree-local `#[path = "helper.rs"]` to remain handled per-subtree by `ancestor_module_containers`
+///   and `scan_rust_source`.
+fn file_has_cross_dir_or_non_mod_path_remap(
+    rel_path: &str,
+    src: &str,
+) -> Result<bool, &'static str> {
+    let is_subdir_mod_rs = rel_path.ends_with("/mod.rs");
     let toks = tokenize_rust(src)?;
     let len = toks.len();
     let mut i = 0usize;
@@ -1631,7 +1646,23 @@ fn file_has_path_remap_attr(src: &str) -> Result<bool, &'static str> {
                         Tok::Ident(id)
                             if id == "path" && j + 1 < len && toks[j + 1] == Tok::Punct('=') =>
                         {
-                            return Ok(true);
+                            if !is_subdir_mod_rs {
+                                return Ok(true);
+                            }
+                            match toks.get(j + 2) {
+                                Some(Tok::StrLit(target)) => {
+                                    let t = target.trim();
+                                    let escapes = t.is_empty()
+                                        || t.starts_with('/')
+                                        || t.starts_with('\\')
+                                        || t.contains(':')
+                                        || t.split(['/', '\\']).any(|seg| seg == "..");
+                                    if escapes {
+                                        return Ok(true);
+                                    }
+                                }
+                                _ => return Ok(true),
+                            }
                         }
                         _ => {}
                     }
@@ -2189,9 +2220,26 @@ mod tests {
         assert!(!changed_rs_has_macro_or_external_impl(
             "pub struct Local;\nimpl Local { pub fn f(&self) {} }\n"
         ));
-        // SEC-03 & SEC-07: crate-wide path remap & inline TOML path key helpers.
+        // SEC-03 / R7 & SEC-07: crate-wide escaping path remap & inline TOML path key helpers.
         assert_eq!(
-            file_has_path_remap_attr("#[path = \"../a.rs\"]\npub mod sneaky;\n"),
+            file_has_cross_dir_or_non_mod_path_remap(
+                "src/b/mod.rs",
+                "#[path = \"../a.rs\"]\npub mod sneaky;\n"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            file_has_cross_dir_or_non_mod_path_remap(
+                "src/opaque/mod.rs",
+                "#[path = \"helper.rs\"]\npub mod helper;\n"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            file_has_cross_dir_or_non_mod_path_remap(
+                "src/foo.rs",
+                "#[path = \"helper.rs\"]\npub mod helper;\n"
+            ),
             Ok(true)
         );
         assert!(has_inline_toml_path_key("{ path\t= \"../dep\" }"));

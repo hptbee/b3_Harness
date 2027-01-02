@@ -19679,15 +19679,12 @@ fn v2911_wsa_rust_custom_mod_path_mapping_matrix() {
         let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
         assert_eq!(rc1, 0, "{msg1}");
         assert_eq!(c7_unit_status(&ledger, &u_other), "STALE");
-        // SEC-03 crate-wide `#[path]` scan conservatively invalidates Rust units when any
-        // `src/**/*.rs` file declares `#[path = ...]` (preventing non-ancestor `#[path = "../a.rs"]`
-        // bypasses), while preserving `pure_doc` reuse.
-        assert_eq!(c7_unit_status(&ledger, &u_unrel), "STALE");
+        assert_eq!(c7_unit_status(&ledger, &u_unrel), "REVIEWED");
         assert_eq!(c7_unit_status(&ledger, &u_docs), "REVIEWED");
         let reused1 = reconcile_value(&msg1, "reused");
         assert!(
-            reused1.contains(&u_docs) && !reused1.contains(&u_other),
-            "A03/A11/SEC-03: intermediate #[path] must conservatively invalidate Rust units while reusing pure doc: {msg1}"
+            reused1.contains(&u_unrel) && reused1.contains(&u_docs) && !reused1.contains(&u_other),
+            "A03/A09/A11/R7: local intermediate #[path] must invalidate billing/other while preserving unrelated & pure doc reuse: {msg1}"
         );
     }
 }
@@ -20875,6 +20872,29 @@ fn v2911_c15_convergence_anti_abuse_and_compat_matrix() {
     assert!(
         !wtp_all.contains("LEDGER_CAPACITY_ELIGIBLE"),
         "SEC-01: working_tree zero-edit MUST NOT fabricate mandatory_v2 capacity: {wtp_all}"
+    );
+    // SEC-01b: `git commit --allow-empty` (different commit SHA, identical Git tree OID) MUST
+    // ALSO fail closed as NO_MATERIAL_SCOPE_GROWTH on `working_tree`!
+    git_in(&repo, &["commit", "--allow-empty", "-m", "empty bump"]);
+    let _ = reconcile_native(&repo, &ledger_wt, &base, &[]);
+    let (rc_wt_empty, out_wt_empty, err_wt_empty) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_wt,
+            "--base-sha",
+            &base,
+        ],
+    );
+    assert_eq!(rc_wt_empty, 2, "{out_wt_empty}\n{err_wt_empty}");
+    let wt_empty_all = format!("{out_wt_empty} {err_wt_empty}");
+    assert!(
+        wt_empty_all.contains("LEDGER_CAPACITY_INELIGIBLE: NO_MATERIAL_SCOPE_GROWTH"),
+        "SEC-01b: empty commit on working_tree MUST NOT fabricate mandatory_v2 capacity: {wt_empty_all}"
     );
 }
 
