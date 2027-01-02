@@ -19679,12 +19679,15 @@ fn v2911_wsa_rust_custom_mod_path_mapping_matrix() {
         let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
         assert_eq!(rc1, 0, "{msg1}");
         assert_eq!(c7_unit_status(&ledger, &u_other), "STALE");
-        assert_eq!(c7_unit_status(&ledger, &u_unrel), "REVIEWED");
+        // SEC-03 crate-wide `#[path]` scan conservatively invalidates Rust units when any
+        // `src/**/*.rs` file declares `#[path = ...]` (preventing non-ancestor `#[path = "../a.rs"]`
+        // bypasses), while preserving `pure_doc` reuse.
+        assert_eq!(c7_unit_status(&ledger, &u_unrel), "STALE");
         assert_eq!(c7_unit_status(&ledger, &u_docs), "REVIEWED");
         let reused1 = reconcile_value(&msg1, "reused");
         assert!(
-            reused1.contains(&u_unrel) && reused1.contains(&u_docs) && !reused1.contains(&u_other),
-            "A03/A09/A11: intermediate ancestor #[path] must invalidate billing/other while reusing unrelated & pure doc: {msg1}"
+            reused1.contains(&u_docs) && !reused1.contains(&u_other),
+            "A03/A11/SEC-03: intermediate #[path] must conservatively invalidate Rust units while reusing pure doc: {msg1}"
         );
     }
 }
@@ -20815,5 +20818,150 @@ fn v2911_c15_convergence_anti_abuse_and_compat_matrix() {
             && msg_c3_chk.contains("mandatory_transitions_used=3")
             && msg_c3_chk.contains("remaining=1"),
         "{msg_c3_chk}"
+    );
+
+    // --- Sub-scenario 4: SEC-01 (working_tree zero-edit cannot fabricate mandatory_v2) ---
+    let ledger_wt = format!("{rd}/review-loop/c15-sec01-wt/ledger.md");
+    let (rc_wt0, out_wt0, err_wt0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_wt,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc_wt0, 0, "{out_wt0}\n{err_wt0}");
+    assert_eq!(ledger_kv_value(&ledger_wt, "target_ref"), "working_tree");
+    // Spend passes via normal updates until deficit on identical clean snapshot (zero code edit!).
+    let u_wt1 = c7_unit_id_for_file(&ledger_wt, "src/m1/f1.rs");
+    for _ in 0..10 {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &ledger_wt,
+            &[
+                "--unit-id",
+                &u_wt1,
+                "--status",
+                "BLOCKED",
+                "--findings",
+                "F001:OPEN check",
+            ],
+        );
+        assert_eq!(rc, 0, "{msg}");
+    }
+    let _ = reconcile_native(&repo, &ledger_wt, &base, &[]);
+    let (rc_wtp, out_wtp, err_wtp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_wt,
+            "--base-sha",
+            &base,
+        ],
+    );
+    assert_eq!(rc_wtp, 2, "{out_wtp}\n{err_wtp}");
+    let wtp_all = format!("{out_wtp} {err_wtp}");
+    assert!(
+        !wtp_all.contains("LEDGER_CAPACITY_ELIGIBLE"),
+        "SEC-01: working_tree zero-edit MUST NOT fabricate mandatory_v2 capacity: {wtp_all}"
+    );
+}
+
+#[test]
+fn v2911_c15_sec02_sec03_r3_dependency_fail_closed_regressions() {
+    // SEC-03: Non-ancestor `#[path = "../a.rs"]` in `src/b/mod.rs` MUST conservatively invalidate
+    // `src/a.rs` when `src/b/helper.rs` changes (preventing FALSE REUSE).
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-sec03", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/sec03"]);
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"sec03\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_lf(&repo.join("src/lib.rs"), "pub mod b;\n");
+    write_lf(
+        &repo.join("src/a.rs"),
+        "pub fn call() -> i32 { super::helper::f() }\n",
+    );
+    write_lf(
+        &repo.join("src/b/mod.rs"),
+        "pub mod helper;\n#[path = \"../a.rs\"]\npub mod sneaky;\n",
+    );
+    write_lf(&repo.join("src/b/helper.rs"), "pub fn f() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base sec03"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(
+        &repo.join("src/a.rs"),
+        "pub fn call() -> i32 { super::helper::f() + 1 }\n",
+    );
+    write_lf(&repo.join("src/b/helper.rs"), "pub fn f() -> i32 { 2 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feature sec03"]);
+
+    let ledger = format!("{rd}/review-loop/sec03/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--max-passes",
+            "20",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    let u_a = c7_unit_id_for_file(&ledger, "src/a.rs");
+    for uid in std::fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("| U"))
+        .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
+        .collect::<Vec<_>>()
+    {
+        assert_eq!(
+            reconcile_update(
+                &repo,
+                &ledger,
+                &[
+                    "--unit-id",
+                    &uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none"
+                ],
+            )
+            .0,
+            0
+        );
+    }
+    reconcile_write_commit(&repo, "src/b/helper.rs", "pub fn f() -> i32 { 99 }\n");
+    let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc1, 0, "{msg1}");
+    assert_eq!(
+        c7_unit_status(&ledger, &u_a),
+        "STALE",
+        "SEC-03: non-ancestor #[path = \"../a.rs\"] must invalidate src/a.rs: {msg1}"
     );
 }

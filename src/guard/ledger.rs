@@ -4065,7 +4065,7 @@ fn invoke_review_ledger_check_inner(
         check_mand_used,
         ledger.units.len(),
         0,
-        cfg.review.bugbot == ReviewBugbotMode::Required,
+        false,
         false,
         None,
     );
@@ -4559,8 +4559,16 @@ fn compute_mandatory_v2_capacity(
     mandatory_remaining: i64,
     remediation_ceiling: i64,
 ) -> Result<Result<MandatoryCapacityPlan, &'static str>, B3Error> {
-    let remaining = cap - spent;
-    let deficit = (mandatory_remaining - remaining).max(0);
+    if spent > cap {
+        return Ok(Err("EXHAUSTED"));
+    }
+    let remaining = cap
+        .checked_sub(spent)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity underflow", 1))?;
+    let deficit = mandatory_remaining
+        .checked_sub(remaining)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory deficit overflow", 1))?
+        .max(0);
     if deficit == 0 || mandatory_remaining <= 0 {
         return Ok(Err("SUFFICIENT_CURRENT_CAPACITY"));
     }
@@ -4801,6 +4809,7 @@ struct ReconciliationHistory {
     mandatory_transition_count: usize,
     mandatory_candidate_hashes: HashSet<String>,
     prior_reconciled_candidates: HashSet<String>,
+    prior_reconciled_trees: HashSet<String>,
     last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)>,
     last_mandatory_unresolved_keys: BTreeSet<String>,
     consecutive_same_unresolved_mandatory_cycles: usize,
@@ -5038,6 +5047,7 @@ fn inspect_reconciliation_history(
     let mut mandatory_transition_count = 0usize;
     let mut mandatory_candidate_hashes: HashSet<String> = HashSet::new();
     let mut prior_reconciled_candidates: HashSet<String> = HashSet::new();
+    let mut prior_reconciled_trees: HashSet<String> = HashSet::new();
     let mut last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)> = None;
     let mut last_mandatory_unresolved_keys: BTreeSet<String> = BTreeSet::new();
     let mut consecutive_same_unresolved_mandatory_cycles = 0usize;
@@ -5055,14 +5065,23 @@ fn inspect_reconciliation_history(
         let candidate_moved = prev.meta.get("reconcile_candidate_hash")
             != next.meta.get("reconcile_candidate_hash")
             || prev.meta["head_sha"] != next.meta["head_sha"]
+            || prev.meta["snapshot_sha"] != next.meta["snapshot_sha"]
             || !prev.meta.contains_key("reconcile_candidate_hash");
         if next_cap <= previous_cap
             && !next.meta.contains_key("adaptive_transition")
             && next.meta.contains_key("reconcile_candidate_hash")
             && candidate_moved
         {
-            if let Ok(prev_ch) = tracked_candidate_hash_for_historical_ledger(root, prev) {
-                prior_reconciled_candidates.insert(prev_ch);
+            let prev_ch = tracked_candidate_hash_for_historical_ledger(root, prev)?;
+            prior_reconciled_candidates.insert(prev_ch);
+            if is_hex40(&prev.meta["snapshot_sha"]) {
+                prior_reconciled_trees.insert(prev.meta["snapshot_sha"].clone());
+            }
+            if !last_mandatory_unresolved_keys.is_empty()
+                && unresolved_finding_keys(prev) != last_mandatory_unresolved_keys
+            {
+                consecutive_same_unresolved_mandatory_cycles = 0;
+                last_mandatory_unresolved_keys.clear();
             }
         }
         if next_cap > previous_cap {
@@ -5116,6 +5135,7 @@ fn inspect_reconciliation_history(
                     earlier_final,
                     &mandatory_candidate_hashes,
                     &prior_reconciled_candidates,
+                    &prior_reconciled_trees,
                     last_reconcile_edge.as_ref(),
                     &last_mandatory_unresolved_keys,
                     consecutive_same_unresolved_mandatory_cycles,
@@ -5152,6 +5172,12 @@ fn inspect_reconciliation_history(
                     earlier_final,
                     restricted,
                 )?;
+                if !last_mandatory_unresolved_keys.is_empty()
+                    && unresolved_finding_keys(prev) != last_mandatory_unresolved_keys
+                {
+                    consecutive_same_unresolved_mandatory_cycles = 0;
+                    last_mandatory_unresolved_keys.clear();
+                }
                 accepted_scope = Some((digest.clone(), next.clone()));
                 accepted = Some((digest.clone(), next.clone()));
                 expected_running_cap = next_cap;
@@ -5182,6 +5208,7 @@ fn inspect_reconciliation_history(
         mandatory_transition_count,
         mandatory_candidate_hashes,
         prior_reconciled_candidates,
+        prior_reconciled_trees,
         last_reconcile_edge,
         last_mandatory_unresolved_keys,
         consecutive_same_unresolved_mandatory_cycles,
@@ -5873,20 +5900,25 @@ fn is_whitespace_significant_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// Returns `true` when the committed delta between `pre_rec` and `post_rec` consists strictly of
-/// whitespace/blank-line formatting changes on existing non-whitespace-significant tracked files.
+/// Returns `true` for strictly benign non-unit minified/sourcemap noise that cannot carry
+/// risk-bearing changes (fail closed on all other non-unit paths such as `Cargo.lock` or workflows).
+fn is_benign_non_unit_noise(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map")
+}
+
+/// Returns `true` when the snapshot tree delta between `pre_rec` and `post_rec` consists strictly
+/// of whitespace/blank-line formatting changes on existing non-whitespace-significant tracked files.
+/// Uses NUL-delimited `-z --no-renames` diff over `snapshot_sha` trees (uniform across committed
+/// and `working_tree` targets, avoiding C-quoting, trimming, rename-swap, and risk-noise issues).
 fn is_formatting_only_commit_delta(
     root: &Path,
     pre_rec: &ReviewLedger,
     post_rec: &ReviewLedger,
 ) -> Result<bool, B3Error> {
-    if pre_rec.meta["target_ref"] == "working_tree" || post_rec.meta["target_ref"] == "working_tree"
-    {
-        return Ok(false);
-    }
-    let pre_head = &pre_rec.meta["head_sha"];
-    let post_head = &post_rec.meta["head_sha"];
-    if pre_head == post_head || !is_hex40(pre_head) || !is_hex40(post_head) {
+    let pre_snap = &pre_rec.meta["snapshot_sha"];
+    let post_snap = &post_rec.meta["snapshot_sha"];
+    if pre_snap == post_snap || !is_hex40(pre_snap) || !is_hex40(post_snap) {
         return Ok(false);
     }
     let collect_unit_files = |l: &ReviewLedger| -> BTreeSet<String> {
@@ -5902,31 +5934,48 @@ fn is_formatting_only_commit_delta(
     }
     let ns_out = run_git(
         root,
-        &["diff", "--name-status", pre_head, post_head],
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            pre_snap,
+            post_snap,
+        ],
         &[] as &[(&str, &str)],
         None,
     )?;
     if ns_out.exit_code != 0 {
         return Ok(false);
     }
-    let ns_text = String::from_utf8_lossy(&ns_out.stdout);
+    let mut toks = ns_out.stdout.split(|&b| b == 0).peekable();
     let mut modified_tracked: Vec<String> = Vec::new();
-    for ln in ns_text.lines() {
-        let trimmed = ln.trim();
-        if trimmed.is_empty() {
-            continue;
+    while let Some(st_bytes) = toks.next() {
+        if st_bytes.is_empty() {
+            break;
         }
-        let Some((status, path)) = trimmed.split_once('\t') else {
+        let Some(path_bytes) = toks.next() else {
             return Ok(false);
         };
-        let norm_path = path.replace('\\', "/");
-        if !post_files.contains(&norm_path) {
-            continue;
-        }
-        if status != "M" || is_whitespace_significant_path(&norm_path) {
+        let Ok(status) = std::str::from_utf8(st_bytes) else {
+            return Ok(false);
+        };
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            return Ok(false);
+        };
+        if !post_files.contains(path) {
+            if is_benign_non_unit_noise(path) {
+                continue;
+            }
             return Ok(false);
         }
-        modified_tracked.push(norm_path);
+        if status != "M" || is_whitespace_significant_path(path) {
+            return Ok(false);
+        }
+        modified_tracked.push(path.to_string());
     }
     if modified_tracked.is_empty() {
         return Ok(false);
@@ -5935,21 +5984,34 @@ fn is_formatting_only_commit_delta(
         "diff",
         "-w",
         "--ignore-blank-lines",
-        pre_head,
-        post_head,
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        pre_snap,
+        post_snap,
         "--",
     ];
     for p in &modified_tracked {
         diff_args.push(p.as_str());
     }
     let diff_out = run_git(root, &diff_args, &[] as &[(&str, &str)], None)?;
-    Ok(diff_out.exit_code == 0 && String::from_utf8_lossy(&diff_out.stdout).trim().is_empty())
+    Ok(diff_out.exit_code == 0 && diff_out.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
-/// Returns `true` when `pre_rec` had a unit with unresolved findings whose own tree hash AND
-/// proven non-unknown dependency witness remained completely identical in `post_rec` (i.e. the
-/// candidate did not touch the blocked unit or its proven dependency closure).
-fn has_untouched_blocked_unit(pre_rec: &ReviewLedger, post_rec: &ReviewLedger) -> bool {
+/// Returns `true` when `pre_rec` had a unit with unresolved findings whose own tree hash,
+/// proven non-unknown dependency witness, AND all cross-cutting invalidation channels
+/// (crate root, macro/external impl, manifest/contract/instruction, referenced non-`.rs` assets)
+/// remained completely untouched across `pre_rec -> post_rec` (R2).
+fn has_untouched_blocked_unit(
+    root: &Path,
+    pre_rec: &ReviewLedger,
+    post_rec: &ReviewLedger,
+) -> Result<bool, B3Error> {
+    let pre_snap = &pre_rec.meta["snapshot_sha"];
+    let post_snap = &post_rec.meta["snapshot_sha"];
+    if !is_hex40(pre_snap) || !is_hex40(post_snap) || pre_snap == post_snap {
+        return Ok(false);
+    }
     let pre_w = pre_rec
         .meta
         .get("reconcile_unit_witnesses")
@@ -5958,6 +6020,7 @@ fn has_untouched_blocked_unit(pre_rec: &ReviewLedger, post_rec: &ReviewLedger) -
         .meta
         .get("reconcile_unit_witnesses")
         .and_then(|s| reconcile_dep::parse_unit_witnesses(s).ok());
+    let mut candidate_untouched = false;
     for u_old in &pre_rec.units {
         if u_old.status != "BLOCKED" && !contains_unresolved_finding_word(&u_old.findings) {
             continue;
@@ -5982,10 +6045,21 @@ fn has_untouched_blocked_unit(pre_rec: &ReviewLedger, post_rec: &ReviewLedger) -
             _ => false,
         };
         if witness_unchanged {
-            return true;
+            candidate_untouched = true;
+            break;
         }
     }
-    false
+    if !candidate_untouched {
+        return Ok(false);
+    }
+    let delta = reconcile_dep::inspect_git_delta_between(root, pre_snap, post_snap)?;
+    Ok(!(delta.has_crate_root_change
+        || delta.has_macro_or_external_impl
+        || delta.has_manifest_or_build
+        || delta.has_shared_contract
+        || delta.has_behavioral_instruction
+        || delta.has_delete_or_rename
+        || !delta.changed_non_rs_paths.is_empty()))
 }
 
 /// Evaluates whether a reconciled unchanged-size/tier ledger qualifies for Option C Phase 2
@@ -6000,6 +6074,7 @@ fn mandatory_v2_adaptive_eligibility(
     minimum: i64,
     mandatory_candidate_hashes: &HashSet<String>,
     prior_reconciled_candidates: &HashSet<String>,
+    prior_reconciled_trees: &HashSet<String>,
     last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
     last_mandatory_unresolved_keys: &BTreeSet<String>,
     consecutive_same_unresolved_mandatory_cycles: usize,
@@ -6057,6 +6132,9 @@ fn mandatory_v2_adaptive_eligibility(
     let Some((pre_rec, post_rec)) = last_reconcile_edge else {
         return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
     };
+    if pre_rec.meta["snapshot_sha"] == post_rec.meta["snapshot_sha"] {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
     let pre_rec_hash = tracked_candidate_hash_for_historical_ledger(root, pre_rec)?;
     let post_rec_hash = post_rec
         .meta
@@ -6084,7 +6162,9 @@ fn mandatory_v2_adaptive_eligibility(
             max_remediation_cap,
         ));
     }
-    if prior_reconciled_candidates.contains(cur_candidate_hash) {
+    if prior_reconciled_candidates.contains(cur_candidate_hash)
+        || prior_reconciled_trees.contains(&post_rec.meta["snapshot_sha"])
+    {
         return Ok((None, Some("CANDIDATE_OSCILLATION"), max_remediation_cap));
     }
     if is_formatting_only_commit_delta(root, pre_rec, post_rec)? {
@@ -6094,7 +6174,7 @@ fn mandatory_v2_adaptive_eligibility(
             max_remediation_cap,
         ));
     }
-    if has_untouched_blocked_unit(pre_rec, post_rec) {
+    if has_untouched_blocked_unit(root, pre_rec, post_rec)? {
         return Ok((
             None,
             Some("NO_PROGRESS_UNRESOLVED_FINDING"),
@@ -6125,6 +6205,7 @@ fn validate_mandatory_v2_adaptive_transition(
     historical_final: bool,
     mandatory_candidate_hashes: &HashSet<String>,
     prior_reconciled_candidates: &HashSet<String>,
+    prior_reconciled_trees: &HashSet<String>,
     last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
     last_mandatory_unresolved_keys: &BTreeSet<String>,
     consecutive_same_unresolved_mandatory_cycles: usize,
@@ -6143,6 +6224,7 @@ fn validate_mandatory_v2_adaptive_transition(
         minimum,
         mandatory_candidate_hashes,
         prior_reconciled_candidates,
+        prior_reconciled_trees,
         last_reconcile_edge,
         last_mandatory_unresolved_keys,
         consecutive_same_unresolved_mandatory_cycles,
@@ -6498,6 +6580,7 @@ fn capacity_proposal_observation(
             minimum,
             &history.mandatory_candidate_hashes,
             &history.prior_reconciled_candidates,
+            &history.prior_reconciled_trees,
             history.last_reconcile_edge.as_ref(),
             &history.last_mandatory_unresolved_keys,
             history.consecutive_same_unresolved_mandatory_cycles,
@@ -7725,6 +7808,7 @@ fn reconcile_review_ledger(
                     minimum,
                     &h.mandatory_candidate_hashes,
                     &h.prior_reconciled_candidates,
+                    &h.prior_reconciled_trees,
                     h.last_reconcile_edge.as_ref(),
                     &h.last_mandatory_unresolved_keys,
                     h.consecutive_same_unresolved_mandatory_cycles,

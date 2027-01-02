@@ -143,7 +143,9 @@ pub fn inspect_git_delta_between(
                         None,
                     )?;
                     if blob.exit_code != 0 {
-                        continue;
+                        // Fail closed when a modified `.rs` blob cannot be read (SEC-07).
+                        facts.has_macro_or_external_impl = true;
+                        break 'outer;
                     }
                     if blob.stdout.len() > MAX_RUST_SOURCE_BYTES {
                         facts.has_macro_or_external_impl = true;
@@ -167,23 +169,94 @@ pub fn inspect_git_delta_between(
 
 /// Returns `true` (fail closed) if a changed `.rs` file cannot be tokenized cleanly, defines
 /// `macro_rules!` / `#[macro_export]` / `#[macro_use]`, or defines an `impl` targeting a type
-/// not declared (`struct`/`enum`/`union`/`trait`) in the same file.
+/// not unambiguously declared at top level (`brace_depth == 0`, non-`#[cfg]`, non-imported) in the same file.
 fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
     let Ok(toks) = tokenize_rust(src) else {
         return true;
     };
     let len = toks.len();
     let mut local_types: HashSet<String> = HashSet::new();
+    let mut imported_idents: HashSet<String> = HashSet::new();
+    let mut has_glob_use = false;
+    let mut brace_depth = 0usize;
+    let mut pending_cfg = false;
     let mut i = 0usize;
     while i < len {
-        if let Tok::Ident(ref id) = toks[i] {
-            if matches!(id.as_str(), "struct" | "enum" | "union" | "trait") && i + 1 < len {
+        match &toks[i] {
+            Tok::Punct('#') => {
+                let mut j = i + 1;
+                if j < len && toks[j] == Tok::Punct('!') {
+                    j += 1;
+                }
+                if j < len && toks[j] == Tok::Punct('[') {
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match &toks[j] {
+                            Tok::Punct('[') => depth += 1,
+                            Tok::Punct(']') => depth -= 1,
+                            Tok::Ident(id) if id == "cfg" || id == "cfg_attr" => {
+                                pending_cfg = true;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            Tok::Punct('{') => {
+                brace_depth += 1;
+                pending_cfg = false;
+                i += 1;
+            }
+            Tok::Punct('}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                pending_cfg = false;
+                i += 1;
+            }
+            Tok::Punct(';') => {
+                pending_cfg = false;
+                i += 1;
+            }
+            Tok::Ident(id) if id == "use" => {
+                // Collect every identifier imported by a `use` item (and detect glob `*`).
+                let mut j = i + 1;
+                while j < len && toks[j] != Tok::Punct(';') {
+                    if toks[j] == Tok::Punct('*') {
+                        has_glob_use = true;
+                    } else if let Tok::Ident(ref name) = toks[j] {
+                        if !matches!(name.as_str(), "crate" | "super" | "self" | "as") {
+                            imported_idents.insert(name.clone());
+                        }
+                    }
+                    j += 1;
+                }
+                pending_cfg = false;
+                i = j.saturating_add(1);
+            }
+            Tok::Ident(id)
+                if brace_depth == 0
+                    && !pending_cfg
+                    && matches!(id.as_str(), "struct" | "enum" | "union" | "trait")
+                    && i + 1 < len =>
+            {
                 if let Tok::Ident(ref name) = toks[i + 1] {
                     local_types.insert(name.clone());
                 }
+                i += 1;
             }
+            _ => i += 1,
         }
-        i += 1;
+    }
+    if has_glob_use {
+        local_types.clear();
+    } else {
+        for imp in &imported_idents {
+            local_types.remove(imp);
+        }
     }
 
     i = 0;
@@ -464,7 +537,7 @@ impl CommittedTree {
             remap_cache: HashMap::new(),
             crate_info: CrateEligibility::Ineligible("no_cargo_crate_root"),
         };
-        tree.crate_info = tree.detect_crate_eligibility(repo_root);
+        tree.crate_info = tree.detect_crate_eligibility(repo_root, commit_sha);
         Ok(tree)
     }
 
@@ -528,7 +601,11 @@ impl CommittedTree {
         res
     }
 
-    fn detect_crate_eligibility(&mut self, repo_root: &Path) -> CrateEligibility {
+    fn detect_crate_eligibility(
+        &mut self,
+        repo_root: &Path,
+        snapshot_sha: &str,
+    ) -> CrateEligibility {
         if !self.blobs.contains_key("Cargo.toml") {
             return CrateEligibility::Ineligible("no_cargo_crate_root");
         }
@@ -552,12 +629,61 @@ impl CommittedTree {
             return CrateEligibility::Ineligible("build_script_present");
         }
         // Fail closed if crate roots declare custom module mapping (`#[path = ...]`,
-        // `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `include!(...)`, or `#[macro_use]`,
-        // because compiler module resolution can then diverge from lexical `src/` paths.
+        // `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `include!(...)`, `#[macro_use]`,
+        // or lexical `macro_rules!` / `#[macro_export]`.
         for root_rs in ["src/lib.rs", "src/main.rs"] {
             if self.blobs.contains_key(root_rs) {
                 if let Some(reason) = self.check_module_remap_cached(repo_root, root_rs) {
                     return CrateEligibility::Ineligible(reason);
+                }
+            }
+        }
+        // SEC-03: Scan all `src/**/*.rs` files via a single NUL-delimited `git grep` for any
+        // non-ancestor `#[path = ...]` / `#[cfg_attr(..., path = ...)]` that could mount another
+        // file into a different `super::` namespace.
+        let grep_out = match run_git(
+            repo_root,
+            &[
+                "grep",
+                "-l",
+                "-z",
+                "-E",
+                "path|cfg_attr",
+                snapshot_sha,
+                "--",
+                "src",
+            ],
+            &[] as &[(&str, &str)],
+            None,
+        ) {
+            Ok(o) => o,
+            Err(_) => return CrateEligibility::Ineligible("crate_remap_scan_failed"),
+        };
+        if grep_out.exit_code != 0 && grep_out.exit_code != 1 {
+            return CrateEligibility::Ineligible("crate_remap_scan_failed");
+        }
+        if grep_out.exit_code == 0 {
+            let prefix = format!("{snapshot_sha}:");
+            let mut candidates: Vec<String> = Vec::new();
+            for rec in grep_out.stdout.split(|&b| b == 0) {
+                if rec.is_empty() {
+                    continue;
+                }
+                let s = String::from_utf8_lossy(rec);
+                let rel = s.strip_prefix(&prefix).unwrap_or(&s).replace('\\', "/");
+                if rel.starts_with("src/") && rel.ends_with(".rs") && self.blobs.contains_key(&rel)
+                {
+                    candidates.push(rel);
+                }
+            }
+            for cand in candidates {
+                let Some(src) = self.read_blob_text(repo_root, &cand) else {
+                    return CrateEligibility::Ineligible("unreadable_rust_source");
+                };
+                match file_has_path_remap_attr(&src) {
+                    Ok(true) => return CrateEligibility::Ineligible("custom_mod_path_attr"),
+                    Ok(false) => {}
+                    Err(lex_err) => return CrateEligibility::Ineligible(lex_err),
                 }
             }
         }
@@ -618,7 +744,7 @@ impl CommittedTree {
                     return CrateEligibility::Ineligible("custom_bin_path");
                 }
             } else if section.contains("dependencies")
-                && (k == "path" || v.contains("path =") || v.contains("path="))
+                && (k == "path" || k.ends_with(".path") || has_inline_toml_path_key(v))
             {
                 return CrateEligibility::Ineligible("local_path_dependency");
             }
@@ -1459,8 +1585,70 @@ fn resolve_qualified_path(
     None
 }
 
+fn has_inline_toml_path_key(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"path" {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if prev_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Comment- and string-safe check specifically for module-remapping attributes (`#[path = ...]`,
+/// `#![path = ...]`, `#[cfg_attr(..., path = ...)]`) across any crate `.rs` file (SEC-03).
+fn file_has_path_remap_attr(src: &str) -> Result<bool, &'static str> {
+    let toks = tokenize_rust(src)?;
+    let len = toks.len();
+    let mut i = 0usize;
+    while i < len {
+        if toks[i] == Tok::Punct('#') {
+            let mut j = i + 1;
+            if j < len && toks[j] == Tok::Punct('!') {
+                j += 1;
+            }
+            if j < len && toks[j] == Tok::Punct('[') {
+                let mut depth = 1usize;
+                j += 1;
+                while j < len && depth > 0 {
+                    match &toks[j] {
+                        Tok::Punct('[') => depth += 1,
+                        Tok::Punct(']') => depth -= 1,
+                        Tok::Ident(id)
+                            if id == "path" && j + 1 < len && toks[j + 1] == Tok::Punct('=') =>
+                        {
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(false)
+}
+
 /// Comment- and string-safe check for module-remapping attributes (`#[path = ...]`,
-/// `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `#[macro_use]`, or `include!(...)`.
+/// `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `#[macro_use]`, `#[macro_export]`,
+/// lexical `macro_rules!`, or `include!(...)` in crate roots and ancestor module containers.
 fn file_has_module_remap_or_macro_use(src: &str) -> Result<Option<&'static str>, &'static str> {
     let toks = tokenize_rust(src)?;
     let len = toks.len();
@@ -1489,6 +1677,9 @@ fn file_has_module_remap_or_macro_use(src: &str) -> Result<Option<&'static str>,
                             Tok::Ident(id) if id == "macro_use" => {
                                 return Ok(Some("macro_use_attr"));
                             }
+                            Tok::Ident(id) if id == "macro_export" => {
+                                return Ok(Some("ancestor_macro_rules"));
+                            }
                             _ => {}
                         }
                         j += 1;
@@ -1497,6 +1688,11 @@ fn file_has_module_remap_or_macro_use(src: &str) -> Result<Option<&'static str>,
                     continue;
                 }
                 i += 1;
+            }
+            Tok::Ident(id)
+                if id == "macro_rules" && i + 1 < len && toks[i + 1] == Tok::Punct('!') =>
+            {
+                return Ok(Some("ancestor_macro_rules"));
             }
             Tok::Ident(id)
                 if id == "include"
@@ -1969,6 +2165,37 @@ mod tests {
             ),
             Ok(None)
         );
+        // R3: lexical `macro_rules!` and `#[macro_export]` in crate root / ancestor fail closed.
+        assert_eq!(
+            file_has_module_remap_or_macro_use(
+                "macro_rules! call_pricing { () => { crate::pricing::calculate() }; }\npub mod pricing;\n"
+            ),
+            Ok(Some("ancestor_macro_rules"))
+        );
+        assert_eq!(
+            file_has_module_remap_or_macro_use("#[macro_export]\npub mod pricing;\n"),
+            Ok(Some("ancestor_macro_rules"))
+        );
+        // SEC-02: inner-fn / #[cfg] / use-imported shadowing MUST NOT disguise external impls.
+        assert!(changed_rs_has_macro_or_external_impl(
+            "use crate::u1::{Foo, Run};\nfn _s() { struct Foo; }\nimpl Run for Foo { fn run(&self) {} }\n"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "use crate::u1::Foo;\n#[cfg(any())]\nstruct Foo;\nimpl Foo { pub fn f(&self) {} }\n"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "use crate::u1::*;\nstruct Local;\nimpl Local { pub fn f(&self) {} }\n"
+        ));
+        assert!(!changed_rs_has_macro_or_external_impl(
+            "pub struct Local;\nimpl Local { pub fn f(&self) {} }\n"
+        ));
+        // SEC-03 & SEC-07: crate-wide path remap & inline TOML path key helpers.
+        assert_eq!(
+            file_has_path_remap_attr("#[path = \"../a.rs\"]\npub mod sneaky;\n"),
+            Ok(true)
+        );
+        assert!(has_inline_toml_path_key("{ path\t= \"../dep\" }"));
+        assert!(!has_inline_toml_path_key("{ filepath = \"foo\" }"));
     }
 
     #[test]
