@@ -586,12 +586,18 @@ impl CommittedTree {
                         lib_name = Some(trimmed.replace('-', "_"));
                     }
                 } else if k == "path" {
-                    return CrateEligibility::Ineligible("custom_lib_path");
+                    let trimmed = v.trim_matches('"').trim_matches('\'').replace('\\', "/");
+                    if trimmed != "src/lib.rs" {
+                        return CrateEligibility::Ineligible("custom_lib_path");
+                    }
                 } else if k == "proc-macro" && v == "true" {
                     return CrateEligibility::Ineligible("proc_macro_crate");
                 }
             } else if section == "bin" && k == "path" {
-                return CrateEligibility::Ineligible("custom_bin_path");
+                let trimmed = v.trim_matches('"').trim_matches('\'').replace('\\', "/");
+                if trimmed != "src/main.rs" {
+                    return CrateEligibility::Ineligible("custom_bin_path");
+                }
             } else if section.contains("dependencies")
                 && (k == "path" || v.contains("path =") || v.contains("path="))
             {
@@ -768,7 +774,7 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
         // Char literal vs lifetime
         if b == b'\'' {
             if i + 2 < len && bytes[i + 1] == b'\\' {
-                let mut j = i + 2;
+                let mut j = i + 3;
                 while j < len && bytes[j] != b'\'' && j - i < 16 {
                     j += 1;
                 }
@@ -1023,6 +1029,16 @@ fn scan_rust_source(src: &str, pkg_idents: &[String]) -> RustScanResult {
                                     && toks[j + 1] == Tok::Punct('=') =>
                             {
                                 res.fail_reason = Some("custom_mod_path_attr");
+                                return res;
+                            }
+                            Tok::Ident(id)
+                                if matches!(
+                                    id.as_str(),
+                                    "include" | "include_str" | "include_bytes"
+                                ) && j + 1 < len
+                                    && toks[j + 1] == Tok::Punct('!') =>
+                            {
+                                res.fail_reason = Some("attr_include_macro");
                                 return res;
                             }
                             _ => {}
@@ -1808,6 +1824,22 @@ mod tests {
         assert_eq!(
             tokenize_rust("\"\\é\""),
             Err("invalid_non_ascii_string_escape")
+        );
+        // R1: escaped single-quote char literal adjacent to `'"'` must not swallow subsequent `use`.
+        let esc_quote_scan = scan_rust_source(
+            "fn q(c: char) -> bool { matches!(c, '\\''|'\"') }\nuse crate::alpha::val;\n",
+            &pkg,
+        );
+        assert_eq!(esc_quote_scan.fail_reason, None);
+        assert!(esc_quote_scan.qualified_paths.contains(&vec![
+            "crate".into(),
+            "alpha".into(),
+            "val".into()
+        ]));
+        // N1: `#[doc = include_str!("...")]` fails closed.
+        assert_eq!(
+            scan_rust_source("#![doc = include_str!(\"../README.md\")]\n", &pkg).fail_reason,
+            Some("attr_include_macro")
         );
     }
 

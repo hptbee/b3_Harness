@@ -5,7 +5,7 @@ Load the hierarchical procedure **only** when `size_class` is `L`, `XL`, or `XXL
 ## Resolved Config, Defaults & Safety Ceilings
 
 - **Resolved config (authoritative):** Consume `size_class`, units, and limits emitted by `b3 guard review-inventory` / `b3 guard review-ledger` (`src/config.rs` / `config.toml` `[review]`, `[review.sizing]`, `[parallel]`; [`../docs/configuration.md`](../docs/configuration.md)) rather than recomputing thresholds manually.
-- **Non-overridable safety ceilings:** `PARTITION_INCOMPLETE` (`exit 2`) fails closed; `passes_used` advances monotonically and `max_passes` cannot increase by ordinary update (only the [explicit adaptive transition](spec.md#ledger-charge-accounting) may recalculate a verified scope-growth ceiling); `CRITICAL` allows zero waivers (free-form or `WAIVER:...` -> `LEDGER_BLOCKED`); `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+- **Non-overridable safety ceilings:** `PARTITION_INCOMPLETE` (`exit 2`) fails closed; `passes_used` advances monotonically and `max_passes` cannot increase by ordinary update (only the [explicit adaptive transition](spec.md#ledger-charge-accounting) — `v1` scope growth or bounded `mandatory_v1` mandatory-obligation remediation — may recalculate a verified ceiling); `CRITICAL` allows zero waivers (free-form or `WAIVER:...` -> `LEDGER_BLOCKED`); `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 
 | Tier | Partitioning | Iter caps | Concurrency | Budget (`max_passes`) |
 | --- | --- | --- | --- | --- |

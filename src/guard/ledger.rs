@@ -5579,7 +5579,7 @@ fn mandatory_adaptive_eligibility(
     if ledger
         .pass_entries
         .iter()
-        .any(|p| p.scope == "manual" || p.kind == "explicit_passes")
+        .any(|p| p.scope == "manual" || p.kind.contains("explicit_passes"))
     {
         return Ok((None, Some("EXPLICIT_PASS_INFLATION"), max_remediation_cap));
     }
@@ -9302,34 +9302,35 @@ pub fn run_with_options(
                     u.risk = live_u_risk.risk_level.to_string();
                     u.unit_tree_hash = u_hash;
                     ledger.meta.insert("head_sha".to_string(), head_now);
-                    if ledger.meta.contains_key("reconcile_dep_witness_version") {
-                        if let (Some(w_snap), Some(w_raw)) = (
-                            ledger.meta.get("reconcile_dep_witness_snapshot").cloned(),
-                            ledger.meta.get("reconcile_unit_witnesses").cloned(),
-                        ) {
-                            if let Ok(w_map) =
-                                crate::guard::reconcile_dep::parse_unit_witnesses(&w_raw)
-                            {
-                                let rows_for_hash: Vec<(String, String, String)> = ledger
-                                    .units
-                                    .iter()
-                                    .map(|row| {
-                                        (
-                                            row.unit_id.clone(),
-                                            row.files_csv.clone(),
-                                            row.unit_tree_hash.clone(),
-                                        )
-                                    })
-                                    .collect();
-                                let refreshed = crate::guard::reconcile_dep::compute_witness_sha256(
-                                    &w_snap,
-                                    &w_map,
-                                    &rows_for_hash,
-                                );
-                                ledger
-                                    .meta
-                                    .insert("reconcile_dep_witness_sha256".to_string(), refreshed);
-                            }
+                }
+                if ledger.units[idx].unit_tree_hash != old_u_hash
+                    && ledger.meta.contains_key("reconcile_dep_witness_version")
+                {
+                    if let (Some(w_snap), Some(w_raw)) = (
+                        ledger.meta.get("reconcile_dep_witness_snapshot").cloned(),
+                        ledger.meta.get("reconcile_unit_witnesses").cloned(),
+                    ) {
+                        if let Ok(w_map) = crate::guard::reconcile_dep::parse_unit_witnesses(&w_raw)
+                        {
+                            let rows_for_hash: Vec<(String, String, String)> = ledger
+                                .units
+                                .iter()
+                                .map(|row| {
+                                    (
+                                        row.unit_id.clone(),
+                                        row.files_csv.clone(),
+                                        row.unit_tree_hash.clone(),
+                                    )
+                                })
+                                .collect();
+                            let refreshed = crate::guard::reconcile_dep::compute_witness_sha256(
+                                &w_snap,
+                                &w_map,
+                                &rows_for_hash,
+                            );
+                            ledger
+                                .meta
+                                .insert("reconcile_dep_witness_sha256".to_string(), refreshed);
                         }
                     }
                 }
@@ -10516,7 +10517,7 @@ pub fn run_with_options(
             } else {
                 "manual".to_string()
             };
-            let kind_lbl = if unit_pass && !st_val.is_empty() {
+            let mut kind_lbl = if unit_pass && !st_val.is_empty() {
                 format!("unit:{st_val}")
             } else if cu_pass {
                 format!("cross_unit:{cu_val}")
@@ -10535,6 +10536,9 @@ pub fn run_with_options(
             } else {
                 "explicit_passes".to_string()
             };
+            if new_passes > min_next_passes && !kind_lbl.contains("explicit_passes") {
+                kind_lbl.push_str(":explicit_passes");
+            }
             ledger.pass_entries.push(PassLogEntry {
                 seq: new_passes,
                 scope: scope_lbl,
