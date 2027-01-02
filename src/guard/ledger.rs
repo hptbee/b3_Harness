@@ -6402,8 +6402,6 @@ fn reconcile_review_ledger(
     ))
 }
 
-/// Executes `b3 guard review-ledger`.
-#[allow(clippy::too_many_arguments)]
 /// Extracts a structured finding key (`<ID>:<rest>`) when the prefix is an identifier token.
 fn extract_structured_finding_key(entry: &str) -> Option<(String, &str)> {
     let trimmed = entry.trim();
@@ -6471,23 +6469,44 @@ fn normalize_finding_desc(desc: &str) -> String {
     out
 }
 
-fn is_word_prefix(short: &str, long: &str) -> bool {
-    if short.is_empty() || !long.starts_with(short) {
-        return false;
-    }
-    if short.len() == long.len() {
-        return true;
-    }
-    long[short.len()..]
-        .chars()
-        .next()
-        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+/// Returns true only when two normalized descriptions for the same local finding ID
+/// represent the same defect: exact normalized match, or an unambiguous bare-ID
+/// status update (`allow_bare_match == true`, i.e., at most one distinct non-empty
+/// description exists for this ID in the current findings list).
+fn finding_descs_match(a: &str, b: &str, allow_bare_match: bool) -> bool {
+    a == b || (allow_bare_match && (a.is_empty() || b.is_empty()))
 }
 
-/// Returns true only when two normalized descriptions for the same local finding ID
-/// represent the same defect (exact match, bare-ID status update, or word-bounded prefix refinement).
-fn finding_descs_match(a: &str, b: &str) -> bool {
-    a == b || a.is_empty() || b.is_empty() || is_word_prefix(a, b) || is_word_prefix(b, a)
+fn prev_fixed_matches_incoming(
+    prev_all: Option<&std::collections::HashSet<String>>,
+    prev_fixed: Option<&std::collections::HashSet<String>>,
+    incoming_nonempty: Option<&std::collections::HashSet<String>>,
+    desc_norm: &str,
+) -> bool {
+    let Some(p_fixed) = prev_fixed else {
+        return false;
+    };
+    if p_fixed.is_empty() {
+        return false;
+    }
+    if !desc_norm.is_empty() && p_fixed.contains(desc_norm) {
+        return true;
+    }
+    // Bare-ID cross-match (either side empty) is allowed ONLY when `prev` had a single
+    // unambiguous finding for this ID and it was fixed.
+    let prev_single_fixed = prev_all.is_some_and(|all| all.len() == 1) && p_fixed.len() == 1;
+    if !prev_single_fixed {
+        return false;
+    }
+    let p_only = p_fixed.iter().next().map(String::as_str).unwrap_or("");
+    let inc_count = incoming_nonempty.map_or(0, std::collections::HashSet::len);
+    if desc_norm.is_empty() {
+        inc_count == 0
+            || (inc_count == 1
+                && (p_only.is_empty() || incoming_nonempty.is_some_and(|s| s.contains(p_only))))
+    } else {
+        p_only.is_empty() && inc_count == 1
+    }
 }
 
 fn split_finding_entries(raw: &str) -> (char, Vec<&str>) {
@@ -6554,13 +6573,33 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
         return inc.to_string();
     }
 
-    let mut prev_fixed: Vec<(String, String)> = Vec::new();
+    let mut prev_all_descs: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut prev_fixed_descs: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let (_, prev_parts) = split_finding_entries(prev);
     for p in prev_parts {
         if let Some((k, rest)) = extract_structured_finding_key(p) {
             let (st, desc) = split_finding_status_and_desc(rest);
+            let norm = normalize_finding_desc(desc);
+            prev_all_descs
+                .entry(k.clone())
+                .or_default()
+                .insert(norm.clone());
             if matches!(st, "FIXED" | "VERIFIED_FIXED") {
-                prev_fixed.push((k, normalize_finding_desc(desc)));
+                prev_fixed_descs.entry(k).or_default().insert(norm);
+            }
+        }
+    }
+
+    // R07: Precompute distinct non-empty descriptions per ID across `incoming` so bare-ID
+    // ambiguity detection is completely order-independent (bare-first, bare-middle, bare-last).
+    let mut incoming_nonempty_descs: HashMap<String, std::collections::HashSet<String>> =
+        HashMap::new();
+    for part in &parts {
+        if let Some((k, rest)) = extract_structured_finding_key(part) {
+            let (_, desc) = split_finding_status_and_desc(rest);
+            let norm = normalize_finding_desc(desc);
+            if !norm.is_empty() {
+                incoming_nonempty_descs.entry(k).or_default().insert(norm);
             }
         }
     }
@@ -6577,9 +6616,13 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
         if let Some((k, rest)) = extract_structured_finding_key(part) {
             let (st, desc) = split_finding_status_and_desc(rest);
             let desc_norm = normalize_finding_desc(desc);
-            let was_fixed = prev_fixed
-                .iter()
-                .any(|(pid, pdesc)| pid == &k && finding_descs_match(pdesc, &desc_norm));
+            let inc_set = incoming_nonempty_descs.get(&k);
+            let was_fixed = prev_fixed_matches_incoming(
+                prev_all_descs.get(&k),
+                prev_fixed_descs.get(&k),
+                inc_set,
+                &desc_norm,
+            );
             let effective_st = if was_fixed && matches!(st, "OPEN" | "CONFIRMED" | "NEW") {
                 "REOPENED"
             } else {
@@ -6593,65 +6636,56 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
             };
             // R02-2: classify unresolved status from parsed status tag (not description words like "(new)").
             let incoming_unresolved = entry_status_is_unresolved(effective_st, &normalized_entry);
+            let allow_bare_match = inc_set.map_or(true, |s| s.len() <= 1);
 
-            let matched_indices: Vec<usize> = entries
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, e)| {
-                    (e.id.as_deref() == Some(k.as_str())
-                        && finding_descs_match(&e.desc_norm, &desc_norm))
-                    .then_some(idx)
-                })
-                .collect();
+            let matched_idx = entries.iter().position(|e| {
+                e.id.as_deref() == Some(k.as_str())
+                    && finding_descs_match(&e.desc_norm, &desc_norm, allow_bare_match)
+            });
 
-            if matched_indices.is_empty() {
+            if let Some(idx) = matched_idx {
+                // SEC-W12-1 & R02-2: fail closed — never let a resolved entry overwrite an
+                // unresolved/reopened entry, and never downgrade REOPENED to OPEN/CONFIRMED/NEW.
+                let existing_unresolved =
+                    entry_status_is_unresolved(entries[idx].status_tag, &entries[idx].text);
+                if existing_unresolved && !incoming_unresolved {
+                    continue;
+                }
+                if entries[idx].status_tag == "REOPENED" && effective_st != "REOPENED" {
+                    continue;
+                }
+                // Retain the richer description when updating status with an unambiguous bare entry.
+                let keep_existing_desc = !entries[idx].desc_norm.is_empty() && desc_norm.is_empty();
+                if !keep_existing_desc {
+                    entries[idx].status_tag = effective_st;
+                    entries[idx].desc_norm = desc_norm;
+                    entries[idx].text = normalized_entry;
+                } else {
+                    let updated = extract_structured_finding_key(&entries[idx].text).and_then(
+                        |(_, existing_rest)| {
+                            let (existing_st, existing_desc) =
+                                split_finding_status_and_desc(existing_rest);
+                            let next_st = if !effective_st.is_empty() {
+                                effective_st
+                            } else {
+                                existing_st
+                            };
+                            (!next_st.is_empty() && !existing_desc.is_empty())
+                                .then(|| (next_st, format!("{k}:{next_st} {existing_desc}")))
+                        },
+                    );
+                    if let Some((next_st, next_text)) = updated {
+                        entries[idx].status_tag = next_st;
+                        entries[idx].text = next_text;
+                    }
+                }
+            } else {
                 entries.push(FindingEntry {
                     id: Some(k),
                     status_tag: effective_st,
                     desc_norm,
                     text: normalized_entry,
                 });
-            } else {
-                for idx in matched_indices {
-                    // SEC-W12-1 & R02-2: fail closed — never let a resolved entry overwrite an
-                    // unresolved/reopened entry, and never downgrade REOPENED to OPEN/CONFIRMED/NEW.
-                    let existing_unresolved =
-                        entry_status_is_unresolved(entries[idx].status_tag, &entries[idx].text);
-                    if existing_unresolved && !incoming_unresolved {
-                        continue;
-                    }
-                    if entries[idx].status_tag == "REOPENED" && effective_st != "REOPENED" {
-                        continue;
-                    }
-                    // Retain the richer description when updating status with a shorter/bare entry.
-                    let keep_existing_desc = !entries[idx].desc_norm.is_empty()
-                        && (desc_norm.is_empty()
-                            || (desc_norm.len() < entries[idx].desc_norm.len()
-                                && is_word_prefix(&desc_norm, &entries[idx].desc_norm)));
-                    if !keep_existing_desc {
-                        entries[idx].status_tag = effective_st;
-                        entries[idx].desc_norm = desc_norm.clone();
-                        entries[idx].text = normalized_entry.clone();
-                    } else {
-                        let updated = extract_structured_finding_key(&entries[idx].text).and_then(
-                            |(_, existing_rest)| {
-                                let (existing_st, existing_desc) =
-                                    split_finding_status_and_desc(existing_rest);
-                                let next_st = if !effective_st.is_empty() {
-                                    effective_st
-                                } else {
-                                    existing_st
-                                };
-                                (!next_st.is_empty() && !existing_desc.is_empty())
-                                    .then(|| (next_st, format!("{k}:{next_st} {existing_desc}")))
-                            },
-                        );
-                        if let Some((next_st, next_text)) = updated {
-                            entries[idx].status_tag = next_st;
-                            entries[idx].text = next_text;
-                        }
-                    }
-                }
             }
         } else {
             entries.push(FindingEntry {
@@ -10788,5 +10822,194 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v2911_r07_finding_identity_and_unambiguous_dedup_matrix() {
+        use super::normalize_and_dedup_findings;
+
+        // Case A: Ambiguous word-prefix descriptions sharing local ID MUST NOT collapse (both directions).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+            ),
+            "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in payment service; F001:OPEN Missing validation"
+            ),
+            "F001:OPEN Missing validation in payment service; F001:OPEN Missing validation"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F101:OPEN null deref; F101:CONFIRMED null deref in a()"
+            ),
+            "F101:OPEN null deref; F101:CONFIRMED null deref in a()"
+        );
+
+        // Case B: Distinct descriptions sharing local ID preserved.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+            ),
+            "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+        );
+
+        // Case C: Bare-ID update MUST NOT bulk-mutate multiple distinct findings (all 3 orderings).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account; F001:FIXED"
+            ),
+            "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account; F001:FIXED"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:FIXED; F001:OPEN Missing validation in account"
+            ),
+            "F001:OPEN Missing validation in billing; F001:FIXED; F001:OPEN Missing validation in account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:FIXED; F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+            ),
+            "F001:FIXED; F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+        );
+
+        // Unambiguous single bare-ID update IS preserved (both bare-last & bare-first + exact dup).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:FIXED"
+            ),
+            "F001:FIXED Missing validation in billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN; F001:CONFIRMED Missing validation in billing"
+            ),
+            "F001:CONFIRMED Missing validation in billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN missing  validation in billing; F001:FIXED"
+            ),
+            "F001:FIXED missing  validation in billing"
+        );
+
+        // Exact normalized duplicates collapse cleanly.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN : Missing  validation; F001:CONFIRMED missing validation"
+            ),
+            "F001:CONFIRMED missing validation"
+        );
+
+        // Case F: prev_fixed reopen rules.
+        // F1: Exact match among multiple prev_fixed -> REOPENED only for matched finding.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED billing; F001:FIXED account",
+                "F001:OPEN billing"
+            ),
+            "F001:REOPENED billing"
+        );
+        // F2a/F2b: Prefix does NOT cross-reopen in either direction.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED Missing validation",
+                "F001:OPEN Missing validation in payment service"
+            ),
+            "F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED Missing validation in payment service",
+                "F001:OPEN Missing validation"
+            ),
+            "F001:OPEN Missing validation"
+        );
+        // F3a/F3b/F3c/F3d/F3e: Ambiguous bare-ID prev/incoming does NOT false-reopen.
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing; F001:FIXED account", "F001:OPEN"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing; F001:OPEN account", "F001:OPEN"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED", "F001:OPEN billing; F001:OPEN account"),
+            "F001:OPEN billing; F001:OPEN account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED; F001:OPEN account", "F001:OPEN account"),
+            "F001:OPEN account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing", "F001:OPEN account; F001:OPEN"),
+            "F001:OPEN account"
+        );
+        // F4: Single unambiguous bare-ID reopen preserved (both directions).
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing", "F001:OPEN"),
+            "F001:REOPENED"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F101:FIXED", "F101:OPEN regression"),
+            "F101:REOPENED regression"
+        );
+
+        // SEC-W12-1 & R02-2 invariants preserved.
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F303:OPEN; F303:VERIFIED_FIXED"),
+            "F303:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:OPEN billing; F001:VERIFIED_FIXED"),
+            "F001:OPEN billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:OPEN; F001:VERIFIED_FIXED billing"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN auth bypass (new); F001:DISMISSED auth bypass (new)"
+            ),
+            "F001:OPEN auth bypass (new)"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:REOPENED billing; F001:OPEN billing"),
+            "F001:REOPENED billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:REOPENED billing; F001:FIXED"),
+            "F001:REOPENED billing"
+        );
+
+        // Mixed plain-text + structured + comma-in-desc preserved.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F1 OPEN; F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+            ),
+            "F1 OPEN; F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F202:OPEN deref in foo(a, b)"),
+            "F202:OPEN deref in foo(a, b)"
+        );
     }
 }

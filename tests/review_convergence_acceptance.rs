@@ -17953,15 +17953,15 @@ fn v2911_w9_idempotent_reviewed_update_and_finding_reopen() {
             "--status",
             "BLOCKED",
             "--findings",
-            "F101:OPEN null deref; F101:CONFIRMED null deref in a(); F102:OPEN missing check",
+            "F101:OPEN null deref in a(); F101:CONFIRMED null deref in a(); F102:OPEN missing check",
         ],
     );
     assert_eq!(rc1, 0, "{out1}\n{err1}");
     let raw1 = std::fs::read_to_string(&ledger).unwrap();
     assert!(
         raw1.contains("F101:CONFIRMED null deref in a(); F102:OPEN missing check")
-            && !raw1.contains("F101:OPEN null deref"),
-        "duplicate F101 key must deduplicate while keeping F102:\n{raw1}"
+            && !raw1.contains("F101:OPEN null deref in a()"),
+        "exact duplicate F101 key must deduplicate while keeping F102:\n{raw1}"
     );
 
     // Mark F101 FIXED, then report F101 OPEN again -> must auto-transition to F101:REOPENED and block REVIEWED.
@@ -18311,7 +18311,7 @@ fn v2911_r01_r02_reconcile_headroom_and_distinct_finding_ids() {
             "--status",
             "REVIEWED",
             "--findings",
-            "F001:OPEN auth bypass; F001:DISMISSED auth bypass (new)",
+            "F001:OPEN auth bypass (new); F001:DISMISSED auth bypass (new)",
         ],
     );
     assert_ne!(
@@ -18319,8 +18319,8 @@ fn v2911_r01_r02_reconcile_headroom_and_distinct_finding_ids() {
         "R02-2: DISMISSED with '(new)' in description must not overwrite OPEN: {out4b}\n{err4b}"
     );
     assert!(
-        format!("{out4b}\n{err4b}").contains("F001:OPEN auth bypass"),
-        "R02-2: expected F001:OPEN auth bypass preserved: {out4b}\n{err4b}"
+        format!("{out4b}\n{err4b}").contains("F001:OPEN auth bypass (new)"),
+        "R02-2: expected F001:OPEN auth bypass (new) preserved: {out4b}\n{err4b}"
     );
 
     // R01: Spend 2 passes (cap=2 -> remaining=0), mutate code, reconcile -> must report deficit>0 & adaptive_headroom=EXPLICIT_CAP_FIXED
@@ -18372,4 +18372,193 @@ fn v2911_r01_r02_reconcile_headroom_and_distinct_finding_ids() {
         msg_rec2.contains("deficit=1") && msg_rec2.contains("adaptive_headroom=EXPLICIT_CAP_FIXED"),
         "R01: reconcile must emit explicit adaptive_headroom diagnostic on deficit: {msg_rec2}"
     );
+}
+
+#[test]
+fn v2911_r07_ambiguous_prefix_and_bare_id_dedup_protection() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v2911-r07-dedup", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-r07-dedup"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "pub fn a() -> i32 { 1 }\n");
+    let ledger = format!("{rd}/review-loop/r07-dedup/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+
+    // 1. Case A: Word-prefix sharing local ID must preserve BOTH distinct findings.
+    let (rc1, out1, err1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "BLOCKED",
+            "--findings",
+            "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service",
+        ],
+    );
+    assert_eq!(rc1, 0, "{out1}\n{err1}");
+    let raw1 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw1.contains(
+            "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+        ),
+        "R07 Case A: prefix-sharing distinct findings must both survive:\n{raw1}"
+    );
+
+    // 2. Case C: Bare-ID F001:FIXED alongside two distinct OPEN findings must NOT bulk-mutate either
+    //    (tested bare-last and bare-first).
+    for payload in [
+        "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account; F001:FIXED",
+        "F001:FIXED; F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account",
+    ] {
+        let (rc, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--ledger-path",
+                &ledger,
+                "--unit-id",
+                "U01",
+                "--status",
+                "BLOCKED",
+                "--findings",
+                payload,
+            ],
+        );
+        assert_eq!(rc, 0, "{out}\n{err}");
+        let raw = std::fs::read_to_string(&ledger).unwrap();
+        assert!(
+            raw.contains("F001:OPEN Missing validation in billing")
+                && raw.contains("F001:OPEN Missing validation in account")
+                && !raw.contains("F001:FIXED Missing validation in billing")
+                && !raw.contains("F001:FIXED Missing validation in account"),
+            "R07 Case C: ambiguous bare-ID must not bulk-mutate distinct findings ({payload}):\n{raw}"
+        );
+    }
+
+    // 3. Unambiguous single bare-ID status update IS preserved.
+    let (rc3, out3, err3) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F001:OPEN Missing validation in billing; F001:FIXED",
+        ],
+    );
+    assert_eq!(rc3, 0, "{out3}\n{err3}");
+    let raw3 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw3.contains("F001:FIXED Missing validation in billing")
+            && !raw3.contains("F001:OPEN Missing validation in billing"),
+        "R07: unambiguous single bare-ID update must update status while retaining description:\n{raw3}"
+    );
+
+    // 4. Case F2: Prefix must NOT cross-reopen a distinct finding when prev was FIXED.
+    let (rc4, out4, err4) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "BLOCKED",
+            "--findings",
+            "F001:OPEN Missing validation in billing payment service",
+        ],
+    );
+    assert_eq!(rc4, 0, "{out4}\n{err4}");
+    let raw4 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw4.contains("F001:OPEN Missing validation in billing payment service")
+            && !raw4.contains("F001:REOPENED"),
+        "R07 Case F2: prefix must not false-reopen distinct finding:\n{raw4}"
+    );
+
+    // 5. --idempotent replay with multiple VERIFIED_FIXED distinct findings charges 0 extra passes.
+    let resolved_pair =
+        "F001:VERIFIED_FIXED Missing validation; F001:VERIFIED_FIXED Missing validation in payment service";
+    let (rc5, out5, err5) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            resolved_pair,
+        ],
+    );
+    assert_eq!(rc5, 0, "{out5}\n{err5}");
+    let raw5 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw5.contains("passes_used=5\n"),
+        "expected 5 passes before idempotent replay:\n{raw5}"
+    );
+    let (rc6, out6, err6) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            resolved_pair,
+            "--idempotent",
+        ],
+    );
+    assert_eq!(rc6, 0, "{out6}\n{err6}");
+    let raw6 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        out6.contains("idempotent_noop=true") && raw6.contains("passes_used=5\n"),
+        "R07: --idempotent replay must charge 0 extra passes: {out6}\n{err6}\n{raw6}"
+    );
+    let _ = base;
 }
