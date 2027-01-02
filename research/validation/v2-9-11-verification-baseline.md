@@ -1,6 +1,6 @@
 # v2.9.11 T003 — Verification baseline
 
-**Handover status (2027-01-02):** Node/TypeScript baseline independently accepted; Windows React/Vitest supplement recorded below as unreviewed WIP; native task acceptance pending. Owner stopped implementation; no production changes or new review loop. Original dated characterization below is preserved.
+**Status (2027-01-02 post-handover):** Node/TypeScript baseline independently accepted; Windows React/Vitest supplement independently reviewed by `b3-reviewer` (`ACCEPT`, no blocking findings) under authoritative Ship run `20270102-1054-v2911-adaptive-governance-dx`. Original dated characterization below is preserved.
 
 Status: **BASELINE MEASURED / pending independent review and integration**. Released Windows executable SHA-256 5eb36963c1eaf41d133898208d7f6fd22ea2ce0107ea4b327a73b4b0e34acb8b, exact released source tree 78fb6cdb788bc8496dcac5c1a8e6db319ba4b830. Local Windows/Rust 1.100.0; six threads/jobs; offline isolated source test fixtures.
 
