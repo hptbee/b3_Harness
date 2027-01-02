@@ -15268,3 +15268,255 @@ fn v2911_w13_cross_workflow_regression_suite() {
         "T046/R04: deleted file must widen review hint and fail closed to full:\n{o2}"
     );
 }
+
+#[test]
+fn v2911_r08_multi_command_zero_test_jest_and_stale_reuse() {
+    let tmp = TempDirGuard::new("v2911-r08-verify");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    write_lf(&repo.join("src/app.rs"), "pub fn f() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed r08"]);
+
+    // Helper: emit simulated runner stdout lines while referencing the runner command shape in a
+    // single shell-command invocation (`if ($false) { ... }` / `if false; then ...; fi` parses as
+    // a real command segment in detect_test_runners_depth while printing exact controlled output).
+    let emit_with_shape = |shape: &str, lines: &[&str]| -> String {
+        if cfg!(windows) {
+            let ps_shape = shape.replace("&&", ";");
+            let prints: Vec<String> = lines
+                .iter()
+                .map(|l| format!("Write-Output '{}'", l.replace('\'', "''")))
+                .collect();
+            format!("if ($false) {{ {ps_shape} }}; {}", prints.join("; "))
+        } else {
+            let prints: Vec<String> = lines
+                .iter()
+                .map(|l| format!("printf '%s\\n' '{}'", l.replace('\'', "'\\''")))
+                .collect();
+            format!("if false; then {shape}; fi; {}", prints.join("; "))
+        }
+    };
+
+    // 1. Case B: Two Cargo invocations where second executes 0 -> UNPROVEN(zero_tests_executed).
+    let rec_b = common::canonical_test_artifact(&repo, "evidence/r08-case-b.verify");
+    let cmd_b = emit_with_shape(
+        "cargo test --lib real && cargo test --test empty",
+        &[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s",
+        ],
+    );
+    let (cb, ob, eb) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_b,
+        "--receipt-path",
+        &rec_b,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(cb, 1, "Case B must fail closed: {ob}\n{eb}");
+    assert!(
+        ob.contains("VERIFY_CASE_UNPROVEN:") && ob.contains("reason=zero_tests_executed"),
+        "{ob}\n{eb}"
+    );
+
+    // 2. Case D: Two Cargo invocations both executing >0 -> VERIFY_PASS + verify_gate_policy=r08-v1,
+    //    AND fresh R08 receipt CAN be legitimately reused on unchanged inputs!
+    let rec_d = common::canonical_test_artifact(&repo, "evidence/r08-case-d.verify");
+    let rec_d_reuse = common::canonical_test_artifact(&repo, "evidence/r08-case-d-reuse.verify");
+    let cmd_d = emit_with_shape(
+        "cargo test --lib a && cargo test --test b",
+        &[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        ],
+    );
+    let (cd, od, ed) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_d,
+        "--receipt-path",
+        &rec_d,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(cd, 0, "Case D must pass: {od}\n{ed}");
+    let raw_d = fs::read_to_string(&rec_d).unwrap();
+    assert!(
+        raw_d.contains("verify_gate_policy=r08-v1\n"),
+        "R08 multi-command receipt must stamp verify_gate_policy=r08-v1:\n{raw_d}"
+    );
+    let (cdr, odr, edr) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_d,
+        "--receipt-path",
+        &rec_d_reuse,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--reuse-from",
+        &rec_d,
+    ]);
+    assert_eq!(cdr, 0, "R08 valid receipt must reuse cleanly: {odr}\n{edr}");
+    assert!(odr.contains("VERIFY_REUSED:"), "{odr}");
+    assert!(
+        fs::read_to_string(&rec_d_reuse)
+            .unwrap()
+            .contains("verify_gate_policy=r08-v1\n"),
+        "reused R08 receipt must preserve verify_gate_policy=r08-v1"
+    );
+
+    // 3. Stale pre-R08 receipt (same valid tree/env/cmd_sha, but missing verify_gate_policy=r08-v1)
+    //    MUST be rejected by BOTH verify-check AND verify-run --reuse-from!
+    let rec_pre = common::canonical_test_artifact(&repo, "evidence/r08-pre-legacy.verify");
+    let rec_after_pre = common::canonical_test_artifact(&repo, "evidence/r08-after-pre.verify");
+    let legacy_body: String = raw_d
+        .lines()
+        .filter(|l| !l.starts_with("verify_gate_policy="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(Path::new(&rec_pre), &legacy_body);
+
+    let (cc, oc, ec) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        root,
+        "--receipt-path",
+        &rec_pre,
+        "--expected-cmd",
+        &cmd_d,
+        "--expected-scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(
+        cc, 1,
+        "pre-R08 multi-command receipt must fail verify-check: {oc}\n{ec}"
+    );
+    assert!(
+        oc.contains("VERIFY_MISMATCH: pre-R08 receipt lacks multi-command/jest"),
+        "{oc}\n{ec}"
+    );
+
+    let (cr, or, er) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_d,
+        "--receipt-path",
+        &rec_after_pre,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+        "--reuse-from",
+        &rec_pre,
+    ]);
+    assert_eq!(cr, 0, "{or}\n{er}");
+    assert!(
+        or.contains("VERIFY_PASS:") && !or.contains("VERIFY_REUSED:"),
+        "pre-R08 multi-command receipt must NOT be reused: {or}"
+    );
+
+    // 4. Case J: Discovery + real execution -> UNPROVEN(no_test_results_observed).
+    let rec_j = common::canonical_test_artifact(&repo, "evidence/r08-case-j.verify");
+    let cmd_j = emit_with_shape(
+        "cargo test -- --list && cargo test --lib real",
+        &[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        ],
+    );
+    let (cj, oj, ej) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_j,
+        "--receipt-path",
+        &rec_j,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(cj, 1, "Case J must fail closed: {oj}\n{ej}");
+    assert!(
+        oj.contains("VERIFY_CASE_UNPROVEN:") && oj.contains("reason=no_test_results_observed"),
+        "{oj}\n{ej}"
+    );
+
+    // 5. §6.3 Jest zero-test & multi-Jest masking -> UNPROVEN; Jest passing -> PASS.
+    let rec_jest_bad = common::canonical_test_artifact(&repo, "evidence/r08-jest-bad.verify");
+    let cmd_jest_bad = emit_with_shape(
+        "npx jest a.test.ts && npx jest --passWithNoTests empty",
+        &[
+            "Tests:       2 passed, 2 total",
+            "No tests found, exiting with code 0",
+        ],
+    );
+    let (cjb, ojb, ejb) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_jest_bad,
+        "--receipt-path",
+        &rec_jest_bad,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(
+        cjb, 1,
+        "multi-Jest with 0-test invocation must fail closed: {ojb}\n{ejb}"
+    );
+    assert!(
+        ojb.contains("VERIFY_CASE_UNPROVEN:") && ojb.contains("reason=zero_tests_executed"),
+        "{ojb}\n{ejb}"
+    );
+
+    let rec_jest_ok = common::canonical_test_artifact(&repo, "evidence/r08-jest-ok.verify");
+    let cmd_jest_ok = emit_with_shape("npx jest a.test.ts", &["Tests:       2 passed, 2 total"]);
+    let (cjo, ojo, ejo) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--verify-cmd",
+        &cmd_jest_ok,
+        "--receipt-path",
+        &rec_jest_ok,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/app.rs",
+    ]);
+    assert_eq!(cjo, 0, "passing Jest must pass: {ojo}\n{ejo}");
+    assert!(ojo.contains("VERIFY_PASS:"), "{ojo}");
+}

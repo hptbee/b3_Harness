@@ -6861,7 +6861,8 @@ fn v2911_t015_portable_local_pointer_preserves_tracked_home_and_index() {
         &format!("{}\n", missing_dir.display()),
     );
     fs::remove_dir_all(&home_a).unwrap();
-    let out4 = std::process::Command::new(&iso_bin)
+    let mut cmd4 = std::process::Command::new(&iso_bin);
+    cmd4.current_dir(&tmp.path)
         .args([
             "install",
             "product",
@@ -6873,9 +6874,8 @@ fn v2911_t015_portable_local_pointer_preserves_tracked_home_and_index() {
         ])
         .env("HOME", &tmp.path)
         .env("USERPROFILE", &tmp.path)
-        .env_remove("B3_HOME")
-        .output()
-        .expect("run isolated b3");
+        .env_remove("B3_HOME");
+    let out4 = common::copied_executable_output(&mut cmd4).expect("run isolated b3");
     assert_eq!(
         out4.status.code(),
         Some(1),
@@ -6894,7 +6894,8 @@ fn v2911_t015_portable_local_pointer_preserves_tracked_home_and_index() {
 
     // 6. Negative: UNC path in .b3/home.local is safely ignored/rejected.
     write_lf(&prod.join(".b3/home.local"), "\\\\evil-server\\share\\b3\n");
-    let out5 = std::process::Command::new(&iso_bin)
+    let mut cmd5 = std::process::Command::new(&iso_bin);
+    cmd5.current_dir(&tmp.path)
         .args([
             "install",
             "product",
@@ -6906,9 +6907,8 @@ fn v2911_t015_portable_local_pointer_preserves_tracked_home_and_index() {
         ])
         .env("HOME", &tmp.path)
         .env("USERPROFILE", &tmp.path)
-        .env_remove("B3_HOME")
-        .output()
-        .expect("run isolated b3 UNC");
+        .env_remove("B3_HOME");
+    let out5 = common::copied_executable_output(&mut cmd5).expect("run isolated b3 UNC");
     assert_eq!(
         out5.status.code(),
         Some(1),
