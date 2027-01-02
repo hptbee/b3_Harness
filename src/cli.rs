@@ -432,6 +432,7 @@ pub enum GuardSubcommand {
         passes_used: Option<i64>,
         force: bool,
         idempotent: bool,
+        proposal_sha256: String,
     },
     ContextCache {
         repo_root: String,
@@ -2737,6 +2738,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut passes_used: Option<i64> = None;
             let mut force = false;
             let mut idempotent = false;
+            let mut proposal_sha256 = String::new();
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2829,6 +2831,10 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     }
                     "--force" if iv.is_none() => force = true,
                     "--idempotent" if iv.is_none() => idempotent = true,
+                    "--proposal-sha256" => {
+                        proposal_sha256 =
+                            take_val(rest, &mut i, "--proposal-sha256", iv, "LEDGER_FAIL")?;
+                    }
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard review-ledger [flags]", 0));
                     }
@@ -2864,6 +2870,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 passes_used,
                 force,
                 idempotent,
+                proposal_sha256,
             })
         }
         "context-cache" => {

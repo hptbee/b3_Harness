@@ -18562,3 +18562,855 @@ fn v2911_r07_ambiguous_prefix_and_bare_id_dedup_protection() {
     );
     let _ = base;
 }
+
+fn c7_unit_id_for_file(ledger_path: &str, needle: &str) -> String {
+    let raw = std::fs::read_to_string(ledger_path).unwrap();
+    for line in raw.lines() {
+        if line.starts_with("| U") && line.contains(needle) {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cols.len() > 1 {
+                return cols[1].to_string();
+            }
+        }
+    }
+    panic!("missing unit for '{needle}' in:\n{raw}");
+}
+
+fn c7_unit_status(ledger_path: &str, unit_id: &str) -> String {
+    let raw = std::fs::read_to_string(ledger_path).unwrap();
+    let prefix = format!("| {unit_id} |");
+    for line in raw.lines() {
+        if line.starts_with(&prefix) {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cols.len() > 8 {
+                return cols[8].to_string();
+            }
+        }
+    }
+    panic!("missing status for '{unit_id}' in:\n{raw}");
+}
+
+#[test]
+fn v2911_c2_c3_selective_invalidation_and_conservative_fallback_matrix() {
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-c2-c3-selective", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-c2-c3"]);
+    // Seed a single-crate Rust repository on the base commit so diffs only touch review units.
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_lf(
+        &repo.join("src/lib.rs"),
+        "pub mod alpha;\npub mod beta;\npub mod consumer;\npub mod trans;\npub mod opaque;\n",
+    );
+    write_lf(
+        &repo.join("src/alpha/mod.rs"),
+        "pub fn val() -> i32 { 1 }\n",
+    );
+    write_lf(
+        &repo.join("src/beta/mod.rs"),
+        "pub fn independent() -> i32 { 42 }\n",
+    );
+    write_lf(
+        &repo.join("src/consumer/mod.rs"),
+        "pub fn use_alpha() -> i32 {\n    let _ = include_str!(\"../../docs/embedded.txt\");\n    crate::alpha::val()\n}\n",
+    );
+    write_lf(
+        &repo.join("src/trans/mod.rs"),
+        "pub fn use_consumer() -> i32 { crate::consumer::use_alpha() }\n",
+    );
+    write_lf(
+        &repo.join("src/opaque/mod.rs"),
+        "pub fn clean_opaque() -> i32 { 7 }\n",
+    );
+    write_lf(&repo.join("docs/guide.md"), "# Guide v1\n");
+    write_lf(&repo.join("docs/embedded.txt"), "embedded-v1\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base rust crate"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Feature commit modifying all five module groups + docs (distinct top-level review units).
+    write_lf(
+        &repo.join("src/alpha/mod.rs"),
+        "pub fn val() -> i32 { 2 }\n",
+    );
+    write_lf(
+        &repo.join("src/beta/mod.rs"),
+        "pub fn independent() -> i32 { 43 }\n",
+    );
+    write_lf(
+        &repo.join("src/consumer/mod.rs"),
+        "pub fn use_alpha() -> i32 {\n    let _ = include_str!(\"../../docs/embedded.txt\");\n    crate::alpha::val() + 1\n}\n",
+    );
+    write_lf(
+        &repo.join("src/trans/mod.rs"),
+        "pub fn use_consumer() -> i32 { crate::consumer::use_alpha() + 1 }\n",
+    );
+    write_lf(
+        &repo.join("src/opaque/mod.rs"),
+        "#[path = \"helper.rs\"]\nmod helper;\npub fn clean_opaque() -> i32 { 8 }\n",
+    );
+    write_lf(&repo.join("docs/guide.md"), "# Guide v2\n");
+    write_lf(&repo.join("docs/embedded.txt"), "embedded-v2\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feature modules"]);
+
+    let ledger = format!("{rd}/review-loop/c2-c3/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--max-passes",
+            "40",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    assert_eq!(
+        ledger_kv_value(&ledger, "reconcile_dep_witness_version"),
+        "v1"
+    );
+    assert!(!ledger_kv_value(&ledger, "reconcile_dep_witness_sha256").is_empty());
+
+    let u_alpha = c7_unit_id_for_file(&ledger, "src/alpha/mod.rs");
+    let u_beta = c7_unit_id_for_file(&ledger, "src/beta/mod.rs");
+    let u_consumer = c7_unit_id_for_file(&ledger, "src/consumer/mod.rs");
+    let u_trans = c7_unit_id_for_file(&ledger, "src/trans/mod.rs");
+    let u_opaque = c7_unit_id_for_file(&ledger, "src/opaque/mod.rs");
+    let u_docs = c7_unit_id_for_file(&ledger, "docs/guide.md");
+
+    let review_all = |units: &[&str]| {
+        for uid in units {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                &ledger,
+                &[
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "review {uid}: {msg}");
+        }
+    };
+    review_all(&[&u_alpha, &u_beta, &u_consumer, &u_trans, &u_opaque, &u_docs]);
+
+    // A02/A05/A06/A07: Edit ONLY src/alpha/mod.rs ->
+    // alpha (direct_change), consumer (dep_closure_changed), trans (transitive dep_closure_changed),
+    // opaque (unknown_opaque_rust_attr_path) invalidated; beta AND docs REUSED!
+    reconcile_write_commit(&repo, "src/alpha/mod.rs", "pub fn val() -> i32 { 3 }\n");
+    let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc1, 0, "selective reconcile failed: {msg1}");
+    assert_eq!(
+        reconcile_value(&msg1, "reconcile_mode"),
+        "selective",
+        "{msg1}"
+    );
+    let reused1 = reconcile_value(&msg1, "reused");
+    let inv1 = reconcile_value(&msg1, "invalidated");
+    assert!(
+        reused1.contains(&u_beta) && reused1.contains(&u_docs),
+        "A02/A04: beta and docs must be selectively reused: {msg1}"
+    );
+    assert!(
+        inv1.contains(&u_alpha)
+            && inv1.contains(&u_consumer)
+            && inv1.contains(&u_trans)
+            && inv1.contains(&u_opaque),
+        "A05/A06/A07: alpha, consumer, trans, and opaque must be invalidated: {msg1}"
+    );
+    assert_eq!(c7_unit_status(&ledger, &u_beta), "REVIEWED");
+    assert_eq!(c7_unit_status(&ledger, &u_docs), "REVIEWED");
+    assert_eq!(c7_unit_status(&ledger, &u_alpha), "STALE");
+    assert_eq!(c7_unit_status(&ledger, &u_consumer), "STALE");
+    assert_eq!(c7_unit_status(&ledger, &u_trans), "STALE");
+    assert_eq!(c7_unit_status(&ledger, &u_opaque), "STALE");
+
+    // B10: Repeated reconcile on identical commit is idempotent (0 extra charges, same statuses).
+    let passes_before_idem = ledger_kv_value(&ledger, "passes_used");
+    let (rc_idem, msg_idem) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_idem, 0, "idempotent reconcile: {msg_idem}");
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), passes_before_idem);
+
+    // Re-review invalidated units.
+    review_all(&[&u_alpha, &u_consumer, &u_trans, &u_opaque]);
+
+    // A15: Pure unreferenced doc edit (docs/guide.md) -> ONLY docs invalidated; alpha/beta/consumer/trans REUSED!
+    reconcile_write_commit(&repo, "docs/guide.md", "# Guide v3\n");
+    let (rc2, msg2) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc2, 0, "pure doc reconcile failed: {msg2}");
+    assert_eq!(
+        reconcile_value(&msg2, "reconcile_mode"),
+        "selective",
+        "{msg2}"
+    );
+    let reused2 = reconcile_value(&msg2, "reused");
+    assert!(
+        reused2.contains(&u_alpha)
+            && reused2.contains(&u_beta)
+            && reused2.contains(&u_consumer)
+            && reused2.contains(&u_trans),
+        "A15: unreferenced doc edit must reuse all clean Rust units: {msg2}"
+    );
+    assert_eq!(c7_unit_status(&ledger, &u_docs), "STALE");
+    review_all(&[&u_docs, &u_opaque]);
+
+    // A14: Referenced asset edit (docs/embedded.txt via include_str!) -> docs + consumer + trans invalidated, beta + alpha REUSED!
+    reconcile_write_commit(&repo, "docs/embedded.txt", "embedded-v3\n");
+    let (rc3, msg3) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc3, 0, "embedded asset reconcile failed: {msg3}");
+    let reused3 = reconcile_value(&msg3, "reused");
+    let inv3 = reconcile_value(&msg3, "invalidated");
+    assert!(
+        reused3.contains(&u_alpha) && reused3.contains(&u_beta),
+        "A14: alpha and beta do not consume embedded.txt and must be reused: {msg3}"
+    );
+    assert!(
+        inv3.contains(&u_docs) && inv3.contains(&u_consumer) && inv3.contains(&u_trans),
+        "A14: docs, consumer, and transitive trans must be invalidated: {msg3}"
+    );
+    review_all(&[&u_docs, &u_consumer, &u_trans, &u_opaque]);
+
+    // A09: Crate root edit (src/lib.rs) -> all Rust units invalidated conservatively.
+    reconcile_write_commit(
+        &repo,
+        "src/lib.rs",
+        "pub mod alpha;\npub mod beta;\npub mod consumer;\npub mod trans;\npub mod opaque;\npub fn root_v2() -> bool { true }\n",
+    );
+    let (rc4, msg4) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc4, 0, "crate root reconcile failed: {msg4}");
+    let inv4 = reconcile_value(&msg4, "invalidated");
+    assert!(
+        inv4.contains(&u_alpha)
+            && inv4.contains(&u_beta)
+            && inv4.contains(&u_consumer)
+            && inv4.contains(&u_trans),
+        "A09: crate root change must invalidate all Rust units: {msg4}"
+    );
+    review_all(&[&u_alpha, &u_beta, &u_consumer, &u_trans, &u_opaque, &u_docs]);
+
+    // A08: Manifest edit (Cargo.toml) -> global invalidation (policy_escalated on first contract add, then manifest_or_build_changed on subsequent edit), reused=none.
+    reconcile_write_commit(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo_crate\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
+    );
+    let (rc5, msg5) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc5, 0, "manifest reconcile #1 failed: {msg5}");
+    assert_eq!(reconcile_value(&msg5, "reused"), "none", "{msg5}");
+    let all_units_5: Vec<String> = std::fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("| U"))
+        .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
+        .collect();
+    for uid in &all_units_5 {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--unit-id",
+                uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+        );
+        assert_eq!(rc, 0, "{uid}: {msg}");
+    }
+    reconcile_write_commit(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo_crate\"\nversion = \"0.1.2\"\nedition = \"2021\"\n",
+    );
+    let (rc5b, msg5b) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc5b, 0, "manifest reconcile #2 failed: {msg5b}");
+    assert_eq!(
+        reconcile_value(&msg5b, "global_invalidation_reason"),
+        "manifest_or_build_changed",
+        "{msg5b}"
+    );
+    assert_eq!(reconcile_value(&msg5b, "reused"), "none", "{msg5b}");
+
+    // B09: Tampered witness digest must fail closed with LEDGER_CORRUPT.
+    let saved = std::fs::read_to_string(&ledger).unwrap();
+    let tampered = saved.replace(
+        &format!(
+            "reconcile_dep_witness_sha256={}",
+            ledger_kv_value(&ledger, "reconcile_dep_witness_sha256")
+        ),
+        "reconcile_dep_witness_sha256=0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    write_lf(Path::new(&ledger), &tampered);
+    let (rc_tamper, msg_tamper) = pr103_check(&repo, &ledger);
+    assert_eq!(
+        rc_tamper, 1,
+        "B09: tampered witness must fail closed: {msg_tamper}"
+    );
+    assert!(msg_tamper.contains("LEDGER_CORRUPT"), "{msg_tamper}");
+
+    // A16: Legacy ledger without witness keys fails closed (missing_dependency_proof) AND stamps fresh witnesses.
+    let legacy_stripped: String = saved
+        .lines()
+        .filter(|l| {
+            !l.starts_with("reconcile_dep_witness_") && !l.starts_with("reconcile_unit_witnesses=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_lf(Path::new(&ledger), &legacy_stripped);
+    reconcile_write_commit(
+        &repo,
+        "src/beta/mod.rs",
+        "pub fn independent() -> i32 { 44 }\n",
+    );
+    let (rc6, msg6) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc6, 0, "A16 legacy fallback reconcile failed: {msg6}");
+    assert_eq!(
+        reconcile_value(&msg6, "global_invalidation_reason"),
+        "missing_dependency_proof",
+        "{msg6}"
+    );
+    assert_eq!(reconcile_value(&msg6, "reused"), "none", "{msg6}");
+    assert_eq!(
+        ledger_kv_value(&ledger, "reconcile_dep_witness_version"),
+        "v1",
+        "A16: fresh v1 witnesses must be stamped on reconciled clean commit"
+    );
+}
+
+#[test]
+fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-c4-c5-mandatory", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-c4-c5"]);
+    // Create an L-sized repo (24 files across 4 groups -> L class, default cap = 12, 2*default = 24)
+    // with 4 review units + cross_unit + final_review = 6 mandatory obligations.
+    for g in 1..=4 {
+        for f in 1..=6 {
+            write_lf(
+                &repo.join(format!("mod{g}/file{f}.ts")),
+                &format!("export const v_{g}_{f} = 1;\n"),
+            );
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Feature change across 4 groups (24 files -> L class, 4 units, default max_passes = 12).
+    for g in 1..=4 {
+        for f in 1..=6 {
+            write_lf(
+                &repo.join(format!("mod{g}/file{f}.ts")),
+                &format!("export const v_{g}_{f} = 2;\nexport const w_{g}_{f} = 2;\nexport const z_{g}_{f} = 2;\n"),
+            );
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feature L"]);
+
+    let ledger = format!("{rd}/review-loop/c4-c5/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    let init_cap: i64 = ledger_kv_value(&ledger, "max_passes").parse().unwrap();
+    assert_eq!(init_cap, 12, "expected L-class default cap=12");
+
+    let review_cycle = |ledger_p: &str| {
+        for uid in ["U01", "U02", "U03", "U04"] {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                ledger_p,
+                &[
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "{uid}: {msg}");
+        }
+        let (rc_cu, msg_cu) =
+            reconcile_update(&repo, ledger_p, &["--cross-unit-status", "REVIEWED"]);
+        assert_eq!(rc_cu, 0, "{msg_cu}");
+        let (rc_fr, msg_fr) = reconcile_update(
+            &repo,
+            ledger_p,
+            &[
+                "--final-review-status",
+                "REVIEWED",
+                "--behavioral-coverage",
+                "normal_execution=INSPECTED,boundary_inputs=INSPECTED,cross_component_integration=INSPECTED",
+            ],
+        );
+        assert_eq!(rc_fr, 0, "{msg_fr}");
+    };
+
+    // Cycle 0: review all 4 units + cross_unit + final_review (6/12).
+    review_cycle(&ledger);
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), "6");
+
+    // Cycle 1 (fits in default 12): commit fix -> reconcile (6+6=12) -> review all (12/12).
+    reconcile_write_commit(
+        &repo,
+        "mod1/file1.ts",
+        "export const v_1_1 = 3;\nexport const w_1_1 = 3;\nexport const z_1_1 = 3;\n",
+    );
+    let (rc_r0, msg_r0) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_r0, 0, "exact fit 12/12: {msg_r0}");
+    review_cycle(&ledger);
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), "12");
+
+    // Remediation cycle 1 needing mandatory_v1: commit fix -> reconcile invalidates 6 mandatory -> deficit = 6 (12+6=18 > 12).
+    reconcile_write_commit(
+        &repo,
+        "mod1/file2.ts",
+        "export const v_1_2 = 4;\nexport const w_1_2 = 4;\nexport const z_1_2 = 4;\n",
+    );
+    let (rc_r1, msg_r1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_r1, 2, "expected deficit rc=2: {msg_r1}");
+    assert!(msg_r1.contains("deficit=6"), "{msg_r1}");
+    assert!(
+        msg_r1.contains("mandatory_remaining=6")
+            && msg_r1.contains("headroom_status=DEFICIT")
+            && msg_r1.contains("available_action=RUN_CAPACITY_PROPOSAL"),
+        "C5: reconcile must emit unified CapacityDiagnostics: {msg_r1}"
+    );
+
+    // C4/C5: Read-only capacity-proposal must be ELIGIBLE with transition_kind=mandatory_v1 & proposed_cap=18.
+    let ledger_before_prop = std::fs::read(&ledger).unwrap();
+    let (rc_p1, out_p1, err_p1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_p1, 2, "{out_p1}\n{err_p1}");
+    assert_eq!(
+        std::fs::read(&ledger).unwrap(),
+        ledger_before_prop,
+        "capacity-proposal must be strictly read-only"
+    );
+    let combined_p1 = format!("{out_p1} {err_p1}");
+    assert!(
+        combined_p1.contains("LEDGER_CAPACITY_ELIGIBLE"),
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "transition_kind"),
+        "mandatory_v1",
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "proposed_cap"),
+        "18",
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "max_remediation_cap"),
+        "24",
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "mandatory_transitions_used"),
+        "0/2",
+        "{combined_p1}"
+    );
+    let prop_sha1 = reconcile_value(&combined_p1, "capacity_proposal_sha256").to_string();
+
+    // C13: Stale/wrong --proposal-sha256 must be rejected with zero mutation.
+    let (rc_bad_sha, out_bad_sha, err_bad_sha) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--proposal-sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+    );
+    assert_eq!(rc_bad_sha, 2, "{out_bad_sha}\n{err_bad_sha}");
+    assert_eq!(std::fs::read(&ledger).unwrap(), ledger_before_prop);
+
+    // C04: Apply adapt-capacity with pinned --proposal-sha256 -> cap 12 -> 18, spent=12 preserved!
+    let (rc_a1, out_a1, err_a1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--proposal-sha256",
+            &prop_sha1,
+        ],
+    );
+    assert_eq!(rc_a1, 0, "{out_a1}\n{err_a1}");
+    assert!(out_a1.contains("LEDGER_CAPACITY_ADAPTED"), "{out_a1}");
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "18");
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), "12");
+
+    // C14: Immediate repeat adapt-capacity is idempotent (LEDGER_CAPACITY_UNCHANGED).
+    let (rc_a1_rep, out_a1_rep, err_a1_rep) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_a1_rep, 0, "{out_a1_rep}\n{err_a1_rep}");
+    assert!(
+        out_a1_rep.contains("LEDGER_CAPACITY_UNCHANGED"),
+        "{out_a1_rep}"
+    );
+
+    // Complete 6 mandatory reviews (spent=18/18) -> LEDGER_GATE_PASS!
+    review_cycle(&ledger);
+    let (rc_chk1, msg_chk1) = pr103_check(&repo, &ledger);
+    assert_eq!(rc_chk1, 0, "check after mandatory_v1 #1: {msg_chk1}");
+    assert!(msg_chk1.contains("LEDGER_GATE_PASS"), "{msg_chk1}");
+
+    // Remediation cycle 2: commit 2nd fix -> reconcile -> spent=18, mandatory=6 -> proposed=24 <= 24 -> ELIGIBLE (#2)!
+    reconcile_write_commit(
+        &repo,
+        "mod2/file1.ts",
+        "export const v_2_1 = 5;\nexport const w_2_1 = 5;\nexport const z_2_1 = 5;\n",
+    );
+    let (rc_r2, msg_r2) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_r2, 2, "{msg_r2}");
+    let (rc_a2, out_a2, err_a2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_a2, 0, "{out_a2}\n{err_a2}");
+    assert!(out_a2.contains("LEDGER_CAPACITY_ADAPTED"), "{out_a2}");
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "24");
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), "18");
+
+    // Complete cycle 2 reviews (spent=24/24).
+    review_cycle(&ledger);
+
+    // C18/C19: Remediation cycle 3 MUST FAIL CLOSED (limit=2 reached AND 24+6=30 > 24 ceiling)!
+    reconcile_write_commit(
+        &repo,
+        "mod3/file1.ts",
+        "export const v_3_1 = 6;\nexport const w_3_1 = 6;\nexport const z_3_1 = 6;\n",
+    );
+    let (rc_r3, msg_r3) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_r3, 2, "{msg_r3}");
+    let (rc_p3, out_p3, err_p3) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_p3, 2, "{out_p3}\n{err_p3}");
+    let combined_p3 = format!("{out_p3} {err_p3}");
+    assert!(
+        combined_p3.contains("LEDGER_CAPACITY_INELIGIBLE")
+            && combined_p3.contains("MANDATORY_TRANSITION_LIMIT_REACHED"),
+        "C18: 3rd mandatory transition must be blocked: {combined_p3}"
+    );
+}
+
+#[test]
+fn v2911_c6_self_hosting_and_historical_v1_chain_compatibility() {
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-c6-compat", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-c6"]);
+    for g in 1..=4 {
+        write_lf(
+            &repo.join(format!("pkg{g}/a.ts")),
+            &format!("export const a_{g} = 1;\n"),
+        );
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Initial S-class feature (4 files across pkg1..pkg4 -> default max_passes = 5).
+    for g in 1..=4 {
+        write_lf(
+            &repo.join(format!("pkg{g}/a.ts")),
+            &format!("export const a_{g} = 2;\n"),
+        );
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "small initial feature"]);
+
+    let ledger = format!("{rd}/review-loop/c6-compat/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    assert_eq!(
+        ledger_kv_value(&ledger, "adaptive_policy_sha256"),
+        "203dcb799a1081a21ba85a2d5a1b421c92a7fb163aa60ca168c2e63784c045ee",
+        "C6: adaptive_policy_sha256 must match published v2.9.10"
+    );
+
+    // Review initial 4 units (passes_used=4/5).
+    for uid in ["U01", "U02", "U03", "U04"] {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--unit-id",
+                uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+        );
+        assert_eq!(rc, 0, "{uid}: {msg}");
+    }
+
+    // Grow scope connectedly within pkg1..pkg4 from S (4 files) to L (24 files -> L class, default cap = 12), triggering historical v1 transition!
+    write_lf(&repo.join("pkg1/a.ts"), "export const a_1 = 20;\n");
+    for g in 1..=4 {
+        for f in 1..=5 {
+            write_lf(
+                &repo.join(format!("pkg{g}/f{f}.ts")),
+                &format!("export const l_{g}_{f} = 2;\n"),
+            );
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "grow scope S -> L"]);
+    let (rc_grow_rec, msg_grow_rec) =
+        reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_grow_rec, 2, "{msg_grow_rec}");
+    let (rc_v1, out_v1, err_v1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_v1, 0, "v1 growth transition: {out_v1}\n{err_v1}");
+    assert!(out_v1.contains("LEDGER_CAPACITY_ADAPTED"), "{out_v1}");
+    assert_eq!(
+        reconcile_value(&out_v1, "transition_kind"),
+        "v1",
+        "{out_v1}"
+    );
+    let cap_after_v1: i64 = ledger_kv_value(&ledger, "max_passes").parse().unwrap();
+    assert_eq!(cap_after_v1, 12, "cap after v1 S->L growth: {cap_after_v1}");
+
+    // Review all 4 units + cross_unit + final_review (spent = 3 + 6 = 9 / 12).
+    let raw_m = std::fs::read_to_string(&ledger).unwrap();
+    let unit_ids: Vec<String> = raw_m
+        .lines()
+        .filter(|l| l.starts_with("| U"))
+        .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
+        .collect();
+    for uid in &unit_ids {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--unit-id",
+                uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+        );
+        assert_eq!(rc, 0, "{uid}: {msg}");
+    }
+    let (rc_cu, msg_cu) = reconcile_update(&repo, &ledger, &["--cross-unit-status", "REVIEWED"]);
+    assert_eq!(rc_cu, 0, "{msg_cu}");
+    if ledger_kv_value(&ledger, "final_review_status") == "PENDING"
+        || ledger_kv_value(&ledger, "final_review_status") == "STALE"
+    {
+        let (rc_fr, msg_fr) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--final-review-status",
+                "REVIEWED",
+                "--behavioral-coverage",
+                "normal_execution=INSPECTED,boundary_inputs=INSPECTED,cross_component_integration=INSPECTED",
+            ],
+        );
+        assert_eq!(rc_fr, 0, "{msg_fr}");
+    }
+    let (rc_chk0, msg_chk0) = pr103_check(&repo, &ledger);
+    assert_eq!(rc_chk0, 0, "{msg_chk0}");
+
+    // Now simulate a post-v1 remediation fix on SAME L class (9 + 6 = 15 > 12, deficit = 3) -> mandatory_v1 chains seamlessly onto v1 history!
+    reconcile_write_commit(&repo, "pkg1/a.ts", "export const a_1 = 3;\n");
+    let (rc_rec2, msg_rec2) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_rec2, 2, "{msg_rec2}");
+    let (rc_mv1, out_mv1, err_mv1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_mv1, 0, "mandatory_v1 after v1: {out_mv1}\n{err_mv1}");
+    assert!(out_mv1.contains("LEDGER_CAPACITY_ADAPTED"), "{out_mv1}");
+    assert_eq!(
+        reconcile_value(&out_mv1, "transition_kind"),
+        "mandatory_v1",
+        "{out_mv1}"
+    );
+    assert!(
+        !ledger_kv_value(&ledger, "reconciled_from_sha256").is_empty(),
+        "historical archive chain must remain linked"
+    );
+
+    for uid in &unit_ids {
+        let (rc, msg) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--unit-id",
+                uid,
+                "--status",
+                "REVIEWED",
+                "--findings",
+                "none",
+            ],
+        );
+        assert_eq!(rc, 0, "{uid}: {msg}");
+    }
+    let (rc_cu2, msg_cu2) = reconcile_update(&repo, &ledger, &["--cross-unit-status", "REVIEWED"]);
+    assert_eq!(rc_cu2, 0, "{msg_cu2}");
+    if ledger_kv_value(&ledger, "final_review_status") == "PENDING"
+        || ledger_kv_value(&ledger, "final_review_status") == "STALE"
+    {
+        let (rc_fr2, msg_fr2) = reconcile_update(
+            &repo,
+            &ledger,
+            &[
+                "--final-review-status",
+                "REVIEWED",
+                "--behavioral-coverage",
+                "normal_execution=INSPECTED,boundary_inputs=INSPECTED,cross_component_integration=INSPECTED",
+            ],
+        );
+        assert_eq!(rc_fr2, 0, "{msg_fr2}");
+    }
+    let (rc_final, msg_final) = pr103_check(&repo, &ledger);
+    assert_eq!(
+        rc_final, 0,
+        "final check after v1 + mandatory_v1: {msg_final}"
+    );
+    assert!(
+        msg_final.contains("LEDGER_GATE_PASS"),
+        "C6: chained v1 -> mandatory_v1 ledger must reach LEDGER_GATE_PASS: {msg_final}"
+    );
+}
