@@ -6715,3 +6715,425 @@ fn v298_f01_optional_adapter_init_obeys_config_transaction_lock() {
     assert!(fs::read_to_string(&cfg).unwrap().contains("[models]"));
     assert!(!lock.exists());
 }
+
+#[test]
+fn v2911_t015_portable_local_pointer_preserves_tracked_home_and_index() {
+    let tmp = TempDirGuard::new("v2911-t015-f05");
+    let home_a = tmp.path.join("canonical-a");
+    let home_b = tmp.path.join("canonical-b");
+    copy_b3_snapshot(&home_a, true);
+    copy_b3_snapshot(&home_b, true);
+
+    let prod_a = tmp.path.join("product-a");
+    let prod = tmp.path.join("product-b");
+    fs::create_dir_all(&prod_a).unwrap();
+    git_in(&prod_a, &["init", "-b", "main"]);
+    git_in(&prod_a, &["config", "user.email", "test@example.com"]);
+    git_in(&prod_a, &["config", "user.name", "Test"]);
+    write_lf(&prod_a.join("AGENTS.md"), "# User AGENTS\n");
+    write_lf(&prod_a.join("app.txt"), "hello\n");
+
+    // 1. Initial attach to A, then track & commit .b3/home (legacy tracked pointer).
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod_a.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_a.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(c1, 0, "initial attach failed: {o1}\n{e1}");
+    assert!(prod_a.join(".b3/home").is_file());
+    assert!(
+        fs::read_to_string(prod_a.join(".gitignore"))
+            .unwrap()
+            .contains(".b3/home.local"),
+        ".gitignore must ignore .b3/home.local"
+    );
+    git_in(
+        &prod_a,
+        &["add", "AGENTS.md", "app.txt", ".gitignore", ".b3/home"],
+    );
+    git_in(&prod_a, &["commit", "-m", "track legacy .b3/home"]);
+
+    // Clone to a second checkout (same commit, no gitignored .agents/skills yet).
+    git_in(
+        &tmp.path,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            prod_a.to_str().unwrap(),
+            prod.to_str().unwrap(),
+        ],
+    );
+    let tracked_before = fs::read(prod.join(".b3/home")).unwrap();
+    let index_before = fs::read(prod.join(".git/index")).unwrap();
+    let agents_before = fs::read(prod.join("AGENTS.md")).unwrap();
+
+    // 2. Reattach same checkout against canonical B without --force:
+    //    must write untracked .b3/home.local, keep tracked .b3/home and Git index untouched.
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(c2, 0, "portable local pointer attach failed: {o2}\n{e2}");
+    assert!(
+        o2.contains("LEGACY_POINTER_NOTICE:") && o2.contains("git rm --cached .b3/home"),
+        "expected migration guidance in output: {o2}"
+    );
+    assert!(prod.join(".b3/home.local").is_file());
+    assert_eq!(
+        fs::read(prod.join(".b3/home")).unwrap(),
+        tracked_before,
+        "tracked .b3/home must remain byte-identical"
+    );
+    assert_eq!(
+        fs::read(prod.join(".git/index")).unwrap(),
+        index_before,
+        "Git index must not be modified"
+    );
+    assert_eq!(
+        fs::read(prod.join("AGENTS.md")).unwrap(),
+        agents_before,
+        "user AGENTS.md must be preserved"
+    );
+    let diff_out = git_in(&prod, &["diff", "--name-only"]);
+    assert!(
+        diff_out.trim().is_empty(),
+        "tracked files must remain clean, got: {diff_out}"
+    );
+    // 3. .b3/home.local must be gitignored.
+    let status_out = git_in(&prod, &["status", "--porcelain"]);
+    assert!(
+        !status_out.contains(".b3/home.local"),
+        ".b3/home.local must be gitignored, got: {status_out}"
+    );
+
+    // 4. Dry-run without --b3-home resolves to B via .b3/home.local (precedence over tracked .b3/home).
+    let (c3, o3, e3) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--dry-run",
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(c3, 0, "auto resolve via .b3/home.local failed: {o3}\n{e3}");
+    assert!(
+        o3.contains("canonical-b"),
+        "expected .b3/home.local to resolve canonical-b: {o3}"
+    );
+
+    // 5. Missing target in .b3/home.local + missing legacy target produces actionable pointer diagnostic
+    //    when invoked from an installed binary outside a B3 checkout.
+    let bin_dir = tmp.path.join("isolated-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let iso_bin = bin_dir.join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    fs::copy(b3_bin(), &iso_bin).unwrap();
+    let missing_dir = tmp.path.join("deleted-canonical");
+    write_lf(
+        &prod.join(".b3/home.local"),
+        &format!("{}\n", missing_dir.display()),
+    );
+    fs::remove_dir_all(&home_a).unwrap();
+    let mut cmd4 = std::process::Command::new(&iso_bin);
+    cmd4.current_dir(&tmp.path)
+        .args([
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--dry-run",
+        ])
+        .env("HOME", &tmp.path)
+        .env("USERPROFILE", &tmp.path)
+        .env_remove("B3_HOME");
+    let out4 = common::copied_executable_output(&mut cmd4).expect("run isolated b3");
+    assert_eq!(
+        out4.status.code(),
+        Some(1),
+        "missing pointer target must fail"
+    );
+    let combined4 = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out4.stdout),
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert!(
+        combined4.contains("B3Home directory invalid or missing:")
+            && combined4.contains(".b3/home.local points to invalid or missing path"),
+        "expected actionable missing-pointer diagnostic, got: {combined4}"
+    );
+
+    // 6. Negative: UNC path in .b3/home.local is safely ignored/rejected.
+    write_lf(&prod.join(".b3/home.local"), "\\\\evil-server\\share\\b3\n");
+    let mut cmd5 = std::process::Command::new(&iso_bin);
+    cmd5.current_dir(&tmp.path)
+        .args([
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--dry-run",
+        ])
+        .env("HOME", &tmp.path)
+        .env("USERPROFILE", &tmp.path)
+        .env_remove("B3_HOME");
+    let out5 = common::copied_executable_output(&mut cmd5).expect("run isolated b3 UNC");
+    assert_eq!(
+        out5.status.code(),
+        Some(1),
+        "UNC .b3/home.local must not resolve"
+    );
+}
+
+#[test]
+fn v2911_f05_legacy_gitignore_precedence_post_migration_and_fallback() {
+    let tmp = TempDirGuard::new("v2911-f05-install-matrix");
+    let home_a = tmp.path.join("canonical-a");
+    let home_b = tmp.path.join("canonical-b");
+    let home_c = tmp.path.join("canonical-c");
+    copy_b3_snapshot(&home_a, true);
+    copy_b3_snapshot(&home_b, true);
+    copy_b3_snapshot(&home_c, true);
+
+    // 1. Genuine v2.9.10 legacy checkout: .gitignore lacks `.b3/home.local`, `.b3/home` is tracked.
+    let prod = tmp.path.join("legacy-prod");
+    fs::create_dir_all(prod.join(".b3")).unwrap();
+    git_in(&prod, &["init", "-b", "main"]);
+    git_in(&prod, &["config", "user.email", "test@example.com"]);
+    git_in(&prod, &["config", "user.name", "Test"]);
+    write_lf(&prod.join("AGENTS.md"), "# User AGENTS\n");
+    write_lf(
+        &prod.join(".gitignore"),
+        "# B3: commit .b3/home and .b3/policy.toml; keep local preferences private\n.b3/pr-feedback/\n.b3/config.toml\n",
+    );
+    write_lf(&prod.join(".b3/home"), &format!("{}\n", home_a.display()));
+    git_in(&prod, &["add", "AGENTS.md", ".gitignore", ".b3/home"]);
+    git_in(&prod, &["commit", "-m", "v2.9.10 legacy tracked pointer"]);
+    let tracked_home_before = fs::read(prod.join(".b3/home")).unwrap();
+    let index_before = fs::read(prod.join(".git/index")).unwrap();
+
+    // Dry-run must not mutate filesystem at all.
+    let (cd, od, ed) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+            "--dry-run",
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(cd, 0, "dry-run failed: {od}\n{ed}");
+    assert!(
+        !prod.join(".b3/home.local").exists(),
+        "dry-run must not create .b3/home.local"
+    );
+    assert!(!fs::read_to_string(prod.join(".gitignore"))
+        .unwrap()
+        .contains(".b3/home.local"));
+
+    // Live attach against B: upgrades .gitignore once, writes .b3/home.local, keeps tracked .b3/home & index untouched.
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(c1, 0, "attach B failed: {o1}\n{e1}");
+    assert_eq!(
+        fs::read(prod.join(".b3/home")).unwrap(),
+        tracked_home_before
+    );
+    assert_eq!(fs::read(prod.join(".git/index")).unwrap(), index_before);
+    let gi_once = fs::read_to_string(prod.join(".gitignore")).unwrap();
+    assert_eq!(
+        gi_once
+            .lines()
+            .filter(|l| l.trim() == ".b3/home.local")
+            .count(),
+        1,
+        "must add .b3/home.local exactly once"
+    );
+
+    // Reinstall same B is idempotent and does not duplicate .gitignore entries.
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(c2, 0, "idempotent reinstall failed: {o2}\n{e2}");
+    let gi_twice = fs::read_to_string(prod.join(".gitignore")).unwrap();
+    assert_eq!(
+        gi_twice, gi_once,
+        "reinstall must not duplicate .gitignore lines"
+    );
+
+    // 2. Pointer precedence: --b3-home > B3_HOME env > .b3/home.local > .b3/home.
+    let (ce, oe, ee) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--dry-run",
+            "--force",
+        ],
+        None,
+        &[("B3_HOME", home_c.to_str().unwrap())],
+        &[],
+    );
+    assert_eq!(ce, 0, "B3_HOME env precedence failed: {oe}\n{ee}");
+    assert!(
+        oe.contains("canonical-c"),
+        "B3_HOME env must override .b3/home.local: {oe}"
+    );
+
+    // 3. Invalid .b3/home.local falls back to valid legacy .b3/home (resolution), while empty .b3/home.local refuses overwrite without --force.
+    let fb_prod = tmp.path.join("fallback-prod");
+    fs::create_dir_all(fb_prod.join(".b3")).unwrap();
+    write_lf(
+        &fb_prod.join(".b3/home"),
+        &format!("{}\n", home_a.display()),
+    );
+    write_lf(
+        &fb_prod.join(".b3/home.local"),
+        &format!("{}\n", tmp.path.join("missing-b").display()),
+    );
+    let (cf, of, ef) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            fb_prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--dry-run",
+            "--force",
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(
+        cf, 0,
+        "fallback to valid legacy .b3/home failed: {of}\n{ef}"
+    );
+    assert!(
+        of.contains("canonical-a"),
+        "invalid .b3/home.local must fall back to valid .b3/home: {of}"
+    );
+
+    write_lf(&prod.join(".b3/home.local"), "\n");
+    let (cemp, _, _) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(
+        cemp, 1,
+        "empty .b3/home.local must refuse overwrite without --force"
+    );
+
+    // 4. Post-migration: untrack & remove `.b3/home`, leave only `.b3/home.local`, reinstall -> must NOT resurrect `.b3/home`.
+    write_lf(
+        &prod.join(".b3/home.local"),
+        &format!("{}\n", home_b.display()),
+    );
+    git_in(&prod, &["rm", "-f", ".b3/home"]);
+    git_in(&prod, &["commit", "-m", "remove legacy .b3/home"]);
+    assert!(!prod.join(".b3/home").exists());
+
+    let (cm, om, em) = run_b3_env(
+        &[
+            "install",
+            "product",
+            "--product-root",
+            prod.to_str().unwrap(),
+            "--host",
+            "codex",
+            "--b3-home",
+            home_b.to_str().unwrap(),
+        ],
+        None,
+        &[],
+        &["B3_HOME"],
+    );
+    assert_eq!(cm, 0, "post-migration reinstall failed: {om}\n{em}");
+    assert!(
+        !prod.join(".b3/home").exists(),
+        "post-migration reinstall must not resurrect .b3/home"
+    );
+    assert!(prod.join(".b3/home.local").is_file());
+    assert_eq!(
+        fs::read_to_string(prod.join("AGENTS.md")).unwrap(),
+        "# User AGENTS\n"
+    );
+}

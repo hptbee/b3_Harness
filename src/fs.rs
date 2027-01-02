@@ -2347,13 +2347,59 @@ fn is_valid_b3_target_dir(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("skills").is_dir() || dir.join("workflows").join("ship.md").is_file())
 }
 
+pub(crate) fn sanitize_pointer_diag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_unsafe_char = trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{E0000}'..='\u{E007F}'
+                    | '='
+                    | '@'
+                    | '?'
+                    | '#'
+            )
+    });
+    let p = Path::new(trimmed);
+    let safe_local_abs = !has_unsafe_char
+        && !trimmed.contains("://")
+        && p.is_absolute()
+        && !is_unc_or_network_path(trimmed, p);
+    if !safe_local_abs {
+        return "<redacted invalid pointer content>".to_string();
+    }
+    let mut out = String::new();
+    let mut truncated = false;
+    for (count, c) in trimmed.chars().enumerate() {
+        if count == 160 {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+    }
+    if truncated {
+        format!("{out}...")
+    } else {
+        out
+    }
+}
+
 pub(crate) fn read_b3_home_pointer(pointer_file: &Path, base: &Path) -> Option<PathBuf> {
     if let Some(parent) = pointer_file.parent() {
         if is_reparse_or_symlink(parent) {
             return None;
         }
     }
-    if !pointer_file.is_file() || is_reparse_or_symlink(pointer_file) {
+    let meta = fs::symlink_metadata(pointer_file).ok()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() || meta.len() > 4096 {
         return None;
     }
     let raw = fs::read_to_string(pointer_file).ok()?;
@@ -2402,6 +2448,9 @@ fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3E
             return resolve_b3_home_dir(trimmed, &abs_base);
         }
     }
+    if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home.local"), &abs_base) {
+        return Ok(p);
+    }
     if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home"), &abs_base) {
         return Ok(p);
     }
@@ -2436,9 +2485,28 @@ pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
 pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let resolved = resolve_b3_home_from("", repo_root)?;
     if !is_valid_b3_target_dir(&resolved) {
+        let mut pointer_hint = String::new();
+        let b3_dir = repo_root.join(".b3");
+        if !is_reparse_or_symlink(&b3_dir) {
+            for rel in [".b3/home.local", ".b3/home"] {
+                let p = repo_root.join(rel);
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if !is_reparse_or_symlink_meta(&meta) && meta.is_file() && meta.len() <= 4096 {
+                        if let Ok(raw) = fs::read_to_string(&p) {
+                            let safe = sanitize_pointer_diag(&raw);
+                            if !safe.is_empty() {
+                                pointer_hint =
+                                    format!("; {rel} points to invalid or missing path '{safe}'");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Err(fail(
             format!(
-                "B3Home directory invalid or missing: {} (pass --b3-home <dir> or set B3_HOME)",
+                "B3Home directory invalid or missing: {}{pointer_hint} (pass --b3-home <dir>, set B3_HOME, or update .b3/home.local)",
                 resolved.display()
             ),
             1,
@@ -2457,7 +2525,9 @@ pub fn resolve_b3_repo_root_auto(repo_root_raw: &str) -> Result<PathBuf, B3Error
     }
     let cwd = normalize_repo_root(".")?;
     let has_b3_layout = cwd.join("skills").is_dir()
-        || (cwd.join("AGENTS.md").is_file() && !cwd.join(".b3").join("home").is_file());
+        || (cwd.join("AGENTS.md").is_file()
+            && !cwd.join(".b3").join("home").is_file()
+            && !cwd.join(".b3").join("home.local").is_file());
     if has_b3_layout {
         return Ok(cwd);
     }

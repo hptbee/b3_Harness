@@ -3014,3 +3014,325 @@ fn v251_f04_hook_run_rejects_duplicate_json_keys() {
         );
     }
 }
+
+#[test]
+fn v2911_t016_hook_verify_and_status_distinguish_configured_vs_effective_binary() {
+    let tmp = TempDirGuard::new("v2911-t016-readiness");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let real_bin_str = common::b3_bin();
+
+    // 1. Install Cursor + Git hooks with the real existing binary -> structural VERIFY_OK + effective=READY + live=NOT_VERIFIED.
+    let (c_inst, o_inst, e_inst) =
+        hook_ctl("install", "cursor", r, Some(h), &["--b3-bin", real_bin_str]);
+    assert_eq!(c_inst, 0, "cursor install failed: {o_inst}\n{e_inst}");
+    let (c_ver, o_ver, e_ver) = hook_ctl("verify", "cursor", r, Some(h), &[]);
+    assert_eq!(c_ver, 0, "cursor verify failed: {o_ver}\n{e_ver}");
+    assert!(
+        o_ver.contains("VERIFY_OK: cursor (project)")
+            && o_ver.contains("effective=READY")
+            && o_ver.contains("live=NOT_VERIFIED"),
+        "expected READY + live=NOT_VERIFIED for real binary, got: {o_ver}"
+    );
+
+    // 2. Install Cursor + Git hooks pointing at a nonexistent absolute binary path:
+    //    structural VERIFY_OK + RC 0 preserved, but effective=NOT_READY(MISSING_BINARY) + actionable fix emitted!
+    let missing_bin =
+        tmp.path
+            .join("nonexistent-dir")
+            .join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    let missing_bin_str = missing_bin.to_str().unwrap();
+
+    for host in ["cursor", "git"] {
+        let (ci, oi, ei) = hook_ctl("install", host, r, Some(h), &["--b3-bin", missing_bin_str]);
+        assert_eq!(ci, 0, "{host} install with missing bin failed: {oi}\n{ei}");
+        let (cv, ov, ev) = hook_ctl("verify", host, r, Some(h), &[]);
+        assert_eq!(
+            cv, 0,
+            "{host} structural verify RC must remain 0: {ov}\n{ev}"
+        );
+        assert!(
+            ov.contains(&format!("VERIFY_OK: {host} (project)"))
+                && ov.contains("effective=NOT_READY(MISSING_BINARY:")
+                && ov.contains("live=NOT_VERIFIED")
+                && ov.contains("fix: b3 hook install"),
+            "expected NOT_READY(MISSING_BINARY) diagnostic for {host}, got: {ov}"
+        );
+    }
+
+    // 3. `b3 hook status` surfaces the exact same configured vs effective distinction without mutating files.
+    let (cs, os, es) = run_b3_env(
+        &["hook", "status", "--repo-root", r, "--user-home", h],
+        None,
+        &[("B3_HOOK_MODE", ""), ("B3_CONFIG_PERSONAL", "")],
+        &[],
+    );
+    assert_eq!(cs, 0, "hook status failed: {os}\n{es}");
+    assert!(
+        os.contains("VERIFY_OK: cursor (project)")
+            && os.contains("VERIFY_OK: git (project)")
+            && os.contains("effective=NOT_READY(MISSING_BINARY:"),
+        "hook status must surface missing-binary readiness diagnostic:\n{os}"
+    );
+
+    // 4. Uninstall cleanly removes hooks and preserves custom user keys.
+    let (cu, ou, eu) = hook_ctl("uninstall", "cursor", r, Some(h), &[]);
+    assert_eq!(cu, 0, "uninstall cursor failed: {ou}\n{eu}");
+    let (cu2, ou2, eu2) = hook_ctl("uninstall", "git", r, Some(h), &[]);
+    assert_eq!(cu2, 0, "uninstall git failed: {ou2}\n{eu2}");
+}
+
+#[test]
+fn v2911_f03_git_hook_readiness_checks_every_required_hook_independently() {
+    let tmp = TempDirGuard::new("v2911-f03-git-hooks");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let real_bin = common::b3_bin();
+    let hooks_dir = repo.join(".git").join("hooks");
+
+    // 1. All 3 required Git hooks valid (same valid binary referenced by all hooks) -> READY.
+    let (ci, oi, ei) = hook_ctl("install", "git", r, Some(h), &["--b3-bin", real_bin]);
+    assert_eq!(ci, 0, "git hook install failed: {oi}\n{ei}");
+    let (cv0, ov0, ev0) = hook_ctl("verify", "git", r, Some(h), &[]);
+    assert_eq!(cv0, 0, "verify git failed: {ov0}\n{ev0}");
+    assert!(
+        ov0.contains("VERIFY_OK: git (project)")
+            && ov0.contains("effective=READY")
+            && ov0.contains("live=NOT_VERIFIED"),
+        "expected all-valid READY, got: {ov0}"
+    );
+
+    // Save clean shims for restoration between table-driven cases.
+    let clean_shims: Vec<(&str, String)> = ["pre-commit", "pre-push", "pre-merge-commit"]
+        .iter()
+        .map(|&name| (name, fs::read_to_string(hooks_dir.join(name)).unwrap()))
+        .collect();
+    let restore_all = || {
+        for (name, body) in &clean_shims {
+            fs::write(hooks_dir.join(name), body).unwrap();
+        }
+    };
+
+    // 2. Table-driven: remove B3_BIN from each single required hook while keeping marker & other 2 hooks valid.
+    for target_hook in ["pre-commit", "pre-push", "pre-merge-commit"] {
+        restore_all();
+        let orig = fs::read_to_string(hooks_dir.join(target_hook)).unwrap();
+        let stripped: String = orig
+            .lines()
+            .filter(|line| !line.starts_with("B3_BIN="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(hooks_dir.join(target_hook), stripped).unwrap();
+
+        let (cv, ov, ev) = hook_ctl("verify", "git", r, Some(h), &[]);
+        assert_eq!(
+            cv, 0,
+            "{target_hook} structural verify RC must remain 0: {ov}\n{ev}"
+        );
+        assert!(
+            ov.contains("VERIFY_OK: git (project)")
+                && ov.contains("effective=NOT_READY(MISSING_BINARY:")
+                && ov.contains(target_hook)
+                && ov.contains("live=NOT_VERIFIED")
+                && ov.contains("fix: b3 hook install --host git"),
+            "missing B3_BIN in {target_hook} must report NOT_READY naming {target_hook}, got: {ov}"
+        );
+
+        let (cs, os, es) = run_b3_env(
+            &["hook", "status", "--repo-root", r, "--user-home", h],
+            None,
+            &[("B3_HOOK_MODE", ""), ("B3_CONFIG_PERSONAL", "")],
+            &[],
+        );
+        assert_eq!(cs, 0, "hook status failed: {os}\n{es}");
+        assert!(
+            os.contains("effective=NOT_READY(MISSING_BINARY:") && os.contains(target_hook),
+            "hook status must match verify for missing B3_BIN in {target_hook}, got:\n{os}"
+        );
+    }
+
+    // 3. Empty B3_BIN='' in one hook -> NOT_READY naming that hook.
+    restore_all();
+    let orig_pp = fs::read_to_string(hooks_dir.join("pre-push")).unwrap();
+    let empty_bin: String = orig_pp
+        .lines()
+        .map(|l| {
+            if l.starts_with("B3_BIN=") {
+                "B3_BIN=''"
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(hooks_dir.join("pre-push"), empty_bin).unwrap();
+    let (cv_e, ov_e, _) = hook_ctl("verify", "git", r, Some(h), &[]);
+    assert_eq!(cv_e, 0);
+    assert!(
+        ov_e.contains("effective=NOT_READY(MISSING_BINARY:") && ov_e.contains("pre-push"),
+        "empty B3_BIN in pre-push must report NOT_READY naming pre-push, got: {ov_e}"
+    );
+
+    // 4. One hook points to missing binary target while other 2 point to valid binary -> NOT_READY naming failing hook.
+    restore_all();
+    let missing_bin = tmp
+        .path
+        .join("gone-dir")
+        .join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    let missing_sh = missing_bin.to_string_lossy().replace('\\', "/");
+    let bad_target: String = fs::read_to_string(hooks_dir.join("pre-merge-commit"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            if l.starts_with("B3_BIN=") {
+                format!("B3_BIN='{missing_sh}'")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(hooks_dir.join("pre-merge-commit"), bad_target).unwrap();
+    let (cv_m, ov_m, _) = hook_ctl("verify", "git", r, Some(h), &[]);
+    assert_eq!(cv_m, 0);
+    assert!(
+        ov_m.contains("effective=NOT_READY(MISSING_BINARY:") && ov_m.contains("pre-merge-commit"),
+        "missing binary in pre-merge-commit must report NOT_READY naming pre-merge-commit, got: {ov_m}"
+    );
+}
+
+#[test]
+fn v2911_f05_hook_readiness_matrix_dir_path_spaces_deleted_and_hosts() {
+    let tmp = TempDirGuard::new("v2911-f05-hook-matrix");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let bin_name = if cfg!(windows) { "b3.exe" } else { "b3" };
+
+    // 1. Existing directory named b3 / b3.exe instead of regular file -> NOT_READY(NOT_REGULAR_FILE).
+    let dir_bin = tmp.path.join("fake-dir").join(bin_name);
+    fs::create_dir_all(&dir_bin).unwrap();
+    let (c_d, o_d, e_d) = hook_ctl(
+        "install",
+        "cursor",
+        r,
+        Some(h),
+        &["--b3-bin", dir_bin.to_str().unwrap()],
+    );
+    assert_eq!(c_d, 0, "{o_d}\n{e_d}");
+    let (cv_d, ov_d, _) = hook_ctl("verify", "cursor", r, Some(h), &[]);
+    assert_eq!(cv_d, 0);
+    assert!(
+        ov_d.contains("VERIFY_OK: cursor (project)")
+            && ov_d.contains("effective=NOT_READY(NOT_REGULAR_FILE:")
+            && ov_d.contains("live=NOT_VERIFIED"),
+        "directory as binary must report NOT_REGULAR_FILE, got: {ov_d}"
+    );
+
+    // 2. Binary with spaces in path: READY while present, then NOT_READY(MISSING_BINARY) after deletion.
+    let spaced_dir = tmp.path.join("dir with spaces");
+    fs::create_dir_all(&spaced_dir).unwrap();
+    let spaced_bin = spaced_dir.join(bin_name);
+    fs::copy(common::b3_bin(), &spaced_bin).unwrap();
+    let (c_s, o_s, e_s) = hook_ctl(
+        "install",
+        "claude",
+        r,
+        Some(h),
+        &["--b3-bin", spaced_bin.to_str().unwrap()],
+    );
+    assert_eq!(c_s, 0, "{o_s}\n{e_s}");
+    let (cv_s1, ov_s1, _) = hook_ctl("verify", "claude", r, Some(h), &[]);
+    assert_eq!(cv_s1, 0);
+    assert!(
+        ov_s1.contains("VERIFY_OK: claude (project)") && ov_s1.contains("effective=READY"),
+        "spaced path binary must report READY while present, got: {ov_s1}"
+    );
+    fs::remove_file(&spaced_bin).unwrap();
+    let (cv_s2, ov_s2, _) = hook_ctl("verify", "claude", r, Some(h), &[]);
+    assert_eq!(cv_s2, 0);
+    assert!(
+        ov_s2.contains("VERIFY_OK: claude (project)")
+            && ov_s2.contains("effective=NOT_READY(MISSING_BINARY:"),
+        "deleted configured binary must report MISSING_BINARY, got: {ov_s2}"
+    );
+
+    // 3. Bare `b3` with PATH containing valid dir vs empty PATH -> READY vs MISSING_ON_PATH.
+    let path_bin_dir = tmp.path.join("path-bin");
+    let empty_path_dir = tmp.path.join("empty-path");
+    fs::create_dir_all(&path_bin_dir).unwrap();
+    fs::create_dir_all(&empty_path_dir).unwrap();
+    fs::copy(common::b3_bin(), path_bin_dir.join(bin_name)).unwrap();
+
+    for host in ["codex", "antigravity"] {
+        let (ci, oi, ei) = hook_ctl("install", host, r, Some(h), &["--b3-bin", "b3"]);
+        assert_eq!(ci, 0, "{host} bare b3 install failed: {oi}\n{ei}");
+        let (cv_ok, ov_ok, _) = run_b3_env(
+            &[
+                "hook",
+                "verify",
+                "--host",
+                host,
+                "--scope",
+                "project",
+                "--repo-root",
+                r,
+                "--user-home",
+                h,
+            ],
+            None,
+            &[("PATH", path_bin_dir.to_str().unwrap())],
+            &[],
+        );
+        assert_eq!(cv_ok, 0);
+        assert!(
+            ov_ok.contains(&format!("VERIFY_OK: {host} (project)"))
+                && ov_ok.contains("effective=READY"),
+            "{host} bare b3 on PATH must be READY, got: {ov_ok}"
+        );
+        let (cv_miss, ov_miss, _) = run_b3_env(
+            &[
+                "hook",
+                "verify",
+                "--host",
+                host,
+                "--scope",
+                "project",
+                "--repo-root",
+                r,
+                "--user-home",
+                h,
+            ],
+            None,
+            &[("PATH", empty_path_dir.to_str().unwrap())],
+            &[],
+        );
+        assert_eq!(cv_miss, 0);
+        assert!(
+            ov_miss.contains(&format!("VERIFY_OK: {host} (project)"))
+                && ov_miss.contains("effective=NOT_READY(MISSING_ON_PATH:"),
+            "{host} bare b3 missing on PATH must be MISSING_ON_PATH, got: {ov_miss}"
+        );
+    }
+
+    // 4. Uninstall all hosts cleanly without mutating user repo files.
+    let (cu, ou, eu) = hook_ctl("uninstall", "all", r, Some(h), &[]);
+    assert_eq!(cu, 0, "uninstall all failed: {ou}\n{eu}");
+}

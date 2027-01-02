@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub(crate) mod reconcile_dep;
+pub(crate) mod scope_advisory;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2492,7 +2495,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
         || (origin.is_some_and(|s| s == "explicit")
             && !meta.contains_key("adaptive_cap_restricted"))
         || meta.get("adaptive_transition").is_some_and(|s| {
-            s != "v1"
+            !matches!(s.as_str(), "v1" | "mandatory_v1" | "mandatory_v2")
                 || origin.map(String::as_str) != Some("default")
                 || !meta.contains_key("reconciled_from_sha256")
                 || meta.contains_key("adaptive_cap_restricted")
@@ -2587,6 +2590,58 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
     let declared_units = meta["unit_count"].parse::<usize>().unwrap_or(usize::MAX);
     if declared_units != units.len() {
         return Err(fail("LEDGER_CORRUPT: unit_count mismatch", 1));
+    }
+
+    // Option C (C2): All-or-nothing tamper-evident validation for v1 dependency witness keys.
+    let witness_ver = meta.get("reconcile_dep_witness_version");
+    if [
+        "reconcile_dep_witness_snapshot",
+        "reconcile_dep_witness_sha256",
+        "reconcile_unit_witnesses",
+    ]
+    .iter()
+    .any(|k| witness_ver.is_some() != meta.contains_key(*k))
+    {
+        return Err(fail(
+            "LEDGER_CORRUPT: incomplete dependency witness metadata",
+            1,
+        ));
+    }
+    if let Some(ver) = witness_ver {
+        if ver != reconcile_dep::WITNESS_VERSION {
+            return Err(fail(
+                format!("LEDGER_CORRUPT: unsupported reconcile_dep_witness_version '{ver}'"),
+                1,
+            ));
+        }
+        let w_snap = &meta["reconcile_dep_witness_snapshot"];
+        let w_sha = &meta["reconcile_dep_witness_sha256"];
+        let w_raw = &meta["reconcile_unit_witnesses"];
+        if !is_hex40(w_snap) || !is_hex64(w_sha) {
+            return Err(fail(
+                "LEDGER_CORRUPT: invalid dependency witness snapshot or sha256",
+                1,
+            ));
+        }
+        let parsed_w = reconcile_dep::parse_unit_witnesses(w_raw)
+            .map_err(|e| fail(format!("LEDGER_CORRUPT: {e}"), 1))?;
+        let unit_rows: Vec<(String, String, String)> = units
+            .iter()
+            .map(|u| {
+                (
+                    u.unit_id.clone(),
+                    u.files_csv.clone(),
+                    u.unit_tree_hash.clone(),
+                )
+            })
+            .collect();
+        let expected_sha = reconcile_dep::compute_witness_sha256(w_snap, &parsed_w, &unit_rows);
+        if w_sha != &expected_sha {
+            return Err(fail(
+                "LEDGER_CORRUPT: dependency witness sha256 mismatch",
+                1,
+            ));
+        }
     }
 
     if let Some(bm) = meta.get("bugbot_mode") {
@@ -3434,7 +3489,8 @@ fn invoke_review_ledger_check_inner(
         None
     };
     let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths, pre_maps)?;
-    if validate_reconciliation_history(root, ledger_full, &ledger, &[], false)? {
+    let history_opt = inspect_reconciliation_history(root, ledger_full, &ledger, &[], false)?;
+    if history_opt.is_some() {
         let reconcile_hash = tree_snap.bugbot_tree_hash(root, &tracked_paths, ign_paths)?;
         require_reconciled_candidate(
             root,
@@ -3991,9 +4047,32 @@ fn invoke_review_ledger_check_inner(
         ));
     }
 
+    let cap_val = ledger.meta["max_passes"].parse::<i64>().unwrap_or(0);
+    let spent_val = ledger.meta["passes_used"].parse::<i64>().unwrap_or(0);
+    let check_default_cap =
+        get_default_max_passes_with(norm_size, unit_count, cfg.review.max_iterations as i64);
+    let check_ceiling = check_default_cap.saturating_mul(2);
+    let check_mand_used = history_opt
+        .as_ref()
+        .map_or(0, |h| h.mandatory_transition_count);
+    let diag = compute_capacity_diagnostics(
+        &ledger,
+        cap_val,
+        spent_val,
+        0,
+        0,
+        check_ceiling,
+        check_mand_used,
+        ledger.units.len(),
+        0,
+        false,
+        false,
+        None,
+    );
     let message = format!(
-        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag}",
-        ledger.meta["risk_level"]
+        "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag} {}",
+        ledger.meta["risk_level"],
+        diag.format_compact(true)
     );
     Ok(LedgerCheckResult { message, ledger })
 }
@@ -4451,14 +4530,289 @@ fn validate_reconciliation_history(
         .map(|oldest| oldest.is_some())
 }
 
+/// Legacy transition limit retained strictly for validating historical `mandatory_v1` archive edges.
+const LEGACY_MAX_MANDATORY_V1_TRANSITIONS: usize = 2;
+
+/// Number of consecutive prior mandatory adaptations carrying the exact same unresolved finding set
+/// before rejecting another adaptation as `NO_PROGRESS_STAGNATION` (allows a genuinely revised
+/// second attempt while preventing infinite loops on an unchanging blocking defect).
+const MAX_CONSECUTIVE_SAME_UNRESOLVED_ADAPTATIONS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MandatoryCapacityPlan {
+    mandatory_floor: i64,
+    raw_reserve: i64,
+    applied_reserve: i64,
+    proposed_cap: i64,
+    remediation_ceiling: i64,
+}
+
+/// Pure integer-safe C11 capacity formula for `mandatory_v2`:
+/// - `mandatory_floor = spent + mandatory_remaining`
+/// - `reserve = ceil(mandatory_remaining * 0.25) = (mandatory_remaining + 3) / 4` (only when `deficit > 0`)
+/// - `proposed_cap = min(remediation_ceiling, mandatory_floor + reserve)`
+///
+/// Returns `Ok(Ok(plan))` when eligible, `Ok(Err(reason))` when sufficient or ceiling exceeded.
+fn compute_mandatory_v2_capacity(
+    cap: i64,
+    spent: i64,
+    mandatory_remaining: i64,
+    remediation_ceiling: i64,
+) -> Result<Result<MandatoryCapacityPlan, &'static str>, B3Error> {
+    if spent > cap {
+        return Ok(Err("EXHAUSTED"));
+    }
+    let remaining = cap
+        .checked_sub(spent)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity underflow", 1))?;
+    let deficit = mandatory_remaining
+        .checked_sub(remaining)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory deficit overflow", 1))?
+        .max(0);
+    if deficit == 0 || mandatory_remaining <= 0 {
+        return Ok(Err("SUFFICIENT_CURRENT_CAPACITY"));
+    }
+    let mandatory_floor = spent
+        .checked_add(mandatory_remaining)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity overflow", 1))?;
+    if mandatory_floor <= cap {
+        return Ok(Err("SUFFICIENT_CURRENT_CAPACITY"));
+    }
+    if mandatory_floor > remediation_ceiling {
+        return Ok(Err("MANDATORY_CEILING_EXCEEDED"));
+    }
+    let raw_reserve = mandatory_remaining
+        .checked_add(3)
+        .map(|n| n / 4)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory reserve overflow", 1))?;
+    let unclipped = mandatory_floor
+        .checked_add(raw_reserve)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity overflow", 1))?;
+    let proposed_cap = unclipped.min(remediation_ceiling);
+    let applied_reserve = (proposed_cap - mandatory_floor).max(0);
+    Ok(Ok(MandatoryCapacityPlan {
+        mandatory_floor,
+        raw_reserve,
+        applied_reserve,
+        proposed_cap,
+        remediation_ceiling,
+    }))
+}
+
+#[derive(Debug, Clone)]
+struct CapacityDiagnostics {
+    capacity: i64,
+    spent: i64,
+    remaining: i64,
+    reviewed_applicable: usize,
+    invalidated_count: usize,
+    mandatory_remaining: i64,
+    mandatory_floor: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
+    remaining_after_mandatory: i64,
+    deficit: i64,
+    capacity_origin: &'static str,
+    headroom_status: &'static str,
+    progress_reason: &'static str,
+    available_action: &'static str,
+}
+
+impl CapacityDiagnostics {
+    fn format_compact(&self, include_base_counters: bool) -> String {
+        if include_base_counters {
+            format!(
+                "capacity={} spent={} remaining={} reviewed_applicable={} invalidated_count={} mandatory_remaining={} mandatory_floor={} planning_reserve={} remediation_ceiling={} mandatory_transitions_used={} remaining_after_mandatory={} deficit={} capacity_origin={} headroom_status={} progress_reason={} available_action={}",
+                self.capacity,
+                self.spent,
+                self.remaining,
+                self.reviewed_applicable,
+                self.invalidated_count,
+                self.mandatory_remaining,
+                self.mandatory_floor,
+                self.planning_reserve,
+                self.remediation_ceiling,
+                self.mandatory_transitions_used,
+                self.remaining_after_mandatory,
+                self.deficit,
+                self.capacity_origin,
+                self.headroom_status,
+                self.progress_reason,
+                self.available_action
+            )
+        } else {
+            format!(
+                "reviewed_applicable={} invalidated_count={} mandatory_remaining={} mandatory_floor={} planning_reserve={} remediation_ceiling={} remaining_after_mandatory={} capacity_origin={} headroom_status={} progress_reason={} available_action={}",
+                self.reviewed_applicable,
+                self.invalidated_count,
+                self.mandatory_remaining,
+                self.mandatory_floor,
+                self.planning_reserve,
+                self.remediation_ceiling,
+                self.remaining_after_mandatory,
+                self.capacity_origin,
+                self.headroom_status,
+                self.progress_reason,
+                self.available_action
+            )
+        }
+    }
+}
+
+fn is_no_progress_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "CANDIDATE_OSCILLATION"
+            | "DUPLICATE_MANDATORY_CANDIDATE"
+            | "NO_PROGRESS_FORMATTING_ONLY"
+            | "NO_PROGRESS_STAGNATION"
+            | "NO_PROGRESS_UNRESOLVED_FINDING"
+            | "EXPLICIT_PASS_INFLATION"
+            | "NO_MATERIAL_SCOPE_GROWTH"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_capacity_diagnostics(
+    ledger: &ReviewLedger,
+    capacity: i64,
+    spent: i64,
+    mandatory_remaining: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
+    reviewed_applicable: usize,
+    invalidated_count: usize,
+    shared_bugbot_unknown: bool,
+    proposal_eligible: bool,
+    ineligible_reason: Option<&'static str>,
+) -> CapacityDiagnostics {
+    let remaining = (capacity - spent).max(0);
+    let mandatory_floor = spent.saturating_add(mandatory_remaining);
+    let remaining_after_mandatory = remaining - mandatory_remaining;
+    let deficit = (mandatory_remaining - remaining).max(0);
+    let exhausted = ledger.meta.get("budget_status").map(String::as_str) == Some("EXHAUSTED")
+        || spent > capacity;
+    let capacity_origin = match ledger.meta.get("adaptive_origin").map(String::as_str) {
+        None => "unknown",
+        Some("explicit") => "explicit",
+        Some("default") if ledger.meta.contains_key("adaptive_cap_restricted") => "restricted",
+        Some("default") => "default",
+        Some(_) => "unknown",
+    };
+    let headroom_status = if shared_bugbot_unknown {
+        "UNKNOWN_SHARED_BUDGET"
+    } else if exhausted {
+        "EXHAUSTED"
+    } else if deficit > 0 {
+        "DEFICIT"
+    } else if remaining_after_mandatory == 0 && mandatory_remaining > 0 {
+        "ZERO_HEADROOM"
+    } else {
+        "SUFFICIENT"
+    };
+    let progress_reason = if shared_bugbot_unknown {
+        "UNKNOWN_SHARED_BUDGET"
+    } else if exhausted {
+        "EXHAUSTED"
+    } else if deficit == 0 {
+        "SUFFICIENT_CURRENT_CAPACITY"
+    } else if proposal_eligible {
+        "ELIGIBLE"
+    } else {
+        ineligible_reason.unwrap_or("INELIGIBLE")
+    };
+    let available_action = if shared_bugbot_unknown {
+        "RESOLVE_SHARED_BUDGET"
+    } else if exhausted {
+        "ESCALATE_EXHAUSTED"
+    } else if deficit == 0 {
+        "NONE_REQUIRED"
+    } else if capacity_origin == "explicit" || capacity_origin == "restricted" {
+        "ESCALATE_EXPLICIT_CAP"
+    } else if capacity_origin == "unknown" {
+        "ESCALATE_UNKNOWN_ORIGIN"
+    } else if proposal_eligible {
+        "RUN_CAPACITY_PROPOSAL"
+    } else if matches!(
+        ineligible_reason,
+        Some("MANDATORY_CEILING_EXCEEDED" | "MANDATORY_TRANSITION_LIMIT_REACHED")
+    ) {
+        "ESCALATE_CEILING_REACHED"
+    } else if ineligible_reason.is_some_and(is_no_progress_reason) {
+        "ESCALATE_NO_PROGRESS"
+    } else {
+        "ESCALATE_INELIGIBLE"
+    };
+    CapacityDiagnostics {
+        capacity,
+        spent,
+        remaining,
+        reviewed_applicable,
+        invalidated_count,
+        mandatory_remaining,
+        mandatory_floor,
+        planning_reserve,
+        remediation_ceiling,
+        mandatory_transitions_used,
+        remaining_after_mandatory,
+        deficit,
+        capacity_origin,
+        headroom_status,
+        progress_reason,
+        available_action,
+    }
+}
+
+/// Deterministic set of canonical unresolved finding identities across all units in a ledger.
+fn unresolved_finding_keys(ledger: &ReviewLedger) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for u in &ledger.units {
+        let raw = u.findings.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let (_, parts) = split_finding_entries(raw);
+        for part in parts {
+            if let Some((id, rest)) = extract_structured_finding_key(part) {
+                let (st, desc) = split_finding_status_and_desc(rest);
+                if entry_status_is_unresolved(st, part) {
+                    keys.insert(format!(
+                        "{}|{}|{}",
+                        u.unit_id,
+                        id,
+                        normalize_finding_desc(desc)
+                    ));
+                }
+            } else if contains_unresolved_finding_word(part) {
+                keys.insert(format!(
+                    "{}|RAW|{}",
+                    u.unit_id,
+                    normalize_finding_desc(part)
+                ));
+            }
+        }
+    }
+    keys
+}
+
 struct ReconciliationHistory {
     oldest_digest: String,
     oldest: ReviewLedger,
+    accepted_scope: Option<(String, ReviewLedger)>,
     accepted: Option<(String, ReviewLedger)>,
     cap_restricted: bool,
     pending_archive: bool,
     cross_was_applicable: bool,
     final_was_applicable: bool,
+    mandatory_transition_count: usize,
+    mandatory_candidate_hashes: HashSet<String>,
+    prior_reconciled_candidates: HashSet<String>,
+    prior_reconciled_trees: HashSet<String>,
+    last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
 }
 
 /// Return the oldest digest-validated predecessor and historical explicit obligations.
@@ -4684,11 +5038,20 @@ fn inspect_reconciliation_history(
     }) {
         validate_adaptive_origin(root, &descendant)?;
     }
-    let mut accepted = None;
+    let mut accepted_scope: Option<(String, ReviewLedger)> = None;
+    let mut accepted: Option<(String, ReviewLedger)> = None;
     let mut restricted = descendant.meta.contains_key("adaptive_cap_restricted")
         || descendant.meta.get("adaptive_origin").map(String::as_str) != Some("default");
     let mut earlier_cross = false;
     let mut earlier_final = false;
+    let mut mandatory_transition_count = 0usize;
+    let mut mandatory_candidate_hashes: HashSet<String> = HashSet::new();
+    let mut prior_reconciled_candidates: HashSet<String> = HashSet::new();
+    let mut prior_reconciled_trees: HashSet<String> = HashSet::new();
+    let mut last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)> = None;
+    let mut last_mandatory_unresolved_keys: BTreeSet<String> = BTreeSet::new();
+    let mut consecutive_same_unresolved_mandatory_cycles = 0usize;
+    let mut expected_running_cap = descendant.meta["max_passes"].parse::<i64>().unwrap_or(0);
     for (digest, prev, next) in edges.iter().rev() {
         earlier_cross |= prev.meta["cross_unit_status"] != "N_A";
         earlier_final |= prev
@@ -4697,35 +5060,165 @@ fn inspect_reconciliation_history(
             .is_some_and(|s| s != "N_A");
         let previous_cap = prev.meta["max_passes"].parse::<i64>().unwrap_or(0);
         let next_cap = next.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        let prev_used = prev.meta["passes_used"].parse::<i64>().unwrap_or(0);
+        let next_used = next.meta["passes_used"].parse::<i64>().unwrap_or(0);
+        let candidate_moved = prev.meta.get("reconcile_candidate_hash")
+            != next.meta.get("reconcile_candidate_hash")
+            || prev.meta["head_sha"] != next.meta["head_sha"]
+            || prev.meta["snapshot_sha"] != next.meta["snapshot_sha"]
+            || !prev.meta.contains_key("reconcile_candidate_hash");
+        if next_cap <= previous_cap
+            && !next.meta.contains_key("adaptive_transition")
+            && next.meta.contains_key("reconcile_candidate_hash")
+            && candidate_moved
+        {
+            let prev_ch = tracked_candidate_hash_for_historical_ledger(root, prev)?;
+            prior_reconciled_candidates.insert(prev_ch);
+            if is_hex40(&prev.meta["snapshot_sha"]) {
+                let prev_tree = assert_valid_git_rev(
+                    root,
+                    &prev.meta["snapshot_sha"],
+                    "tree",
+                    "LEDGER_FAIL",
+                    "historical snapshot tree",
+                )?;
+                prior_reconciled_trees.insert(prev_tree);
+            }
+            if !last_mandatory_unresolved_keys.is_empty()
+                && unresolved_finding_keys(prev) != last_mandatory_unresolved_keys
+            {
+                consecutive_same_unresolved_mandatory_cycles = 0;
+                last_mandatory_unresolved_keys.clear();
+            }
+        }
         if next_cap > previous_cap {
-            let anchor = accepted.as_ref().map(|(_, l)| l).unwrap_or(&descendant);
-            if restricted {
+            if restricted || previous_cap != expected_running_cap {
                 return Err(fail(
                     "LEDGER_CORRUPT: adaptive transition exceeds explicit capacity restriction",
                     1,
                 ));
             }
-            validate_adaptive_transition(
-                root,
-                prev,
-                next,
-                anchor,
-                digest,
-                earlier_cross,
-                earlier_final,
-            )?;
-            accepted = Some((digest.clone(), next.clone()));
+            let transition_kind = next
+                .meta
+                .get("adaptive_transition")
+                .map(String::as_str)
+                .unwrap_or("");
+            if transition_kind == "mandatory_v1" {
+                validate_mandatory_adaptive_transition(
+                    root,
+                    prev,
+                    next,
+                    digest,
+                    earlier_cross,
+                    earlier_final,
+                    mandatory_transition_count,
+                    &mandatory_candidate_hashes,
+                    last_reconcile_edge.as_ref(),
+                )?;
+                let cur_unresolved = last_reconcile_edge
+                    .as_ref()
+                    .map(|(pre_r, _)| unresolved_finding_keys(pre_r))
+                    .unwrap_or_else(|| unresolved_finding_keys(prev));
+                if !cur_unresolved.is_empty() && cur_unresolved == last_mandatory_unresolved_keys {
+                    consecutive_same_unresolved_mandatory_cycles += 1;
+                } else {
+                    consecutive_same_unresolved_mandatory_cycles =
+                        usize::from(!cur_unresolved.is_empty());
+                    last_mandatory_unresolved_keys = cur_unresolved;
+                }
+                mandatory_transition_count += 1;
+                if let Some(ch) = prev.meta.get("reconcile_candidate_hash") {
+                    mandatory_candidate_hashes.insert(ch.clone());
+                }
+                accepted = Some((digest.clone(), next.clone()));
+                expected_running_cap = next_cap;
+            } else if transition_kind == "mandatory_v2" {
+                validate_mandatory_v2_adaptive_transition(
+                    root,
+                    prev,
+                    next,
+                    digest,
+                    earlier_cross,
+                    earlier_final,
+                    &mandatory_candidate_hashes,
+                    &prior_reconciled_candidates,
+                    &prior_reconciled_trees,
+                    last_reconcile_edge.as_ref(),
+                    &last_mandatory_unresolved_keys,
+                    consecutive_same_unresolved_mandatory_cycles,
+                )?;
+                let cur_unresolved = last_reconcile_edge
+                    .as_ref()
+                    .map(|(pre_r, _)| unresolved_finding_keys(pre_r))
+                    .unwrap_or_else(|| unresolved_finding_keys(prev));
+                if !cur_unresolved.is_empty() && cur_unresolved == last_mandatory_unresolved_keys {
+                    consecutive_same_unresolved_mandatory_cycles += 1;
+                } else {
+                    consecutive_same_unresolved_mandatory_cycles =
+                        usize::from(!cur_unresolved.is_empty());
+                    last_mandatory_unresolved_keys = cur_unresolved;
+                }
+                mandatory_transition_count += 1;
+                if let Some(ch) = prev.meta.get("reconcile_candidate_hash") {
+                    mandatory_candidate_hashes.insert(ch.clone());
+                }
+                accepted = Some((digest.clone(), next.clone()));
+                expected_running_cap = next_cap;
+            } else {
+                let anchor = accepted_scope
+                    .as_ref()
+                    .map(|(_, l)| l)
+                    .unwrap_or(&descendant);
+                validate_adaptive_transition(
+                    root,
+                    prev,
+                    next,
+                    anchor,
+                    digest,
+                    earlier_cross,
+                    earlier_final,
+                    restricted,
+                )?;
+                if !last_mandatory_unresolved_keys.is_empty()
+                    && unresolved_finding_keys(prev) != last_mandatory_unresolved_keys
+                {
+                    consecutive_same_unresolved_mandatory_cycles = 0;
+                    last_mandatory_unresolved_keys.clear();
+                }
+                accepted_scope = Some((digest.clone(), next.clone()));
+                accepted = Some((digest.clone(), next.clone()));
+                expected_running_cap = next_cap;
+            }
+        } else if next_cap == previous_cap
+            && next_used == prev_used
+            && !next.meta.contains_key("adaptive_transition")
+            && next.meta.contains_key("reconcile_candidate_hash")
+            && candidate_moved
+        {
+            last_reconcile_edge = Some((prev.clone(), next.clone()));
         }
-        restricted |= next_cap < previous_cap || next.meta.contains_key("adaptive_cap_restricted");
+        if next_cap < previous_cap {
+            restricted = true;
+            expected_running_cap = next_cap;
+        }
+        restricted |= next.meta.contains_key("adaptive_cap_restricted");
     }
     Ok(Some(ReconciliationHistory {
         oldest_digest,
         oldest: descendant,
+        accepted_scope,
         accepted,
         cap_restricted: restricted,
         pending_archive: !extra.is_empty(),
         cross_was_applicable,
         final_was_applicable,
+        mandatory_transition_count,
+        mandatory_candidate_hashes,
+        prior_reconciled_candidates,
+        prior_reconciled_trees,
+        last_reconcile_edge,
+        last_mandatory_unresolved_keys,
+        consecutive_same_unresolved_mandatory_cycles,
     }))
 }
 
@@ -5263,6 +5756,610 @@ fn adaptive_eligibility(
     Ok(reason)
 }
 
+fn tracked_candidate_hash_for_historical_ledger(
+    root: &Path,
+    ledger: &ReviewLedger,
+) -> Result<String, B3Error> {
+    if let Some(ch) = ledger.meta.get("reconcile_candidate_hash") {
+        if is_hex40(ch) {
+            return Ok(ch.clone());
+        }
+    }
+    let base = &ledger.meta["base_sha"];
+    let head = &ledger.meta["head_sha"];
+    let scope = collect_scope_data(root, base, head, &[], "LEDGER_FAIL")?;
+    let tracked = crate::guard::scope::tracked_review_and_risk_noise_paths(&scope);
+    RepoTreeSnapshot::build(root, head, &[], None)?.bugbot_tree_hash(root, &tracked, &[])
+}
+
+/// Evaluates whether a reconciled unchanged-size/tier ledger qualifies for a bounded
+/// mandatory-obligation capacity transition (`adaptive_transition=mandatory_v1`, Option C4).
+#[allow(clippy::too_many_arguments)]
+fn mandatory_adaptive_eligibility(
+    root: &Path,
+    ledger: &ReviewLedger,
+    current_inventory: &crate::guard::inventory::InventoryResult,
+    cfg: &crate::config::B3Config,
+    restricted: bool,
+    minimum: i64,
+    mandatory_transition_count: usize,
+    mandatory_candidate_hashes: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+) -> Result<(Option<i64>, Option<&'static str>, i64), B3Error> {
+    let cap = ledger.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid capacity", 1))?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
+    let scope_default = proposal_default_cap(current_inventory, cfg)?;
+    let max_remediation_cap = scope_default
+        .checked_mul(2)
+        .ok_or_else(|| fail("LEDGER_FAIL: capacity ceiling overflow", 1))?;
+    let remaining = cap - spent;
+    let deficit_now = (minimum - remaining).max(0);
+    if deficit_now == 0 {
+        return Ok((
+            None,
+            Some("SUFFICIENT_CURRENT_CAPACITY"),
+            max_remediation_cap,
+        ));
+    }
+    if !ledger.meta.contains_key("adaptive_origin") {
+        return Ok((None, Some("CAP_ORIGIN_UNKNOWN"), max_remediation_cap));
+    }
+    if restricted
+        || ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
+        || ledger.meta.contains_key("adaptive_cap_restricted")
+    {
+        return Ok((None, Some("EXPLICIT_CAP_RESTRICTION"), max_remediation_cap));
+    }
+    if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg))
+        || ledger.meta.get("adaptive_policy_values") != Some(&adaptive_policy_values(cfg))
+    {
+        return Ok((
+            None,
+            Some("CLASSIFICATION_POLICY_CHANGED"),
+            max_remediation_cap,
+        ));
+    }
+    if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
+        return Ok((None, Some("EXHAUSTED"), max_remediation_cap));
+    }
+    if ledger
+        .pass_entries
+        .iter()
+        .any(|p| p.scope == "manual" || p.kind.contains("explicit_passes"))
+    {
+        return Ok((None, Some("EXPLICIT_PASS_INFLATION"), max_remediation_cap));
+    }
+    let Some(cur_candidate_hash) = ledger.meta.get("reconcile_candidate_hash") else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    let Some((pre_rec, post_rec)) = last_reconcile_edge else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    let pre_rec_hash = tracked_candidate_hash_for_historical_ledger(root, pre_rec)?;
+    let post_rec_hash = post_rec
+        .meta
+        .get("reconcile_candidate_hash")
+        .map(String::as_str)
+        .unwrap_or("");
+    // Require a genuinely mutated tracked candidate across the latest reconciliation edge
+    // (blocks non-risk noise commits such as `benign.min.js`) AND forbid post-reconcile
+    // idle pass-burning from manufacturing or inflating a deficit on an unchanged candidate.
+    if post_rec_hash != cur_candidate_hash || pre_rec_hash == post_rec_hash {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    let post_cap = post_rec.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile capacity", 1))?;
+    let post_spent = post_rec.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile charges", 1))?;
+    let post_min = minimum_pending_review_charges(post_rec);
+    let deficit_at_reconcile = (post_min - (post_cap - post_spent)).max(0);
+    if deficit_at_reconcile == 0 || deficit_now > deficit_at_reconcile {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    if mandatory_candidate_hashes.contains(cur_candidate_hash) {
+        return Ok((
+            None,
+            Some("DUPLICATE_MANDATORY_CANDIDATE"),
+            max_remediation_cap,
+        ));
+    }
+    if mandatory_transition_count >= LEGACY_MAX_MANDATORY_V1_TRANSITIONS {
+        return Ok((
+            None,
+            Some("MANDATORY_TRANSITION_LIMIT_REACHED"),
+            max_remediation_cap,
+        ));
+    }
+    let min_required_cap = spent
+        .checked_add(minimum)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity overflow", 1))?;
+    if min_required_cap <= cap {
+        return Ok((
+            None,
+            Some("SUFFICIENT_CURRENT_CAPACITY"),
+            max_remediation_cap,
+        ));
+    }
+    if min_required_cap > max_remediation_cap {
+        return Ok((
+            None,
+            Some("MANDATORY_CEILING_EXCEEDED"),
+            max_remediation_cap,
+        ));
+    }
+    Ok((Some(min_required_cap), None, max_remediation_cap))
+}
+
+fn is_whitespace_significant_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(base, "makefile" | "gnumakefile")
+        || [
+            ".py", ".pyi", ".yml", ".yaml", ".mk", ".haml", ".pug", ".sass",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns `true` for strictly benign non-unit minified/sourcemap noise that cannot carry
+/// risk-bearing changes (fail closed on all other non-unit paths such as `Cargo.lock`, workflows,
+/// or risk-bearing minified assets like `src/auth/bundle.min.js`, R8).
+fn is_benign_non_unit_noise(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map"))
+        && !crate::guard::scope::is_risk_bearing_noise_file(path, None)
+}
+
+/// Returns `true` when the snapshot tree delta between `pre_rec` and `post_rec` consists strictly
+/// of whitespace/blank-line formatting changes on existing non-whitespace-significant tracked files.
+/// Uses NUL-delimited `-z --no-renames` diff over `snapshot_sha` trees (uniform across committed
+/// and `working_tree` targets, avoiding C-quoting, trimming, rename-swap, and risk-noise issues).
+fn is_formatting_only_commit_delta(
+    root: &Path,
+    pre_rec: &ReviewLedger,
+    post_rec: &ReviewLedger,
+) -> Result<bool, B3Error> {
+    let pre_snap = &pre_rec.meta["snapshot_sha"];
+    let post_snap = &post_rec.meta["snapshot_sha"];
+    if pre_snap == post_snap || !is_hex40(pre_snap) || !is_hex40(post_snap) {
+        return Ok(false);
+    }
+    let collect_unit_files = |l: &ReviewLedger| -> BTreeSet<String> {
+        l.units
+            .iter()
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
+            .collect()
+    };
+    let pre_files = collect_unit_files(pre_rec);
+    let post_files = collect_unit_files(post_rec);
+    if pre_files != post_files || post_files.is_empty() {
+        return Ok(false);
+    }
+    let ns_out = run_git(
+        root,
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            pre_snap,
+            post_snap,
+        ],
+        &[] as &[(&str, &str)],
+        None,
+    )?;
+    if ns_out.exit_code != 0 {
+        return Err(fail(
+            format!(
+                "LEDGER_FAIL: failed to inspect formatting delta {}..{}: {}",
+                pre_snap,
+                post_snap,
+                String::from_utf8_lossy(&ns_out.stderr).trim()
+            ),
+            1,
+        ));
+    }
+    let mut toks = ns_out.stdout.split(|&b| b == 0).peekable();
+    let mut modified_tracked: Vec<String> = Vec::new();
+    while let Some(st_bytes) = toks.next() {
+        if st_bytes.is_empty() {
+            break;
+        }
+        let Some(path_bytes) = toks.next() else {
+            return Ok(false);
+        };
+        let Ok(status) = std::str::from_utf8(st_bytes) else {
+            return Ok(false);
+        };
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            return Ok(false);
+        };
+        if !post_files.contains(path) {
+            if is_benign_non_unit_noise(path) {
+                continue;
+            }
+            return Ok(false);
+        }
+        if status != "M" || is_whitespace_significant_path(path) {
+            return Ok(false);
+        }
+        modified_tracked.push(path.to_string());
+    }
+    if modified_tracked.is_empty() {
+        return Ok(false);
+    }
+    let mut diff_args: Vec<&str> = vec![
+        "diff",
+        "-w",
+        "--ignore-blank-lines",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        pre_snap,
+        post_snap,
+        "--",
+    ];
+    for p in &modified_tracked {
+        diff_args.push(p.as_str());
+    }
+    let diff_out = run_git(root, &diff_args, &[] as &[(&str, &str)], None)?;
+    if diff_out.exit_code != 0 {
+        return Err(fail(
+            format!(
+                "LEDGER_FAIL: failed to compute whitespace-ignored delta {}..{}: {}",
+                pre_snap,
+                post_snap,
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            ),
+            1,
+        ));
+    }
+    Ok(diff_out.stdout.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+/// Returns `true` when `pre_rec` had a unit with unresolved findings whose own tree hash,
+/// proven non-unknown dependency witness, AND all cross-cutting invalidation channels
+/// (crate root, macro/external impl, manifest/contract/instruction, referenced non-`.rs` assets)
+/// remained completely untouched across `pre_rec -> post_rec` (R2).
+fn has_untouched_blocked_unit(
+    root: &Path,
+    pre_rec: &ReviewLedger,
+    post_rec: &ReviewLedger,
+) -> Result<bool, B3Error> {
+    let pre_snap = &pre_rec.meta["snapshot_sha"];
+    let post_snap = &post_rec.meta["snapshot_sha"];
+    if !is_hex40(pre_snap) || !is_hex40(post_snap) || pre_snap == post_snap {
+        return Ok(false);
+    }
+    let pre_w = pre_rec
+        .meta
+        .get("reconcile_unit_witnesses")
+        .and_then(|s| reconcile_dep::parse_unit_witnesses(s).ok());
+    let post_w = post_rec
+        .meta
+        .get("reconcile_unit_witnesses")
+        .and_then(|s| reconcile_dep::parse_unit_witnesses(s).ok());
+    let mut candidate_untouched = false;
+    for u_old in &pre_rec.units {
+        if u_old.status != "BLOCKED" && !contains_unresolved_finding_word(&u_old.findings) {
+            continue;
+        }
+        let Some(u_new) = post_rec
+            .units
+            .iter()
+            .find(|u| u.unit_id == u_old.unit_id && u.files_csv == u_old.files_csv)
+        else {
+            continue;
+        };
+        if u_old.unit_tree_hash != u_new.unit_tree_hash {
+            continue;
+        }
+        let witness_unchanged = match (&pre_w, &post_w) {
+            (Some(pw), Some(nw)) => match (pw.get(&u_old.unit_id), nw.get(&u_new.unit_id)) {
+                (Some(a), Some(b)) => {
+                    !a.starts_with("unknown:") && !b.starts_with("unknown:") && a == b
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if witness_unchanged {
+            candidate_untouched = true;
+            break;
+        }
+    }
+    if !candidate_untouched {
+        return Ok(false);
+    }
+    let delta = reconcile_dep::inspect_git_delta_between(root, pre_snap, post_snap)?;
+    Ok(!(delta.has_crate_root_change
+        || delta.has_macro_or_external_impl
+        || delta.has_manifest_or_build
+        || delta.has_shared_contract
+        || delta.has_behavioral_instruction
+        || delta.has_delete_or_rename
+        || !delta.changed_non_rs_paths.is_empty()))
+}
+
+/// Evaluates whether a reconciled unchanged-size/tier ledger qualifies for Option C Phase 2
+/// progress-aware bounded-reserve capacity adaptation (`adaptive_transition=mandatory_v2`, C10-C12).
+#[allow(clippy::too_many_arguments)]
+fn mandatory_v2_adaptive_eligibility(
+    root: &Path,
+    ledger: &ReviewLedger,
+    current_inventory: &crate::guard::inventory::InventoryResult,
+    cfg: &crate::config::B3Config,
+    restricted: bool,
+    minimum: i64,
+    mandatory_candidate_hashes: &HashSet<String>,
+    prior_reconciled_candidates: &HashSet<String>,
+    prior_reconciled_trees: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: &BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
+) -> Result<(Option<MandatoryCapacityPlan>, Option<&'static str>, i64), B3Error> {
+    let cap = ledger.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid capacity", 1))?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
+    let scope_default = proposal_default_cap(current_inventory, cfg)?;
+    let max_remediation_cap = scope_default
+        .checked_mul(2)
+        .ok_or_else(|| fail("LEDGER_FAIL: capacity ceiling overflow", 1))?;
+    let remaining = cap - spent;
+    let deficit_now = (minimum - remaining).max(0);
+    if deficit_now == 0 {
+        return Ok((
+            None,
+            Some("SUFFICIENT_CURRENT_CAPACITY"),
+            max_remediation_cap,
+        ));
+    }
+    if !ledger.meta.contains_key("adaptive_origin") {
+        return Ok((None, Some("CAP_ORIGIN_UNKNOWN"), max_remediation_cap));
+    }
+    if restricted
+        || ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
+        || ledger.meta.contains_key("adaptive_cap_restricted")
+    {
+        return Ok((None, Some("EXPLICIT_CAP_RESTRICTION"), max_remediation_cap));
+    }
+    if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg))
+        || ledger.meta.get("adaptive_policy_values") != Some(&adaptive_policy_values(cfg))
+    {
+        return Ok((
+            None,
+            Some("CLASSIFICATION_POLICY_CHANGED"),
+            max_remediation_cap,
+        ));
+    }
+    if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
+        return Ok((None, Some("EXHAUSTED"), max_remediation_cap));
+    }
+    if ledger
+        .pass_entries
+        .iter()
+        .any(|p| p.scope == "manual" || p.kind.contains("explicit_passes"))
+    {
+        return Ok((None, Some("EXPLICIT_PASS_INFLATION"), max_remediation_cap));
+    }
+    let Some(cur_candidate_hash) = ledger.meta.get("reconcile_candidate_hash") else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    let Some((pre_rec, post_rec)) = last_reconcile_edge else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    // SEC-01b: Resolve canonical Git tree OIDs (`^{tree}`) so empty commits
+    // (`git commit --allow-empty`, different commit SHA, identical tree) and `working_tree`
+    // initial-commit `A -> B -> A_revert` oscillations are detected identically across modes.
+    let pre_tree = assert_valid_git_rev(
+        root,
+        &pre_rec.meta["snapshot_sha"],
+        "tree",
+        "LEDGER_FAIL",
+        "pre-reconcile snapshot tree",
+    )?;
+    let post_tree = assert_valid_git_rev(
+        root,
+        &post_rec.meta["snapshot_sha"],
+        "tree",
+        "LEDGER_FAIL",
+        "post-reconcile snapshot tree",
+    )?;
+    if pre_tree == post_tree {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    let pre_rec_hash = tracked_candidate_hash_for_historical_ledger(root, pre_rec)?;
+    let post_rec_hash = post_rec
+        .meta
+        .get("reconcile_candidate_hash")
+        .map(String::as_str)
+        .unwrap_or("");
+    if post_rec_hash != cur_candidate_hash || pre_rec_hash == post_rec_hash {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    let post_cap = post_rec.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile capacity", 1))?;
+    let post_spent = post_rec.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile charges", 1))?;
+    let post_min = minimum_pending_review_charges(post_rec);
+    let deficit_at_reconcile = (post_min - (post_cap - post_spent)).max(0);
+    if deficit_at_reconcile == 0 || deficit_now > deficit_at_reconcile {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    if mandatory_candidate_hashes.contains(cur_candidate_hash) {
+        return Ok((
+            None,
+            Some("DUPLICATE_MANDATORY_CANDIDATE"),
+            max_remediation_cap,
+        ));
+    }
+    if prior_reconciled_candidates.contains(cur_candidate_hash)
+        || prior_reconciled_trees.contains(&post_tree)
+    {
+        return Ok((None, Some("CANDIDATE_OSCILLATION"), max_remediation_cap));
+    }
+    if is_formatting_only_commit_delta(root, pre_rec, post_rec)? {
+        return Ok((
+            None,
+            Some("NO_PROGRESS_FORMATTING_ONLY"),
+            max_remediation_cap,
+        ));
+    }
+    if has_untouched_blocked_unit(root, pre_rec, post_rec)? {
+        return Ok((
+            None,
+            Some("NO_PROGRESS_UNRESOLVED_FINDING"),
+            max_remediation_cap,
+        ));
+    }
+    let cur_unresolved = unresolved_finding_keys(pre_rec);
+    if !cur_unresolved.is_empty()
+        && &cur_unresolved == last_mandatory_unresolved_keys
+        && consecutive_same_unresolved_mandatory_cycles
+            >= MAX_CONSECUTIVE_SAME_UNRESOLVED_ADAPTATIONS
+    {
+        return Ok((None, Some("NO_PROGRESS_STAGNATION"), max_remediation_cap));
+    }
+    match compute_mandatory_v2_capacity(cap, spent, minimum, max_remediation_cap)? {
+        Ok(plan) => Ok((Some(plan), None, max_remediation_cap)),
+        Err(reason) => Ok((None, Some(reason), max_remediation_cap)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_mandatory_v2_adaptive_transition(
+    root: &Path,
+    prev: &ReviewLedger,
+    descendant: &ReviewLedger,
+    digest: &str,
+    historical_cross: bool,
+    historical_final: bool,
+    mandatory_candidate_hashes: &HashSet<String>,
+    prior_reconciled_candidates: &HashSet<String>,
+    prior_reconciled_trees: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: &BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
+) -> Result<(), B3Error> {
+    validate_adaptive_source_identity(root, prev)?;
+    let frozen_cfg = historical_adaptive_policy(prev)?;
+    let cfg = &frozen_cfg;
+    let current = proposal_inventory(root, prev, &prev.meta["head_sha"], cfg)?;
+    let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
+    let (eligible_plan, reason, _) = mandatory_v2_adaptive_eligibility(
+        root,
+        prev,
+        &current,
+        cfg,
+        false,
+        minimum,
+        mandatory_candidate_hashes,
+        prior_reconciled_candidates,
+        prior_reconciled_trees,
+        last_reconcile_edge,
+        last_mandatory_unresolved_keys,
+        consecutive_same_unresolved_mandatory_cycles,
+    )?;
+    let Some(plan) = eligible_plan else {
+        return Err(fail(
+            format!(
+                "LEDGER_CORRUPT: invalid mandatory_v2 adaptive history: {}",
+                reason.unwrap_or("INELIGIBLE")
+            ),
+            1,
+        ));
+    };
+    let mut expected = prev.clone();
+    expected
+        .meta
+        .insert("max_passes".to_string(), plan.proposed_cap.to_string());
+    expected
+        .meta
+        .insert("reconciled_from_sha256".to_string(), digest.to_string());
+    expected.meta.insert(
+        "adaptive_transition".to_string(),
+        "mandatory_v2".to_string(),
+    );
+    if serialize_review_ledger(descendant)? != serialize_review_ledger(&expected)? {
+        return Err(fail(
+            "LEDGER_CORRUPT: mandatory_v2 adaptive transition changed non-capacity state",
+            1,
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_mandatory_adaptive_transition(
+    root: &Path,
+    prev: &ReviewLedger,
+    descendant: &ReviewLedger,
+    digest: &str,
+    historical_cross: bool,
+    historical_final: bool,
+    mandatory_transition_count: usize,
+    mandatory_candidate_hashes: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+) -> Result<(), B3Error> {
+    validate_adaptive_source_identity(root, prev)?;
+    let frozen_cfg = historical_adaptive_policy(prev)?;
+    let cfg = &frozen_cfg;
+    let current = proposal_inventory(root, prev, &prev.meta["head_sha"], cfg)?;
+    let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
+    let (eligible_cap, reason, _) = mandatory_adaptive_eligibility(
+        root,
+        prev,
+        &current,
+        cfg,
+        false,
+        minimum,
+        mandatory_transition_count,
+        mandatory_candidate_hashes,
+        last_reconcile_edge,
+    )?;
+    let Some(new_cap) = eligible_cap else {
+        return Err(fail(
+            format!(
+                "LEDGER_CORRUPT: invalid mandatory adaptive history: {}",
+                reason.unwrap_or("INELIGIBLE")
+            ),
+            1,
+        ));
+    };
+    let mut expected = prev.clone();
+    expected
+        .meta
+        .insert("max_passes".to_string(), new_cap.to_string());
+    expected
+        .meta
+        .insert("reconciled_from_sha256".to_string(), digest.to_string());
+    expected.meta.insert(
+        "adaptive_transition".to_string(),
+        "mandatory_v1".to_string(),
+    );
+    if serialize_review_ledger(descendant)? != serialize_review_ledger(&expected)? {
+        return Err(fail(
+            "LEDGER_CORRUPT: mandatory adaptive transition changed non-capacity state",
+            1,
+        ));
+    }
+    Ok(())
+}
+
 /// A cap-changing edge must be exactly the native transition from the
 /// archived source. Later native writes archive that immediate successor.
 #[allow(clippy::too_many_arguments)]
@@ -5274,6 +6371,7 @@ fn validate_adaptive_transition(
     digest: &str,
     historical_cross: bool,
     historical_final: bool,
+    restricted: bool,
 ) -> Result<(), B3Error> {
     validate_adaptive_source_identity(root, prev)?;
     let frozen_cfg = historical_adaptive_policy(prev)?;
@@ -5281,8 +6379,9 @@ fn validate_adaptive_transition(
     let (current, old) = adaptive_origin_cap(root, prev, anchor, cfg)?;
     let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
     let previous_default = proposal_default_cap(&old, cfg)?;
-    let restriction = anchor.meta["max_passes"].parse::<i64>().ok() != Some(previous_default)
-        || prev.meta["max_passes"] != anchor.meta["max_passes"];
+    let restriction = restricted
+        || anchor.meta["max_passes"].parse::<i64>().ok() != Some(previous_default)
+        || prev.meta["max_passes"].parse::<i64>().ok().unwrap_or(0) < previous_default;
     let prior_scope_changed = adaptive_prior_scope_changed(root, prev, anchor, &old)?;
     if let Some(reason) = adaptive_eligibility(
         prev,
@@ -5321,8 +6420,13 @@ fn validate_adaptive_transition(
 #[derive(Debug, PartialEq, Eq)]
 struct CapacityObservation {
     message: String,
+    proposal_sha256: String,
     eligible_cap: Option<i64>,
+    transition_tag: Option<&'static str>,
     minimum_remaining: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
     unchanged: bool,
     raw: String,
 }
@@ -5366,7 +6470,7 @@ fn capacity_proposal_observation(
     }
     let history_hash = &history.oldest_digest;
     let oldest = history
-        .accepted
+        .accepted_scope
         .as_ref()
         .map(|(_, ledger)| ledger)
         .unwrap_or(&history.oldest);
@@ -5481,7 +6585,10 @@ fn capacity_proposal_observation(
         ));
     }
     let scope_default = proposal_default_cap(&current_inventory, &cfg)?;
-    let proposed = cap.max(scope_default);
+    let max_remediation_cap = scope_default
+        .checked_mul(2)
+        .ok_or_else(|| fail("LEDGER_FAIL: capacity ceiling overflow", 1))?;
+    let mut proposed = cap.max(scope_default);
     let historical_default = proposal_default_cap(&old_inventory, &cfg)?;
     let minimum = adaptive_minimum(
         &ledger,
@@ -5491,30 +6598,95 @@ fn capacity_proposal_observation(
     )?;
     let historical_cap = oldest.meta["max_passes"].parse::<i64>().unwrap_or(0);
     let prior_scope_changed = adaptive_prior_scope_changed(root, &ledger, oldest, &old_inventory)?;
-    let reason = adaptive_eligibility(
+    let scope_restricted =
+        history.cap_restricted || historical_cap != historical_default || cap < historical_cap;
+    let mut reason = adaptive_eligibility(
         &ledger,
         &current_inventory,
         &old_inventory,
         &cfg,
-        history.cap_restricted || historical_cap != cap || historical_cap != historical_default,
+        scope_restricted,
         minimum,
         prior_scope_changed,
     )?;
+    let mut transition_kind = if reason.is_none() { "v1" } else { "none" };
+    let mut transition_tag: Option<&'static str> = reason.is_none().then_some("v1");
+    let mut planning_reserve = 0i64;
+
+    // Option C Phase 2 (C10-C12): When structural growth does not apply on an unchanged size/tier
+    // with a genuine reconciled mandatory-review deficit, evaluate progress-aware `mandatory_v2`.
+    if reason == Some("NO_MATERIAL_SCOPE_GROWTH") && minimum > cap - spent {
+        let (mand_plan, mand_reason, _) = mandatory_v2_adaptive_eligibility(
+            root,
+            &ledger,
+            &current_inventory,
+            &cfg,
+            history.cap_restricted,
+            minimum,
+            &history.mandatory_candidate_hashes,
+            &history.prior_reconciled_candidates,
+            &history.prior_reconciled_trees,
+            history.last_reconcile_edge.as_ref(),
+            &history.last_mandatory_unresolved_keys,
+            history.consecutive_same_unresolved_mandatory_cycles,
+        )?;
+        if let Some(plan) = mand_plan {
+            reason = None;
+            proposed = plan.proposed_cap;
+            planning_reserve = plan.applied_reserve;
+            transition_kind = "mandatory_v2";
+            transition_tag = Some("mandatory_v2");
+        } else if let Some(mr) = mand_reason {
+            reason = Some(mr);
+        }
+    }
+
     if history.pending_archive && reason.is_some() {
         return Err(fail(
             "LEDGER_STALE: interrupted post-adaptive transition; resume update or reconcile",
             2,
         ));
     }
-    let unchanged = reason == Some("NO_MATERIAL_SCOPE_GROWTH")
-        && history.accepted.is_some()
-        && ledger.meta["head_sha"] == oldest.meta["head_sha"]
-        && cap == historical_cap
-        && !history.cap_restricted
-        && ledger.meta["budget_status"] != "EXHAUSTED";
+    let last_accepted_opt = history.accepted.as_ref().map(|(_, l)| l);
+    let unchanged = last_accepted_opt.is_some_and(|acc| {
+        let acc_cap = acc.meta["max_passes"].parse::<i64>().unwrap_or(0);
+        ledger.meta["head_sha"] == acc.meta["head_sha"]
+            && cap == acc_cap
+            && !history.cap_restricted
+            && ledger.meta["budget_status"] != "EXHAUSTED"
+            && matches!(
+                reason,
+                Some("NO_MATERIAL_SCOPE_GROWTH")
+                    | Some("DUPLICATE_MANDATORY_CANDIDATE")
+                    | Some("SUFFICIENT_CURRENT_CAPACITY")
+            )
+    });
     let remaining = cap - spent;
     let after = proposed - spent;
     let slack = after - minimum;
+    let reviewed_units_cnt = ledger
+        .units
+        .iter()
+        .filter(|u| u.status == "REVIEWED")
+        .count();
+    let invalidated_units_cnt = ledger.units.len().saturating_sub(reviewed_units_cnt);
+    let mut diag = compute_capacity_diagnostics(
+        &ledger,
+        cap,
+        spent,
+        minimum,
+        planning_reserve,
+        max_remediation_cap,
+        history.mandatory_transition_count,
+        reviewed_units_cnt,
+        invalidated_units_cnt,
+        false,
+        reason.is_none(),
+        reason,
+    );
+    if reason.is_none() {
+        diag.available_action = "APPLY_ADAPT_CAPACITY";
+    }
     // Bind the exact observed lineage, ledger identity and deterministic calculation.
     let ledger_path_hash =
         sha256_bytes_hex(normalize_key_case(&canonical_display_path(ledger_full)).as_bytes());
@@ -5523,9 +6695,15 @@ fn capacity_proposal_observation(
     let identity = &ledger.meta["reconcile_repo_identity"];
     let predecessor = &ledger.meta["reconciled_from_sha256"];
     let proposal = format!(
-        "repo_identity={identity} ledger_identity={ledger_path_hash} ledger_sha256={ledger_hash} historical_sha256={history_hash} predecessor_sha256={predecessor} base_sha={base} head_sha={head} tree={tree} target_ref={target} policy_sha256={policy_hash} candidate_hash={candidate_hash} historical_head={old_head} historical_size={} historical_units={} historical_default={historical_default} current_size={} current_units={} cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} deficit={} proposed_cap={proposed} additional_capacity={} proposed_remaining={after} planning_slack={slack} budget_scope=local_b3_lower_bound",
-        old_inventory.size_class, old_inventory.units.len(), current_inventory.size_class,
-        current_inventory.units.len(), (minimum - remaining).max(0), proposed - cap,
+        "repo_identity={identity} ledger_identity={ledger_path_hash} ledger_sha256={ledger_hash} historical_sha256={history_hash} predecessor_sha256={predecessor} base_sha={base} head_sha={head} tree={tree} target_ref={target} policy_sha256={policy_hash} candidate_hash={candidate_hash} historical_head={old_head} historical_size={} historical_units={} historical_default={historical_default} current_size={} current_units={} cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} deficit={} proposed_cap={proposed} additional_capacity={} proposed_remaining={after} planning_slack={slack} transition_kind={transition_kind} max_remediation_cap={max_remediation_cap} mandatory_transitions_used={} {} budget_scope=local_b3_lower_bound",
+        old_inventory.size_class,
+        old_inventory.units.len(),
+        current_inventory.size_class,
+        current_inventory.units.len(),
+        (minimum - remaining).max(0),
+        proposed - cap,
+        history.mandatory_transition_count,
+        diag.format_compact(false),
     );
     let proposal_id = sha256_bytes_hex(format!("b3-capacity-proposal-v1\n{proposal}").as_bytes());
     let diagnostic = match reason {
@@ -5536,8 +6714,13 @@ fn capacity_proposal_observation(
         message: format!(
             "{diagnostic}: capacity_proposal_sha256={proposal_id} {proposal} applied=false"
         ),
+        proposal_sha256: proposal_id,
         eligible_cap: reason.is_none().then_some(proposed),
+        transition_tag,
         minimum_remaining: minimum,
+        planning_reserve,
+        remediation_ceiling: max_remediation_cap,
+        mandatory_transitions_used: history.mandatory_transition_count,
         unchanged,
         raw,
     })
@@ -5599,6 +6782,7 @@ fn adapt_review_capacity(
     ledger_full: &Path,
     expected_base: &str,
     expected_target: &str,
+    expected_proposal_sha256: &str,
 ) -> Result<(String, i32), B3Error> {
     let _lock = StateLockGuard::acquire(ledger_full.parent().unwrap_or(root), "LEDGER_FAIL")?;
     let first =
@@ -5611,6 +6795,13 @@ fn adapt_review_capacity(
             2,
         ));
     }
+    let pinned_sha = expected_proposal_sha256.trim().to_ascii_lowercase();
+    if !pinned_sha.is_empty() && first.proposal_sha256 != pinned_sha {
+        return Err(fail(
+            "LEDGER_STALE: capacity proposal sha256 mismatch; rerun --action capacity-proposal",
+            2,
+        ));
+    }
     let Some(cap) = first.eligible_cap else {
         return if first.unchanged {
             update_active_ledger_pointer(ledger_full)?;
@@ -5619,6 +6810,7 @@ fn adapt_review_capacity(
             Ok((first.message, 2))
         };
     };
+    let transition_tag = first.transition_tag.unwrap_or("v1");
     let mut ledger = parse_review_ledger_text(&first.raw)?;
     let previous = ledger.meta["max_passes"].clone();
     let digest = sha256_bytes_hex(first.raw.as_bytes());
@@ -5628,9 +6820,10 @@ fn adapt_review_capacity(
     ledger
         .meta
         .insert("reconciled_from_sha256".to_string(), digest.clone());
-    ledger
-        .meta
-        .insert("adaptive_transition".to_string(), "v1".to_string());
+    ledger.meta.insert(
+        "adaptive_transition".to_string(),
+        transition_tag.to_string(),
+    );
     let rendered = serialize_review_ledger(&ledger)?;
     archive_ledger_source(root, ledger_full, first.raw.as_bytes())?;
     write_atomic_lf(ledger_full, &rendered)?;
@@ -5640,8 +6833,17 @@ fn adapt_review_capacity(
         .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
     let remaining = cap - spent;
     let minimum = first.minimum_remaining;
+    let mandatory_floor = spent.saturating_add(minimum);
     let slack = remaining - minimum;
-    Ok((format!("LEDGER_CAPACITY_ADAPTED: previous_cap={previous} new_cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} planning_slack={slack} remaining_deficit={} historical_sha256={digest} applied=true gate_acceptance=NOT_EVALUATED", (-slack).max(0)), 0))
+    let new_mand_count = first.mandatory_transitions_used
+        + usize::from(matches!(transition_tag, "mandatory_v1" | "mandatory_v2"));
+    let remaining_deficit = (-slack).max(0);
+    let adapt_action = if remaining_deficit > 0 {
+        "RUN_CAPACITY_PROPOSAL"
+    } else {
+        "PROCEED_MANDATORY_REVIEWS"
+    };
+    Ok((format!("LEDGER_CAPACITY_ADAPTED: previous_cap={previous} new_cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} mandatory_floor={mandatory_floor} planning_reserve={} planning_slack={slack} remediation_ceiling={} remaining_deficit={remaining_deficit} transition_kind={transition_tag} mandatory_transitions_used={new_mand_count} available_action={adapt_action} historical_sha256={digest} applied=true gate_acceptance=NOT_EVALUATED", first.planning_reserve, first.remediation_ceiling), 0))
 }
 
 /// Repartition the existing review lineage; this never records a review or spends a pass.
@@ -5955,9 +7157,11 @@ fn reconcile_review_ledger(
         }
         rows.push((row, old_idx));
     }
+    let mut repartitioned = false;
     for (i, old) in ledger.units.iter().enumerate() {
         if !matched.contains(&i) {
             unit_changed = true;
+            repartitioned = true;
             if old.status == "BLOCKED" || contains_unresolved_finding_word(&old.findings) {
                 return Err(fail(
                     format!(
@@ -5968,6 +7172,9 @@ fn reconcile_review_ledger(
                 ));
             }
         }
+    }
+    if rows.iter().any(|(_, old_idx)| old_idx.is_none()) {
+        repartitioned = true;
     }
 
     let policy_changed = ledger
@@ -5984,26 +7191,37 @@ fn reconcile_review_ledger(
             .meta
             .get("final_review_status")
             .is_some_and(|s| s != "N_A");
-    let mut dependent_drift = policy_escalated
-        || (independence_required && ledger.meta["review_independence"] != "INDEPENDENT")
-        || policy_changed
-        || old_snapshot_tree.is_none()
-        || old_snapshot != old_head && !ledger.meta.contains_key("reconciled_from_sha256");
+    let snapshot_changed = old_snapshot_tree.as_deref() != Some(&snapshot_tree);
+    let mut global_invalidation_reason: Option<&'static str> = None;
+    macro_rules! set_global {
+        ($reason:expr) => {
+            if global_invalidation_reason.is_none() {
+                global_invalidation_reason = Some($reason);
+            }
+        };
+    }
+    if policy_escalated {
+        set_global!("policy_escalated");
+    } else if repartitioned {
+        set_global!("unit_repartitioned");
+    } else if independence_required && ledger.meta["review_independence"] != "INDEPENDENT" {
+        set_global!("independence_not_satisfied");
+    } else if policy_changed {
+        set_global!("policy_changed");
+    } else if old_snapshot_tree.is_none() {
+        set_global!("old_snapshot_unresolvable");
+    } else if old_snapshot != old_head && !ledger.meta.contains_key("reconciled_from_sha256") {
+        set_global!("legacy_unreconciled_snapshot");
+    }
+    let mut dependent_drift = global_invalidation_reason.is_some();
     if !dependent_drift {
         let historical = collect_scope_data(root, &base, &old_snapshot, ignored, "LEDGER_FAIL")?;
         let historical_paths: HashSet<String> = historical.review_files.into_iter().collect();
         if historical_paths != old_paths {
             dependent_drift = true;
+            set_global!("historical_path_set_mismatch");
         }
     }
-    // A path extension or module boundary does not prove consumer isolation
-    // (documents/assets can be embedded inputs, tests can share fixtures).
-    // Until a complete dependency witness exists, any material tree delta
-    // invalidates every reviewed unit. Identical trees can retain scoped reviews.
-    if old_snapshot_tree.as_deref() != Some(&snapshot_tree) {
-        dependent_drift = true;
-    }
-    let snapshot_changed = old_snapshot_tree.as_deref() != Some(&snapshot_tree);
     if target_commit.is_empty()
         && !ledger.meta.contains_key("reconciled_from_sha256")
         && !ledger
@@ -6019,11 +7237,13 @@ fn reconcile_review_ledger(
         // Legacy working-tree snapshots record initialization, not a complete
         // dependency fingerprint at each review. No whole-scope witness -> stale.
         dependent_drift = true;
+        set_global!("legacy_working_tree_unwitnessed");
     }
     // A fingerprint difference with identical snapshot trees may be index/working
     // tree drift. Consumer closure cannot be inferred in this case.
     if unit_changed && !snapshot_changed {
         dependent_drift = true;
+        set_global!("unit_drift_on_same_tree");
     }
     let candidate_hash = tree_snap.bugbot_tree_hash(root, &tracked, ignored)?;
     let bound_scope_changed = [
@@ -6091,6 +7311,7 @@ fn reconcile_review_ledger(
     }
     if bound_scope_changed && !snapshot_changed {
         dependent_drift = true;
+        set_global!("bound_scope_drift_on_same_tree");
     }
     if material_change
         && target_commit.is_empty()
@@ -6098,19 +7319,195 @@ fn reconcile_review_ledger(
     {
         // The snapshot commit alone cannot prove index/worktree equivalence.
         dependent_drift = true;
+        set_global!("working_tree_masking_changes");
+    }
+
+    // Option C (C2/C3): Selective invalidation when a clean committed snapshot changes AND
+    // deterministic v1 dependency witnesses exist without any global invalidation trigger.
+    let prior_witnesses: Option<std::collections::BTreeMap<String, String>> = if ledger
+        .meta
+        .get("reconcile_dep_witness_version")
+        .map(String::as_str)
+        == Some(reconcile_dep::WITNESS_VERSION)
+        && ledger
+            .meta
+            .get("reconcile_dep_witness_snapshot")
+            .map(String::as_str)
+            == Some(old_snapshot.as_str())
+    {
+        ledger
+            .meta
+            .get("reconcile_unit_witnesses")
+            .and_then(|raw_w| reconcile_dep::parse_unit_witnesses(raw_w).ok())
+    } else {
+        None
+    };
+
+    let mut delta_facts_opt: Option<reconcile_dep::DeltaFacts> = None;
+    let mut new_witness_bundle: Option<reconcile_dep::SnapshotWitnessBundle> = None;
+    let mut selective_active = false;
+    if snapshot_changed && !dependent_drift {
+        if target_commit.is_empty() {
+            dependent_drift = true;
+            set_global!("working_tree_unprovable");
+        } else if prior_witnesses.is_none() {
+            dependent_drift = true;
+            set_global!("missing_dependency_proof");
+        } else {
+            let delta = reconcile_dep::inspect_git_delta_between(root, &old_snapshot, &snapshot)?;
+            let risk_noise_changed = delta.changed_paths.iter().any(|p| {
+                risk_noise.iter().any(|rn| rn == p)
+                    || crate::guard::scope::is_risk_bearing_noise_file(p, None)
+            });
+            if delta.has_delete_or_rename {
+                dependent_drift = true;
+                set_global!("delete_or_rename");
+            } else if delta.has_manifest_or_build {
+                dependent_drift = true;
+                set_global!("manifest_or_build_changed");
+            } else if delta.has_shared_contract {
+                dependent_drift = true;
+                set_global!("shared_contract_changed");
+            } else if delta.has_behavioral_instruction {
+                dependent_drift = true;
+                set_global!("behavioral_instruction_changed");
+            } else if delta.has_macro_or_external_impl {
+                dependent_drift = true;
+                set_global!("changed_macro_or_external_impl");
+            } else if risk_noise_changed {
+                dependent_drift = true;
+                set_global!("risk_noise_changed");
+            } else {
+                selective_active = true;
+            }
+            delta_facts_opt = Some(delta);
+        }
+    }
+
+    // Always compute fresh v1 witnesses for clean committed snapshots so subsequent reconciles
+    // benefit from deterministic selective invalidation (never retroactively altering legacy proof).
+    if !target_commit.is_empty() && (snapshot_changed || prior_witnesses.is_none()) {
+        let witness_inputs: Vec<(String, Vec<String>, String)> = rows
+            .iter()
+            .map(|(r, _)| {
+                (
+                    r.unit_id.clone(),
+                    split_canonical_path_csv(&r.files_csv),
+                    r.unit_tree_hash.clone(),
+                )
+            })
+            .collect();
+        new_witness_bundle = Some(reconcile_dep::compute_snapshot_witnesses(
+            root,
+            &snapshot,
+            &witness_inputs,
+        )?);
     }
 
     let mut reused = Vec::new();
     let mut invalidated = Vec::new();
+    let mut directly_changed_units = Vec::new();
+    let mut dependency_affected_units = Vec::new();
+    let mut unknown_dependency_units = Vec::new();
+    let mut invalidation_reasons = Vec::new();
     let mut refresh_receipts = Vec::new();
     let mut cache = HashMap::new();
     for (row, old_idx) in &mut rows {
-        if old_idx.is_some() && dependent_drift {
-            if row.status != "BLOCKED" {
-                row.status = "STALE".to_string();
+        let mut unit_reason: Option<String> = None;
+        if let Some(oi) = *old_idx {
+            let old = &ledger.units[oi];
+            let direct_mod = old.unit_tree_hash != row.unit_tree_hash
+                || old.risk != row.risk
+                || old.lines_cnt != row.lines_cnt;
+            if direct_mod {
+                directly_changed_units.push(row.unit_id.clone());
+                unit_reason = Some("direct_change".to_string());
+            } else if dependent_drift {
+                if row.status != "BLOCKED" {
+                    row.status = "STALE".to_string();
+                }
+                row.specialists = "none".to_string();
+                row.rationale = "none".to_string();
+                let gr = global_invalidation_reason.unwrap_or("global_drift");
+                if gr == "missing_dependency_proof" || gr == "working_tree_unprovable" {
+                    unknown_dependency_units.push(row.unit_id.clone());
+                } else {
+                    dependency_affected_units.push(row.unit_id.clone());
+                }
+                unit_reason = Some(gr.to_string());
+            } else if selective_active {
+                let old_w = prior_witnesses
+                    .as_ref()
+                    .and_then(|m| m.get(&row.unit_id))
+                    .map(String::as_str);
+                let new_w = new_witness_bundle
+                    .as_ref()
+                    .and_then(|b| b.unit_witnesses.get(&row.unit_id))
+                    .map(String::as_str);
+                let (can_reuse, dep_cat, reason_str) = match (old_w, new_w) {
+                    (Some(ow), Some(nw))
+                        if ow.starts_with("pure_doc:") && nw.starts_with("pure_doc:") =>
+                    {
+                        if ow == nw {
+                            (true, 0u8, String::new())
+                        } else {
+                            (false, 1u8, "doc_closure_changed".to_string())
+                        }
+                    }
+                    (Some(ow), Some(nw))
+                        if ow.starts_with("rust_module:") && nw.starts_with("rust_module:") =>
+                    {
+                        let crate_root_changed = delta_facts_opt
+                            .as_ref()
+                            .is_some_and(|d| d.has_crate_root_change);
+                        let non_rs_ref =
+                            match (new_witness_bundle.as_ref(), delta_facts_opt.as_ref()) {
+                                (Some(b), Some(d)) => {
+                                    reconcile_dep::unit_references_changed_non_rs(
+                                        b,
+                                        &row.unit_id,
+                                        &d.changed_non_rs_paths,
+                                    )
+                                }
+                                _ => false,
+                            };
+                        if crate_root_changed {
+                            (false, 1u8, "crate_root_changed".to_string())
+                        } else if ow != nw {
+                            (false, 1u8, "dep_closure_changed".to_string())
+                        } else if non_rs_ref {
+                            (false, 1u8, "referenced_asset_changed".to_string())
+                        } else {
+                            (true, 0u8, String::new())
+                        }
+                    }
+                    (_, Some(nw)) if nw.starts_with("unknown:") => {
+                        let r = nw.strip_prefix("unknown:").unwrap_or("unprovable");
+                        (false, 2u8, format!("unknown_{r}"))
+                    }
+                    (Some(ow), _) if ow.starts_with("unknown:") => {
+                        let r = ow.strip_prefix("unknown:").unwrap_or("unprovable");
+                        (false, 2u8, format!("unknown_{r}"))
+                    }
+                    _ => (false, 2u8, "unknown_missing_unit_witness".to_string()),
+                };
+                if !can_reuse {
+                    if row.status != "BLOCKED" {
+                        row.status = "STALE".to_string();
+                    }
+                    row.specialists = "none".to_string();
+                    row.rationale = "none".to_string();
+                    if dep_cat == 1 {
+                        dependency_affected_units.push(row.unit_id.clone());
+                    } else {
+                        unknown_dependency_units.push(row.unit_id.clone());
+                    }
+                    unit_reason = Some(reason_str);
+                }
             }
-            row.specialists = "none".to_string();
-            row.rationale = "none".to_string();
+        } else {
+            directly_changed_units.push(row.unit_id.clone());
+            unit_reason = Some("new_or_repartitioned_unit".to_string());
         }
         // An unchanged unit's review can remain usable even if its separately
         // bound verification receipt needs replacement. Keep the stale reference
@@ -6143,9 +7540,45 @@ fn reconcile_review_ledger(
             reused.push(row.unit_id.clone());
         } else {
             invalidated.push(row.unit_id.clone());
+            if let Some(r) = unit_reason {
+                invalidation_reasons.push(format!("{}:{r}", row.unit_id));
+            } else {
+                invalidation_reasons.push(format!(
+                    "{}:prior_{}",
+                    row.unit_id,
+                    row.status.to_ascii_lowercase()
+                ));
+            }
         }
     }
     ledger.units = rows.into_iter().map(|(row, _)| row).collect();
+    if let Some(ref bundle) = new_witness_bundle {
+        ledger.meta.insert(
+            "reconcile_dep_witness_version".to_string(),
+            reconcile_dep::WITNESS_VERSION.to_string(),
+        );
+        ledger.meta.insert(
+            "reconcile_dep_witness_snapshot".to_string(),
+            bundle.snapshot_sha.clone(),
+        );
+        ledger.meta.insert(
+            "reconcile_dep_witness_sha256".to_string(),
+            bundle.witness_sha256.clone(),
+        );
+        ledger.meta.insert(
+            "reconcile_unit_witnesses".to_string(),
+            reconcile_dep::serialize_unit_witnesses(&bundle.unit_witnesses),
+        );
+    } else if target_commit.is_empty() {
+        for k in [
+            "reconcile_dep_witness_version",
+            "reconcile_dep_witness_snapshot",
+            "reconcile_dep_witness_sha256",
+            "reconcile_unit_witnesses",
+        ] {
+            ledger.meta.remove(k);
+        }
+    }
     ledger
         .meta
         .insert("head_sha".to_string(), live_head.clone());
@@ -6279,11 +7712,30 @@ fn reconcile_review_ledger(
     let remaining = (cap - spent).max(0);
     let deficit = (minimum - remaining).max(0);
     let exhausted = ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap;
+    let reconcile_mode = if !snapshot_changed && !dependent_drift {
+        "same_tree"
+    } else if selective_active {
+        "selective"
+    } else {
+        "conservative"
+    };
+    let join_or_none_vec = |v: &[String]| -> String {
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(",")
+        }
+    };
     let mut msg = format!(
-        "LEDGER_RECONCILED: path={ledger_rel} size={old_size}->{size} risk={risk} reused={} invalidated={} receipt_refresh={} passes={spent}/{cap} remaining={remaining} minimum_remaining_charges={minimum} deficit={deficit} full_scope_hash={full_hash}",
-        if reused.is_empty() { "none".to_string() } else { reused.join(",") },
-        if invalidated.is_empty() { "none".to_string() } else { invalidated.join(",") },
-        if refresh_receipts.is_empty() { "none".to_string() } else { refresh_receipts.join(",") },
+        "LEDGER_RECONCILED: path={ledger_rel} size={old_size}->{size} risk={risk} reused={} invalidated={} receipt_refresh={} passes={spent}/{cap} remaining={remaining} minimum_remaining_charges={minimum} deficit={deficit} full_scope_hash={full_hash} reconcile_mode={reconcile_mode} directly_changed_units={} dependency_affected_units={} unknown_dependency_units={} global_invalidation_reason={} invalidation_reasons={}",
+        join_or_none_vec(&reused),
+        join_or_none_vec(&invalidated),
+        join_or_none_vec(&refresh_receipts),
+        join_or_none_vec(&directly_changed_units),
+        join_or_none_vec(&dependency_affected_units),
+        join_or_none_vec(&unknown_dependency_units),
+        global_invalidation_reason.unwrap_or("none"),
+        join_or_none_vec(&invalidation_reasons),
     );
     if cfg.review.bugbot != ReviewBugbotMode::Off {
         msg.push_str(if bugbot_stale {
@@ -6372,6 +7824,87 @@ fn reconcile_review_ledger(
         }
         msg.push_str(" unchanged=true");
     }
+    let tier_cap = proposal_default_cap(&inventory_again, &cfg)?;
+    let max_rem_cap = tier_cap.saturating_mul(2);
+    let cap_fixed = ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
+        || ledger.meta.contains_key("adaptive_cap_restricted");
+    let shared_bugbot_unknown = cfg.review.bugbot != ReviewBugbotMode::Off || coord_root.is_some();
+    let rec_hist = inspect_reconciliation_history(
+        root,
+        ledger_full,
+        &ledger,
+        serialize_review_ledger(&ledger)?.as_bytes(),
+        false,
+    )
+    .ok()
+    .flatten();
+    let rec_hist_count = rec_hist
+        .as_ref()
+        .map_or(0, |h| h.mandatory_transition_count);
+    let (mandatory_plan_opt, mandatory_reason_opt) =
+        if deficit > 0 && !cap_fixed && !exhausted && !shared_bugbot_unknown && tier_cap <= cap {
+            if let Some(ref h) = rec_hist {
+                match mandatory_v2_adaptive_eligibility(
+                    root,
+                    &ledger,
+                    &inventory_again,
+                    &cfg,
+                    h.cap_restricted,
+                    minimum,
+                    &h.mandatory_candidate_hashes,
+                    &h.prior_reconciled_candidates,
+                    &h.prior_reconciled_trees,
+                    h.last_reconcile_edge.as_ref(),
+                    &h.last_mandatory_unresolved_keys,
+                    h.consecutive_same_unresolved_mandatory_cycles,
+                ) {
+                    Ok((plan, reason, _)) => (plan, reason),
+                    Err(_) => (None, Some("INELIGIBLE")),
+                }
+            } else {
+                (None, Some("NO_MATERIAL_SCOPE_GROWTH"))
+            }
+        } else {
+            (None, None)
+        };
+    let mandatory_eligible = mandatory_plan_opt.is_some();
+    let plan_reserve = mandatory_plan_opt.map_or(0, |p| p.applied_reserve);
+    let proposal_likely_eligible = deficit > 0
+        && !cap_fixed
+        && !exhausted
+        && !shared_bugbot_unknown
+        && (tier_cap > cap || mandatory_eligible);
+    let diag = compute_capacity_diagnostics(
+        &ledger,
+        cap,
+        spent,
+        minimum,
+        plan_reserve,
+        max_rem_cap,
+        rec_hist_count,
+        reused.len(),
+        invalidated.len(),
+        shared_bugbot_unknown,
+        proposal_likely_eligible,
+        if proposal_likely_eligible {
+            None
+        } else {
+            mandatory_reason_opt
+        },
+    );
+    msg.push(' ');
+    msg.push_str(&format!("mandatory_transitions_used={rec_hist_count} "));
+    msg.push_str(&diag.format_compact(false));
+    if deficit > 0 {
+        let headroom_hint = if cap_fixed {
+            "EXPLICIT_CAP_FIXED"
+        } else if tier_cap > cap || mandatory_eligible {
+            "CHECK_CAPACITY_PROPOSAL"
+        } else {
+            "NONE_WITHOUT_TIER_GROWTH"
+        };
+        msg.push_str(&format!(" adaptive_headroom={headroom_hint}"));
+    }
     if exhausted {
         msg.push_str(" budget_status=EXHAUSTED");
     }
@@ -6390,7 +7923,309 @@ fn reconcile_review_ledger(
     ))
 }
 
-/// Executes `b3 guard review-ledger`.
+/// Extracts a structured finding key (`<ID>:<rest>`) when the prefix is an identifier token.
+fn extract_structured_finding_key(entry: &str) -> Option<(String, &str)> {
+    let trimmed = entry.trim();
+    let (id, rest) = trimmed.split_once(':')?;
+    let id_t = id.trim();
+    if id_t.is_empty()
+        || !id_t.as_bytes()[0].is_ascii_alphabetic()
+        || !id_t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((id_t.to_ascii_uppercase(), rest.trim()))
+}
+
+/// Splits a structured finding payload (`<STATUS> [description]`) into `(status_upper, description)`.
+fn split_finding_status_and_desc(rest: &str) -> (&'static str, &str) {
+    const STATUS_TAGS: &[&str] = &[
+        "VERIFIED_FIXED",
+        "INVESTIGATING",
+        "UNRESOLVED",
+        "CONFIRMED",
+        "WONT_FIX",
+        "DISMISSED",
+        "REOPENED",
+        "BLOCKED",
+        "WAIVED",
+        "FIXED",
+        "OPEN",
+        "NEW",
+    ];
+    let trimmed = rest.trim();
+    let up = trimmed.to_ascii_uppercase();
+    for &tag in STATUS_TAGS {
+        if up == tag {
+            return (tag, "");
+        }
+        if up.starts_with(tag) {
+            let after = &trimmed[tag.len()..];
+            if let Some(first) = after.chars().next() {
+                if first.is_whitespace() || first == ':' {
+                    return (tag, after.trim_start_matches([':', ' ', '\t']));
+                }
+            }
+        }
+    }
+    ("", trimmed)
+}
+
+fn normalize_finding_desc(desc: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    for ch in desc.trim_start_matches([':', ' ', '\t']).trim_end().chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+/// Returns true only when two normalized descriptions for the same local finding ID
+/// represent the same defect: exact normalized match, or an unambiguous bare-ID
+/// status update (`allow_bare_match == true`, i.e., at most one distinct non-empty
+/// description exists for this ID in the current findings list).
+fn finding_descs_match(a: &str, b: &str, allow_bare_match: bool) -> bool {
+    a == b || (allow_bare_match && (a.is_empty() || b.is_empty()))
+}
+
+fn prev_fixed_matches_incoming(
+    prev_all: Option<&std::collections::HashSet<String>>,
+    prev_fixed: Option<&std::collections::HashSet<String>>,
+    incoming_nonempty: Option<&std::collections::HashSet<String>>,
+    desc_norm: &str,
+) -> bool {
+    let Some(p_fixed) = prev_fixed else {
+        return false;
+    };
+    if p_fixed.is_empty() {
+        return false;
+    }
+    if !desc_norm.is_empty() && p_fixed.contains(desc_norm) {
+        return true;
+    }
+    // Bare-ID cross-match (either side empty) is allowed ONLY when `prev` had a single
+    // unambiguous finding for this ID and it was fixed.
+    let prev_single_fixed = prev_all.is_some_and(|all| all.len() == 1) && p_fixed.len() == 1;
+    if !prev_single_fixed {
+        return false;
+    }
+    let p_only = p_fixed.iter().next().map(String::as_str).unwrap_or("");
+    let inc_count = incoming_nonempty.map_or(0, std::collections::HashSet::len);
+    if desc_norm.is_empty() {
+        inc_count == 0
+            || (inc_count == 1
+                && (p_only.is_empty() || incoming_nonempty.is_some_and(|s| s.contains(p_only))))
+    } else {
+        p_only.is_empty() && inc_count == 1
+    }
+}
+
+fn split_finding_entries(raw: &str) -> (char, Vec<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.contains(';') {
+        (
+            ';',
+            trimmed
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    } else {
+        let comma_parts: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let structured_count = comma_parts
+            .iter()
+            .filter(|p| extract_structured_finding_key(p).is_some())
+            .count();
+        if structured_count >= 2 {
+            (',', comma_parts)
+        } else {
+            (';', vec![trimmed])
+        }
+    }
+}
+
+fn entry_status_is_unresolved(st: &str, full_entry: &str) -> bool {
+    if !st.is_empty() {
+        matches!(
+            st,
+            "OPEN"
+                | "FIXED"
+                | "CONFIRMED"
+                | "NEW"
+                | "INVESTIGATING"
+                | "REOPENED"
+                | "UNRESOLVED"
+                | "BLOCKED"
+        )
+    } else {
+        contains_unresolved_finding_word(full_entry)
+    }
+}
+
+/// Deduplicates structured `<ID>:<STATUS>` finding entries without silently dropping distinct
+/// defects that share a local ID (R02), preserving fail-closed `SEC-W12-1` unresolved status
+/// and automatically transitioning previously `FIXED` findings to `REOPENED` on regression (T025).
+fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
+    let inc = incoming.trim();
+    if inc.eq_ignore_ascii_case("none") || inc.is_empty() {
+        return inc.to_string();
+    }
+    let (sep, parts) = split_finding_entries(inc);
+    if parts.is_empty()
+        || !parts
+            .iter()
+            .any(|p| extract_structured_finding_key(p).is_some())
+    {
+        return inc.to_string();
+    }
+
+    let mut prev_all_descs: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut prev_fixed_descs: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let (_, prev_parts) = split_finding_entries(prev);
+    for p in prev_parts {
+        if let Some((k, rest)) = extract_structured_finding_key(p) {
+            let (st, desc) = split_finding_status_and_desc(rest);
+            let norm = normalize_finding_desc(desc);
+            prev_all_descs
+                .entry(k.clone())
+                .or_default()
+                .insert(norm.clone());
+            if matches!(st, "FIXED" | "VERIFIED_FIXED") {
+                prev_fixed_descs.entry(k).or_default().insert(norm);
+            }
+        }
+    }
+
+    // R07: Precompute distinct non-empty descriptions per ID across `incoming` so bare-ID
+    // ambiguity detection is completely order-independent (bare-first, bare-middle, bare-last).
+    let mut incoming_nonempty_descs: HashMap<String, std::collections::HashSet<String>> =
+        HashMap::new();
+    for part in &parts {
+        if let Some((k, rest)) = extract_structured_finding_key(part) {
+            let (_, desc) = split_finding_status_and_desc(rest);
+            let norm = normalize_finding_desc(desc);
+            if !norm.is_empty() {
+                incoming_nonempty_descs.entry(k).or_default().insert(norm);
+            }
+        }
+    }
+
+    struct FindingEntry {
+        id: Option<String>,
+        status_tag: &'static str,
+        desc_norm: String,
+        text: String,
+    }
+
+    let mut entries: Vec<FindingEntry> = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Some((k, rest)) = extract_structured_finding_key(part) {
+            let (st, desc) = split_finding_status_and_desc(rest);
+            let desc_norm = normalize_finding_desc(desc);
+            let inc_set = incoming_nonempty_descs.get(&k);
+            let was_fixed = prev_fixed_matches_incoming(
+                prev_all_descs.get(&k),
+                prev_fixed_descs.get(&k),
+                inc_set,
+                &desc_norm,
+            );
+            let effective_st = if was_fixed && matches!(st, "OPEN" | "CONFIRMED" | "NEW") {
+                "REOPENED"
+            } else {
+                st
+            };
+            let normalized_entry = if was_fixed && matches!(st, "OPEN" | "CONFIRMED" | "NEW") {
+                let tail = &rest[st.len()..];
+                format!("{k}:REOPENED{tail}")
+            } else {
+                format!("{k}:{rest}")
+            };
+            // R02-2: classify unresolved status from parsed status tag (not description words like "(new)").
+            let incoming_unresolved = entry_status_is_unresolved(effective_st, &normalized_entry);
+            let allow_bare_match = inc_set.map_or(true, |s| s.len() <= 1);
+
+            let matched_idx = entries.iter().position(|e| {
+                e.id.as_deref() == Some(k.as_str())
+                    && finding_descs_match(&e.desc_norm, &desc_norm, allow_bare_match)
+            });
+
+            if let Some(idx) = matched_idx {
+                // SEC-W12-1 & R02-2: fail closed — never let a resolved entry overwrite an
+                // unresolved/reopened entry, and never downgrade REOPENED to OPEN/CONFIRMED/NEW.
+                let existing_unresolved =
+                    entry_status_is_unresolved(entries[idx].status_tag, &entries[idx].text);
+                if existing_unresolved && !incoming_unresolved {
+                    continue;
+                }
+                if entries[idx].status_tag == "REOPENED" && effective_st != "REOPENED" {
+                    continue;
+                }
+                // Retain the richer description when updating status with an unambiguous bare entry.
+                let keep_existing_desc = !entries[idx].desc_norm.is_empty() && desc_norm.is_empty();
+                if !keep_existing_desc {
+                    entries[idx].status_tag = effective_st;
+                    entries[idx].desc_norm = desc_norm;
+                    entries[idx].text = normalized_entry;
+                } else {
+                    let updated = extract_structured_finding_key(&entries[idx].text).and_then(
+                        |(_, existing_rest)| {
+                            let (existing_st, existing_desc) =
+                                split_finding_status_and_desc(existing_rest);
+                            let next_st = if !effective_st.is_empty() {
+                                effective_st
+                            } else {
+                                existing_st
+                            };
+                            (!next_st.is_empty() && !existing_desc.is_empty())
+                                .then(|| (next_st, format!("{k}:{next_st} {existing_desc}")))
+                        },
+                    );
+                    if let Some((next_st, next_text)) = updated {
+                        entries[idx].status_tag = next_st;
+                        entries[idx].text = next_text;
+                    }
+                }
+            } else {
+                entries.push(FindingEntry {
+                    id: Some(k),
+                    status_tag: effective_st,
+                    desc_norm,
+                    text: normalized_entry,
+                });
+            }
+        } else {
+            entries.push(FindingEntry {
+                id: None,
+                status_tag: "",
+                desc_norm: String::new(),
+                text: part.to_string(),
+            });
+        }
+    }
+
+    let joiner = if sep == ';' { "; " } else { ", " };
+    entries
+        .into_iter()
+        .map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join(joiner)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     repo_root_raw: &str,
@@ -6418,6 +8253,122 @@ pub fn run(
     passes_used: Option<i64>,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
+    run_with_idempotent(
+        repo_root_raw,
+        action,
+        ledger_path,
+        base_sha_raw,
+        target_ref_raw,
+        ignore_dirty_paths,
+        max_concurrency,
+        max_passes,
+        unit_id,
+        status,
+        findings,
+        specialists,
+        rationale,
+        receipt_path,
+        cross_unit_status,
+        budget_status,
+        review_independence,
+        bugbot_status,
+        bugbot_scope,
+        bugbot_dispatch_id,
+        behavioral_coverage,
+        final_review_status,
+        passes_used,
+        force,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_idempotent(
+    repo_root_raw: &str,
+    action: &str,
+    ledger_path: &str,
+    base_sha_raw: &str,
+    target_ref_raw: &str,
+    ignore_dirty_paths: &str,
+    max_concurrency: i32,
+    max_passes: Option<i64>,
+    unit_id: &str,
+    status: &str,
+    findings: &str,
+    specialists: &str,
+    rationale: &str,
+    receipt_path: &str,
+    cross_unit_status: &str,
+    budget_status: &str,
+    review_independence: &str,
+    bugbot_status: &str,
+    bugbot_scope: &str,
+    bugbot_dispatch_id: &str,
+    behavioral_coverage: &str,
+    final_review_status: &str,
+    passes_used: Option<i64>,
+    force: bool,
+    idempotent: bool,
+) -> Result<(String, i32), B3Error> {
+    run_with_options(
+        repo_root_raw,
+        action,
+        ledger_path,
+        base_sha_raw,
+        target_ref_raw,
+        ignore_dirty_paths,
+        max_concurrency,
+        max_passes,
+        unit_id,
+        status,
+        findings,
+        specialists,
+        rationale,
+        receipt_path,
+        cross_unit_status,
+        budget_status,
+        review_independence,
+        bugbot_status,
+        bugbot_scope,
+        bugbot_dispatch_id,
+        behavioral_coverage,
+        final_review_status,
+        passes_used,
+        force,
+        idempotent,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_options(
+    repo_root_raw: &str,
+    action: &str,
+    ledger_path: &str,
+    base_sha_raw: &str,
+    target_ref_raw: &str,
+    ignore_dirty_paths: &str,
+    max_concurrency: i32,
+    max_passes: Option<i64>,
+    unit_id: &str,
+    status: &str,
+    findings: &str,
+    specialists: &str,
+    rationale: &str,
+    receipt_path: &str,
+    cross_unit_status: &str,
+    budget_status: &str,
+    review_independence: &str,
+    bugbot_status: &str,
+    bugbot_scope: &str,
+    bugbot_dispatch_id: &str,
+    behavioral_coverage: &str,
+    final_review_status: &str,
+    passes_used: Option<i64>,
+    force: bool,
+    idempotent: bool,
+    proposal_sha256: &str,
+) -> Result<(String, i32), B3Error> {
     let act = action.trim().to_ascii_lowercase();
     if !matches!(
         act.as_str(),
@@ -6427,6 +8378,27 @@ pub fn run(
             "LEDGER_FAIL: --action must be init, update, check, reconcile, capacity-proposal, or adapt-capacity",
             1,
         ));
+    }
+    if idempotent && act != "update" {
+        return Err(fail(
+            "LEDGER_FAIL: --idempotent is only valid with --action update",
+            1,
+        ));
+    }
+    let proposal_sha_arg = proposal_sha256.trim().to_ascii_lowercase();
+    if !proposal_sha_arg.is_empty() {
+        if act != "adapt-capacity" {
+            return Err(fail(
+                "LEDGER_FAIL: --proposal-sha256 is only valid with --action adapt-capacity",
+                1,
+            ));
+        }
+        if !is_hex64(&proposal_sha_arg) {
+            return Err(fail(
+                "LEDGER_FAIL: invalid --proposal-sha256 (expected 64-char hex)",
+                1,
+            ));
+        }
     }
 
     let bb_scope_arg = if !bugbot_scope.trim().is_empty() {
@@ -6523,7 +8495,13 @@ pub fn run(
             );
         }
         if act == "adapt-capacity" {
-            return adapt_review_capacity(&repo_root, &ledger_full, base_sha_raw, target_ref_raw);
+            return adapt_review_capacity(
+                &repo_root,
+                &ledger_full,
+                base_sha_raw,
+                target_ref_raw,
+                &proposal_sha_arg,
+            );
         }
         return reconcile_review_ledger(
             &repo_root,
@@ -7071,6 +9049,39 @@ pub fn run(
             meta.insert("bugbot_dispatched_at".to_string(), "0".to_string());
         }
         meta.insert("unit_count".to_string(), unit_rows.len().to_string());
+        if !target_commit_sha.is_empty() {
+            let witness_inputs: Vec<(String, Vec<String>, String)> = unit_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.unit_id.clone(),
+                        split_canonical_path_csv(&r.files_csv),
+                        r.unit_tree_hash.clone(),
+                    )
+                })
+                .collect();
+            let wb = reconcile_dep::compute_snapshot_witnesses(
+                &repo_root,
+                &target_commit_sha,
+                &witness_inputs,
+            )?;
+            meta.insert(
+                "reconcile_dep_witness_version".to_string(),
+                reconcile_dep::WITNESS_VERSION.to_string(),
+            );
+            meta.insert(
+                "reconcile_dep_witness_snapshot".to_string(),
+                wb.snapshot_sha,
+            );
+            meta.insert(
+                "reconcile_dep_witness_sha256".to_string(),
+                wb.witness_sha256,
+            );
+            meta.insert(
+                "reconcile_unit_witnesses".to_string(),
+                reconcile_dep::serialize_unit_witnesses(&wb.unit_witnesses),
+            );
+        }
 
         let ledger = ReviewLedger {
             meta,
@@ -7585,6 +9596,7 @@ pub fn run(
         }
 
         let target_u = unit_id.trim();
+        let mut prev_unit_snapshot: Option<LedgerUnit> = None;
         if !target_u.is_empty() {
             found_idx = ledger.units.iter().position(|u| u.unit_id == target_u);
             let Some(idx) = found_idx else {
@@ -7593,11 +9605,12 @@ pub fn run(
                     1,
                 ));
             };
+            prev_unit_snapshot = Some(ledger.units[idx].clone());
             let u = &mut ledger.units[idx];
 
             if !findings.trim().is_empty() {
                 validate_ledger_single_line("--findings", findings)?;
-                u.findings = findings.trim().to_string();
+                u.findings = normalize_and_dedup_findings(&u.findings, findings);
             }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
@@ -7936,6 +9949,7 @@ pub fn run(
             None
         };
 
+        let mut unit_same_hash_reuse = false;
         if let Some(idx) = found_idx {
             if need_unit_drift_check {
                 let ls = live_scope_upd
@@ -7956,6 +9970,7 @@ pub fn run(
                 let old_u_hash = ledger.units[idx].unit_tree_hash.clone();
                 let can_reuse_unit_evidence =
                     is_hex40(&old_u_hash) && is_hex40(&u_hash) && old_u_hash == u_hash;
+                unit_same_hash_reuse = can_reuse_unit_evidence;
                 if !can_reuse_unit_evidence {
                     // R4-03 / R5-01: Reuse prior unit specialists/rationale ONLY when both
                     // previous and current hashes are valid, non-none, and identical.
@@ -7991,6 +10006,36 @@ pub fn run(
                     u.risk = live_u_risk.risk_level.to_string();
                     u.unit_tree_hash = u_hash;
                     ledger.meta.insert("head_sha".to_string(), head_now);
+                }
+                if ledger.units[idx].unit_tree_hash != old_u_hash
+                    && ledger.meta.contains_key("reconcile_dep_witness_version")
+                {
+                    if let (Some(w_snap), Some(w_raw)) = (
+                        ledger.meta.get("reconcile_dep_witness_snapshot").cloned(),
+                        ledger.meta.get("reconcile_unit_witnesses").cloned(),
+                    ) {
+                        if let Ok(w_map) = reconcile_dep::parse_unit_witnesses(&w_raw) {
+                            let rows_for_hash: Vec<(String, String, String)> = ledger
+                                .units
+                                .iter()
+                                .map(|row| {
+                                    (
+                                        row.unit_id.clone(),
+                                        row.files_csv.clone(),
+                                        row.unit_tree_hash.clone(),
+                                    )
+                                })
+                                .collect();
+                            let refreshed = reconcile_dep::compute_witness_sha256(
+                                &w_snap,
+                                &w_map,
+                                &rows_for_hash,
+                            );
+                            ledger
+                                .meta
+                                .insert("reconcile_dep_witness_sha256".to_string(), refreshed);
+                        }
+                    }
                 }
             }
         }
@@ -8100,7 +10145,30 @@ pub fn run(
         let mut bb_abandoned_kind: Option<&'static str> = None;
         let mut pending_coord_writes: Vec<PendingCoordWrite> = Vec::new();
 
-        let unit_pass = found_idx.is_some()
+        let is_idempotent_unit_noop = idempotent
+            && found_idx.is_some()
+            && st_val == "REVIEWED"
+            && unit_same_hash_reuse
+            && ledger.meta["review_independence"] == orig_ri
+            && ledger.meta["head_sha"] == orig_head_sha
+            && adaptive_source.is_none()
+            && cu_val.is_empty()
+            && fr_val.is_empty()
+            && bugbot_status.trim().is_empty()
+            && behavioral_coverage.trim().is_empty()
+            && passes_used.is_none()
+            && max_passes.is_none()
+            && budget_status.trim().is_empty()
+            && prev_unit_snapshot.as_ref().is_some_and(|prev| {
+                let cur = &ledger.units[found_idx.unwrap()];
+                prev.status == "REVIEWED"
+                    && cur.findings == prev.findings
+                    && cur.specialists == prev.specialists
+                    && cur.rationale == prev.rationale
+                    && cur.verify_receipt == prev.verify_receipt
+            });
+        let unit_pass = !is_idempotent_unit_noop
+            && found_idx.is_some()
             && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
         let cu_pass = matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
         let fr_pass = matches!(fr_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
@@ -9152,7 +11220,7 @@ pub fn run(
             } else {
                 "manual".to_string()
             };
-            let kind_lbl = if unit_pass && !st_val.is_empty() {
+            let mut kind_lbl = if unit_pass && !st_val.is_empty() {
                 format!("unit:{st_val}")
             } else if cu_pass {
                 format!("cross_unit:{cu_val}")
@@ -9171,6 +11239,9 @@ pub fn run(
             } else {
                 "explicit_passes".to_string()
             };
+            if new_passes > min_next_passes && !kind_lbl.contains("explicit_passes") {
+                kind_lbl.push_str(":explicit_passes");
+            }
             ledger.pass_entries.push(PassLogEntry {
                 seq: new_passes,
                 scope: scope_lbl,
@@ -9284,6 +11355,9 @@ pub fn run(
         }
         if bb_reused {
             msg.push_str(" bugbot_reused=true");
+        }
+        if is_idempotent_unit_noop {
+            msg.push_str(" idempotent_noop=true");
         }
         return Ok((msg, 0));
     }
@@ -10415,5 +12489,267 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v2911_r07_finding_identity_and_unambiguous_dedup_matrix() {
+        use super::normalize_and_dedup_findings;
+
+        // Case A: Ambiguous word-prefix descriptions sharing local ID MUST NOT collapse (both directions).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+            ),
+            "F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in payment service; F001:OPEN Missing validation"
+            ),
+            "F001:OPEN Missing validation in payment service; F001:OPEN Missing validation"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F101:OPEN null deref; F101:CONFIRMED null deref in a()"
+            ),
+            "F101:OPEN null deref; F101:CONFIRMED null deref in a()"
+        );
+
+        // Case B: Distinct descriptions sharing local ID preserved.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+            ),
+            "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+        );
+
+        // Case C: Bare-ID update MUST NOT bulk-mutate multiple distinct findings (all 3 orderings).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account; F001:FIXED"
+            ),
+            "F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account; F001:FIXED"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:FIXED; F001:OPEN Missing validation in account"
+            ),
+            "F001:OPEN Missing validation in billing; F001:FIXED; F001:OPEN Missing validation in account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:FIXED; F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+            ),
+            "F001:FIXED; F001:OPEN Missing validation in billing; F001:OPEN Missing validation in account"
+        );
+
+        // Unambiguous single bare-ID update IS preserved (both bare-last & bare-first + exact dup).
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:FIXED"
+            ),
+            "F001:FIXED Missing validation in billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN; F001:CONFIRMED Missing validation in billing"
+            ),
+            "F001:CONFIRMED Missing validation in billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN Missing validation in billing; F001:OPEN missing  validation in billing; F001:FIXED"
+            ),
+            "F001:FIXED missing  validation in billing"
+        );
+
+        // Exact normalized duplicates collapse cleanly.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN : Missing  validation; F001:CONFIRMED missing validation"
+            ),
+            "F001:CONFIRMED missing validation"
+        );
+
+        // Case F: prev_fixed reopen rules.
+        // F1: Exact match among multiple prev_fixed -> REOPENED only for matched finding.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED billing; F001:FIXED account",
+                "F001:OPEN billing"
+            ),
+            "F001:REOPENED billing"
+        );
+        // F2a/F2b: Prefix does NOT cross-reopen in either direction.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED Missing validation",
+                "F001:OPEN Missing validation in payment service"
+            ),
+            "F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "F001:FIXED Missing validation in payment service",
+                "F001:OPEN Missing validation"
+            ),
+            "F001:OPEN Missing validation"
+        );
+        // F3a/F3b/F3c/F3d/F3e: Ambiguous bare-ID prev/incoming does NOT false-reopen.
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing; F001:FIXED account", "F001:OPEN"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing; F001:OPEN account", "F001:OPEN"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED", "F001:OPEN billing; F001:OPEN account"),
+            "F001:OPEN billing; F001:OPEN account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED; F001:OPEN account", "F001:OPEN account"),
+            "F001:OPEN account"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing", "F001:OPEN account; F001:OPEN"),
+            "F001:OPEN account"
+        );
+        // F4: Single unambiguous bare-ID reopen preserved (both directions).
+        assert_eq!(
+            normalize_and_dedup_findings("F001:FIXED billing", "F001:OPEN"),
+            "F001:REOPENED"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("F101:FIXED", "F101:OPEN regression"),
+            "F101:REOPENED regression"
+        );
+
+        // SEC-W12-1 & R02-2 invariants preserved.
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F303:OPEN; F303:VERIFIED_FIXED"),
+            "F303:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:OPEN billing; F001:VERIFIED_FIXED"),
+            "F001:OPEN billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:OPEN; F001:VERIFIED_FIXED billing"),
+            "F001:OPEN"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F001:OPEN auth bypass (new); F001:DISMISSED auth bypass (new)"
+            ),
+            "F001:OPEN auth bypass (new)"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:REOPENED billing; F001:OPEN billing"),
+            "F001:REOPENED billing"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F001:REOPENED billing; F001:FIXED"),
+            "F001:REOPENED billing"
+        );
+
+        // Mixed plain-text + structured + comma-in-desc preserved.
+        assert_eq!(
+            normalize_and_dedup_findings(
+                "none",
+                "F1 OPEN; F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+            ),
+            "F1 OPEN; F001:OPEN Missing validation; F001:OPEN Missing validation in payment service"
+        );
+        assert_eq!(
+            normalize_and_dedup_findings("none", "F202:OPEN deref in foo(a, b)"),
+            "F202:OPEN deref in foo(a, b)"
+        );
+    }
+
+    #[test]
+    fn v2911_c6_adaptive_policy_sha256_matches_v2910_baseline() {
+        let got = super::adaptive_policy_sha256(&crate::config::B3Config::default());
+        assert_eq!(
+            got, "203dcb799a1081a21ba85a2d5a1b421c92a7fb163aa60ca168c2e63784c045ee",
+            "adaptive_policy_sha256 must match published v2.9.10 baseline (keep scope.rs and inventory.rs byte-identical to v2.9.10)"
+        );
+    }
+
+    #[test]
+    fn v2911_c11_mandatory_v2_bounded_reserve_and_ceiling_examples() {
+        use super::compute_mandatory_v2_capacity;
+
+        // Owner Example A: spent=24, mandatory=15, ceiling=70 -> floor=39, reserve=4, proposed=43
+        let a = compute_mandatory_v2_capacity(32, 24, 15, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.mandatory_floor, 39);
+        assert_eq!(a.raw_reserve, 4);
+        assert_eq!(a.applied_reserve, 4);
+        assert_eq!(a.proposed_cap, 43);
+
+        // Owner Example B: spent=39, mandatory=3, ceiling=70 -> floor=42, reserve=1, proposed=43
+        let b = compute_mandatory_v2_capacity(39, 39, 3, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.mandatory_floor, 42);
+        assert_eq!(b.raw_reserve, 1);
+        assert_eq!(b.applied_reserve, 1);
+        assert_eq!(b.proposed_cap, 43);
+
+        // Owner Example C: spent=62, mandatory=7, ceiling=70 -> floor=69, raw_reserve=2, clipped=1, proposed=70
+        let c = compute_mandatory_v2_capacity(62, 62, 7, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.mandatory_floor, 69);
+        assert_eq!(c.raw_reserve, 2);
+        assert_eq!(c.applied_reserve, 1);
+        assert_eq!(c.proposed_cap, 70);
+
+        // Owner Example D: spent=68, mandatory=5, ceiling=70 -> floor=73 > 70 -> MANDATORY_CEILING_EXCEEDED
+        let d = compute_mandatory_v2_capacity(68, 68, 5, 70).unwrap();
+        assert_eq!(d, Err("MANDATORY_CEILING_EXCEEDED"));
+
+        // Current PR #193 realistic shape: spent=39/39, mandatory=15, ceiling=70 -> floor=54, reserve=4, proposed=58
+        let pr193 = compute_mandatory_v2_capacity(39, 39, 15, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr193.mandatory_floor, 54);
+        assert_eq!(pr193.applied_reserve, 4);
+        assert_eq!(pr193.proposed_cap, 58);
+
+        // Small scope S (default=5, ceiling=10): spent=5/5, mandatory=1 -> floor=6, reserve=1, proposed=7
+        let small = compute_mandatory_v2_capacity(5, 5, 1, 10).unwrap().unwrap();
+        assert_eq!(small.mandatory_floor, 6);
+        assert_eq!(small.applied_reserve, 1);
+        assert_eq!(small.proposed_cap, 7);
+
+        // Sufficient existing reserve MUST NOT allocate additional capacity.
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 3, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
+        );
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 4, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
+        );
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 0, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
+        );
     }
 }

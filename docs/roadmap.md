@@ -1,6 +1,6 @@
 # B3 Harness roadmap
 
-**Current baseline (2026-12-31).** [v2.9.9 - Execution Efficiency & Token Optimization](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) is the released baseline, at `edb9a9ce2e2a6c2deac459bf51a638800291db5d` ([#184](https://github.com/hptbee/b3_Harness/pull/184)); Windows x64 prebuilt only, Linux/macOS build from source. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
+**Current baseline (2027-01-02).** [v2.9.10 - Harness Self-Evaluation & Workflow Quality](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.10) is the stable released baseline, at `3b849e6f8e3dc87bd6a5c7330284b3f689573b74` ([#192](https://github.com/hptbee/b3_Harness/pull/192)); Windows x64, Linux x64, and macOS arm64/x64 binaries and `SHA256SUMS.txt` are published. See the [changelog](../CHANGELOG.md) for release history and [system lifecycle](system-lifecycle.md) for component maturity.
 
 ## North star
 
@@ -10,9 +10,9 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8 and v2.9.9 milestones below are historical; v2.9.10 is under owner-approved development in an open PR and later milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8, v2.9.9 and v2.9.10 milestones below are historical; v2.9.10 was merged in [PR #192](https://github.com/hptbee/b3_Harness/pull/192), tagged at `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, and published by the canonical release workflow. v2.9.11 was expanded by owner authorization on 2027-01-02 to **13 Waves / 48 tasks** ([Master Plan v3](../research/validation/v2-9-11-master-plan.md)) in cumulative Draft [PR #193](https://github.com/hptbee/b3_Harness/pull/193); merge, tag and release remain pending owner authorization. Later milestones (`v2.9.12`, `v2.9.13`, `v3.0 RC`, `v3.0 Stable`) describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
 
-[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v2.9.12 agent autonomy](#v2912--agent-autonomy--workflow-efficiency) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
+[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v2.9.12 agent autonomy](#v2912--advanced-agent-autonomy--multi-agent-coordination) · [v2.9.13 B3 Lite](#v2913--b3-lite--distribution-profiles) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
 ```mermaid
 flowchart TD
@@ -23,9 +23,10 @@ flowchart TD
     Audit --> Patch["v2.9.8 released: Reliability and correctness hotfix"]
     Patch --> Cost["v2.9.9 · Execution efficiency and token optimization"]
     Cost --> Evaluate["v2.9.10 · Harness self-evaluation and workflow quality"]
-    Evaluate --> DX["v2.9.11 · Developer experience and product integration"]
-    DX --> Autonomy["v2.9.12 · Agent autonomy and workflow efficiency"]
-    Autonomy --> RC["v3.0 Release Candidate"]
+    Evaluate --> DX["v2.9.11 · Adaptive Governance, Execution Efficiency & DX (13 Waves)"]
+    DX --> Autonomy["v2.9.12 · Advanced Agent Autonomy & Multi-Agent Coordination"]
+    Autonomy --> Lite["v2.9.13 · B3 Lite & Distribution Profiles"]
+    Lite --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
@@ -140,7 +141,7 @@ Windows and Linux native validation are always mandatory. macOS native validatio
 
 A documentation-only or test-only change does not itself require macOS; assess its actual effect alongside all other candidate changes. Any mandatory trigger takes precedence; investigate material uncertainty and keep readiness blocked until resolved. Record actual `MACOS_NATIVE`, `MACOS_REQUIRED` and `MACOS_DISPOSITION` for the exact candidate. When no trigger applies, record NOT_VERIFIED, false and DEFERRED_WITH_RATIONALE with the source-backed decision; this is not a native PASS. When applicable, run native macOS validation or record NOT_VERIFIED and block readiness. Cross-compilation, Windows/Linux results, inspection or a skipped suite cannot establish native macOS PASS.
 
-Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required. Preserve MSRV, packaging, installation, upgrade and rollback, and exact-candidate evidence. A local decision does not weaken the configured hosted CI/release contract, including its macOS matrix and required release assets. Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver. See [CI architecture](ci-architecture.md) and [evaluation](evaluation.md) for evidence boundaries.
+Native adapter tests, installation and configuration correctness, skill/command/rule contracts, filesystem discovery and mapping, host-neutral compatibility, deterministic regressions, verification, independent review, security and authorization gates remain required. Preserve MSRV, packaging, installation, upgrade and rollback, and exact-candidate evidence. A local decision does not weaken the configured hosted CI/release contract, including its macOS matrix and required release assets. During the historical v2.9.7 campaign, the disposition was: Hosted GitHub Actions remain DEFERRED_BY_OWNER and their deferral is not a platform waiver. The owner subsequently enabled hosted CI for v2.9.10; the hosted release checks passed. Applicable configured hosted checks remain required, with deferral governed by the owner and never a platform waiver. See [CI architecture](ci-architecture.md) and [evaluation](evaluation.md) for evidence boundaries.
 
 ### Proposed follow-up milestones
 
@@ -204,7 +205,7 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 
 **v17 corrective mapping.** Preserve the v16 static failures as historical evidence. Keep the recovery helper private under the existing verification module, retain 20 top-level guard modules and zero dependencies, and restore mandatory abandoned-claim refusal guidance. Revalidate unchanged architecture and safety gates; no completed recovery or release claim.
 
-**Owner scope freeze (2027-01-01).** Complete the committed v17 functionality and actual CI fixes under [Master Plan v22](../research/validation/v2-9-10-master-plan.md). The preceding recovery waves are historical scope; park uncommitted v18–v21 experiments. No additional recovery, supersession, migration, lineage, supervisor, or governance architecture in v2.9.10. The release-specific Maintenance Exception permits fresh isolated verification and reviewed maintenance commits while the four historical claims remain unresolved, but preserves the predecessor, Ledger 6/47, all required tests (including owner-enabled hosted CI), independent review, and exact-candidate proof. Keep PR #192 open in its current review state. Native status and exception acceptance are distinct; no merge/tag/release authorization.
+**Owner scope freeze (2027-01-01).** Complete the committed v17 functionality and actual CI fixes under [Master Plan v22](../research/validation/v2-9-10-master-plan.md). The preceding recovery waves are historical scope; park uncommitted v18–v21 experiments. No additional recovery, supersession, migration, lineage, supervisor, or governance architecture in v2.9.10. The release-specific Maintenance Exception permits fresh isolated verification and reviewed maintenance commits while the four historical claims remain unresolved, but preserves the predecessor, Ledger 6/47, all required tests (including owner-enabled hosted CI), independent review, and exact-candidate proof. At that checkpoint PR #192 remained open, with native status and exception acceptance distinct and no merge/tag/release authorization. The owner subsequently authorized release; PR #192 merged and v2.9.10 was tagged and published. The historical claims and Ledger 6/47 remain preserved; the release-specific exception expired with v2.9.10.
 
 #### v2.9.11 — Developer Experience & Product Integration
 
@@ -216,13 +217,17 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 | Project-native proof | Reuse the [T007 Vitest experiment](../research/validation/v2-9-7-vitest-evidence.md) with a real producer and consumer and the existing `b3-test-results-v1` format. | Verify the intended failure and repair. Reject ambiguous, stale, skipped, missing and zero-selected evidence. Adopt an adapter only for a demonstrated gap. |
 | Recovery and diagnostics (F09–F10) | Exercise interrupted verification, lost sessions and cancellation. Evaluate shared redaction and bounded process output. | Distinguish requested cancellation from confirmed termination. Reject partial proof, preserve cleanup and surface truncation explicitly. Use synthetic sensitive data only. |
 
-**Adaptive governance and efficiency candidates.** Evaluate incremental review invalidation, impact-based verification, dependency-aware task reconciliation, adaptive review depth and review-budget optimization against actual correctness, freshness and measured overhead. Reuse existing contracts; adopt only evidence-backed improvements without weakening gates.
+**Owner-approved v2.9.11 expanded scope (2027-01-02, 13 Waves / 48 tasks + Option C Phase 1 & Phase 2 Permanent Ledger Remediation).** [Master Plan v3](../research/validation/v2-9-11-master-plan.md) preserves Waves 1–8 (`T001`–`T023`) and `OWNER-F01`–`OWNER-F05` remediation, expands into **Wave 9** (Review Loop Optimization: incremental affected-scope resolution, finding deduplication, delta-only re-review, adaptive termination, ledger consumption optimization), **Wave 10** (Test Execution Optimization: impact-based test selection, deduplication, dependency-aware parallel planning, verification reuse, resource-aware concurrency), **Wave 11** (Agent Execution Quality: automatic continuation/blocker handling, cross-wave scheduling, scope-creep prevention, incremental checkpoint/push, evidence-based completion, stall detection), **Wave 12** (Lightweight Workflow & Handover: XS/S fast path, adaptive workflow selection, cross-agent handover, checkpoint resume, context loading optimization), and **Wave 13** (Matched evaluation, cross-workflow regression, independent cumulative review, exact final verification), and includes **Owner-Authorized Option C (`C1`–`C16`)** durable Review Ledger remediation (deterministic v1 dependency witnesses with Rust `#[path]`/`#[cfg_attr(..., path=...)]`/ancestor `macro_rules!` fail-closed hardening & selective invalidation, progress-aware bounded-reserve `mandatory_v2` capacity transitions removing the fixed 2-transition limit while enforcing the `2 * scope_default` ceiling and deterministic convergence/anti-oscillation guards, backward-compatible `mandatory_v1` archive replay, unified `CapacityDiagnostics`, and zero-spoof v2.9.10 `adaptive_policy_sha256` parity). One cumulative PR (#193); no merge/tag/release or inherited v2.9.10 exception.
 
-**Exit criterion.** Record which changes reduce confusion, rework or recovery failures. Keep previews conditional and require executed evidence for behavioral claims. Defer unsupported integrations.
+**Exit criterion.** Deliver concrete, verified improvements across review/test efficiency, agent execution continuity, lightweight workflows, cross-agent handover, portable installation and hook readiness while preserving host-neutral contracts, zero Cargo dependencies, Rust MSRV 1.75, 14 commands, and static context discipline.
 
-#### v2.9.12 — Agent Autonomy & Workflow Efficiency
+#### v2.9.12 — Advanced Agent Autonomy & Multi-Agent Coordination
 
-Evaluate flexible model routing, adaptive planning depth, worktree lifecycle optimization and representative workflow benchmarks. Use measured independent controls to justify adoption; defer unproven or unnecessary recovery architecture. Preserve stable host-neutral contracts and existing quality gates.
+Proposed future milestone (not implemented in v2.9.11): advanced delegation strategies, multi-agent coordination improvements, higher-level autonomy, flexible model routing, and advanced campaign coordination beyond v2.9.11. Use measured independent controls to justify adoption; preserve host-neutral contracts and existing quality gates.
+
+#### v2.9.13 — B3 Lite & Distribution Profiles
+
+Proposed future milestone (not implemented in v2.9.11): lightweight distribution profiles, Markdown-first adoption, installation profiles, optional native CLI adoption, and profile compatibility assessment.
 
 ### v3.0 Release Candidate → v3.0 Stable
 
@@ -259,4 +264,4 @@ See [`decision-026`](../research/decisions/decision-026-capability-assessment-va
 
 ## Historical Baseline & Decisions
 
-Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.8` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).
+Version history from the `0A`/`0B` baseline and `v2.0` through `v2.9.10` (including `v2.4` **Adaptive Execution & Context Intelligence** per [`decision-022`](../research/decisions/decision-022-v2-4-adaptive-context-intelligence.md), `v2.5`–`v2.8.1` stabilization, and `v2.9` review effectiveness) is preserved in [`CHANGELOG.md`](../CHANGELOG.md), [`../research/decisions/README.md`](../research/decisions/README.md), and [`../research/validation/README.md`](../research/validation/README.md).

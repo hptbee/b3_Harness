@@ -380,7 +380,7 @@ fn update_product_gitignore(
 
     let gi = root.join(".gitignore");
     assert_regular_file_or_missing(&gi, ".gitignore")?;
-    let b3_block = "\n# B3: commit .b3/home and .b3/policy.toml; keep local preferences private\n.b3/pr-feedback/\n.b3/config.toml\n";
+    let b3_block = "\n# B3: commit .b3/policy.toml; keep machine-local pointers and preferences private\n.b3/pr-feedback/\n.b3/config.toml\n.b3/home.local\n";
 
     if !path_exists_or_link(&gi) {
         let mut content = b3_block.trim_start().to_string();
@@ -400,13 +400,14 @@ fn update_product_gitignore(
         .map_err(|e| fail(format!("cannot read {}: {e}", gi.display()), 1))?;
     let has_pr_fb = has_exact_trimmed_line(&text, ".b3/pr-feedback/");
     let has_config = has_exact_trimmed_line(&text, ".b3/config.toml");
+    let has_home_local = has_exact_trimmed_line(&text, ".b3/home.local");
 
     let mut combined = text.clone();
     let mut changed = false;
 
-    let b3_plan = if has_pr_fb && has_config {
+    let b3_plan = if has_pr_fb && has_config && has_home_local {
         "present"
-    } else if has_pr_fb || has_config {
+    } else if has_pr_fb || has_config || has_home_local {
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
         }
@@ -415,6 +416,9 @@ fn update_product_gitignore(
         }
         if !has_config {
             combined.push_str(".b3/config.toml\n");
+        }
+        if !has_home_local {
+            combined.push_str(".b3/home.local\n");
         }
         changed = true;
         "upgraded"
@@ -538,6 +542,7 @@ pub fn run(
     let cursor_commands_dir = cursor_dir.join("commands");
     let command_dest = cursor_commands_dir.join("b3-ship.md");
     let home_dest = product_root.join(".b3").join("home");
+    let home_local_dest = product_root.join(".b3").join("home.local");
     let agents_dest = product_root.join(".agents").join("skills");
     let claude_skills_dest = product_root.join(".claude").join("skills");
     let claude_agents_dest = product_root.join(".claude").join("agents");
@@ -579,6 +584,7 @@ pub fn run(
 
     assert_regular_dir_or_missing(&product_root.join(".b3"), ".b3")?;
     assert_regular_file_or_missing(&home_dest, ".b3/home")?;
+    assert_regular_file_or_missing(&home_local_dest, ".b3/home.local")?;
     assert_regular_file_or_missing(&product_root.join(".gitignore"), ".gitignore")?;
     assert_regular_file_or_missing(&agents_md_dest, "AGENTS.md")?;
     if use_claude {
@@ -594,9 +600,148 @@ pub fn run(
             assert_regular_dir_or_missing(&agents_dest, ".agents/skills")?;
         }
     }
-    let rewrite_home = !home_dest.is_file() || force;
+    let home_is_tracked = if home_dest.is_file() && product_root.join(".git").exists() {
+        let no_env: [(&str, &str); 0] = [];
+        let res = crate::git::run_git(
+            &product_root,
+            &[
+                "--no-optional-locks",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                ".b3/home",
+            ],
+            &no_env,
+            None,
+        )
+        .map_err(|e| {
+            fail(
+                format!(
+                    "ADAPTER_FAIL: cannot verify Git tracking status of .b3/home (failing closed): {}",
+                    e.message
+                ),
+                1,
+            )
+        })?;
+        match res.exit_code {
+            0 => true,
+            1 => false,
+            code => {
+                return Err(fail(
+                    format!(
+                        "ADAPTER_FAIL: git ls-files failed (exit {code}) while checking .b3/home tracking status (failing closed)"
+                    ),
+                    1,
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    let parse_safe_prev_b3_home = |raw: &str| -> Option<PathBuf> {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.len() > 4096
+            || t.chars().any(char::is_control)
+            || crate::fs::has_control_chars(t)
+        {
+            return None;
+        }
+        let p = Path::new(t);
+        if !p.is_absolute()
+            || crate::fs::is_unc_or_network_path(t, p)
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || p.parent().is_none()
+        {
+            return None;
+        }
+        let norm = normalize_path_str(t).ok()?;
+        let norm_p = PathBuf::from(&norm);
+        if norm.is_empty()
+            || crate::fs::is_unc_or_network_path(&norm, &norm_p)
+            || norm_p.parent().is_none()
+            || crate::fs::find_reparse_in_path_hierarchy(&norm_p).is_some()
+        {
+            return None;
+        }
+        Some(norm_p)
+    };
     let mut prev_b3_home: Option<PathBuf> = None;
-    if home_dest.is_file() {
+    let mut legacy_tracked_notice: Option<String> = None;
+    let mut write_local_pointer = false;
+    let mut rewrite_home = !home_dest.is_file() || force;
+
+    if home_is_tracked {
+        let existing_tracked = fs::read_to_string(&home_dest)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let tracked_same = if let Some(prev_p) = parse_safe_prev_b3_home(&existing_tracked) {
+            let norm_ex = normalize_abs_path_str(&prev_p);
+            let norm_req = normalize_abs_path_str(&b3_home);
+            prev_b3_home = Some(prev_p);
+            paths_equal_fs(&norm_ex, &norm_req, cfg!(windows))
+        } else {
+            false
+        };
+        if !tracked_same {
+            // F05: Never dirty a Git-tracked legacy .b3/home pointer across checkouts.
+            // Write the machine-local path to untracked .b3/home.local and emit migration guidance.
+            write_local_pointer = true;
+            rewrite_home = false;
+            let safe_tracked = crate::fs::sanitize_pointer_diag(&existing_tracked);
+            legacy_tracked_notice = Some(format!(
+                "LEGACY_POINTER_NOTICE: tracked .b3/home points to '{safe_tracked}'; using untracked .b3/home.local for this checkout (Git index and tracked .b3/home untouched). To untrack legacy pointer: git rm --cached .b3/home"
+            ));
+        } else {
+            // Tracked .b3/home already matches requested B3_HOME; never rewrite tracked file.
+            rewrite_home = false;
+        }
+    }
+
+    if write_local_pointer || home_local_dest.is_file() {
+        // Post-migration (`.b3/home.local` exists without `.b3/home`): never resurrect `.b3/home`.
+        rewrite_home = false;
+        if home_local_dest.is_file() {
+            let existing_local = fs::read_to_string(&home_local_dest)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if existing_local.is_empty() {
+                if !force {
+                    return Err(fail(
+                        format!(
+                            "refusing to overwrite empty or invalid {}. Pass --force to update",
+                            home_local_dest.display()
+                        ),
+                        1,
+                    ));
+                }
+                write_local_pointer = true;
+            } else {
+                let same_local = if let Some(prev_p) = parse_safe_prev_b3_home(&existing_local) {
+                    let norm_ex = normalize_abs_path_str(&prev_p);
+                    let norm_req = normalize_abs_path_str(&b3_home);
+                    prev_b3_home = Some(prev_p);
+                    paths_equal_fs(&norm_ex, &norm_req, cfg!(windows))
+                } else {
+                    false
+                };
+                if !same_local && !force {
+                    let safe_local = crate::fs::sanitize_pointer_diag(&existing_local);
+                    return Err(fail(
+                        format!(
+                            "refusing to overwrite {} (points to {safe_local}, requested {b3_home_str}). Pass --force to update",
+                            home_local_dest.display()
+                        ),
+                        1,
+                    ));
+                }
+                write_local_pointer = !same_local && force;
+            }
+        }
+    } else if home_dest.is_file() {
         let existing_home = fs::read_to_string(&home_dest)
             .ok()
             .map(|s| s.trim().to_string())
@@ -612,26 +757,19 @@ pub fn run(
                 ));
             }
         } else {
-            let looks_abs = existing_home.starts_with('/')
-                || existing_home.starts_with("\\\\")
-                || (existing_home.len() >= 3
-                    && existing_home.as_bytes()[0].is_ascii_alphabetic()
-                    && existing_home.as_bytes()[1] == b':'
-                    && matches!(existing_home.as_bytes()[2], b'\\' | b'/'));
-            let same_home = if looks_abs {
-                let norm_ex = normalize_path_str(&existing_home).unwrap_or_default();
+            let same_home = if let Some(prev_p) = parse_safe_prev_b3_home(&existing_home) {
+                let norm_ex = normalize_abs_path_str(&prev_p);
                 let norm_req = normalize_abs_path_str(&b3_home);
-                if !norm_ex.is_empty() {
-                    prev_b3_home = Some(PathBuf::from(&norm_ex));
-                }
-                !norm_ex.is_empty() && paths_equal_fs(&norm_ex, &norm_req, cfg!(windows))
+                prev_b3_home = Some(prev_p);
+                paths_equal_fs(&norm_ex, &norm_req, cfg!(windows))
             } else {
                 false
             };
             if !same_home && !force {
+                let safe_home = crate::fs::sanitize_pointer_diag(&existing_home);
                 return Err(fail(
                     format!(
-                        "refusing to overwrite {} (points to {existing_home}, requested {b3_home_str}). Pass --force to update",
+                        "refusing to overwrite {} (points to {safe_home}, requested {b3_home_str}). Pass --force to update",
                         home_dest.display()
                     ),
                     1,
@@ -784,10 +922,18 @@ pub fn run(
     }
     let should_write_cursor_readme =
         use_cursor && cursor_readme_template.is_file() && (force || !cursor_readme_dest.is_file());
+    if let Some(ref notice) = legacy_tracked_notice {
+        out.push(notice.clone());
+    }
     if dry_run {
+        let ptr_target = if write_local_pointer || home_local_dest.is_file() {
+            &home_local_dest
+        } else {
+            &home_dest
+        };
         out.push(format!(
             "dry-run: write {} = {b3_home_str}",
-            home_dest.display()
+            ptr_target.display()
         ));
         if use_cursor {
             for entry in &command_entries {
@@ -846,7 +992,9 @@ pub fn run(
                 ));
             }
         }
-        out.push("dry-run: gitignore .b3/pr-feedback/ and .b3/config.toml".to_string());
+        out.push(
+            "dry-run: gitignore .b3/pr-feedback/, .b3/config.toml, and .b3/home.local".to_string(),
+        );
         if use_flat_agents_skills {
             out.push("dry-run: gitignore .agents/skills".to_string());
             out.push(format!(
@@ -932,8 +1080,10 @@ pub fn run(
             install_skill_junction(&claude_agents_dest, &b3_agents, &owned_roots, force)?;
         }
     }
-    // Commit .b3/home last so an interrupted relocation retains the previous owned root for retry.
-    if rewrite_home {
+    // Commit pointer last so an interrupted relocation retains the previous owned root for retry.
+    if write_local_pointer {
+        write_atomic_lf(&home_local_dest, &b3_home_str)?;
+    } else if rewrite_home {
         write_atomic_lf(&home_dest, &b3_home_str)?;
     }
 

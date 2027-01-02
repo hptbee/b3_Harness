@@ -628,7 +628,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     target_ref,
                     ignore_dirty_paths,
                 } => {
-                    return guard::scope::run_diff_scope(
+                    return guard::ledger::scope_advisory::run_diff_scope(
                         &repo_root,
                         &base_sha,
                         &prev_sha,
@@ -726,8 +726,10 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     final_review_status,
                     passes_used,
                     force,
+                    idempotent,
+                    proposal_sha256,
                 } => {
-                    return guard::ledger::run(
+                    return guard::ledger::run_with_options(
                         &repo_root,
                         &action,
                         &ledger_path,
@@ -752,6 +754,8 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &final_review_status,
                         passes_used,
                         force,
+                        idempotent,
+                        &proposal_sha256,
                     );
                 }
                 GuardSubcommand::ContextCache {

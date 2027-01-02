@@ -347,6 +347,7 @@ const MANIFEST_EXACT_NAMES: &[&str] = &[
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "yarn.lock",
+    "bun.lock",
     "bun.lockb",
     "packages.lock.json",
     "composer.lock",
@@ -357,6 +358,10 @@ const MANIFEST_EXACT_NAMES: &[&str] = &[
     "biome.jsonc",
     "knip.json",
     "knip.jsonc",
+    "turbo.json",
+    "nx.json",
+    ".babelrc",
+    ".swcrc",
     ".editorconfig",
     "jsconfig.json",
     "go.mod",
@@ -413,6 +418,15 @@ const MANIFEST_GLOB_PATTERNS: &[&str] = &[
     "stylelint.config.*",
     "prettier.config.*",
     ".prettierrc.*",
+    "vitest.config.*",
+    "vitest.workspace.*",
+    "vite.config.*",
+    "jest.config.*",
+    "jest.setup.*",
+    "babel.config.*",
+    ".babelrc.*",
+    "playwright.config.*",
+    "cypress.config.*",
 ];
 
 const MANIFEST_EXTS: &[&str] = &["csproj", "sln"];
@@ -509,6 +523,8 @@ const VERIFY_ENV_KEYS: &[&str] = &[
     "UV_PYTHON",
     "VIRTUAL_ENV",
 ];
+
+const VERIFY_GATE_POLICY_R08: &str = "r08-v1";
 
 fn command_sha256(cmd: &str) -> String {
     sha256_bytes_hex(cmd.as_bytes())
@@ -3804,6 +3820,25 @@ fn test_verify_receipt_inner(
         }
     }
 
+    // R08: Reject stale pre-R08 PASS receipts for multi-command / Jest / discovery / mixed-runner /
+    // multiline test commands that lack `verify_gate_policy=r08-v1` (unless structured required-case
+    // proof already governs the receipt). Single-command non-Jest receipts remain 100% compatible.
+    if parsed_status.is_pass()
+        && parsed_proven_cases.is_none()
+        && required_cases.is_empty()
+        && receipt_command_requires_r08_policy(
+            &kv["command"],
+            kv.get("command_sha256").map(String::as_str),
+            expected_cmd_arg,
+        )
+        && kv.get("verify_gate_policy").map(String::as_str) != Some(VERIFY_GATE_POLICY_R08)
+    {
+        return fail_sum(
+            1,
+            "VERIFY_MISMATCH: pre-R08 receipt lacks multi-command/jest zero-test verification policy; re-run verification".to_string(),
+        );
+    }
+
     let rec_is_all = kv["relevant_paths"].trim() == "ALL" || rel_spec.iter().any(|p| p == ".");
 
     // R2-1: Never allow ignore_dirty_paths to exclude required or proven test case files from
@@ -5500,10 +5535,1070 @@ fn line_has_tool_unavailable(line_lower: &str) -> bool {
 
 const MAX_CAPTURED_LINE_BYTES: usize = 4096;
 
+const MAX_CARGO_RESULT_RECORDS: usize = 4096;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TestExecutionSummary {
+    cargo_summary_lines: u64,
+    cargo_passed: u64,
+    cargo_failed: u64,
+    cargo_ignored: u64,
+    cargo_measured: u64,
+    cargo_filtered_out: u64,
+    cargo_zero_summary_lines: u64,
+    cargo_all_ignored_summary_lines: u64,
+    cargo_results: Vec<(u64, u64)>,
+    cargo_results_overflow: bool,
+    cargo_in_finished_group: bool,
+    cargo_cur_group_binaries: usize,
+    cargo_finished_groups: Vec<usize>,
+    node_block_open: bool,
+    node_cur_passed: u64,
+    node_cur_skipped_or_todo: u64,
+    node_passing_blocks: usize,
+    node_zero_blocks: usize,
+    node_all_ignored_blocks: usize,
+    vitest_passing_summaries: usize,
+    vitest_zero_summaries: usize,
+    vitest_all_ignored_summaries: usize,
+    vitest_no_tests_found: bool,
+    vitest_explicit_zero_exit: bool,
+    jest_passing_summaries: usize,
+    jest_zero_summaries: usize,
+    jest_all_ignored_summaries: usize,
+    jest_no_tests_found: bool,
+    jest_explicit_zero_exit: bool,
+    js_json_passing_summaries: usize,
+    js_json_zero_summaries: usize,
+    js_json_all_ignored_summaries: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DetectedTestRunners {
+    cargo_test_invocations: usize,
+    node_test_invocations: usize,
+    vitest_invocations: usize,
+    vitest_json_invocations: usize,
+    jest_invocations: usize,
+    jest_json_invocations: usize,
+    non_exec_test_invocations: usize,
+    nested_shell_overflow: bool,
+}
+
+impl DetectedTestRunners {
+    fn distinct_runner_count(&self) -> usize {
+        usize::from(self.cargo_test_invocations > 0)
+            + usize::from(self.node_test_invocations > 0)
+            + usize::from(self.vitest_invocations > 0)
+            + usize::from(self.jest_invocations > 0)
+    }
+
+    fn requires_r08_gate_policy(&self) -> bool {
+        self.cargo_test_invocations > 1
+            || self.node_test_invocations > 1
+            || self.vitest_invocations > 1
+            || self.jest_invocations > 0
+            || self.non_exec_test_invocations > 0
+            || self.nested_shell_overflow
+            || self.distinct_runner_count() > 1
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.cargo_test_invocations = self
+            .cargo_test_invocations
+            .saturating_add(other.cargo_test_invocations);
+        self.node_test_invocations = self
+            .node_test_invocations
+            .saturating_add(other.node_test_invocations);
+        self.vitest_invocations = self
+            .vitest_invocations
+            .saturating_add(other.vitest_invocations);
+        self.vitest_json_invocations = self
+            .vitest_json_invocations
+            .saturating_add(other.vitest_json_invocations);
+        self.jest_invocations = self.jest_invocations.saturating_add(other.jest_invocations);
+        self.jest_json_invocations = self
+            .jest_json_invocations
+            .saturating_add(other.jest_json_invocations);
+        self.non_exec_test_invocations = self
+            .non_exec_test_invocations
+            .saturating_add(other.non_exec_test_invocations);
+        self.nested_shell_overflow |= other.nested_shell_overflow;
+    }
+}
+
+fn strip_pkg_version_suffix(raw: &str) -> String {
+    let leaf = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    let base = match leaf.find('@') {
+        Some(pos) if pos > 0 => &leaf[..pos],
+        _ => leaf,
+    };
+    base.to_ascii_lowercase()
+}
+
+fn command_mentions_test_runner_token(cmd: &str) -> bool {
+    cmd.split(|c: char| {
+        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '"' | '\'')
+    })
+    .filter(|s| !s.is_empty())
+    .any(|tok| {
+        let base = strip_pkg_version_suffix(tok);
+        matches!(
+            base.as_str(),
+            "cargo"
+                | "cargo.exe"
+                | "node"
+                | "node.exe"
+                | "vitest"
+                | "vitest.cmd"
+                | "vitest.exe"
+                | "jest"
+                | "jest.cmd"
+                | "jest.exe"
+                | "npx"
+                | "npx.cmd"
+                | "pnpm"
+                | "pnpm.cmd"
+                | "yarn"
+                | "yarn.cmd"
+                | "bunx"
+                | "bunx.cmd"
+                | "bunx.exe"
+                | "npm"
+                | "npm.cmd"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "cmd"
+                | "cmd.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+        )
+    })
+}
+
+fn receipt_command_requires_r08_policy(
+    kv_cmd: &str,
+    kv_cmd_sha: Option<&str>,
+    expected_cmd: &str,
+) -> bool {
+    if detect_test_runners(kv_cmd).requires_r08_gate_policy() {
+        return true;
+    }
+    if !expected_cmd.is_empty()
+        && (detect_test_runners(expected_cmd).requires_r08_gate_policy()
+            || ((expected_cmd.contains('\n') || expected_cmd.contains('\r'))
+                && command_mentions_test_runner_token(expected_cmd)))
+    {
+        return true;
+    }
+    // SEC-R08-1: When `verify_cmd` was multiline (`\n`/`\r`), `kv["command"]` was flattened by
+    // `normalize_single_line_ws` so `command_sha256(kv_cmd) != kv["command_sha256"]`. Fail closed
+    // whenever a flattened receipt command mentions any test runner / shell wrapper token.
+    kv_cmd_sha.is_some_and(|sha| !sha.is_empty() && sha != command_sha256(kv_cmd))
+        && command_mentions_test_runner_token(kv_cmd)
+}
+
+fn strip_ansi_sgr(raw: &str) -> String {
+    if !raw.as_bytes().contains(&0x1b) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(bytes[i] >= 0x40 && bytes[i] <= 0x7e) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Strictly parses a standard Rust `libtest` summary line:
+/// `test result: ok. P passed; F failed; I ignored; M measured; K filtered out; ...`
+fn parse_cargo_test_result_line(line: &str) -> Option<(u64, u64, u64, u64, u64)> {
+    let clean = strip_ansi_sgr(line);
+    let trimmed = clean.trim();
+    let rest = trimmed.strip_prefix("test result: ")?;
+    let body = rest
+        .strip_prefix("ok.")
+        .or_else(|| rest.strip_prefix("FAILED."))?
+        .trim();
+    let mut passed = None;
+    let mut failed = None;
+    let mut ignored = None;
+    let mut measured = None;
+    let mut filtered = None;
+    for seg in body.split(';') {
+        let s = seg.trim();
+        if let Some(n) = s
+            .strip_suffix(" passed")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            passed = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" failed")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            failed = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" ignored")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            ignored = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" measured")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            measured = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" filtered out")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            filtered = Some(n);
+        }
+    }
+    Some((passed?, failed?, ignored?, measured?, filtered?))
+}
+
+fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
+    let pos = line.find(key)?;
+    let num_part = line[pos + key.len()..].trim_start();
+    let digits: String = num_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn observe_test_execution_line(summary: &mut TestExecutionSummary, line: &str) {
+    if let Some((p, f, ig, m, flt)) = parse_cargo_test_result_line(line) {
+        summary.cargo_summary_lines = summary.cargo_summary_lines.saturating_add(1);
+        summary.cargo_passed = summary.cargo_passed.saturating_add(p);
+        summary.cargo_failed = summary.cargo_failed.saturating_add(f);
+        summary.cargo_ignored = summary.cargo_ignored.saturating_add(ig);
+        summary.cargo_measured = summary.cargo_measured.saturating_add(m);
+        summary.cargo_filtered_out = summary.cargo_filtered_out.saturating_add(flt);
+        let active = p.saturating_add(m);
+        if active == 0 {
+            if ig > 0 {
+                summary.cargo_all_ignored_summary_lines =
+                    summary.cargo_all_ignored_summary_lines.saturating_add(1);
+            } else {
+                summary.cargo_zero_summary_lines =
+                    summary.cargo_zero_summary_lines.saturating_add(1);
+            }
+        }
+        if summary.cargo_results.len() < MAX_CARGO_RESULT_RECORDS {
+            summary.cargo_results.push((active, ig));
+        } else {
+            summary.cargo_results_overflow = true;
+        }
+        return;
+    }
+    let clean = strip_ansi_sgr(line);
+    let trimmed = clean.trim();
+    // Cargo stderr invocation boundaries: `Finished ... target(s) in ...` followed by
+    // `Running ...` / `Doc-tests ...` lines (excluding ``Running ` `` from `cargo run`).
+    if trimmed.starts_with("Finished ") && trimmed.contains(" target(s) in ") {
+        if summary.cargo_in_finished_group && summary.cargo_cur_group_binaries > 0 {
+            if summary.cargo_finished_groups.len() < MAX_CARGO_RESULT_RECORDS {
+                summary
+                    .cargo_finished_groups
+                    .push(summary.cargo_cur_group_binaries);
+            } else {
+                summary.cargo_results_overflow = true;
+            }
+        }
+        summary.cargo_in_finished_group = true;
+        summary.cargo_cur_group_binaries = 0;
+        return;
+    }
+    if (trimmed.starts_with("Running ") && !trimmed.starts_with("Running `"))
+        || trimmed.starts_with("Doc-tests ")
+    {
+        if summary.cargo_in_finished_group {
+            summary.cargo_cur_group_binaries = summary.cargo_cur_group_binaries.saturating_add(1);
+        }
+        return;
+    }
+    // Node `node --test` TAP (`# ...`) and Node 20+ spec (`ℹ ...`) per-invocation summary blocks.
+    if let Some(rest) = trimmed
+        .strip_prefix("# ")
+        .or_else(|| trimmed.strip_prefix("ℹ "))
+    {
+        let mut it = rest.split_whitespace();
+        if let (Some(label), Some(num_str), None) = (it.next(), it.next(), it.next()) {
+            if let Ok(n) = num_str.parse::<u64>() {
+                match label {
+                    "tests" => {
+                        if summary.node_block_open {
+                            if summary.node_cur_passed > 0 {
+                                summary.node_passing_blocks =
+                                    summary.node_passing_blocks.saturating_add(1);
+                            } else if summary.node_cur_skipped_or_todo > 0 {
+                                summary.node_all_ignored_blocks =
+                                    summary.node_all_ignored_blocks.saturating_add(1);
+                            } else {
+                                summary.node_zero_blocks =
+                                    summary.node_zero_blocks.saturating_add(1);
+                            }
+                        }
+                        summary.node_block_open = true;
+                        summary.node_cur_passed = 0;
+                        summary.node_cur_skipped_or_todo = 0;
+                    }
+                    "pass" => {
+                        summary.node_block_open = true;
+                        summary.node_cur_passed = summary.node_cur_passed.saturating_add(n);
+                    }
+                    "skipped" | "todo" => {
+                        summary.node_block_open = true;
+                        summary.node_cur_skipped_or_todo =
+                            summary.node_cur_skipped_or_todo.saturating_add(n);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+    // Vitest & Jest explicit zero-test banners.
+    if trimmed.contains("No test files found") {
+        summary.vitest_no_tests_found = true;
+        if trimmed.contains("No test files found, exiting with code 0")
+            || trimmed == "No test files found"
+        {
+            summary.vitest_explicit_zero_exit = true;
+        }
+        return;
+    }
+    if trimmed.contains("No tests found") {
+        summary.jest_no_tests_found = true;
+        if trimmed.contains("No tests found, exiting with code 0")
+            || trimmed.contains("No tests found related to")
+            || trimmed == "No tests found"
+        {
+            summary.jest_explicit_zero_exit = true;
+        }
+        return;
+    }
+    // Jest `--json` and Vitest `--reporter=json` per-invocation summary line.
+    if let Some(passed) = extract_json_u64(trimmed, "\"numPassedTests\":") {
+        let pending = extract_json_u64(trimmed, "\"numPendingTests\":").unwrap_or(0);
+        let todo = extract_json_u64(trimmed, "\"numTodoTests\":").unwrap_or(0);
+        if passed > 0 {
+            summary.js_json_passing_summaries = summary.js_json_passing_summaries.saturating_add(1);
+        } else if pending.saturating_add(todo) > 0 {
+            summary.js_json_all_ignored_summaries =
+                summary.js_json_all_ignored_summaries.saturating_add(1);
+        } else {
+            summary.js_json_zero_summaries = summary.js_json_zero_summaries.saturating_add(1);
+        }
+        return;
+    }
+    // Jest CLI summary line (`Tests:       2 passed, 2 total` / `Tests:       2 skipped, 2 total` / `Tests:       0 total`).
+    if let Some(rest) = trimmed.strip_prefix("Tests:") {
+        let mut saw_metric = false;
+        let mut line_passed = 0u64;
+        let mut line_skipped = 0u64;
+        for seg in rest.split(',') {
+            let tokens: Vec<&str> = seg.split_whitespace().collect();
+            for w in tokens.windows(2) {
+                if let Ok(n) = w[0].parse::<u64>() {
+                    let lbl = w[1].trim_end_matches([',', ';', '.']);
+                    match lbl {
+                        "passed" => {
+                            saw_metric = true;
+                            line_passed = line_passed.saturating_add(n);
+                        }
+                        "skipped" | "pending" | "todo" => {
+                            saw_metric = true;
+                            line_skipped = line_skipped.saturating_add(n);
+                        }
+                        "failed" | "total" => {
+                            saw_metric = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if saw_metric {
+            if line_passed > 0 {
+                summary.jest_passing_summaries = summary.jest_passing_summaries.saturating_add(1);
+            } else if line_skipped > 0 {
+                summary.jest_all_ignored_summaries =
+                    summary.jest_all_ignored_summaries.saturating_add(1);
+            } else {
+                summary.jest_zero_summaries = summary.jest_zero_summaries.saturating_add(1);
+            }
+        }
+        return;
+    }
+    // Vitest CLI summary line (`Tests  2 passed (2)` / `Tests  2 skipped (2)`).
+    if let Some(rest) = trimmed.strip_prefix("Tests ") {
+        if rest.contains("passed") || rest.contains("skipped") || rest.contains("todo") {
+            let mut saw_metric = false;
+            let mut line_passed = 0u64;
+            let mut line_skipped = 0u64;
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            for w in tokens.windows(2) {
+                if let Ok(n) = w[0].parse::<u64>() {
+                    if w[1].starts_with("passed") {
+                        saw_metric = true;
+                        line_passed = line_passed.saturating_add(n);
+                    } else if w[1].starts_with("skipped") || w[1].starts_with("todo") {
+                        saw_metric = true;
+                        line_skipped = line_skipped.saturating_add(n);
+                    }
+                }
+            }
+            if saw_metric {
+                if line_passed > 0 {
+                    summary.vitest_passing_summaries =
+                        summary.vitest_passing_summaries.saturating_add(1);
+                } else if line_skipped > 0 {
+                    summary.vitest_all_ignored_summaries =
+                        summary.vitest_all_ignored_summaries.saturating_add(1);
+                } else {
+                    summary.vitest_zero_summaries = summary.vitest_zero_summaries.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Conservatively classifies which known test runners a verification command invokes across ALL
+/// command segments (R03, fixing compound-command masking and wrapper/flag/shell-c bypasses).
+fn detect_test_runners(verify_cmd: &str) -> DetectedTestRunners {
+    detect_test_runners_depth(verify_cmd, 0)
+}
+
+fn detect_test_runners_depth(verify_cmd: &str, depth: u8) -> DetectedTestRunners {
+    let mut found = DetectedTestRunners::default();
+    if depth > 2 {
+        // SEC-R08-2: Fail closed on deeply nested shell wrappers instead of silently ignoring.
+        found.nested_shell_overflow = true;
+        return found;
+    }
+    // Split on shell command separators outside quotes.
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = verify_cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                cur_tok.push(chars[i]);
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                i += 1;
+            }
+            ';' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                i += 1;
+            }
+            '&' | '|' => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                if i + 1 < chars.len() && chars[i + 1] == ch {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                i += 1;
+            }
+            _ => {
+                cur_tok.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if !cur_tok.is_empty() {
+        cur_seg.push(cur_tok);
+    }
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+
+    for seg in segments {
+        let mut idx = 0;
+        while idx < seg.len() {
+            let t = &seg[idx];
+            if t == "env" {
+                idx += 1;
+                while idx < seg.len() {
+                    let f = seg[idx].as_str();
+                    if f == "--" {
+                        idx += 1;
+                        break;
+                    } else if matches!(f, "-i" | "-0" | "--ignore-environment")
+                        || (f.starts_with("-u") && f.len() > 2)
+                        || (f.starts_with("-C") && f.len() > 2)
+                        || f.starts_with("--unset=")
+                        || f.starts_with("--chdir=")
+                    {
+                        idx += 1;
+                    } else if matches!(f, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx += 2;
+                    } else if f.contains('=') && !f.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else if matches!(
+                t.as_str(),
+                "exec" | "command" | "if" | "then" | "elif" | "else" | "do" | "!"
+            ) {
+                idx += 1;
+            } else if t == "time" {
+                idx += 1;
+                if idx < seg.len() && seg[idx] == "-p" {
+                    idx += 1;
+                }
+            } else if t == "timeout" {
+                idx += 1;
+                while idx < seg.len() && seg[idx].starts_with('-') {
+                    if matches!(seg[idx].as_str(), "-k" | "-s" | "--signal" | "--kill-after") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if idx < seg.len() {
+                    idx += 1; // skip duration token
+                }
+            } else if t.contains('=') && !t.starts_with('-') {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx >= seg.len() {
+            continue;
+        }
+        let exe_leaf = Path::new(&seg[idx])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&seg[idx])
+            .to_ascii_lowercase();
+        let rest = &seg[idx + 1..];
+        // R03-2 & SEC-R08-2: unwrap shell command-string wrappers (`sh -c`, `bash -lc`, `bash -ec`,
+        // `sh -xc`, `bash -elc`, `cmd /c`, `pwsh -c`, `powershell -Command`).
+        if matches!(
+            exe_leaf.as_str(),
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "cmd"
+                | "cmd.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+        ) {
+            let is_unix_sh = matches!(exe_leaf.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash");
+            let is_cmd_exe = matches!(exe_leaf.as_str(), "cmd" | "cmd.exe");
+            let mut k = 0;
+            while k < rest.len() {
+                let fl = rest[k].to_ascii_lowercase();
+                let is_cmd_flag = if is_unix_sh {
+                    fl == "-c"
+                        || (fl.starts_with('-')
+                            && !fl.starts_with("--")
+                            && fl.len() > 1
+                            && fl[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                            && fl[1..].contains('c'))
+                } else if is_cmd_exe {
+                    fl == "/c"
+                } else {
+                    matches!(fl.as_str(), "-c" | "-command")
+                };
+                if is_cmd_flag && k + 1 < rest.len() {
+                    let inner = rest[k + 1..].join(" ");
+                    let sub = detect_test_runners_depth(&inner, depth + 1);
+                    found.merge_from(sub);
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        if exe_leaf == "cargo" || exe_leaf == "cargo.exe" {
+            let mut j = 0;
+            if j < rest.len() && rest[j].starts_with('+') {
+                j += 1;
+            }
+            while j < rest.len() {
+                let flag = rest[j].as_str();
+                if matches!(
+                    flag,
+                    "--offline" | "--locked" | "--frozen" | "--quiet" | "--verbose"
+                ) || (flag.starts_with('-')
+                    && !flag.starts_with("--")
+                    && flag.len() > 1
+                    && flag[1..].bytes().all(|b| b == b'q' || b == b'v'))
+                {
+                    j += 1;
+                } else if matches!(
+                    flag,
+                    "--color" | "--manifest-path" | "--target-dir" | "--config" | "-Z" | "-C"
+                ) {
+                    j += 2;
+                } else if flag.starts_with("--color=")
+                    || flag.starts_with("--manifest-path=")
+                    || flag.starts_with("--target-dir=")
+                    || flag.starts_with("--config=")
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < rest.len() && matches!(rest[j].as_str(), "test" | "t") {
+                found.cargo_test_invocations = found.cargo_test_invocations.saturating_add(1);
+                let sub_args = &rest[j + 1..];
+                let (cargo_args, libtest_args) = match sub_args.iter().position(|a| a == "--") {
+                    Some(pos) => (&sub_args[..pos], &sub_args[pos + 1..]),
+                    None => (sub_args, &[][..]),
+                };
+                if cargo_args.iter().any(|a| a == "--no-run")
+                    || libtest_args.iter().any(|a| a == "--list")
+                {
+                    found.non_exec_test_invocations =
+                        found.non_exec_test_invocations.saturating_add(1);
+                }
+            }
+        } else if exe_leaf == "node" || exe_leaf == "node.exe" {
+            let before_dd = match rest.iter().position(|a| a == "--") {
+                Some(pos) => &rest[..pos],
+                None => rest,
+            };
+            if before_dd.iter().any(|a| a == "--test")
+                && !before_dd
+                    .iter()
+                    .any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-v")
+            {
+                found.node_test_invocations = found.node_test_invocations.saturating_add(1);
+            }
+        } else if matches!(
+            exe_leaf.as_str(),
+            "vitest"
+                | "vitest.cmd"
+                | "vitest.exe"
+                | "jest"
+                | "jest.cmd"
+                | "jest.exe"
+                | "npx"
+                | "npx.cmd"
+                | "pnpm"
+                | "pnpm.cmd"
+                | "yarn"
+                | "yarn.cmd"
+                | "bunx"
+                | "bunx.cmd"
+                | "bunx.exe"
+                | "npm"
+                | "npm.cmd"
+        ) {
+            let (runner_leaf, runner_args): (String, &[String]) = if matches!(
+                exe_leaf.as_str(),
+                "vitest" | "vitest.cmd" | "vitest.exe" | "jest" | "jest.cmd" | "jest.exe"
+            ) {
+                (exe_leaf.clone(), rest)
+            } else {
+                // Package-runner invocation: skip known wrapper flags, recurse on `npx`/`npm exec`
+                // `-c`/`--call`, strip `@version` suffixes, and inspect ONLY the first command token.
+                let mut p = 0usize;
+                if exe_leaf == "npm" || exe_leaf == "npm.cmd" {
+                    // SEC-R08-3: skip leading npm flags (`-s`, `--prefix <dir>`, `--workspace <ws>`)
+                    // before matching `exec` / `x`.
+                    while p < rest.len() {
+                        let f = rest[p].as_str();
+                        if matches!(f, "--prefix" | "--workspace" | "-w" | "-C" | "--userconfig") {
+                            p += 2;
+                        } else if f.starts_with('-') {
+                            p += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if p < rest.len() && matches!(rest[p].as_str(), "exec" | "x") {
+                        p += 1;
+                    } else {
+                        continue;
+                    }
+                }
+                let mut call_cmd: Option<String> = None;
+                while p < rest.len() {
+                    let f = rest[p].as_str();
+                    if f == "--" {
+                        p += 1;
+                        break;
+                    } else if matches!(f, "-c" | "--call") && p + 1 < rest.len() {
+                        call_cmd = Some(rest[p + 1].clone());
+                        p += 2;
+                        break;
+                    } else if let Some(val) = f.strip_prefix("--call=") {
+                        call_cmd = Some(val.to_string());
+                        p += 1;
+                        break;
+                    } else if matches!(
+                        f,
+                        "-y" | "--yes"
+                            | "--no-install"
+                            | "--no"
+                            | "-q"
+                            | "--quiet"
+                            | "-s"
+                            | "--silent"
+                            | "exec"
+                            | "dlx"
+                    ) || f.starts_with("--filter=")
+                        || f.starts_with("--dir=")
+                        || f.starts_with("--cwd=")
+                        || f.starts_with("--package=")
+                        || f.starts_with("--prefix=")
+                        || f.starts_with("--workspace=")
+                    {
+                        p += 1;
+                    } else if matches!(
+                        f,
+                        "--filter"
+                            | "-C"
+                            | "--dir"
+                            | "--cwd"
+                            | "-p"
+                            | "--package"
+                            | "--prefix"
+                            | "--workspace"
+                            | "-w"
+                    ) {
+                        p += 2;
+                    } else if f.starts_with('-') {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(inner) = call_cmd {
+                    let sub = detect_test_runners_depth(&inner, depth + 1);
+                    found.merge_from(sub);
+                    continue;
+                }
+                if p >= rest.len() {
+                    continue;
+                }
+                (strip_pkg_version_suffix(&rest[p]), &rest[p + 1..])
+            };
+
+            let before_dd = match runner_args.iter().position(|a| a == "--") {
+                Some(pos) => &runner_args[..pos],
+                None => runner_args,
+            };
+            let is_help_or_ver = before_dd
+                .iter()
+                .any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-v");
+            if is_help_or_ver {
+                continue;
+            }
+            if matches!(runner_leaf.as_str(), "vitest" | "vitest.cmd" | "vitest.exe") {
+                found.vitest_invocations = found.vitest_invocations.saturating_add(1);
+                let mut has_json_rep = false;
+                let mut has_text_rep = false;
+                let mut r_idx = 0usize;
+                while r_idx < before_dd.len() {
+                    let a = before_dd[r_idx].as_str();
+                    if let Some(val) = a.strip_prefix("--reporter=") {
+                        if val.eq_ignore_ascii_case("json") {
+                            has_json_rep = true;
+                        } else {
+                            has_text_rep = true;
+                        }
+                    } else if a == "--reporter" && r_idx + 1 < before_dd.len() {
+                        if before_dd[r_idx + 1].eq_ignore_ascii_case("json") {
+                            has_json_rep = true;
+                        } else {
+                            has_text_rep = true;
+                        }
+                        r_idx += 1;
+                    }
+                    r_idx += 1;
+                }
+                if has_json_rep && !has_text_rep {
+                    found.vitest_json_invocations = found.vitest_json_invocations.saturating_add(1);
+                }
+                if before_dd
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|a| a == "list")
+                {
+                    found.non_exec_test_invocations =
+                        found.non_exec_test_invocations.saturating_add(1);
+                }
+            } else if matches!(runner_leaf.as_str(), "jest" | "jest.cmd" | "jest.exe") {
+                found.jest_invocations = found.jest_invocations.saturating_add(1);
+                if before_dd.iter().any(|a| a == "--json") {
+                    found.jest_json_invocations = found.jest_json_invocations.saturating_add(1);
+                }
+                if before_dd
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--listTests" | "--list-tests" | "--showConfig"))
+                {
+                    found.non_exec_test_invocations =
+                        found.non_exec_test_invocations.saturating_add(1);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Fail-closed check rejecting zero-executed / all-ignored / multi-command-masked test-runner
+/// passes (R03 + R08). Preserves single-invocation multi-binary Cargo runs and non-test commands.
+fn check_zero_test_execution(
+    verify_cmd: &str,
+    exec: &TestExecutionSummary,
+) -> Option<&'static str> {
+    let runners = detect_test_runners(verify_cmd);
+    if runners.non_exec_test_invocations > 0 || runners.nested_shell_overflow {
+        return Some("no_test_results_observed");
+    }
+
+    // 1. Cargo (single invocation preserves multi-binary aggregate; multi-invocation enforces
+    //    per-invocation proof via Finished/Running groups with fail-closed fallback).
+    if runners.cargo_test_invocations <= 1 {
+        if exec.cargo_summary_lines > 0 {
+            if exec.cargo_passed == 0 && exec.cargo_measured == 0 {
+                return Some(if exec.cargo_ignored > 0 {
+                    "all_tests_ignored"
+                } else {
+                    "zero_tests_executed"
+                });
+            }
+        } else if runners.cargo_test_invocations == 1 {
+            return Some("no_test_results_observed");
+        }
+    } else {
+        if exec.cargo_summary_lines < runners.cargo_test_invocations as u64 {
+            return Some("no_test_results_observed");
+        }
+        let mut groups = exec.cargo_finished_groups.clone();
+        if exec.cargo_in_finished_group && exec.cargo_cur_group_binaries > 0 {
+            groups.push(exec.cargo_cur_group_binaries);
+        }
+        let exact_bijection = !exec.cargo_results_overflow
+            && groups.len() == runners.cargo_test_invocations
+            && groups.iter().sum::<usize>() == exec.cargo_results.len();
+        if exact_bijection {
+            let mut offset = 0usize;
+            for count in groups {
+                let slice = &exec.cargo_results[offset..offset + count];
+                offset += count;
+                let grp_active: u64 = slice.iter().map(|(a, _)| *a).sum();
+                let grp_ignored: u64 = slice.iter().map(|(_, ig)| *ig).sum();
+                if grp_active == 0 {
+                    return Some(if grp_ignored > 0 {
+                        "all_tests_ignored"
+                    } else {
+                        "zero_tests_executed"
+                    });
+                }
+            }
+        } else {
+            // Fail-closed when stderr invocation boundaries are unavailable (e.g. `-q`):
+            // every observed `test result:` line must execute >0 tests.
+            if exec.cargo_zero_summary_lines > 0 {
+                return Some("zero_tests_executed");
+            }
+            if exec.cargo_all_ignored_summary_lines > 0 {
+                return Some("all_tests_ignored");
+            }
+        }
+    }
+
+    // 2. Node `--test` (per-invocation summary block accounting).
+    let (node_passing, node_zero, node_all_ignored) = {
+        let mut p = exec.node_passing_blocks;
+        let mut z = exec.node_zero_blocks;
+        let mut ig = exec.node_all_ignored_blocks;
+        if exec.node_block_open {
+            if exec.node_cur_passed > 0 {
+                p = p.saturating_add(1);
+            } else if exec.node_cur_skipped_or_todo > 0 {
+                ig = ig.saturating_add(1);
+            } else {
+                z = z.saturating_add(1);
+            }
+        }
+        (p, z, ig)
+    };
+    let node_total_blocks = node_passing + node_zero + node_all_ignored;
+    if node_zero > 0 {
+        return Some("zero_tests_executed");
+    }
+    if node_all_ignored > 0 {
+        return Some("all_tests_ignored");
+    }
+    if node_passing < runners.node_test_invocations {
+        return Some("no_test_results_observed");
+    }
+
+    // 3. Vitest & Jest (per-invocation CLI + JSON summary + explicit zero-exit accounting).
+    if runners.vitest_invocations > 0 && exec.vitest_explicit_zero_exit {
+        return Some("zero_tests_executed");
+    }
+    if runners.jest_invocations > 0 && exec.jest_explicit_zero_exit {
+        return Some("zero_tests_executed");
+    }
+    if exec.vitest_zero_summaries > 0 || exec.jest_zero_summaries > 0 {
+        return Some("zero_tests_executed");
+    }
+    if exec.vitest_all_ignored_summaries > 0 || exec.jest_all_ignored_summaries > 0 {
+        return Some("all_tests_ignored");
+    }
+    if runners.vitest_invocations > 0
+        || runners.jest_invocations > 0
+        || (exec.cargo_summary_lines == 0 && node_total_blocks == 0)
+    {
+        if exec.js_json_zero_summaries > 0 {
+            return Some("zero_tests_executed");
+        }
+        if exec.js_json_all_ignored_summaries > 0 {
+            return Some("all_tests_ignored");
+        }
+    }
+    // SEC-R08-4 & F-R08-2: Attribute JSON vs CLI summaries strictly per runner invocation mode so
+    // a single `--json` run emitting both CLI + JSON cannot double-count or cover another runner.
+    let vitest_cli_needed = runners
+        .vitest_invocations
+        .saturating_sub(runners.vitest_json_invocations);
+    let jest_cli_needed = runners
+        .jest_invocations
+        .saturating_sub(runners.jest_json_invocations);
+    let total_json_needed = runners
+        .vitest_json_invocations
+        .saturating_add(runners.jest_json_invocations);
+    if exec.js_json_passing_summaries < total_json_needed {
+        if (runners.vitest_json_invocations > 0 && exec.vitest_no_tests_found)
+            || (runners.jest_json_invocations > 0 && exec.jest_no_tests_found)
+        {
+            return Some("zero_tests_executed");
+        }
+        return Some("no_test_results_observed");
+    }
+    if exec.vitest_passing_summaries < vitest_cli_needed {
+        return Some(if exec.vitest_no_tests_found {
+            "zero_tests_executed"
+        } else {
+            "no_test_results_observed"
+        });
+    }
+    if jest_cli_needed > 0 {
+        // Real `jest --json` emits both a CLI stderr summary and a JSON stdout summary, so when
+        // mixing `--json` and non-JSON Jest invocations, require CLI summaries for every Jest
+        // invocation rather than letting `--json`'s stderr line cover the non-JSON invocation.
+        let required_jest_cli = if runners.jest_json_invocations > 0 {
+            runners.jest_invocations
+        } else {
+            jest_cli_needed
+        };
+        if exec.jest_passing_summaries < required_jest_cli {
+            return Some(if exec.jest_no_tests_found {
+                "zero_tests_executed"
+            } else {
+                "no_test_results_observed"
+            });
+        }
+    }
+    // Undetected wrapper fallback (e.g. `npm test` or simulated output with no detected runner).
+    if runners.vitest_invocations == 0
+        && runners.jest_invocations == 0
+        && (exec.vitest_no_tests_found || exec.jest_no_tests_found)
+        && exec.cargo_passed == 0
+        && exec.cargo_measured == 0
+        && node_passing == 0
+        && exec.vitest_passing_summaries == 0
+        && exec.jest_passing_summaries == 0
+        && exec.js_json_passing_summaries == 0
+    {
+        return Some("zero_tests_executed");
+    }
+    None
+}
+
 struct CapturedStreamSummary {
     raw_bytes: usize,
     total_lines: usize,
     tool_unavailable: bool,
+    test_exec: TestExecutionSummary,
     small_lines: Option<Vec<String>>,
     large_head: Vec<(bool, bool, String)>,
     large_diags: Vec<(usize, bool, String)>,
@@ -5857,6 +6952,8 @@ fn summarize_captured_streams(
     let mut total_lines = 0usize;
     let mut in_pem = false;
     let mut tool_unavailable = !timed_out && cmd_exit == 127;
+    let mut test_exec = TestExecutionSummary::default();
+    let collect_test_exec = !timed_out && cmd_exit == 0;
 
     let check_marker = !timed_out && cmd_exit != 0 && cmd_exit != 127;
     scan_bounded_stream_lines(out_buf, out_file, err_buf, err_file, |line, flags| {
@@ -5884,6 +6981,9 @@ fn summarize_captured_streams(
             in_pem
         };
 
+        if !pem_redacted && collect_test_exec {
+            observe_test_execution_line(&mut test_exec, line);
+        }
         if !pem_redacted
             && check_marker
             && !tool_unavailable
@@ -5948,6 +7048,7 @@ fn summarize_captured_streams(
         raw_bytes,
         total_lines,
         tool_unavailable,
+        test_exec,
         small_lines: small,
         large_head: head,
         large_diags: diags,
@@ -6120,6 +7221,11 @@ fn prefilter_reuse_candidate(
             parse_and_verify_proven_cases_field(get("proven_cases"), get("proven_cases_sha256"))
                 .ok()?;
         receipt_proves_all_required_cases(&proven, required_cases).ok()?;
+    } else if get("proven_cases").is_empty()
+        && receipt_command_requires_r08_policy(get("command"), Some(cmd_sha), "")
+        && get("verify_gate_policy") != VERIFY_GATE_POLICY_R08
+    {
+        return None;
     }
     let rec_is_all =
         rel_paths == "ALL" || split_canonical_path_csv(rel_paths).iter().any(|p| p == ".");
@@ -8939,6 +10045,10 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             receipt_fields.push(format!("proven_cases={pc}"));
                             receipt_fields.push(format!("proven_cases_sha256={psha}"));
                         }
+                        if let Some(policy) = kv.get("verify_gate_policy").filter(|s| !s.is_empty())
+                        {
+                            receipt_fields.push(format!("verify_gate_policy={policy}"));
+                        }
                         if emit_v2_identity {
                             if restamp_fresh_in_place {
                                 // IA-27: In-place metadata restamp on a fresh receipt (e.g. unrelated
@@ -9506,6 +10616,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             ));
             ("UNPROVEN", Some("case_unproven"))
         }
+    } else if let Some(reason) = check_zero_test_execution(verify_cmd, &summary.test_exec) {
+        unproven_reason = Some(reason.to_string());
+        ("UNPROVEN", Some("case_unproven"))
     } else {
         ("PASS", None)
     };
@@ -9638,6 +10751,14 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
         ]);
         if let Some(ref lsha) = fresh_log_sha {
             receipt_fields.push(format!("log_sha256={lsha}"));
+        }
+        if status_val == "PASS"
+            && proven_cases_meta.is_none()
+            && (detect_test_runners(verify_cmd).requires_r08_gate_policy()
+                || (cmd_sha != command_sha256(&single_cmd)
+                    && command_mentions_test_runner_token(&single_cmd)))
+        {
+            receipt_fields.push(format!("verify_gate_policy={VERIFY_GATE_POLICY_R08}"));
         }
         if emit_v2_identity {
             append_v2_receipt_identity_fields(
@@ -16314,5 +17435,567 @@ mod tests {
                 && t1_cross.contains("origin_attempt_id=T001#1\n"),
             "cross-attempt same-path reuse must bind attempt_id=T001#2 and origin_attempt_id=T001#1:\n{t1_cross}"
         );
+    }
+
+    #[test]
+    fn v2911_r03_zero_test_detection_matrix() {
+        use super::{
+            check_zero_test_execution, is_dependency_or_config_manifest,
+            observe_test_execution_line, TestExecutionSummary,
+        };
+        // A. Valid filter, executed > 0 -> PASS (None)
+        let mut s_ok = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_ok,
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.05s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib v2911_", &s_ok),
+            None
+        );
+
+        // B. Invalid filter, executed = 0, RC 0 -> UNPROVEN(zero_tests_executed)
+        let mut s_zero = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_zero,
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s",
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "cargo test --offline --locked --test guard_security_and_behavior v2911_w9_",
+                &s_zero
+            ),
+            Some("zero_tests_executed")
+        );
+
+        // D. All selected tests ignored -> UNPROVEN(all_tests_ignored)
+        let mut s_ign = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_ign,
+            "\x1b[32mtest result: ok.\x1b[0m 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --test foo ignored_only", &s_ign),
+            Some("all_tests_ignored")
+        );
+
+        // G. Test listing (-- --list) or --no-run emits 0 summary lines -> UNPROVEN(no_test_results_observed)
+        let s_empty = TestExecutionSummary::default();
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib -- --list", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo +1.75.0 test --no-run", &s_empty),
+            Some("no_test_results_observed")
+        );
+
+        // J. Valid non-test commands must NOT be rejected
+        for non_test in [
+            "cargo fmt --all -- --check",
+            "cargo clippy --offline --locked --all-targets -- -D warnings",
+            "git diff --check",
+            "b3 context measure --strict",
+            "b3 guard plan-check --plan-path research/validation/v2-9-11-master-plan.md",
+            "echo \"cargo test\"",
+        ] {
+            assert_eq!(
+                check_zero_test_execution(non_test, &s_empty),
+                None,
+                "non-test command falsely rejected: {non_test}"
+            );
+        }
+
+        // K/L. Multi-binary Cargo execution: 0-test main.rs + >0 lib/integration -> PASS (None)
+        let mut s_multi = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_multi,
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        );
+        observe_test_execution_line(
+            &mut s_multi,
+            "test result: ok. 263 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked", &s_multi),
+            None
+        );
+
+        // M. Vitest zero-test pass (--passWithNoTests) -> UNPROVEN(zero_tests_executed)
+        let mut s_vitest = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_vitest, "No test files found, exiting with code 0");
+        assert_eq!(
+            check_zero_test_execution("npx vitest run --passWithNoTests nonexistent", &s_vitest),
+            Some("zero_tests_executed")
+        );
+
+        // N. Node --test zero-test / all-skipped (both TAP `#` and spec `ℹ`) -> UNPROVEN
+        let mut s_node_zero = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_node_zero, "ℹ tests 0");
+        observe_test_execution_line(&mut s_node_zero, "ℹ pass 0");
+        assert_eq!(
+            check_zero_test_execution("node --test empty.test.mjs", &s_node_zero),
+            Some("zero_tests_executed")
+        );
+        let mut s_node_skip = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_node_skip, "# tests 2");
+        observe_test_execution_line(&mut s_node_skip, "# pass 0");
+        observe_test_execution_line(&mut s_node_skip, "# skipped 2");
+        assert_eq!(
+            check_zero_test_execution("node --test skipped.test.mjs", &s_node_skip),
+            Some("all_tests_ignored")
+        );
+
+        // Compound & shell-wrapper bypass controls (R03-2)
+        assert_eq!(
+            check_zero_test_execution("node --test a.test.mjs && cargo test -- --list", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("{ cargo test --no-run; }", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("env -- cargo test --no-run", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("sh -c \"cargo test --no-run\"", &s_empty),
+            Some("no_test_results_observed")
+        );
+        // Passing cargo test printing "No tests found" in test log must NOT false-trigger
+        let mut s_pass_msg = s_ok;
+        observe_test_execution_line(&mut s_pass_msg, "No tests found");
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib v2911_", &s_pass_msg),
+            None
+        );
+
+        // R05 manifest escalation: JS/TS test configs escalate to full
+        for cfg_path in [
+            "vitest.config.ts",
+            "jest.config.js",
+            "vite.config.mts",
+            "playwright.config.ts",
+            "babel.config.cjs",
+            "turbo.json",
+            "bun.lock",
+        ] {
+            assert!(
+                is_dependency_or_config_manifest(cfg_path),
+                "expected manifest escalation for {cfg_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2911_r08_multi_command_and_jest_matrix() {
+        use super::{check_zero_test_execution, observe_test_execution_line, TestExecutionSummary};
+        let feed = |lines: &[&str]| {
+            let mut s = TestExecutionSummary::default();
+            for line in lines {
+                observe_test_execution_line(&mut s, line);
+            }
+            s
+        };
+
+        // Case A: Single Cargo invocation, 2 binaries ([0, 10]) -> PASS.
+        let s_a = feed(&[
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s",
+            "     Running unittests src/main.rs (target/debug/deps/demo)",
+            "     Running unittests src/lib.rs (target/debug/deps/demo)",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline", &s_a),
+            None
+        );
+
+        // Case B & C: Two Cargo invocations where one matches 0 (with & without stderr groups) -> UNPROVEN.
+        let s_b = feed(&[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s",
+            "    Finished `test` profile target(s) in 0.10s",
+            "     Running unittests src/lib.rs (target/debug/deps/demo)",
+            "    Finished `test` profile target(s) in 0.02s",
+            "     Running tests/empty.rs (target/debug/deps/empty)",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test --lib real && cargo test --test empty", &s_b),
+            Some("zero_tests_executed")
+        );
+        let s_c = feed(&[
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s",
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "cargo test -q --test empty && cargo test -q --lib real",
+                &s_c
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_b_ign = feed(&[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test --lib real && cargo test --test ign", &s_b_ign),
+            Some("all_tests_ignored")
+        );
+
+        // Case D: Two Cargo invocations both passing (quiet [10, 5] AND multi-binary [0, 10] + [5] with stderr groups).
+        let s_d1 = feed(&[
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test -q --lib a && cargo test -q --test b", &s_d1),
+            None
+        );
+        let s_d2 = feed(&[
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+            "    Finished `dev` profile target(s) in 0.05s",
+            "    Finished `test` profile target(s) in 0.10s",
+            "     Running unittests src/main.rs (target/debug/deps/a)",
+            "     Running unittests src/lib.rs (target/debug/deps/a)",
+            "    Finished `test` profile target(s) in 0.04s",
+            "     Running unittests src/lib.rs (target/debug/deps/b)",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo clippy && cargo test -p a && cargo test -p b", &s_d2),
+            None
+        );
+        // Same [0, 10, 5] under `-q` (no stderr groups) is ambiguous -> fail closed.
+        let s_d2_q = feed(&[
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test -q -p a && cargo test -q -p b", &s_d2_q),
+            Some("zero_tests_executed")
+        );
+
+        // Case F: Multiple Vitest invocations + path-token safety (`tests/jest` does not trigger Jest).
+        let s_f_bad = feed(&[
+            "Tests  2 passed (2)",
+            "No test files found, exiting with code 0",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest run a.test.ts && npx vitest run --passWithNoTests empty.test.ts",
+                &s_f_bad
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_f_skip = feed(&["Tests  2 passed (2)", "Tests  2 skipped (2)"]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest run a.test.ts && npx vitest run skipped.test.ts",
+                &s_f_skip
+            ),
+            Some("all_tests_ignored")
+        );
+        let s_f_json = feed(&[
+            "{\"numPassedTests\":2,\"numTotalTests\":2}",
+            "{\"numPassedTests\":0,\"numTotalTests\":0}",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest run --reporter=json a.test.ts && npx vitest run --reporter=json empty.test.ts",
+                &s_f_json
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_f_ok = feed(&["Tests  2 passed (2)", "Tests  3 passed (3)"]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest run a.test.ts && npx vitest run b.test.ts",
+                &s_f_ok
+            ),
+            None
+        );
+        let s_f_jest_path = feed(&["Tests  2 passed (2)"]);
+        assert_eq!(
+            check_zero_test_execution("npx vitest run tests/jest/helper.test.ts", &s_f_jest_path),
+            None
+        );
+
+        // Case G: Node --test multi-invocation (spec & TAP).
+        let s_g_bad = feed(&["ℹ tests 2", "ℹ pass 2", "ℹ tests 0", "ℹ pass 0"]);
+        assert_eq!(
+            check_zero_test_execution(
+                "node --test a.test.mjs && node --test empty.test.mjs",
+                &s_g_bad
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_g_rev = feed(&["# tests 0", "# pass 0", "# tests 2", "# pass 2"]);
+        assert_eq!(
+            check_zero_test_execution(
+                "node --test empty.test.mjs && node --test a.test.mjs",
+                &s_g_rev
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_g_skip = feed(&[
+            "# tests 2",
+            "# pass 2",
+            "# tests 2",
+            "# pass 0",
+            "# skipped 2",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "node --test a.test.mjs && node --test skipped.test.mjs",
+                &s_g_skip
+            ),
+            Some("all_tests_ignored")
+        );
+        let s_g_ok = feed(&["ℹ tests 2", "ℹ pass 2", "ℹ tests 1", "ℹ pass 1"]);
+        assert_eq!(
+            check_zero_test_execution("node --test a.test.mjs && node --test b.test.mjs", &s_g_ok),
+            None
+        );
+
+        // Case H: Mixed runners.
+        let s_h_ok = feed(&[
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+            "ℹ tests 2",
+            "ℹ pass 2",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo test real && node --test a.test.mjs", &s_h_ok),
+            None
+        );
+        let s_h_bad_vitest = feed(&[
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+            "No test files found, exiting with code 0",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "cargo test real && npx vitest run --passWithNoTests empty",
+                &s_h_bad_vitest
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_h_bad_jest = feed(&[
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+            "No tests found, exiting with code 0",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "cargo test real && npx jest --passWithNoTests empty",
+                &s_h_bad_jest
+            ),
+            Some("zero_tests_executed")
+        );
+
+        // Case I: Non-test command combined with test command -> PASS.
+        let s_i = feed(&[
+            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("cargo fmt --all -- --check && cargo test real", &s_i),
+            None
+        );
+
+        // Case J: Discovery/compile-only command combined with real execution -> UNPROVEN.
+        assert_eq!(
+            check_zero_test_execution("cargo test -- --list && cargo test real", &s_d1),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --no-run && cargo test real", &s_d1),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("sh -c \"cargo test -- --list && cargo test real\"", &s_d1),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest list && npx vitest run a.test.ts",
+                &s_f_jest_path
+            ),
+            Some("no_test_results_observed")
+        );
+
+        // §6.3 Jest matrix (direct, wrappers, CLI, JSON, zero, all-skipped, discovery, multi).
+        let s_j_ok = feed(&["Tests:       2 passed, 2 total"]);
+        for cmd in [
+            "jest a.test.ts",
+            "npx jest a.test.ts",
+            "pnpm exec jest a.test.ts",
+            "yarn jest a.test.ts",
+            "bunx jest a.test.ts",
+        ] {
+            assert_eq!(check_zero_test_execution(cmd, &s_j_ok), None, "{cmd}");
+        }
+        let s_j_json_ok = feed(&["{\"numPassedTests\":2,\"numTotalTests\":2}"]);
+        assert_eq!(
+            check_zero_test_execution("npx jest --json a.test.ts", &s_j_json_ok),
+            None
+        );
+        let s_j_zero = feed(&["No tests found, exiting with code 0"]);
+        assert_eq!(
+            check_zero_test_execution("npx jest --passWithNoTests empty", &s_j_zero),
+            Some("zero_tests_executed")
+        );
+        let s_j_zero_cli = feed(&["Tests:       0 total"]);
+        assert_eq!(
+            check_zero_test_execution("npx jest empty", &s_j_zero_cli),
+            Some("zero_tests_executed")
+        );
+        let s_j_skip = feed(&["Tests:       2 skipped, 2 total"]);
+        assert_eq!(
+            check_zero_test_execution("npx jest skipped.test.ts", &s_j_skip),
+            Some("all_tests_ignored")
+        );
+        let s_j_json_skip =
+            feed(&["{\"numPassedTests\":0,\"numPendingTests\":2,\"numTotalTests\":2}"]);
+        assert_eq!(
+            check_zero_test_execution("npx jest --json skipped.test.ts", &s_j_json_skip),
+            Some("all_tests_ignored")
+        );
+        assert_eq!(
+            check_zero_test_execution("npx jest --listTests && npx jest a.test.ts", &s_j_ok),
+            Some("no_test_results_observed")
+        );
+        let s_j_multi_bad = feed(&[
+            "Tests:       2 passed, 2 total",
+            "No tests found, exiting with code 0",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx jest a.test.ts && npx jest --passWithNoTests empty",
+                &s_j_multi_bad
+            ),
+            Some("zero_tests_executed")
+        );
+        let s_j_multi_ok = feed(&[
+            "Tests:       2 passed, 2 total",
+            "Tests:       1 passed, 1 total",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("npx jest a.test.ts && npx jest b.test.ts", &s_j_multi_ok),
+            None
+        );
+
+        // F-R08-1: POSIX shell keywords (`if`/`then`/`else`/`do`/`!`/`time`) MUST NOT hide commands.
+        assert_eq!(
+            check_zero_test_execution("if true; then cargo test -- --list; fi", &s_d1),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "if false; then cargo test --lib real && cargo test --test empty; fi",
+                &s_b
+            ),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution("time -p cargo test -- --list", &s_d1),
+            Some("no_test_results_observed")
+        );
+
+        // SEC-R08-2: Combined Unix shell flags (`-ec`, `-xc`, `-elc`) and depth > 2 fail closed.
+        assert_eq!(
+            check_zero_test_execution(
+                "bash -ec \"cargo test --lib real && cargo test --test empty\"",
+                &s_b
+            ),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution("sh -xc \"cargo test -- --list\"", &s_d1),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("sh -c \"sh -c 'sh -c \\\"cargo test real\\\"'\"", &s_i),
+            Some("no_test_results_observed")
+        );
+
+        // SEC-R08-3: `npm <flag> exec`, `npx -c`, and `@version` package runners detected.
+        assert_eq!(
+            check_zero_test_execution("npm -s --prefix web exec jest --passWithNoTests", &s_j_zero),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "npx -c \"jest a.test.ts && jest --passWithNoTests empty\"",
+                &s_j_multi_bad
+            ),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution("npx vitest@3.0.0 run --passWithNoTests empty", &s_f_bad),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution("npx jest@29.7.0 --passWithNoTests empty", &s_j_zero),
+            Some("zero_tests_executed")
+        );
+
+        // SEC-R08-4 & F-R08-2: Jest `--json` CLI+JSON double-counting and cross-runner JSON theft blocked.
+        let s_j_cli_and_json = feed(&[
+            "Tests:       2 passed, 2 total",
+            "{\"numPassedTests\":2,\"numTotalTests\":2}",
+        ]);
+        assert_eq!(
+            check_zero_test_execution("npx jest --json a.test.ts", &s_j_cli_and_json),
+            None
+        );
+        let s_j_only_changed = feed(&[
+            "Tests:       2 passed, 2 total",
+            "{\"numPassedTests\":2,\"numTotalTests\":2}",
+            "No tests found related to files changed since last commit.",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx jest --json a.test.ts && npx jest --onlyChanged",
+                &s_j_only_changed
+            ),
+            Some("zero_tests_executed")
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "npx jest --json a.test.ts && npx jest silent.test.ts",
+                &s_j_cli_and_json
+            ),
+            Some("no_test_results_observed")
+        );
+        let s_v_cli_and_json = feed(&[
+            "Tests  2 passed (2)",
+            "{\"numPassedTests\":2,\"numTotalTests\":2}",
+        ]);
+        assert_eq!(
+            check_zero_test_execution(
+                "npx vitest run --reporter=json a.test.ts && npx jest empty",
+                &s_v_cli_and_json
+            ),
+            Some("no_test_results_observed")
+        );
+
+        // SEC-R08-1: Flattened multiline pre-R08 receipt command requires R08 policy even without expected_cmd.
+        let raw_multi = "cargo test a\ncargo test empty";
+        let flat_multi = super::normalize_single_line_ws(raw_multi);
+        let multi_sha = super::command_sha256(raw_multi);
+        assert!(super::receipt_command_requires_r08_policy(
+            &flat_multi,
+            Some(&multi_sha),
+            ""
+        ));
+        let single_ok = "cargo test --offline --locked";
+        let single_sha = super::command_sha256(single_ok);
+        assert!(!super::receipt_command_requires_r08_policy(
+            single_ok,
+            Some(&single_sha),
+            ""
+        ));
     }
 }

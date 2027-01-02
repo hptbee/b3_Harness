@@ -4,10 +4,10 @@ B3 uses a **host-neutral canonical core** (`rules/`, `skills/`, `commands/`, `ag
 
 ## Release availability
 
-Use the [v2.9.10 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.10) to choose an installation path after publication. The [release workflow](../.github/workflows/release.yml) targets Windows x64, Linux x64, macOS arm64 and macOS x64. Download only an actually published matching asset and its `SHA256SUMS.txt`; use a trusted pinned source build if a matching asset is unavailable. Keep a matching canonical checkout (`B3_HOME`). Verify the intended full release commit from the official release/tag record before provisioning; do not assume a tag alone proves the commit.
+Use the [v2.9.10 release assets](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.10) to choose an installation path. The [release workflow](../.github/workflows/release.yml) published Windows x64, Linux x64, macOS arm64 and macOS x64 assets and `SHA256SUMS.txt` for v2.9.10. Download only an actually published matching asset and its `SHA256SUMS.txt`; use a trusted pinned source build if a matching asset is unavailable. Keep a matching canonical checkout (`B3_HOME`). Verify the intended full release commit from the official release/tag record before provisioning; do not assume a tag alone proves the commit.
 
 - **Windows x64** — from the root of the v2.9.10 checkout, set `$env:B3_HOME = (Get-Location).Path` and run `.\scripts\bootstrap-b3.ps1 -Version v2.9.10`. The [installer](../scripts/bootstrap-b3.ps1) verifies the binary against `SHA256SUMS.txt` and checks its version. Add the directory containing the reported `dest` file to `PATH` and confirm `b3 --version` prints `b3 2.9.10`.
-- **Linux and macOS** — use the source build below. Choose a download only when the release provides your native target. Stop on a failed checksum or version check.
+- **Linux x64 and macOS arm64/x64** — from the matching v2.9.10 checkout, run `bash scripts/bootstrap-b3.sh --version v2.9.10`. Add the reported binary directory to `PATH` and confirm `b3 --version` prints `b3 2.9.10`. Use the pinned source build below for other targets or unavailable assets. Stop on a failed checksum or version check.
 - **Offline** — pre-stage a trusted native build with the matching canonical checkout, or use a [verified offline bundle](#upgrade-rollback-binarycanonical-compatibility--offlineauthenticated-distribution) for the target.
 
 ### Build from source on Linux and macOS
@@ -164,7 +164,7 @@ b3 install product --product-root /path/to/product --host claude
 b3 install product --product-root /path/to/product --host antigravity
 ```
 
-Writes `{product}/.b3/home`, `{product}/AGENTS.md` (when missing), `.b3/pr-feedback/`, and `.b3/config.toml` in `.gitignore` (runtime state lives under `~/.b3/state/<repo-key>/`; track `.b3/home` and `.b3/policy.toml`; supports `--b3-home <dir>`, `--dry-run`, and `--force`). Host specifics:
+Writes gitignored `{product}/.b3/home.local` (resolved ahead of legacy `.b3/home`, leaving any Git-tracked legacy `.b3/home` untouched with `LEGACY_POINTER_NOTICE` migration guidance), `{product}/AGENTS.md` (when missing), and adds `.b3/home.local`, `.b3/pr-feedback/`, and `.b3/config.toml` to `.gitignore` (runtime state lives under `~/.b3/state/<repo-key>/`; track `.b3/policy.toml`; supports `--b3-home <dir>`, `--dry-run`, and `--force`). Host specifics:
 - **cursor:** refuses existing `.agents/skills` or `.claude/skills` (unless `--force`); writes `.cursor/commands/*.md` (refreshed idempotently when unmodified) and `.cursor/README.md`.
 - **codex / antigravity:** writes gitignored flattened `.agents/skills/<name>` (core `skills/` + `adapters/command-skills/`); does not touch `.cursor/`.
 - **claude:** writes thin `CLAUDE.md` (`@AGENTS.md`, when missing), gitignored flattened `.claude/skills/<name>`, and gitignored `.claude/agents` → `{B3_HOME}/agents`; does not touch `.cursor/`.

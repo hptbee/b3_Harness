@@ -360,6 +360,181 @@ fn has_b3_basename(bin: &str) -> bool {
         .is_some_and(|base| base.eq_ignore_ascii_case("b3") || base.eq_ignore_ascii_case("b3.exe"))
 }
 
+/// Extracts the decoded executable token from a JSON hook command string (read-only).
+fn extract_literal_b3_executable(input: &str) -> Option<String> {
+    if input.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(quoted) = input.strip_prefix('"') {
+        let mut decoded = String::new();
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    return (has_b3_basename(&decoded)
+                        && validate_shell_bin_chars(&decoded).is_ok())
+                    .then_some(decoded);
+                }
+                '\\' => decoded.push(chars.next().filter(|&c| shell_bin_escape(c))?),
+                '$' | '`' => return None,
+                _ => decoded.push(ch),
+            }
+        }
+        None
+    } else {
+        let (bin, _) = input.split_at(input.find(' ').unwrap_or(input.len()));
+        (has_b3_basename(bin) && !shell_bin_needs_quotes(bin)).then(|| bin.to_string())
+    }
+}
+
+/// Read-only inspection of a configured hook `b3` executable path without executing it.
+/// Distinguishes structural presence (`READY`) from missing/non-regular/reparse binaries (`NOT_READY`).
+fn inspect_configured_b3_binary(bin: &str) -> (&'static str, String) {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return (
+            "MISSING_BINARY",
+            "configured binary path is empty".to_string(),
+        );
+    }
+    let has_path_sep = trimmed.contains('/')
+        || trimmed.contains('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':');
+    if has_path_sep {
+        let p = Path::new(trimmed);
+        if is_unc_or_network_path(trimmed, p) {
+            return (
+                "UNC_BINARY",
+                format!("configured binary uses disallowed UNC/network path: {trimmed}"),
+            );
+        }
+        match fs::symlink_metadata(p) {
+            Err(_) => (
+                "MISSING_BINARY",
+                format!("configured binary not found at {trimmed}"),
+            ),
+            Ok(meta) => {
+                if crate::fs::is_reparse_or_symlink_meta(&meta) {
+                    (
+                        "REPARSE_BINARY",
+                        format!("configured binary is a symlink/reparse point: {trimmed}"),
+                    )
+                } else if !meta.is_file() {
+                    (
+                        "NOT_REGULAR_FILE",
+                        format!("configured binary is not a regular file: {trimmed}"),
+                    )
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if (meta.permissions().mode() & 0o111) == 0 {
+                            return (
+                                "NOT_EXECUTABLE",
+                                format!("configured binary is not executable: {trimmed}"),
+                            );
+                        }
+                    }
+                    ("READY", format!("configured binary present: {trimmed}"))
+                }
+            }
+        }
+    } else {
+        let is_ready_file = |cand: &Path| -> bool {
+            let Ok(meta) = fs::symlink_metadata(cand) else {
+                return false;
+            };
+            let base_ok = !crate::fs::is_reparse_or_symlink_meta(&meta) && meta.is_file();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                base_ok && (meta.permissions().mode() & 0o111) != 0
+            }
+            #[cfg(not(unix))]
+            {
+                base_ok
+            }
+        };
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let dir_s = dir.to_string_lossy();
+                if dir_s.trim().is_empty() || is_unc_or_network_path(&dir_s, &dir) {
+                    continue;
+                }
+                let cand = dir.join(trimmed);
+                if is_ready_file(&cand) {
+                    return ("READY", format!("binary '{trimmed}' found on PATH"));
+                }
+                #[cfg(windows)]
+                if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+                    let cand_exe = dir.join(format!("{trimmed}.exe"));
+                    if is_ready_file(&cand_exe) {
+                        return ("READY", format!("binary '{trimmed}.exe' found on PATH"));
+                    }
+                }
+            }
+        }
+        (
+            "MISSING_ON_PATH",
+            format!("binary '{trimmed}' not found on PATH"),
+        )
+    }
+}
+
+fn collect_json_configured_bins(host: JsonHost, root: &JsonValue) -> Vec<String> {
+    let mut bins = Vec::new();
+    let Some(container) = root.get(host.container_key()) else {
+        return bins;
+    };
+    for &spec in host.event_specs() {
+        let args = event_args(host, spec);
+        if let Some(arr) = container.get(spec.name).and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(loc) = find_spec_action(item, spec, |cmd| {
+                    literal_b3_args(cmd) == Some(args.as_str())
+                }) {
+                    let cmd_opt = match loc {
+                        ActionLocation::Flat => command(item),
+                        ActionLocation::Child(ci) => item
+                            .get("hooks")
+                            .and_then(JsonValue::as_array)
+                            .and_then(|c| c.get(ci))
+                            .and_then(command),
+                    };
+                    if let Some(cmd) = cmd_opt {
+                        if let Some(bin) = extract_literal_b3_executable(cmd) {
+                            if !bins.contains(&bin) {
+                                bins.push(bin);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bins
+}
+
+fn extract_git_shim_b3_bin(shim: &str) -> Option<String> {
+    for line in shim.lines() {
+        if let Some(rest) = line.strip_prefix("B3_BIN=") {
+            let trimmed = rest.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                return Some(inner.replace("'\\''", "'"));
+            }
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Recognize only the executable token grammar written by the JSON hook formatter.
 fn strip_literal_b3_executable(input: &str) -> Option<&str> {
     if input.chars().any(char::is_control) {
@@ -948,7 +1123,34 @@ fn verify_json_host(
     };
     let missing = verify_json_config_value(host, &parsed);
     if missing.is_empty() {
-        Ok((format!("VERIFY_OK: {prefix} ({})", dest.display()), true))
+        let bins = collect_json_configured_bins(host, &parsed);
+        let mut not_ready: Option<(&'static str, String)> = if bins.is_empty() {
+            Some((
+                "MISSING_BINARY",
+                "no B3 executable path found in hook configuration".to_string(),
+            ))
+        } else {
+            None
+        };
+        for bin in &bins {
+            let (code, detail) = inspect_configured_b3_binary(bin);
+            if code != "READY" {
+                not_ready = Some((code, detail));
+                break;
+            }
+        }
+        let readiness = match not_ready {
+            None => "effective=READY live=NOT_VERIFIED".to_string(),
+            Some((code, detail)) => format!(
+                "effective=NOT_READY({code}: {detail}) live=NOT_VERIFIED; fix: b3 hook install --host {} --scope {} --b3-bin <valid-b3-path>",
+                host.as_str(),
+                scope.as_str()
+            ),
+        };
+        Ok((
+            format!("VERIFY_OK: {prefix} ({}) [{readiness}]", dest.display()),
+            true,
+        ))
     } else {
         Ok((
             format!(
@@ -1427,32 +1629,63 @@ fn verify_git_hooks(repo_root: Option<&Path>) -> Result<(String, bool), B3Error>
         ));
     }
     let mut errors = Vec::new();
+    let mut hook_bins: Vec<(&'static str, Option<String>)> =
+        Vec::with_capacity(GIT_HOOK_NAMES.len());
     for &hook_name in GIT_HOOK_NAMES {
         let hook_path = hooks_dir.join(hook_name);
         if is_reparse_or_symlink(&hook_path) {
             errors.push(format!("{hook_name} is a symlink/reparse point"));
         } else if !hook_path.is_file() {
             errors.push(format!("{hook_name} missing"));
-        } else if !fs::read_to_string(&hook_path)
-            .unwrap_or_default()
-            .contains(GIT_HOOK_MARKER)
-        {
-            errors.push(format!("{hook_name} not B3-managed"));
         } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&hook_path) {
-                    if (meta.permissions().mode() & 0o111) == 0 {
-                        errors.push(format!("{hook_name} not executable"));
+            let shim_raw = fs::read_to_string(&hook_path).unwrap_or_default();
+            if !shim_raw.contains(GIT_HOOK_MARKER) {
+                errors.push(format!("{hook_name} not B3-managed"));
+            } else {
+                hook_bins.push((hook_name, extract_git_shim_b3_bin(&shim_raw)));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(&hook_path) {
+                        if (meta.permissions().mode() & 0o111) == 0 {
+                            errors.push(format!("{hook_name} not executable"));
+                        }
                     }
                 }
             }
         }
     }
     if errors.is_empty() {
+        let mut not_ready: Option<(&'static str, String)> = None;
+        for (hook_name, bin_opt) in &hook_bins {
+            match bin_opt {
+                None => {
+                    not_ready = Some((
+                        "MISSING_BINARY",
+                        format!("{hook_name}: no B3_BIN assignment found in Git hook shim"),
+                    ));
+                    break;
+                }
+                Some(bin) => {
+                    let (code, detail) = inspect_configured_b3_binary(bin);
+                    if code != "READY" {
+                        not_ready = Some((code, format!("{hook_name}: {detail}")));
+                        break;
+                    }
+                }
+            }
+        }
+        let readiness = match not_ready {
+            None => "effective=READY live=NOT_VERIFIED".to_string(),
+            Some((code, detail)) => format!(
+                "effective=NOT_READY({code}: {detail}) live=NOT_VERIFIED; fix: b3 hook install --host git --scope project --b3-bin <valid-b3-path>"
+            ),
+        };
         Ok((
-            format!("VERIFY_OK: git (project) ({})", hooks_dir.display()),
+            format!(
+                "VERIFY_OK: git (project) ({}) [{readiness}]",
+                hooks_dir.display()
+            ),
             true,
         ))
     } else {
