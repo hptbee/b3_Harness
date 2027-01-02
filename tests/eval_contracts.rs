@@ -7532,3 +7532,31 @@ fn v2910_t024_worktree_lifecycle_workflow_contract() {
     }
     assert!(read("CHANGELOG.md").contains("## [Unreleased]"));
 }
+
+#[test]
+fn v2911_r09_t038_evidence_based_completion_contract() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).expect(rel);
+    let feat = read("workflows/feature-implementation.md");
+    assert!(
+        feat.contains("`output_ready`")
+            && feat.contains("`verified`")
+            && feat.contains("`completed`")
+            && feat.contains("blocked tasks never halt independent eligible tasks"),
+        "T038: workflows/feature-implementation.md must separate output_ready vs verified vs completed"
+    );
+    let verify_rule = read("rules/verification.md");
+    assert!(
+        verify_rule.contains("UNKNOWN / INCOMPLETE")
+            && verify_rule
+                .contains("never claim a check passed unless that check was actually executed"),
+        "T038: rules/verification.md must forbid claiming PASS without executed evidence"
+    );
+    let ship_tpl = read("workflows/references/ship-templates.md");
+    assert!(
+        ship_tpl.contains("DISPOSITION")
+            || ship_tpl.contains("VERIFIED")
+            || ship_tpl.contains("BLOCKED"),
+        "T038: workflows/references/ship-templates.md must retain structured status vocabulary"
+    );
+}

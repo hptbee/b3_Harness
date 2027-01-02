@@ -4920,3 +4920,254 @@ fn v299_verification_tiers_preserve_scope_and_equivalent_execution() {
     assert_eq!(rc, 0, "{out}\n{err}");
     assert!(out.contains("VERIFY_VALID:"), "{out}");
 }
+
+#[test]
+fn v2911_r09_t032_verification_reuse_controls_and_negative_proofs() {
+    // T032 / R09: deterministic end-to-end reuse & invalidation coverage closing:
+    // (1) unchanged-input reuse, (2) changed test input with unchanged prod source,
+    // (3) dependency manifest/lockfile invalidation, (4) single nonexistent --reuse-from,
+    // (5) same-tier partial path subset refusal, and (6) TIMEOUT receipt reuse refusal.
+    let tmp = TempDirGuard::new("v2911-r09-t032");
+    let repo = tmp.path.join("repo");
+    init_git_repo(&repo);
+    for (rel, body) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        ),
+        ("Cargo.lock", "# lock v1\n"),
+        ("src/a.rs", "pub fn a() -> i32 { 1 }\n"),
+        ("src/b.rs", "pub fn b() -> i32 { 2 }\n"),
+        (
+            "tests/widget_test.rs",
+            "#[test] fn ok() { assert_eq!(1, 1); }\n",
+        ),
+    ] {
+        commit_file(&repo, rel, body, &format!("seed {rel}"));
+    }
+    let r = repo.to_str().unwrap();
+    let base_rec = common::canonical_test_artifact(&repo, "evidence/t032-base.verify");
+    let reuse_ok = common::canonical_test_artifact(&repo, "evidence/t032-reuse-ok.verify");
+    let partial_rec = common::canonical_test_artifact(&repo, "evidence/t032-partial.verify");
+    let test_chg = common::canonical_test_artifact(&repo, "evidence/t032-test-chg.verify");
+    let dep_chg = common::canonical_test_artifact(&repo, "evidence/t032-dep-chg.verify");
+    let miss_rec = common::canonical_test_artifact(&repo, "evidence/t032-missing.verify");
+    let missing_src = common::canonical_test_artifact(&repo, "evidence/does-not-exist.verify");
+    let timeout_src = common::canonical_test_artifact(&repo, "evidence/t032-timeout.verify");
+    let timeout_dest = common::canonical_test_artifact(&repo, "evidence/t032-timeout-dest.verify");
+    let cmd = "echo t032-ok";
+
+    // 1. Fresh scoped receipt covering src/a.rs + tests/widget_test.rs -> PASS
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &base_rec,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,tests/widget_test.rs",
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "{out}"
+    );
+
+    // 2. Unchanged inputs -> legitimate VERIFY_REUSED
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &reuse_ok,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,tests/widget_test.rs",
+        "--reuse-from",
+        &base_rec,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_REUSED:"),
+        "unchanged inputs must reuse: {out}"
+    );
+
+    // 3. Partial coverage (same tier: requesting src/a.rs,src/b.rs against src/a.rs,tests/widget_test.rs) -> declines reuse
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &partial_rec,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,src/b.rs",
+        "--reuse-from",
+        &base_rec,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "partial path coverage must decline reuse and execute fresh: {out}"
+    );
+
+    // 4. Single nonexistent --reuse-from receipt -> declines reuse cleanly and runs fresh
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &miss_rec,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,tests/widget_test.rs",
+        "--reuse-from",
+        &missing_src,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "missing source receipt must not reuse: {out}"
+    );
+
+    // 5. Changed test input alone (prod src/a.rs untouched) -> declines reuse and re-executes
+    fs::write(
+        repo.join("tests/widget_test.rs"),
+        "#[test] fn ok() { assert_eq!(2, 2); }\n",
+    )
+    .unwrap();
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &test_chg,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,tests/widget_test.rs",
+        "--reuse-from",
+        &base_rec,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "changed test file must invalidate reuse: {out}"
+    );
+
+    // 6. Dependency lockfile change (Cargo.lock mutated while src/a.rs & tests/widget_test.rs unchanged since test_chg) -> declines reuse
+    fs::write(repo.join("Cargo.lock"), "# lock v2\n").unwrap();
+    let (rc, out, err) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        cmd,
+        "--receipt-path",
+        &dep_chg,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs,tests/widget_test.rs",
+        "--reuse-from",
+        &test_chg,
+    ]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(
+        out.contains("VERIFY_PASS:") && !out.contains("VERIFY_REUSED:"),
+        "Cargo.lock dependency mutation must invalidate reuse: {out}"
+    );
+
+    // 7. Interrupted / TIMEOUT receipt cannot be reused by --reuse-from
+    let timeout_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 5"
+    } else {
+        "sleep 5"
+    };
+    let (rc_to, out_to, err_to) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        timeout_cmd,
+        "--receipt-path",
+        &timeout_src,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs",
+        "--timeout-ms",
+        "250",
+    ]);
+    assert_ne!(rc_to, 0, "expected timeout non-zero: {out_to}\n{err_to}");
+    let raw_to = fs::read_to_string(&timeout_src).unwrap();
+    assert!(raw_to.contains("status=TIMEOUT\n"), "{raw_to}");
+
+    let (rc_chk, out_chk, err_chk) = run_b3(&[
+        "guard",
+        "verify-check",
+        "--repo-root",
+        r,
+        "--receipt-path",
+        &timeout_src,
+        "--expected-cmd",
+        timeout_cmd,
+        "--expected-scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs",
+    ]);
+    assert_ne!(
+        rc_chk, 0,
+        "TIMEOUT receipt must fail verify-check: {out_chk}\n{err_chk}"
+    );
+
+    let (rc_re, out_re, err_re) = run_b3(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        r,
+        "--verify-cmd",
+        timeout_cmd,
+        "--receipt-path",
+        &timeout_dest,
+        "--scope",
+        "scoped",
+        "--relevant-paths",
+        "src/a.rs",
+        "--timeout-ms",
+        "250",
+        "--reuse-from",
+        &timeout_src,
+    ]);
+    assert_ne!(
+        rc_re, 0,
+        "TIMEOUT receipt must never supply reuse for identical command: {out_re}\n{err_re}"
+    );
+    assert!(
+        !out_re.contains("VERIFY_REUSED:"),
+        "TIMEOUT receipt must never emit VERIFY_REUSED: {out_re}"
+    );
+}
