@@ -125,3 +125,21 @@ Full raw timing & counts in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-rem
 | `W3` Referenced `include_str!` asset edit | `6/6` invalidated (`0` reused, `7` mandatory); med `864.41 ms` | **`3/6` invalidated (`3` reused, `4` mandatory)**; med `1201.57 ms` | **`-50.00%` invalidated units** (`0` missed asset consumers) |
 | `W4` Global manifest `Cargo.toml` edit | `7/7` invalidated (`0` reused, `8` mandatory); med `775.92 ms` | **`7/7` invalidated (`0` reused, `conservative`)**; med `1092.13 ms` | **100% fail-closed parity** |
 | `W5` Same-tier `L -> L` remediation deficit (`12/12`, `6` mandatory) | `LEDGER_CAPACITY_INELIGIBLE` (`NO_MATERIAL_SCOPE_GROWTH`, deadlocked); med `2595.09 ms` | **`LEDGER_CAPACITY_ELIGIBLE` (`mandatory_v1`, `12 -> 18`)**; med `2585.11 ms` | **Deadlock eliminated** (`0` Maintenance Exception, `-0.38%` med) |
+
+---
+
+## Option C Phase 2 — 3-Arm Matched Release-Binary Benchmark (`v2.9.10` vs Phase 1 `68544c1` vs Phase 2 `8c36aac`, `W1`–`W9`)
+
+Measured on Windows with release binaries (`v2.9.10` `SHA-256: 5eb36963...`, Phase 1 `68544c1` `SHA-256: 7c0b2150...`, Phase 2 `8c36aac`/`70807df` `SHA-256: 2c97a074...`). Full per-workload mean/median/min/max/SD statistics are recorded in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-remediation.md#7-c15-3-arm-matched-release-binary-benchmark-w1w9-windows).
+
+| Workload | `v2.9.10` | Phase 1 `68544c1` | Phase 2 `8c36aac` | Summary Delta |
+| --- | --- | --- | --- | --- |
+| `W1` Isolated module fix (5 reps) | `12/12` (`0` reused / `4` inv) | `9/12` (`3` reused / `1` inv) | **`9/12` (`3` reused / `1` inv, `rem=3`)** | `-25%` charges, `-75%` inv vs `v2.9.10` |
+| `W2` Multi independent fixes (5 reps) | `1/2` cycles (BLOCKED) | `2/2` cycles (`12/12`) | **`2/2` cycles (`12/12`, `0` blocks)** | Deadlock eliminated |
+| `W3` Same-tier repeated remediation (5 reps) | `1/5` cycles (BLOCKED) | `4/5` cycles (`18/18`, BLOCKED `count=2`) | **`5/5` cycles (`21/22`, `rem=1`, `3` adapt)** | **Eliminates 2-transition deadlock** |
+| `W4` Shared crate-root dep change (5 reps) | `12/12` (`0/4` reused) | `12/12` (`0/4` reused) | **`12/12` (`0/4` reused)** | 100% fail-closed parity |
+| `W5` Five review-fix cycles (3 reps) | `1/5` cycles (BLOCKED) | `4/5` cycles (BLOCKED `count=2`) | **`5/5` cycles (`21/22`, `rem=1`, `3` adapt)** | **5/5 PASS + positive reserve** |
+| `W6` Ten review-fix cycles (`XXL` 10u) | `1/10` cycles (BLOCKED) | `7/10` cycles (`33/33`, BLOCKED `count=2`) | **`10/10` cycles (`42/43`, `rem=1`, `5` adapt)** | **10/10 PASS (3rd–5th transitions)** |
+| `W7` No-progress (fmt-only + `A->B->A`, 3 reps) | Blocked early (cyc 2) | **False grant (`12->15`, `0` stops)** | **`2/2` intentional stops (`0` adapt)** | **Closes Phase 1 anti-abuse gap** |
+| `W8` Full-cap + 2 fixes + `Cargo.toml` bump (3 reps) | `1/5` cycles (BLOCKED) | `4/5` cycles (BLOCKED on bump) | **`5/5` cycles (`24/24`, `3` adapt, PASS)** | **Unblocks release-only bump** |
+| `W9` Ceiling reached (3 reps, ceil `24`) | `1/6` cycles (premature) | `4/6` cycles (premature `count=2`) | **`6/6` valid (`24/24`, `4` adapt) + 1 ceiling stop** | **Intentional `MANDATORY_CEILING_EXCEEDED`** |
