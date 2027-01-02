@@ -726,8 +726,9 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     final_review_status,
                     passes_used,
                     force,
+                    idempotent,
                 } => {
-                    return guard::ledger::run(
+                    return guard::ledger::run_with_idempotent(
                         &repo_root,
                         &action,
                         &ledger_path,
@@ -752,6 +753,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &final_review_status,
                         passes_used,
                         force,
+                        idempotent,
                     );
                 }
                 GuardSubcommand::ContextCache {

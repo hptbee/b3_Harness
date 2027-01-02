@@ -431,6 +431,7 @@ pub enum GuardSubcommand {
         final_review_status: String,
         passes_used: Option<i64>,
         force: bool,
+        idempotent: bool,
     },
     ContextCache {
         repo_root: String,
@@ -2735,6 +2736,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut final_review_status = String::new();
             let mut passes_used: Option<i64> = None;
             let mut force = false;
+            let mut idempotent = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2826,6 +2828,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         passes_used = Some(v);
                     }
                     "--force" if iv.is_none() => force = true,
+                    "--idempotent" if iv.is_none() => idempotent = true,
                     "-h" | "--help" if iv.is_none() => {
                         return Err(fail("Usage: b3 guard review-ledger [flags]", 0));
                     }
@@ -2860,6 +2863,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 final_review_status,
                 passes_used,
                 force,
+                idempotent,
             })
         }
         "context-cache" => {

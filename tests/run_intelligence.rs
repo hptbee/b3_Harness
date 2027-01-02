@@ -25695,3 +25695,65 @@ fn v2910_f14_rejected_prepared_reuse_preserves_managed_state_ship() {
 fn v2910_f14_rejected_prepared_reuse_preserves_managed_state_research_ship() {
     f14_rejected_prepared_reuse_preserves_managed_state("research-ship");
 }
+
+#[test]
+fn v2911_w12_resume_packet_emits_cross_agent_handover_fields() {
+    let h = RunHarness::new("v2911-w12-handover", "ship");
+    let base = h.head_sha();
+    let root = h.repo_str();
+    h.write_plan(
+        "# Plan\n- plan_id: w12-handover\n- version: 1\n## Tasks\n\
+         ### T001\n- depends_on: []\n- scope: src/a.rs\n- acceptance_criteria:\n  - AC1: a\n- verification: echo ok\n\
+         ### T002\n- depends_on: [T001]\n- scope: src/b.rs\n- acceptance_criteria:\n  - AC1: b\n- verification: echo ok\n",
+    );
+    let fp1 = h.task_fp("T001");
+    let fp2 = h.task_fp("T002");
+    h.write_progress(&format!(
+        "{}{}{}",
+        h.progress_header(&base, "1"),
+        pending_row("T001", &root, &base, "src/a.rs", &fp1),
+        pending_row("T002", &root, &base, "src/b.rs", &fp2),
+    ));
+
+    let (cj, oj, ej) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &root,
+        "--resume-packet",
+        "--format",
+        "json",
+    ]);
+    assert!(matches!(cj, 0 | 2), "json resume-packet failed: {oj}\n{ej}");
+    for expected in [
+        "\"handover_branch\":",
+        "\"handover_head\":",
+        "\"handover_completed_tasks\":",
+        "\"handover_remaining_tasks\":",
+        "\"handover_auth_boundary\":\"no_host_approval_transfer\"",
+        "\"T001\"",
+        "\"T002\"",
+    ] {
+        assert!(oj.contains(expected), "missing {expected} in JSON:\n{oj}");
+    }
+
+    let (cc, oc, ec) = h.b3(&[
+        "guard",
+        "run-check",
+        "--repo-root",
+        &root,
+        "--resume-packet",
+    ]);
+    assert!(
+        matches!(cc, 0 | 2),
+        "compact resume-packet failed: {oc}\n{ec}"
+    );
+    assert!(
+        oc.contains("handover_branch=")
+            && oc.contains("handover_head=")
+            && oc.contains("handover_completed_tasks=none")
+            && oc.contains("handover_remaining_tasks=T001,T002")
+            && oc.contains("handover_auth_boundary=no_host_approval_transfer"),
+        "missing handover fields in compact packet:\n{oc}"
+    );
+}

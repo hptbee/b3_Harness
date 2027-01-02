@@ -2217,6 +2217,7 @@ pub(crate) struct ResumePacketView<'a> {
     pub(crate) requirements_map: BTreeMap<String, String>,
     pub(crate) invariants_map: BTreeMap<String, String>,
     pub(crate) remaining_criteria: Vec<String>,
+    pub(crate) remaining_tasks: Vec<String>,
     pub(crate) worktree_attention: Vec<String>,
     pub(crate) active_specs: String,
     pub(crate) active_reads: String,
@@ -2326,6 +2327,11 @@ pub(crate) fn render_resume_packet_json(
                 ("logs_dir", s(&v.logs_dir_ref)),
             ]),
         ),
+        ("handover_branch", s(&st.progress.branch)),
+        ("handover_head", s(&st.live_head)),
+        ("handover_completed_tasks", json_arr(comp_ids)),
+        ("handover_remaining_tasks", json_arr(&v.remaining_tasks)),
+        ("handover_auth_boundary", s("no_host_approval_transfer")),
     ];
     if !log_entries.is_empty() || omitted_logs > 0 {
         let mut log_map: BTreeMap<String, String> = log_entries.iter().cloned().collect();
@@ -2489,6 +2495,13 @@ pub(crate) fn render_resume_packet_compact(
             sanitize_compact_field(&v.ev_dir_ref),
             sanitize_compact_field(&v.logs_dir_ref)
         ),
+        format!(
+            "handover_branch={} handover_head={} handover_completed_tasks={} handover_remaining_tasks={} handover_auth_boundary=no_host_approval_transfer",
+            sanitize_compact_field(&st.progress.branch),
+            sanitize_compact_field(&st.live_head),
+            join_or_none(comp_ids),
+            join_or_none(&v.remaining_tasks)
+        ),
     ]);
     for (tid, exc) in log_entries {
         lines.push(format!(
@@ -2566,6 +2579,13 @@ pub(crate) fn render_resume_packet(
         .iter()
         .map(String::as_str)
         .collect();
+    let remaining_tasks: Vec<String> = st
+        .plan
+        .tasks
+        .iter()
+        .filter(|t| !completed_set.contains(t.id.as_str()))
+        .map(|t| t.id.clone())
+        .collect();
     let remaining_criteria: Vec<String> = st
         .plan
         .tasks
@@ -2615,6 +2635,7 @@ pub(crate) fn render_resume_packet(
             "INV_U",
         ),
         remaining_criteria,
+        remaining_tasks,
         worktree_attention,
         active_specs: join_reservation_paths(&st.reservations, true),
         active_reads: join_reservation_paths(&st.reservations, false),

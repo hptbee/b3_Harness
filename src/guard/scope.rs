@@ -1745,7 +1745,12 @@ pub fn run_diff_scope(
     ];
     if let Some(df) = df_out {
         lines.push(format!("delta_files={df}"));
+        let (delta_aff, delta_unch) = derive_delta_affected_modules(&delta_arr, review_files);
+        lines.push(format!("delta_affected_modules={delta_aff}"));
+        lines.push(format!("delta_unchanged_modules={delta_unch}"));
     }
+    let suggested_tests =
+        derive_suggested_test_targets(&repo_root, rec_scope, rec_reason, review_files, &delta_arr);
     lines.extend([
         format!("risk_level={}", risk_res.risk_level),
         format!("risk_signals={}", risk_res.risk_signals),
@@ -1755,6 +1760,7 @@ pub fn run_diff_scope(
         ),
         format!("recommended_verify_scope={rec_scope}"),
         format!("verify_scope_reason={rec_reason}"),
+        format!("suggested_test_targets={suggested_tests}"),
         format!(
             "recommended_perspectives={}",
             guidance.recommended_perspectives
@@ -1767,6 +1773,136 @@ pub fn run_diff_scope(
         format!("final_review_triggers={}", guidance.final_review_triggers),
     ]);
     Ok((lines.join("\n"), 0))
+}
+
+/// Derives sorted unique module groups touched by `--prev-sha` delta vs unchanged cumulative modules (T024).
+fn derive_delta_affected_modules(
+    delta_files: &[String],
+    review_files: &[String],
+) -> (String, String) {
+    let mut delta_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for p in delta_files {
+        delta_mods.insert(get_raw_module_group(p));
+    }
+    let mut unchanged_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for p in review_files {
+        let g = get_raw_module_group(p);
+        if !delta_mods.contains(&g) {
+            unchanged_mods.insert(g);
+        }
+    }
+    let aff = if delta_mods.is_empty() {
+        "none".to_string()
+    } else {
+        delta_mods.into_iter().collect::<Vec<_>>().join(",")
+    };
+    let unch = if unchanged_mods.is_empty() {
+        "none".to_string()
+    } else {
+        unchanged_mods.into_iter().collect::<Vec<_>>().join(",")
+    };
+    (aff, unch)
+}
+
+/// Derives deterministic targeted test suggestions for `scoped` diffs while preserving `full` fail-closed (T029).
+fn derive_suggested_test_targets(
+    repo_root: &Path,
+    rec_scope: &str,
+    rec_reason: &str,
+    review_files: &[String],
+    delta_files: &[String],
+) -> String {
+    if rec_scope == "full" {
+        return "full".to_string();
+    }
+    let active: &[String] = if !delta_files.is_empty() {
+        delta_files
+    } else {
+        review_files
+    };
+    if rec_reason == "noise_or_clean_only"
+        || active.is_empty()
+        || active.iter().all(|p| is_ordinary_doc_or_asset_path(p))
+    {
+        return "none".to_string();
+    }
+    let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in active {
+        if is_ordinary_doc_or_asset_path(raw) {
+            continue;
+        }
+        let norm = raw.replace('\\', "/");
+        let low = norm.to_ascii_lowercase();
+        if let Some(stem) = norm
+            .strip_prefix("tests/")
+            .and_then(|r| r.strip_suffix(".rs"))
+        {
+            if !stem.contains('/') && stem != "common" {
+                targets.insert(format!("cargo-test:{stem}"));
+                continue;
+            }
+        }
+        if low.starts_with("src/") && low.ends_with(".rs") {
+            let mapped = if low.starts_with("src/hook/") {
+                Some("hook_integration")
+            } else if low.starts_with("src/adapters/") {
+                Some("adapters_and_hosts")
+            } else if low.starts_with("src/pr/") {
+                Some("pr_feedback_lifecycle")
+            } else if low == "src/config.rs" {
+                Some("config_and_routing")
+            } else if low == "src/guard/plan.rs" {
+                Some("plan_intelligence")
+            } else if low.starts_with("src/guard/runs") || low.starts_with("src/guard/packets") {
+                Some("run_intelligence")
+            } else if low == "src/guard/merge_policy.rs" {
+                Some("merge_policy_security")
+            } else if low == "src/guard/ledger.rs" {
+                Some("review_convergence_acceptance")
+            } else if low == "src/guard/worktree.rs" || low == "src/guard/paths.rs" {
+                Some("state_home_worktrees")
+            } else if low.starts_with("src/guard/") {
+                Some("guard_security_and_behavior")
+            } else {
+                // Shared core modules (src/lib.rs, src/cli.rs, src/fs.rs, src/git.rs, etc.) fail closed to full.
+                None
+            };
+            if let Some(target) = mapped {
+                if repo_root.join(format!("tests/{target}.rs")).is_file() {
+                    targets.insert(format!("cargo-test:{target}"));
+                    continue;
+                }
+            }
+            return "full".to_string();
+        }
+        let is_js_ts_test = [
+            ".test.ts",
+            ".test.tsx",
+            ".test.js",
+            ".test.jsx",
+            ".test.mts",
+            ".test.cts",
+            ".spec.ts",
+            ".spec.tsx",
+            ".spec.js",
+            ".spec.jsx",
+            ".spec.mts",
+            ".spec.cts",
+        ]
+        .iter()
+        .any(|ext| low.ends_with(ext));
+        if is_js_ts_test {
+            targets.insert(format!("vitest:{norm}"));
+            continue;
+        }
+        // Fail closed on unknown stacks or non-test JS/TS modules without proven consumer closure.
+        return "full".to_string();
+    }
+    if targets.is_empty() {
+        "none".to_string()
+    } else {
+        targets.into_iter().collect::<Vec<_>>().join(",")
+    }
 }
 
 #[cfg(test)]
@@ -2111,6 +2247,91 @@ mod tests {
                 &[]
             ),
             ("full", "broad_diff_size")
+        );
+    }
+
+    #[test]
+    fn v2911_w9_w10_delta_modules_and_suggested_test_targets() {
+        // T024: delta affected vs unchanged modules
+        let review = vec![
+            "src/hook/install.rs".to_string(),
+            "src/adapters/product.rs".to_string(),
+            "docs/roadmap.md".to_string(),
+        ];
+        let delta = vec!["src/hook/install.rs".to_string()];
+        let (aff, unch) = derive_delta_affected_modules(&delta, &review);
+        assert_eq!(aff, "src/hook");
+        assert!(unch.contains("src/adapters") && unch.contains("docs"));
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let external_repo = Path::new("__nonexistent_external_repo__");
+        // T029: deterministic suggested_test_targets
+        assert_eq!(
+            derive_suggested_test_targets(repo_root, "full", "critical_risk", &review, &delta),
+            "full"
+        );
+        assert_eq!(
+            derive_suggested_test_targets(
+                repo_root,
+                "scoped",
+                "docs_or_tests_only",
+                &["docs/roadmap.md".to_string()],
+                &[]
+            ),
+            "none"
+        );
+        assert_eq!(
+            derive_suggested_test_targets(
+                repo_root,
+                "scoped",
+                "localized_scope",
+                &["src/hook/install.rs".to_string()],
+                &[]
+            ),
+            "cargo-test:hook_integration"
+        );
+        // External Rust repo without tests/hook_integration.rs fails closed to full
+        assert_eq!(
+            derive_suggested_test_targets(
+                external_repo,
+                "scoped",
+                "localized_scope",
+                &["src/hook/install.rs".to_string()],
+                &[]
+            ),
+            "full"
+        );
+        // Shared core modules (src/lib.rs, src/fs.rs) fail closed to full
+        assert_eq!(
+            derive_suggested_test_targets(
+                repo_root,
+                "scoped",
+                "localized_scope",
+                &["src/lib.rs".to_string()],
+                &[]
+            ),
+            "full"
+        );
+        assert_eq!(
+            derive_suggested_test_targets(
+                repo_root,
+                "scoped",
+                "localized_scope",
+                &["src/ui/Button.test.tsx".to_string()],
+                &[]
+            ),
+            "vitest:src/ui/Button.test.tsx"
+        );
+        // Non-test TS/JS module without proven consumer closure fails closed to full
+        assert_eq!(
+            derive_suggested_test_targets(
+                repo_root,
+                "scoped",
+                "localized_scope",
+                &["src/ui/Button.tsx".to_string()],
+                &[]
+            ),
+            "full"
         );
     }
 }

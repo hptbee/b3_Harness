@@ -17927,3 +17927,215 @@ fn v2910_initial_ledger_feasibility_empty_low_shared_invalid_and_worktree_contro
         Some("NOT_EVALUATED")
     );
 }
+
+#[test]
+fn v2911_w9_idempotent_reviewed_update_and_finding_reopen() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v2911-w9-idem", "off", "");
+    write_lf(&repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "src/a.rs"]);
+    git_in(&repo, &["commit", "-m", "add a"]);
+
+    let ledger = format!("{rd}/review-loop/w9/ledger.md");
+    init_review_ledger(&repo, &ledger, &base, "12");
+
+    // 1. T025: Duplicate finding key deduplication and FIXED -> REOPENED regression transition.
+    let (rc1, out1, err1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "BLOCKED",
+            "--findings",
+            "F101:OPEN null deref; F101:CONFIRMED null deref in a(); F102:OPEN missing check",
+        ],
+    );
+    assert_eq!(rc1, 0, "{out1}\n{err1}");
+    let raw1 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        raw1.contains("F101:CONFIRMED null deref in a(); F102:OPEN missing check")
+            && !raw1.contains("F101:OPEN null deref"),
+        "duplicate F101 key must deduplicate while keeping F102:\n{raw1}"
+    );
+
+    // Mark F101 FIXED, then report F101 OPEN again -> must auto-transition to F101:REOPENED and block REVIEWED.
+    let (rc2, out2, err2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F101:FIXED",
+        ],
+    );
+    assert_eq!(rc2, 0, "{out2}\n{err2}");
+    let (rc3, out3, err3) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "F101:OPEN regression",
+        ],
+    );
+    assert_ne!(
+        rc3, 0,
+        "REOPENED finding must block REVIEWED: {out3}\n{err3}"
+    );
+    assert!(
+        format!("{out3}\n{err3}").contains("F101:REOPENED regression"),
+        "expected F101:REOPENED in rejection: {out3}\n{err3}"
+    );
+
+    // 2. T028: Clear findings -> REVIEWED charges 1 pass; --idempotent replay on unchanged snapshot charges 0 passes!
+    let (rc4, out4, err4) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc4, 0, "{out4}\n{err4}");
+    let spent_before: i64 = ledger_kv_value(&ledger, "passes_used").parse().unwrap();
+
+    let (rc5, out5, err5) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--idempotent",
+        ],
+    );
+    assert_eq!(rc5, 0, "{out5}\n{err5}");
+    assert!(
+        out5.contains("idempotent_noop=true"),
+        "expected idempotent_noop=true, got: {out5}"
+    );
+    let spent_after: i64 = ledger_kv_value(&ledger, "passes_used").parse().unwrap();
+    assert_eq!(
+        spent_after, spent_before,
+        "--idempotent replay must not consume an extra pass"
+    );
+
+    // 3. P2 fix: --idempotent on non-update action must fail closed
+    let (rc6, out6, err6) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "check",
+            "--ledger-path",
+            &ledger,
+            "--idempotent",
+        ],
+    );
+    assert_ne!(
+        rc6, 0,
+        "expected --idempotent on check to fail: {out6}\n{err6}"
+    );
+    assert!(
+        format!("{out6}\n{err6}").contains("--idempotent is only valid with --action update"),
+        "expected explicit error message: {out6}\n{err6}"
+    );
+
+    // 4. P1 fix: --idempotent cannot mask a ledger-level review_independence upgrade
+    let (rc7, out7, err7) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+            "--review-independence",
+            "SINGLE_AGENT_LIMIT",
+            "--idempotent",
+        ],
+    );
+    assert_eq!(rc7, 0, "{out7}\n{err7}");
+    assert!(
+        !out7.contains("idempotent_noop=true"),
+        "review_independence mutation must not be reported as idempotent_noop: {out7}"
+    );
+    let spent_upgrade: i64 = ledger_kv_value(&ledger, "passes_used").parse().unwrap();
+    assert_eq!(
+        spent_upgrade,
+        spent_after + 1,
+        "review_independence mutation must charge a pass"
+    );
+
+    // 5. P2 fix: single finding containing a comma in its description must not be split
+    let (rc8, out8, err8) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F202:OPEN deref in foo(a, b)",
+        ],
+    );
+    assert_eq!(rc8, 0, "{out8}\n{err8}");
+    let body8 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        body8.contains("F202:OPEN deref in foo(a, b)"),
+        "comma inside single finding must remain intact:\n{body8}"
+    );
+}

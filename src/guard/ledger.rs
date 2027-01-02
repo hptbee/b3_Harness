@@ -6392,6 +6392,113 @@ fn reconcile_review_ledger(
 
 /// Executes `b3 guard review-ledger`.
 #[allow(clippy::too_many_arguments)]
+/// Extracts a structured finding key (`<ID>:<rest>`) when the prefix is an identifier token.
+fn extract_structured_finding_key(entry: &str) -> Option<(String, &str)> {
+    let trimmed = entry.trim();
+    let (id, rest) = trimmed.split_once(':')?;
+    let id_t = id.trim();
+    if id_t.is_empty()
+        || !id_t.as_bytes()[0].is_ascii_alphabetic()
+        || !id_t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((id_t.to_ascii_uppercase(), rest.trim()))
+}
+
+/// Deduplicates structured `<ID>:<STATUS>` finding entries by normalized key while preserving
+/// provenance and automatically transitioning previously `FIXED` findings to `REOPENED` on regression (T025).
+fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
+    let inc = incoming.trim();
+    if inc.eq_ignore_ascii_case("none") || inc.is_empty() {
+        return inc.to_string();
+    }
+    let (sep, parts): (char, Vec<&str>) = if inc.contains(';') {
+        (
+            ';',
+            inc.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    } else {
+        let comma_parts: Vec<&str> = inc
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let structured_count = comma_parts
+            .iter()
+            .filter(|p| extract_structured_finding_key(p).is_some())
+            .count();
+        if structured_count >= 2 {
+            (',', comma_parts)
+        } else {
+            (';', vec![inc])
+        }
+    };
+    if parts.is_empty()
+        || !parts
+            .iter()
+            .any(|p| extract_structured_finding_key(p).is_some())
+    {
+        return inc.to_string();
+    }
+    let mut prev_fixed_keys: HashSet<String> = HashSet::new();
+    let prev_sep = if prev.contains(';') { ';' } else { ',' };
+    for p in prev.split(prev_sep).map(str::trim) {
+        if let Some((k, rest)) = extract_structured_finding_key(p) {
+            let up = rest.to_ascii_uppercase();
+            if up.starts_with("FIXED") || up.starts_with("VERIFIED_FIXED") {
+                prev_fixed_keys.insert(k);
+            }
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: HashMap<String, String> = HashMap::new();
+    for part in parts {
+        if let Some((k, rest)) = extract_structured_finding_key(part) {
+            let normalized_entry = if prev_fixed_keys.contains(&k) {
+                let up = rest.to_ascii_uppercase();
+                if let Some(tail) = ["OPEN", "CONFIRMED", "NEW"].iter().find_map(|tag| {
+                    if up == *tag {
+                        Some("")
+                    } else if up.starts_with(&format!("{tag} "))
+                        || up.starts_with(&format!("{tag}:"))
+                    {
+                        Some(&rest[tag.len()..])
+                    } else {
+                        None
+                    }
+                }) {
+                    format!("{k}:REOPENED{tail}")
+                } else {
+                    format!("{k}:{rest}")
+                }
+            } else {
+                format!("{k}:{rest}")
+            };
+            if !by_key.contains_key(&k) {
+                order.push(k.clone());
+            }
+            by_key.insert(k, normalized_entry);
+        } else {
+            let fallback_k = format!("__RAW_{}", order.len());
+            order.push(fallback_k.clone());
+            by_key.insert(fallback_k, part.to_string());
+        }
+    }
+    let joiner = if sep == ';' { "; " } else { ", " };
+    order
+        .into_iter()
+        .filter_map(|k| by_key.remove(&k))
+        .collect::<Vec<_>>()
+        .join(joiner)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     repo_root_raw: &str,
     action: &str,
@@ -6418,6 +6525,63 @@ pub fn run(
     passes_used: Option<i64>,
     force: bool,
 ) -> Result<(String, i32), B3Error> {
+    run_with_idempotent(
+        repo_root_raw,
+        action,
+        ledger_path,
+        base_sha_raw,
+        target_ref_raw,
+        ignore_dirty_paths,
+        max_concurrency,
+        max_passes,
+        unit_id,
+        status,
+        findings,
+        specialists,
+        rationale,
+        receipt_path,
+        cross_unit_status,
+        budget_status,
+        review_independence,
+        bugbot_status,
+        bugbot_scope,
+        bugbot_dispatch_id,
+        behavioral_coverage,
+        final_review_status,
+        passes_used,
+        force,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_idempotent(
+    repo_root_raw: &str,
+    action: &str,
+    ledger_path: &str,
+    base_sha_raw: &str,
+    target_ref_raw: &str,
+    ignore_dirty_paths: &str,
+    max_concurrency: i32,
+    max_passes: Option<i64>,
+    unit_id: &str,
+    status: &str,
+    findings: &str,
+    specialists: &str,
+    rationale: &str,
+    receipt_path: &str,
+    cross_unit_status: &str,
+    budget_status: &str,
+    review_independence: &str,
+    bugbot_status: &str,
+    bugbot_scope: &str,
+    bugbot_dispatch_id: &str,
+    behavioral_coverage: &str,
+    final_review_status: &str,
+    passes_used: Option<i64>,
+    force: bool,
+    idempotent: bool,
+) -> Result<(String, i32), B3Error> {
     let act = action.trim().to_ascii_lowercase();
     if !matches!(
         act.as_str(),
@@ -6425,6 +6589,12 @@ pub fn run(
     ) {
         return Err(fail(
             "LEDGER_FAIL: --action must be init, update, check, reconcile, capacity-proposal, or adapt-capacity",
+            1,
+        ));
+    }
+    if idempotent && act != "update" {
+        return Err(fail(
+            "LEDGER_FAIL: --idempotent is only valid with --action update",
             1,
         ));
     }
@@ -7585,6 +7755,7 @@ pub fn run(
         }
 
         let target_u = unit_id.trim();
+        let mut prev_unit_snapshot: Option<LedgerUnit> = None;
         if !target_u.is_empty() {
             found_idx = ledger.units.iter().position(|u| u.unit_id == target_u);
             let Some(idx) = found_idx else {
@@ -7593,11 +7764,12 @@ pub fn run(
                     1,
                 ));
             };
+            prev_unit_snapshot = Some(ledger.units[idx].clone());
             let u = &mut ledger.units[idx];
 
             if !findings.trim().is_empty() {
                 validate_ledger_single_line("--findings", findings)?;
-                u.findings = findings.trim().to_string();
+                u.findings = normalize_and_dedup_findings(&u.findings, findings);
             }
             if !status.trim().is_empty() {
                 st_val = status.trim().to_ascii_uppercase();
@@ -7936,6 +8108,7 @@ pub fn run(
             None
         };
 
+        let mut unit_same_hash_reuse = false;
         if let Some(idx) = found_idx {
             if need_unit_drift_check {
                 let ls = live_scope_upd
@@ -7956,6 +8129,7 @@ pub fn run(
                 let old_u_hash = ledger.units[idx].unit_tree_hash.clone();
                 let can_reuse_unit_evidence =
                     is_hex40(&old_u_hash) && is_hex40(&u_hash) && old_u_hash == u_hash;
+                unit_same_hash_reuse = can_reuse_unit_evidence;
                 if !can_reuse_unit_evidence {
                     // R4-03 / R5-01: Reuse prior unit specialists/rationale ONLY when both
                     // previous and current hashes are valid, non-none, and identical.
@@ -8100,7 +8274,30 @@ pub fn run(
         let mut bb_abandoned_kind: Option<&'static str> = None;
         let mut pending_coord_writes: Vec<PendingCoordWrite> = Vec::new();
 
-        let unit_pass = found_idx.is_some()
+        let is_idempotent_unit_noop = idempotent
+            && found_idx.is_some()
+            && st_val == "REVIEWED"
+            && unit_same_hash_reuse
+            && ledger.meta["review_independence"] == orig_ri
+            && ledger.meta["head_sha"] == orig_head_sha
+            && adaptive_source.is_none()
+            && cu_val.is_empty()
+            && fr_val.is_empty()
+            && bugbot_status.trim().is_empty()
+            && behavioral_coverage.trim().is_empty()
+            && passes_used.is_none()
+            && max_passes.is_none()
+            && budget_status.trim().is_empty()
+            && prev_unit_snapshot.as_ref().is_some_and(|prev| {
+                let cur = &ledger.units[found_idx.unwrap()];
+                prev.status == "REVIEWED"
+                    && cur.findings == prev.findings
+                    && cur.specialists == prev.specialists
+                    && cur.rationale == prev.rationale
+                    && cur.verify_receipt == prev.verify_receipt
+            });
+        let unit_pass = !is_idempotent_unit_noop
+            && found_idx.is_some()
             && (matches!(st_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED") || added_new_spec);
         let cu_pass = matches!(cu_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
         let fr_pass = matches!(fr_val.as_str(), "REVIEWED" | "INCOMPLETE" | "BLOCKED");
@@ -9284,6 +9481,9 @@ pub fn run(
         }
         if bb_reused {
             msg.push_str(" bugbot_reused=true");
+        }
+        if is_idempotent_unit_noop {
+            msg.push_str(" idempotent_noop=true");
         }
         return Ok((msg, 0));
     }
