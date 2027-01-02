@@ -197,7 +197,9 @@ fn derive_delta_review_hint(
         return "widen_cumulative:behavioral_instructions".to_string();
     }
     let deleted_in_delta = if target_commit_sha.is_empty() {
-        delta_files.iter().any(|p| !repo_root.join(p).exists())
+        delta_files
+            .iter()
+            .any(|p| !std::fs::symlink_metadata(repo_root.join(p)).is_ok_and(|m| m.is_file()))
     } else {
         delta_files.iter().any(|p| {
             run_git(

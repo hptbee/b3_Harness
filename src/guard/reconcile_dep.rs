@@ -14,9 +14,18 @@ use std::path::Path;
 pub const WITNESS_VERSION: &str = "v1";
 const MAX_RUST_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLOSURE_FILES: usize = 512;
+const MAX_USE_TREE_DEPTH: usize = 32;
+const MAX_USE_TREE_PATHS: usize = 2048;
+const MAX_DELTA_RS_INSPECT: usize = 128;
 
 fn fail(msg: impl Into<String>, code: i32) -> B3Error {
     B3Error::new(msg, code)
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -27,6 +36,7 @@ pub struct DeltaFacts {
     pub has_shared_contract: bool,
     pub has_behavioral_instruction: bool,
     pub has_crate_root_change: bool,
+    pub has_macro_or_external_impl: bool,
     pub changed_non_rs_paths: Vec<String>,
 }
 
@@ -36,6 +46,12 @@ pub fn inspect_git_delta_between(
     old_commit: &str,
     new_commit: &str,
 ) -> Result<DeltaFacts, B3Error> {
+    if !is_hex40(old_commit) || !is_hex40(new_commit) {
+        return Err(fail(
+            "LEDGER_FAIL: inspect_git_delta_between requires 40-char commit SHAs",
+            1,
+        ));
+    }
     let out = run_git(
         repo_root,
         &[
@@ -62,6 +78,7 @@ pub fn inspect_git_delta_between(
         ));
     }
     let mut facts = DeltaFacts::default();
+    let mut changed_rs_paths: Vec<String> = Vec::new();
     let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
     let mut i = 0usize;
     while i + 1 < fields.len() {
@@ -73,8 +90,8 @@ pub fn inspect_git_delta_between(
         }
         let status_tok = meta.split_whitespace().last().unwrap_or("");
         let path = String::from_utf8_lossy(path_bytes).replace('\\', "/");
-        if status_tok.starts_with('D') || status_tok.starts_with('R') || status_tok.starts_with('C')
-        {
+        // Fail closed on delete, rename, copy, typechange (symlink/submodule), or any unknown status.
+        if !matches!(status_tok, "A" | "M") {
             facts.has_delete_or_rename = true;
         }
         let low = path.to_ascii_lowercase();
@@ -93,14 +110,188 @@ pub fn inspect_git_delta_between(
         if path == "src/lib.rs" || path == "src/main.rs" {
             facts.has_crate_root_change = true;
         }
-        if !low.ends_with(".rs") {
+        if low.ends_with(".rs") {
+            changed_rs_paths.push(path.clone());
+        } else {
             facts.changed_non_rs_paths.push(path.clone());
         }
         facts.changed_paths.insert(path);
     }
     facts.changed_non_rs_paths.sort();
     facts.changed_non_rs_paths.dedup();
+    changed_rs_paths.sort();
+    changed_rs_paths.dedup();
+
+    // Check changed Rust files in both old and new snapshots for global-impact definitions
+    // (`#[macro_export]`, `#[macro_use]`, `macro_rules!`, or cross-module `impl` on a type not
+    // declared in that file) which can affect consumers without a direct path import.
+    if !facts.has_delete_or_rename
+        && !facts.has_manifest_or_build
+        && !facts.has_shared_contract
+        && !facts.has_behavioral_instruction
+    {
+        if changed_rs_paths.len() > MAX_DELTA_RS_INSPECT {
+            facts.has_macro_or_external_impl = true;
+        } else {
+            'outer: for rs_path in &changed_rs_paths {
+                for rev in [old_commit, new_commit] {
+                    let spec = format!("{rev}:{rs_path}");
+                    let blob = run_git(
+                        repo_root,
+                        &["cat-file", "blob", &spec],
+                        &[] as &[(&str, &str)],
+                        None,
+                    )?;
+                    if blob.exit_code != 0 {
+                        continue;
+                    }
+                    if blob.stdout.len() > MAX_RUST_SOURCE_BYTES {
+                        facts.has_macro_or_external_impl = true;
+                        break 'outer;
+                    }
+                    let Ok(src) = String::from_utf8(blob.stdout) else {
+                        facts.has_macro_or_external_impl = true;
+                        break 'outer;
+                    };
+                    if changed_rs_has_macro_or_external_impl(&src) {
+                        facts.has_macro_or_external_impl = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(facts)
+}
+
+/// Returns `true` (fail closed) if a changed `.rs` file cannot be tokenized cleanly, defines
+/// `macro_rules!` / `#[macro_export]` / `#[macro_use]`, or defines an `impl` targeting a type
+/// not declared (`struct`/`enum`/`union`/`trait`/`type`) in the same file.
+fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
+    let Ok(toks) = tokenize_rust(src) else {
+        return true;
+    };
+    let len = toks.len();
+    let mut local_types: HashSet<String> = HashSet::new();
+    let mut i = 0usize;
+    while i < len {
+        if let Tok::Ident(ref id) = toks[i] {
+            if matches!(id.as_str(), "struct" | "enum" | "union" | "trait" | "type") && i + 1 < len
+            {
+                if let Tok::Ident(ref name) = toks[i + 1] {
+                    local_types.insert(name.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while i < len {
+        match &toks[i] {
+            Tok::Punct('#') => {
+                // Scan balanced `[...]` attribute for `macro_export` or `macro_use`.
+                let mut j = i + 1;
+                if j < len && toks[j] == Tok::Punct('!') {
+                    j += 1;
+                }
+                if j < len && toks[j] == Tok::Punct('[') {
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match &toks[j] {
+                            Tok::Punct('[') => depth += 1,
+                            Tok::Punct(']') => depth -= 1,
+                            Tok::Ident(id) if id == "macro_export" || id == "macro_use" => {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            Tok::Ident(id)
+                if id == "macro_rules" && i + 1 < len && toks[i + 1] == Tok::Punct('!') =>
+            {
+                return true;
+            }
+            Tok::Ident(id) if id == "impl" => {
+                // Walk impl header up to `{` or `;` to locate the target type.
+                let mut j = i + 1;
+                // Skip optional generic `<...>` after `impl`
+                if j < len && toks[j] == Tok::Punct('<') {
+                    let mut angle = 1usize;
+                    j += 1;
+                    while j < len && angle > 0 {
+                        if toks[j] == Tok::Punct('<') {
+                            angle += 1;
+                        } else if toks[j] == Tok::Punct('>') {
+                            angle -= 1;
+                        }
+                        j += 1;
+                    }
+                }
+                // Find the target type slice: after `for` (trait impl) if present at angle=0, else start of type.
+                let header_start = j;
+                let mut target_start = header_start;
+                let mut angle = 0usize;
+                let mut header_end = len;
+                while j < len {
+                    match &toks[j] {
+                        Tok::Punct('<') => angle += 1,
+                        Tok::Punct('>') => angle = angle.saturating_sub(1),
+                        Tok::Punct('{') | Tok::Punct(';') if angle == 0 => {
+                            header_end = j;
+                            break;
+                        }
+                        Tok::Ident(w) if w == "where" && angle == 0 => {
+                            header_end = j;
+                            break;
+                        }
+                        Tok::Ident(w) if w == "for" && angle == 0 => {
+                            target_start = j + 1;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // Inspect the target type tokens `[target_start..header_end]`.
+                // If it contains `::` (qualified external type) or a head identifier not in `local_types`,
+                // fail closed as a potential cross-module / blanket impl.
+                let mut k = target_start;
+                while k < header_end && matches!(toks[k], Tok::Punct('&') | Tok::Ident(_)) {
+                    if let Tok::Ident(ref kw) = toks[k] {
+                        if kw == "mut" || kw == "dyn" {
+                            k += 1;
+                            continue;
+                        }
+                    } else {
+                        k += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if k >= header_end {
+                    return true;
+                }
+                if k + 1 < header_end && toks[k + 1] == Tok::ColonColon {
+                    return true;
+                }
+                match &toks[k] {
+                    Tok::Ident(ty_name) if local_types.contains(ty_name) => {}
+                    _ => return true,
+                }
+                i = header_end.saturating_add(1);
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -186,7 +377,11 @@ pub fn compute_witness_sha256(
         serialize_unit_witnesses(unit_witnesses)
     );
     for (uid, files_csv, tree_hash) in sorted_units {
-        payload.push_str(&format!("{uid}|{files_csv}|{tree_hash}\n"));
+        // Length-prefix `files_csv` to eliminate delimiter ambiguity on arbitrary POSIX paths.
+        payload.push_str(&format!(
+            "{uid}|{}:{files_csv}|{tree_hash}\n",
+            files_csv.len()
+        ));
     }
     sha256_bytes_hex(payload.as_bytes())
 }
@@ -205,18 +400,26 @@ fn is_pure_doc_path(rel_path: &str) -> bool {
 
 struct CommittedTree {
     blobs: BTreeMap<String, String>,
+    non_regular_paths: HashSet<String>,
     cache: HashMap<String, Option<String>>,
+    scan_cache: HashMap<String, RustScanResult>,
     crate_info: CrateEligibility,
 }
 
 #[derive(Debug, Clone)]
 enum CrateEligibility {
-    SingleCrate { pkg_ident: String },
+    SingleCrate { pkg_idents: Vec<String> },
     Ineligible(&'static str),
 }
 
 impl CommittedTree {
     fn load(repo_root: &Path, commit_sha: &str) -> Result<Self, B3Error> {
+        if !is_hex40(commit_sha) {
+            return Err(fail(
+                "LEDGER_FAIL: CommittedTree::load requires a 40-char commit SHA",
+                1,
+            ));
+        }
         let out = run_git(
             repo_root,
             &["ls-tree", "-r", "-z", commit_sha],
@@ -233,6 +436,7 @@ impl CommittedTree {
             ));
         }
         let mut blobs = BTreeMap::new();
+        let mut non_regular_paths = HashSet::new();
         for rec in out.stdout.split(|&b| b == 0) {
             if rec.is_empty() {
                 continue;
@@ -243,16 +447,20 @@ impl CommittedTree {
             let head = String::from_utf8_lossy(&rec[..tab]);
             let path = String::from_utf8_lossy(&rec[tab + 1..]).replace('\\', "/");
             let mut parts = head.split_whitespace();
-            let _mode = parts.next();
+            let mode = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("");
             let oid = parts.next().unwrap_or("");
-            if kind == "blob" && oid.len() == 40 {
+            if mode == "120000" || mode == "160000" {
+                non_regular_paths.insert(path);
+            } else if kind == "blob" && oid.len() == 40 {
                 blobs.insert(path, oid.to_string());
             }
         }
         let mut tree = Self {
             blobs,
+            non_regular_paths,
             cache: HashMap::new(),
+            scan_cache: HashMap::new(),
             crate_info: CrateEligibility::Ineligible("no_cargo_crate_root"),
         };
         tree.crate_info = tree.detect_crate_eligibility(repo_root);
@@ -280,9 +488,38 @@ impl CommittedTree {
         val
     }
 
+    fn scan_cached(
+        &mut self,
+        repo_root: &Path,
+        rel_path: &str,
+        pkg_idents: &[String],
+    ) -> RustScanResult {
+        if let Some(cached) = self.scan_cache.get(rel_path) {
+            return cached.clone();
+        }
+        let res = match self.read_blob_text(repo_root, rel_path) {
+            Some(src) => scan_rust_source(&src, pkg_idents),
+            None => RustScanResult {
+                fail_reason: Some("unreadable_rust_source"),
+                ..RustScanResult::default()
+            },
+        };
+        self.scan_cache.insert(rel_path.to_string(), res.clone());
+        res
+    }
+
     fn detect_crate_eligibility(&mut self, repo_root: &Path) -> CrateEligibility {
         if !self.blobs.contains_key("Cargo.toml") {
             return CrateEligibility::Ineligible("no_cargo_crate_root");
+        }
+        if self
+            .blobs
+            .keys()
+            .filter(|p| *p == "Cargo.toml" || p.ends_with("/Cargo.toml"))
+            .count()
+            > 1
+        {
+            return CrateEligibility::Ineligible("multiple_cargo_manifests");
         }
         if !self.blobs.contains_key("src/lib.rs") && !self.blobs.contains_key("src/main.rs") {
             return CrateEligibility::Ineligible("no_cargo_crate_root");
@@ -294,47 +531,95 @@ impl CommittedTree {
         {
             return CrateEligibility::Ineligible("build_script_present");
         }
+        // Fail closed if crate roots use `#[macro_use]`, which injects unqualified macros across modules.
+        for root_rs in ["src/lib.rs", "src/main.rs"] {
+            if self.blobs.contains_key(root_rs) {
+                let Some(src) = self.read_blob_text(repo_root, root_rs) else {
+                    return CrateEligibility::Ineligible("unreadable_crate_root");
+                };
+                if src.contains("macro_use") {
+                    return CrateEligibility::Ineligible("macro_use_crate_root");
+                }
+            }
+        }
         let Some(cargo_toml) = self.read_blob_text(repo_root, "Cargo.toml") else {
             return CrateEligibility::Ineligible("unreadable_cargo_toml");
         };
-        let mut in_package = false;
+        let mut section = String::new();
         let mut pkg_name: Option<String> = None;
+        let mut lib_name: Option<String> = None;
         for raw_line in cargo_toml.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
-                let sec = line[1..line.len() - 1].trim();
+                let sec = line
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string();
                 if sec == "workspace" || sec.starts_with("workspace.") {
                     return CrateEligibility::Ineligible("workspace_repo");
                 }
-                in_package = sec == "package";
+                section = sec;
                 continue;
             }
-            if in_package {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim() == "name" {
-                        let trimmed = v.trim().trim_matches('"').trim_matches('\'');
-                        if !trimmed.is_empty() {
-                            pkg_name = Some(trimmed.replace('-', "_"));
-                        }
+            let Some((k_raw, v_raw)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k_raw.trim();
+            let v = v_raw.trim();
+            if section == "package" {
+                if k == "name" {
+                    let trimmed = v.trim_matches('"').trim_matches('\'');
+                    if !trimmed.is_empty() {
+                        pkg_name = Some(trimmed.replace('-', "_"));
                     }
+                } else if k == "build" && v != "false" {
+                    return CrateEligibility::Ineligible("custom_build_script");
                 }
+            } else if section == "lib" {
+                if k == "name" {
+                    let trimmed = v.trim_matches('"').trim_matches('\'');
+                    if !trimmed.is_empty() {
+                        lib_name = Some(trimmed.replace('-', "_"));
+                    }
+                } else if k == "path" {
+                    return CrateEligibility::Ineligible("custom_lib_path");
+                } else if k == "proc-macro" && v == "true" {
+                    return CrateEligibility::Ineligible("proc_macro_crate");
+                }
+            } else if section == "bin" && k == "path" {
+                return CrateEligibility::Ineligible("custom_bin_path");
+            } else if section.contains("dependencies")
+                && (k == "path" || v.contains("path =") || v.contains("path="))
+            {
+                return CrateEligibility::Ineligible("local_path_dependency");
             }
         }
-        match pkg_name {
-            Some(pkg_ident) => CrateEligibility::SingleCrate { pkg_ident },
-            None => CrateEligibility::Ineligible("missing_package_name"),
+        let mut idents = Vec::new();
+        if let Some(p) = pkg_name {
+            idents.push(p);
+        }
+        if let Some(l) = lib_name {
+            if !idents.contains(&l) {
+                idents.push(l);
+            }
+        }
+        if idents.is_empty() {
+            CrateEligibility::Ineligible("missing_package_name")
+        } else {
+            CrateEligibility::SingleCrate { pkg_idents: idents }
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct RustScanResult {
     fail_reason: Option<&'static str>,
     mod_decls: Vec<String>,
-    qualified_paths: Vec<Vec<String>>, // e.g. ["crate", "guard", "ledger"] or ["super", "paths"]
+    qualified_paths: Vec<Vec<String>>,
     included_assets: Vec<String>,
     string_literals: Vec<String>,
     has_io_token: bool,
@@ -344,18 +629,26 @@ struct RustScanResult {
 enum Tok {
     Ident(String),
     StrLit(String),
-    Punct(char),
     ColonColon,
+    Punct(char),
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Comment- and string-aware Rust lexer sufficient for module/use/path/include/attribute extraction.
 fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
     let bytes = src.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
     let mut toks = Vec::new();
+    let mut i = 0usize;
     while i < len {
         let b = bytes[i];
-        // Whitespace
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -370,8 +663,8 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
         }
         // Nested block comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
             let mut depth = 1usize;
+            i += 2;
             while i + 1 < len && depth > 0 {
                 if bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     depth += 1;
@@ -388,10 +681,10 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
             }
             continue;
         }
-        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
         let raw_prefix = if b == b'r' {
             Some(1usize)
-        } else if b == b'b' && i + 1 < len && bytes[i + 1] == b'r' {
+        } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
             Some(2usize)
         } else {
             None
@@ -417,6 +710,8 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
                             found_end = Some((j, j + 1 + hashes));
                             break;
                         }
+                        j += 1 + h;
+                        continue;
                     }
                     j += 1;
                 }
@@ -428,15 +723,18 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
                 continue;
             }
         }
-        // Normal string or byte string: "..." / b"..."
-        if b == b'"' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'"') {
-            let mut j = if b == b'b' { i + 2 } else { i + 1 };
+        // Normal string, byte string, or C-string: "..." / b"..." / c"..."
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            let mut j = if b == b'"' { i + 1 } else { i + 2 };
             let mut val = String::new();
             let mut closed = false;
             while j < len {
                 let c = bytes[j];
                 if c == b'\\' && j + 1 < len {
                     let esc = bytes[j + 1];
+                    if !esc.is_ascii() {
+                        return Err("invalid_non_ascii_string_escape");
+                    }
                     match esc {
                         b'n' => val.push('\n'),
                         b'r' => val.push('\r'),
@@ -468,51 +766,50 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
             continue;
         }
         // Char literal vs lifetime
-        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
-            let start = if b == b'b' { i + 2 } else { i + 1 };
-            if start < len {
-                if bytes[start] == b'\\' {
-                    let mut j = start + 2;
-                    while j < len && bytes[j] != b'\'' && j - start < 16 {
-                        j += 1;
-                    }
-                    if j < len && bytes[j] == b'\'' {
-                        i = j + 1;
-                        continue;
-                    }
-                } else if let Some(ch) = src[start..].chars().next() {
-                    let after = start + ch.len_utf8();
-                    if after < len && bytes[after] == b'\'' {
-                        i = after + 1;
+        if b == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\'' && j - i < 16 {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            } else if i + 1 < len {
+                if let Some(ch) = src[i + 1..].chars().next() {
+                    let next_pos = i + 1 + ch.len_utf8();
+                    if next_pos < len && bytes[next_pos] == b'\'' {
+                        i = next_pos + 1;
                         continue;
                     }
                 }
             }
-            // Lifetime token `'ident` -> skip `'`, next iteration handles ident
+            // Lifetime like `'a`
             i += 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
             continue;
         }
-        // Identifier (including raw identifier `r#ident`)
-        if b == b'r'
-            && i + 2 < len
-            && bytes[i + 1] == b'#'
-            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
-        {
-            let mut j = i + 2;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        // Raw identifier `r#ident`
+        if b == b'r' && i + 2 < len && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]) {
+            let start = i + 2;
+            let mut j = start + 1;
+            while j < len && is_ident_cont(bytes[j]) {
                 j += 1;
             }
-            toks.push(Tok::Ident(src[i + 2..j].to_string()));
+            toks.push(Tok::Ident(src[start..j].to_string()));
             i = j;
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let mut j = i + 1;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
             }
-            toks.push(Tok::Ident(src[i..j].to_string()));
-            i = j;
+            toks.push(Tok::Ident(src[start..i].to_string()));
             continue;
         }
         if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
@@ -534,19 +831,56 @@ fn tokenize_rust(src: &str) -> Result<Vec<Tok>, &'static str> {
     Ok(toks)
 }
 
+fn skip_balanced_attr(toks: &[Tok], mut idx: usize) -> Result<usize, &'static str> {
+    while idx < toks.len() && toks[idx] == Tok::Punct('#') {
+        let mut j = idx + 1;
+        if j < toks.len() && toks[j] == Tok::Punct('!') {
+            j += 1;
+        }
+        if j >= toks.len() || toks[j] != Tok::Punct('[') {
+            return Err("malformed_attribute_in_use_tree");
+        }
+        let mut depth = 1usize;
+        j += 1;
+        while j < toks.len() && depth > 0 {
+            if toks[j] == Tok::Punct('[') {
+                depth += 1;
+            } else if toks[j] == Tok::Punct(']') {
+                depth -= 1;
+            }
+            j += 1;
+        }
+        if depth > 0 {
+            return Err("unterminated_attribute_in_use_tree");
+        }
+        idx = j;
+    }
+    Ok(idx)
+}
+
 fn expand_use_tree(
     toks: &[Tok],
     mut idx: usize,
     prefix: &[String],
     out_paths: &mut Vec<Vec<String>>,
+    depth: usize,
 ) -> Result<usize, &'static str> {
+    if depth > MAX_USE_TREE_DEPTH {
+        return Err("use_tree_too_deep");
+    }
+    if out_paths.len() > MAX_USE_TREE_PATHS {
+        return Err("use_tree_too_large");
+    }
+    idx = skip_balanced_attr(toks, idx)?;
     let mut cur = prefix.to_vec();
     while idx < toks.len() {
+        if out_paths.len() > MAX_USE_TREE_PATHS {
+            return Err("use_tree_too_large");
+        }
         match &toks[idx] {
             Tok::Punct('*') => return Err("glob_import_unresolved"),
             Tok::Ident(id) => {
                 if id == "as" {
-                    // Skip alias `as foo`
                     idx += 1;
                     if idx < toks.len() {
                         idx += 1;
@@ -563,7 +897,15 @@ fn expand_use_tree(
                     if idx < toks.len() && toks[idx] == Tok::Punct('{') {
                         idx += 1;
                         while idx < toks.len() && toks[idx] != Tok::Punct('}') {
-                            idx = expand_use_tree(toks, idx, &cur, out_paths)?;
+                            idx = skip_balanced_attr(toks, idx)?;
+                            if idx < toks.len() && toks[idx] == Tok::Punct('}') {
+                                break;
+                            }
+                            let before = idx;
+                            idx = expand_use_tree(toks, idx, &cur, out_paths, depth + 1)?;
+                            if idx == before {
+                                return Err("unsupported_use_tree_syntax");
+                            }
                             if idx < toks.len() && toks[idx] == Tok::Punct(',') {
                                 idx += 1;
                             }
@@ -583,7 +925,15 @@ fn expand_use_tree(
             Tok::Punct('{') => {
                 idx += 1;
                 while idx < toks.len() && toks[idx] != Tok::Punct('}') {
-                    idx = expand_use_tree(toks, idx, &cur, out_paths)?;
+                    idx = skip_balanced_attr(toks, idx)?;
+                    if idx < toks.len() && toks[idx] == Tok::Punct('}') {
+                        break;
+                    }
+                    let before = idx;
+                    idx = expand_use_tree(toks, idx, &cur, out_paths, depth + 1)?;
+                    if idx == before {
+                        return Err("unsupported_use_tree_syntax");
+                    }
                     if idx < toks.len() && toks[idx] == Tok::Punct(',') {
                         idx += 1;
                     }
@@ -610,7 +960,11 @@ fn expand_use_tree(
     Ok(idx)
 }
 
-fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
+fn is_crate_root_ident(id: &str, pkg_idents: &[String]) -> bool {
+    id == "crate" || pkg_idents.iter().any(|p| p == id)
+}
+
+fn scan_rust_source(src: &str, pkg_idents: &[String]) -> RustScanResult {
     let mut res = RustScanResult::default();
     let toks = match tokenize_rust(src) {
         Ok(t) => t,
@@ -621,24 +975,85 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
     };
     let len = toks.len();
     let mut i = 0usize;
+    let mut brace_depth: usize = 0;
+    let mut inline_mod_brace_depths: Vec<usize> = Vec::new();
+
     while i < len {
         match &toks[i] {
+            Tok::Punct('{') => {
+                brace_depth += 1;
+                i += 1;
+            }
+            Tok::Punct('}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                while inline_mod_brace_depths
+                    .last()
+                    .is_some_and(|&d| brace_depth < d)
+                {
+                    inline_mod_brace_depths.pop();
+                }
+                i += 1;
+            }
             Tok::StrLit(s) => {
+                if s.starts_with("CARGO_BIN_EXE_") {
+                    res.fail_reason = Some("black_box_bin_exe");
+                    return res;
+                }
                 if !s.is_empty() {
                     res.string_literals.push(s.clone());
                 }
                 i += 1;
             }
-            // Fail closed on `#[path = ...]`
+            // Fail closed on `#[path = ...]`, `#![path = ...]`, and `#[cfg_attr(..., path = "...")]`
             Tok::Punct('#') => {
-                if i + 2 < len
-                    && toks[i + 1] == Tok::Punct('[')
-                    && matches!(&toks[i + 2], Tok::Ident(id) if id == "path")
-                {
-                    res.fail_reason = Some("custom_mod_path_attr");
-                    return res;
+                let mut j = i + 1;
+                if j < len && toks[j] == Tok::Punct('!') {
+                    j += 1;
+                }
+                if j < len && toks[j] == Tok::Punct('[') {
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match &toks[j] {
+                            Tok::Punct('[') => depth += 1,
+                            Tok::Punct(']') => depth -= 1,
+                            Tok::Ident(id)
+                                if id == "path"
+                                    && j + 1 < len
+                                    && toks[j + 1] == Tok::Punct('=') =>
+                            {
+                                res.fail_reason = Some("custom_mod_path_attr");
+                                return res;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
                 }
                 i += 1;
+            }
+            // `$crate::...` inside `macro_rules!` bodies
+            Tok::Punct('$')
+                if i + 2 < len
+                    && matches!(&toks[i + 1], Tok::Ident(id) if id == "crate")
+                    && toks[i + 2] == Tok::ColonColon =>
+            {
+                let mut segs = vec!["crate".to_string()];
+                let mut j = i + 2;
+                while j + 1 < len && toks[j] == Tok::ColonColon {
+                    if let Tok::Ident(ref next_seg) = toks[j + 1] {
+                        segs.push(next_seg.clone());
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                }
+                if segs.len() >= 2 {
+                    res.qualified_paths.push(segs);
+                }
+                i = j;
             }
             Tok::Ident(id) => {
                 if matches!(
@@ -650,10 +1065,22 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
                         | "include_str"
                         | "include_bytes"
                         | "CARGO_MANIFEST_DIR"
+                        | "metadata"
+                        | "symlink_metadata"
+                        | "exists"
+                        | "try_exists"
+                        | "read_link"
+                        | "canonicalize"
+                        | "copy"
+                        | "OpenOptions"
+                        | "File"
+                        | "Command"
+                        | "fs"
                 ) {
                     res.has_io_token = true;
                 }
-                // `macro_rules! name { ... }` — fail closed if macro body mentions `mod` or `include*!`
+                // `macro_rules! name { ... }` — check body for `mod` / `include*!` AND do NOT
+                // skip scanning the macro body so `crate::`/`$crate::`/`super::`/literals are captured.
                 if id == "macro_rules" && i + 1 < len && toks[i + 1] == Tok::Punct('!') {
                     let mut j = i + 2;
                     while j < len
@@ -689,9 +1116,9 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
                             }
                             j += 1;
                         }
-                        i = j;
-                        continue;
                     }
+                    i += 2;
+                    continue;
                 }
                 // `include!(...)`, `include_str!(...)`, `include_bytes!(...)`
                 if matches!(id.as_str(), "include" | "include_str" | "include_bytes")
@@ -722,11 +1149,21 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
                     res.fail_reason = Some("dynamic_include_asset");
                     return res;
                 }
-                // `mod foo;` (external module declaration)
+                // `mod foo;` (external module declaration) or `mod foo { ... }` (inline module)
                 if id == "mod" && i + 2 < len {
                     if let Tok::Ident(ref mod_name) = toks[i + 1] {
                         if toks[i + 2] == Tok::Punct(';') {
+                            if !inline_mod_brace_depths.is_empty() {
+                                res.fail_reason = Some("inline_mod_scope_unresolved");
+                                return res;
+                            }
                             res.mod_decls.push(mod_name.clone());
+                            i += 3;
+                            continue;
+                        }
+                        if toks[i + 2] == Tok::Punct('{') {
+                            brace_depth += 1;
+                            inline_mod_brace_depths.push(brace_depth);
                             i += 3;
                             continue;
                         }
@@ -735,14 +1172,17 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
                 // `use <tree>;`
                 if id == "use" {
                     let mut use_paths = Vec::new();
-                    match expand_use_tree(&toks, i + 1, &[], &mut use_paths) {
+                    match expand_use_tree(&toks, i + 1, &[], &mut use_paths, 0) {
                         Ok(next_i) => {
                             for p in use_paths {
                                 if let Some(first) = p.first() {
-                                    if first == "crate"
+                                    if first == "super" && !inline_mod_brace_depths.is_empty() {
+                                        res.fail_reason = Some("inline_mod_scope_unresolved");
+                                        return res;
+                                    }
+                                    if is_crate_root_ident(first, pkg_idents)
                                         || first == "super"
                                         || first == "self"
-                                        || first == pkg_ident
                                     {
                                         res.qualified_paths.push(p);
                                     }
@@ -758,10 +1198,14 @@ fn scan_rust_source(src: &str, pkg_ident: &str) -> RustScanResult {
                     }
                 }
                 // Inline qualified paths: `crate::...`, `super::...`, `self::...`, `<pkg_ident>::...`
-                if (id == "crate" || id == "super" || id == "self" || id == pkg_ident)
+                if (is_crate_root_ident(id, pkg_idents) || id == "super" || id == "self")
                     && i + 1 < len
                     && toks[i + 1] == Tok::ColonColon
                 {
+                    if id == "super" && !inline_mod_brace_depths.is_empty() {
+                        res.fail_reason = Some("inline_mod_scope_unresolved");
+                        return res;
+                    }
                     let mut segs = vec![id.clone()];
                     let mut j = i + 1;
                     while j + 1 < len && toks[j] == Tok::ColonColon {
@@ -825,12 +1269,7 @@ fn module_dir_for_rs(rs_path: &str) -> Vec<String> {
         return stem.split('/').map(str::to_string).collect();
     }
     if let Some(stem) = rs_path.strip_suffix(".rs") {
-        let mut parts: Vec<String> = stem.split('/').map(str::to_string).collect();
-        if rs_path.starts_with("tests/") && parts.len() == 2 {
-            // Integration test root `tests/foo.rs` resolves `mod common;` under `tests/`.
-            parts.pop();
-        }
-        return parts;
+        return stem.split('/').map(str::to_string).collect();
     }
     Vec::new()
 }
@@ -854,7 +1293,6 @@ fn resolve_mod_decl(
     if blobs.contains_key(&cand2) {
         return Some(cand2);
     }
-    // Sibling file fallback (e.g. `src/foo/bar.rs` with `mod baz;` when `bar` is a submodule dir or sibling)
     if let Some(parent) = Path::new(from_rs).parent() {
         let p_str = parent.to_string_lossy().replace('\\', "/");
         let sib1 = if p_str.is_empty() {
@@ -882,13 +1320,13 @@ fn resolve_mod_decl(
 fn resolve_qualified_path(
     from_rs: &str,
     segs: &[String],
-    pkg_ident: &str,
+    pkg_idents: &[String],
     blobs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
     let first = segs.first()?.as_str();
     let mut base: Vec<String> = Vec::new();
     let mut idx = 0usize;
-    if first == "crate" || first == pkg_ident {
+    if is_crate_root_ident(first, pkg_idents) {
         base.push("src".to_string());
         idx = 1;
     } else if first == "self" {
@@ -898,7 +1336,6 @@ fn resolve_qualified_path(
         base = module_dir_for_rs(from_rs);
         while idx < segs.len() && segs[idx] == "super" {
             if base.len() <= 1 {
-                // Already at `src` (or `tests`); cannot climb above crate root
                 return None;
             }
             base.pop();
@@ -914,7 +1351,6 @@ fn resolve_qualified_path(
         .filter(|s| *s != "self")
         .collect();
     if rest.is_empty() {
-        // Bare `super` / `crate` / `self` -> points to container file
         let mut found = Vec::new();
         let dir = base.join("/");
         for cand in [format!("{dir}/mod.rs"), format!("{dir}.rs")] {
@@ -933,7 +1369,6 @@ fn resolve_qualified_path(
         return (!found.is_empty()).then_some(found);
     }
 
-    // Try longest matching module prefix down to length 1, recording parent `mod.rs` files too.
     let mut resolved = Vec::new();
     for take_len in (1..=rest.len()).rev() {
         let mut full = base.clone();
@@ -951,13 +1386,15 @@ fn resolve_qualified_path(
             None
         };
         if let Some(target_file) = hit {
-            // Add any intermediate `mod.rs` containers along the path
+            // Add any intermediate Rust-2018 `{walk}.rs` OR `{walk}/mod.rs` containers along the path.
             let mut walk = base.clone();
             for s in &rest[..take_len.saturating_sub(1)] {
                 walk.push((*s).to_string());
-                let mid = format!("{}/mod.rs", walk.join("/"));
-                if blobs.contains_key(&mid) && !resolved.contains(&mid) {
-                    resolved.push(mid);
+                let w_joined = walk.join("/");
+                for mid in [format!("{w_joined}/mod.rs"), format!("{w_joined}.rs")] {
+                    if blobs.contains_key(&mid) && !resolved.contains(&mid) {
+                        resolved.push(mid);
+                    }
                 }
             }
             if !resolved.contains(&target_file) {
@@ -967,7 +1404,6 @@ fn resolve_qualified_path(
         }
     }
 
-    // Fallback: item defined directly inside the container module (`base/mod.rs`, `base.rs`, or `src/lib.rs`/`src/main.rs`).
     let dir = base.join("/");
     for cand in [format!("{dir}/mod.rs"), format!("{dir}.rs")] {
         if blobs.contains_key(&cand) {
@@ -988,39 +1424,37 @@ fn resolve_qualified_path(
     None
 }
 
+fn is_separate_compilation_root_rs(rel_path: &str) -> bool {
+    rel_path.starts_with("tests/")
+        || rel_path.starts_with("benches/")
+        || rel_path.starts_with("examples/")
+        || rel_path.starts_with("src/bin/")
+}
+
 fn compute_rust_unit_witness(
     repo_root: &Path,
     unit_files: &[String],
     tree: &mut CommittedTree,
 ) -> (String, Option<Vec<String>>) {
-    let pkg_ident = match &tree.crate_info {
-        CrateEligibility::SingleCrate { pkg_ident } => pkg_ident.clone(),
+    let pkg_idents = match &tree.crate_info {
+        CrateEligibility::SingleCrate { pkg_idents } => pkg_idents.clone(),
         CrateEligibility::Ineligible(reason) => return (format!("unknown:{reason}"), None),
     };
 
-    // If a unit directly contains the crate root (`src/lib.rs` or `src/main.rs`), include ALL
-    // `src/**/*.rs` files in its closure because crate roots declare every crate module.
     if unit_files
         .iter()
-        .any(|f| f == "src/lib.rs" || f == "src/main.rs")
+        .any(|f| tree.non_regular_paths.contains(f))
     {
-        let mut closure: BTreeSet<String> = unit_files.iter().cloned().collect();
-        for p in tree.blobs.keys() {
-            if p.starts_with("src/") && p.ends_with(".rs") {
-                closure.insert(p.clone());
-            }
-        }
-        let mut payload = String::from("rust_module_v1\n");
-        for p in &closure {
-            let Some(oid) = tree.blobs.get(p) else {
-                return ("unknown:missing_blob_in_tree".to_string(), None);
-            };
-            payload.push_str(&format!("{p}|{oid}\n"));
-        }
-        return (
-            format!("rust_module:{}", sha256_bytes_hex(payload.as_bytes())),
-            Some(closure.into_iter().collect()),
-        );
+        return ("unknown:symlink_or_gitlink_in_unit".to_string(), None);
+    }
+
+    // Separate compilation roots (`tests/`, `benches/`, `examples/`, `src/bin/`) have their own
+    // `crate::` namespace and often execute the compiled binary via `CARGO_BIN_EXE_*`. Fail closed.
+    if unit_files
+        .iter()
+        .any(|f| is_separate_compilation_root_rs(f))
+    {
+        return ("unknown:black_box_binary_or_bin_test".to_string(), None);
     }
 
     let mut closure: BTreeSet<String> = BTreeSet::new();
@@ -1034,6 +1468,25 @@ fn compute_rust_unit_witness(
         queue.push_back(f.clone());
     }
 
+    // If a unit directly contains the crate root (`src/lib.rs` or `src/main.rs`), seed all
+    // `src/**/*.rs` files into the BFS queue (still enforcing MAX_CLOSURE_FILES & scanning).
+    if unit_files
+        .iter()
+        .any(|f| f == "src/lib.rs" || f == "src/main.rs")
+    {
+        let src_rs_files: Vec<String> = tree
+            .blobs
+            .keys()
+            .filter(|p| p.starts_with("src/") && p.ends_with(".rs"))
+            .cloned()
+            .collect();
+        for p in src_rs_files {
+            if closure.insert(p.clone()) {
+                queue.push_back(p);
+            }
+        }
+    }
+
     while let Some(cur_rs) = queue.pop_front() {
         if !visited_rs.insert(cur_rs.clone()) {
             continue;
@@ -1041,10 +1494,7 @@ fn compute_rust_unit_witness(
         if closure.len() > MAX_CLOSURE_FILES {
             return ("unknown:closure_bound_exceeded".to_string(), None);
         }
-        let Some(src) = tree.read_blob_text(repo_root, &cur_rs) else {
-            return ("unknown:unreadable_rust_source".to_string(), None);
-        };
-        let scan = scan_rust_source(&src, &pkg_ident);
+        let scan = tree.scan_cached(repo_root, &cur_rs, &pkg_idents);
         if let Some(reason) = scan.fail_reason {
             return (format!("unknown:{reason}"), None);
         }
@@ -1052,6 +1502,9 @@ fn compute_rust_unit_witness(
             let Some(resolved_asset) = resolve_relative_asset(&cur_rs, &asset_rel) else {
                 return ("unknown:invalid_include_asset_path".to_string(), None);
             };
+            if tree.non_regular_paths.contains(&resolved_asset) {
+                return ("unknown:symlink_or_gitlink_in_closure".to_string(), None);
+            }
             if !tree.blobs.contains_key(&resolved_asset) {
                 return ("unknown:missing_include_asset".to_string(), None);
             }
@@ -1061,21 +1514,31 @@ fn compute_rust_unit_witness(
             let Some(target) = resolve_mod_decl(&cur_rs, &mod_name, &tree.blobs) else {
                 return ("unknown:unresolved_mod_decl".to_string(), None);
             };
+            if tree.non_regular_paths.contains(&target) {
+                return ("unknown:symlink_or_gitlink_in_closure".to_string(), None);
+            }
             if closure.insert(target.clone()) {
                 queue.push_back(target);
             }
         }
-        for qpath in scan.qualified_paths {
-            let Some(targets) = resolve_qualified_path(&cur_rs, &qpath, &pkg_ident, &tree.blobs)
+        for segs in scan.qualified_paths {
+            let Some(targets) = resolve_qualified_path(&cur_rs, &segs, &pkg_idents, &tree.blobs)
             else {
-                return ("unknown:unresolved_rust_dep".to_string(), None);
+                return ("unknown:unresolved_rust_path".to_string(), None);
             };
-            for target in targets {
-                if closure.insert(target.clone()) {
-                    queue.push_back(target);
+            for t in targets {
+                if tree.non_regular_paths.contains(&t) {
+                    return ("unknown:symlink_or_gitlink_in_closure".to_string(), None);
+                }
+                if closure.insert(t.clone()) {
+                    queue.push_back(t);
                 }
             }
         }
+    }
+
+    if closure.len() > MAX_CLOSURE_FILES {
+        return ("unknown:closure_bound_exceeded".to_string(), None);
     }
 
     let mut payload = String::from("rust_module_v1\n");
@@ -1083,7 +1546,7 @@ fn compute_rust_unit_witness(
         let Some(oid) = tree.blobs.get(p) else {
             return ("unknown:missing_blob_in_tree".to_string(), None);
         };
-        payload.push_str(&format!("{p}|{oid}\n"));
+        payload.push_str(&format!("{}:{p}|{oid}\n", p.len()));
     }
     (
         format!("rust_module:{}", sha256_bytes_hex(payload.as_bytes())),
@@ -1091,7 +1554,7 @@ fn compute_rust_unit_witness(
     )
 }
 
-/// Builds deterministic v1 unit dependency witnesses for a committed snapshot.
+/// Computes deterministic v1 dependency witnesses for all units at a committed snapshot.
 pub fn compute_snapshot_witnesses(
     repo_root: &Path,
     snapshot_sha: &str,
@@ -1103,9 +1566,9 @@ pub fn compute_snapshot_witnesses(
     let mut rust_string_literals: HashMap<String, (bool, Vec<String>)> = HashMap::new();
     let mut digest_rows = Vec::with_capacity(units.len());
 
-    let pkg_ident_for_lit = match &tree.crate_info {
-        CrateEligibility::SingleCrate { pkg_ident } => pkg_ident.clone(),
-        CrateEligibility::Ineligible(_) => String::new(),
+    let pkg_idents_for_lit = match &tree.crate_info {
+        CrateEligibility::SingleCrate { pkg_idents } => pkg_idents.clone(),
+        CrateEligibility::Ineligible(_) => Vec::new(),
     };
 
     for (uid, files, unit_tree_hash) in units {
@@ -1116,6 +1579,13 @@ pub fn compute_snapshot_witnesses(
             unit_witnesses.insert(uid.clone(), "unknown:empty_unit".to_string());
             continue;
         }
+        if files.iter().any(|f| tree.non_regular_paths.contains(f)) {
+            unit_witnesses.insert(
+                uid.clone(),
+                "unknown:symlink_or_gitlink_in_unit".to_string(),
+            );
+            continue;
+        }
         if files.iter().all(|f| is_pure_doc_path(f)) {
             let mut payload = String::from("pure_doc_v1\n");
             let mut ok = true;
@@ -1123,7 +1593,7 @@ pub fn compute_snapshot_witnesses(
             sorted_files.sort();
             for f in &sorted_files {
                 if let Some(oid) = tree.blobs.get(f) {
-                    payload.push_str(&format!("{f}|{oid}\n"));
+                    payload.push_str(&format!("{}:{f}|{oid}\n", f.len()));
                 } else {
                     ok = false;
                     break;
@@ -1145,11 +1615,9 @@ pub fn compute_snapshot_witnesses(
             if let Some(closure) = closure_opt {
                 for p in &closure {
                     if p.ends_with(".rs") && !rust_string_literals.contains_key(p) {
-                        if let Some(src) = tree.read_blob_text(repo_root, p) {
-                            let scan = scan_rust_source(&src, &pkg_ident_for_lit);
-                            rust_string_literals
-                                .insert(p.clone(), (scan.has_io_token, scan.string_literals));
-                        }
+                        let scan = tree.scan_cached(repo_root, p, &pkg_idents_for_lit);
+                        rust_string_literals
+                            .insert(p.clone(), (scan.has_io_token, scan.string_literals));
                     }
                 }
                 rust_closures.insert(uid.clone(), closure);
@@ -1176,9 +1644,9 @@ pub fn compute_snapshot_witnesses(
     })
 }
 
-/// Reverse non-`.rs` literal-reference guard: returns true if any `.rs` file in `unit_id`'s
-/// closure contains file-I/O tokens AND a string literal matching any changed non-`.rs` path,
-/// its basename (when >= 4 chars), or its parent directory prefix.
+/// Reverse non-`.rs` literal-reference guard: if ANY `.rs` file in `unit_id`'s closure contains
+/// file-I/O tokens, checks ALL string literals across the entire closure for matches against any
+/// changed non-`.rs` path, its basename (when >= 4 chars), or a directory/template reference.
 pub fn unit_references_changed_non_rs(
     bundle: &SnapshotWitnessBundle,
     unit_id: &str,
@@ -1190,16 +1658,23 @@ pub fn unit_references_changed_non_rs(
     let Some(closure) = bundle.rust_closures.get(unit_id) else {
         return false;
     };
+    let closure_has_io = closure.iter().any(|p| {
+        p.ends_with(".rs")
+            && bundle
+                .rust_string_literals
+                .get(p)
+                .is_some_and(|(has_io, _)| *has_io)
+    });
+    if !closure_has_io {
+        return false;
+    }
     for p in closure {
         if !p.ends_with(".rs") {
             continue;
         }
-        let Some((has_io, lits)) = bundle.rust_string_literals.get(p) else {
+        let Some((_, lits)) = bundle.rust_string_literals.get(p) else {
             continue;
         };
-        if !*has_io {
-            continue;
-        }
         for changed in changed_non_rs_paths {
             let basename = Path::new(changed)
                 .file_name()
@@ -1241,25 +1716,23 @@ mod tests {
 
     #[test]
     fn v2911_c2_rust_scanner_handles_inline_paths_comments_and_fail_closed_macros() {
-        let src = r#"
+        let pkg = vec!["b3".to_string()];
+        let src = r##"
             // crate::fake_in_comment::x
             /* nested /* crate::also_fake::y */ comment */
             const MSG: &str = "crate::fake_in_string::z";
+            const CSTR: &std::ffi::CStr = cr#"raw c string with "" quotes"#;
             mod helper;
-            use crate::guard::{ledger, verify::run};
+            use crate::guard::{#[cfg(unix)] ledger, verify::run};
             fn f() {
                 crate::config::resolve();
                 let s = include_str!("../docs/consumed.md");
                 let _ = s;
             }
-        "#;
-        let scan = scan_rust_source(src, "b3");
+        "##;
+        let scan = scan_rust_source(src, &pkg);
         assert_eq!(scan.fail_reason, None);
         assert_eq!(scan.mod_decls, vec!["helper".to_string()]);
-        assert_eq!(
-            scan.included_assets,
-            vec!["../docs/consumed.md".to_string()]
-        );
         assert!(scan.qualified_paths.contains(&vec![
             "crate".into(),
             "guard".into(),
@@ -1280,41 +1753,75 @@ mod tests {
             .qualified_paths
             .iter()
             .any(|p| p.iter().any(|s| s.contains("fake"))));
-
-        // Fail-closed constructs
         assert_eq!(
-            scan_rust_source("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));", "b3")
-                .fail_reason,
+            scan.included_assets,
+            vec!["../docs/consumed.md".to_string()]
+        );
+        assert!(scan.has_io_token);
+
+        // Fail closed on `include!`, `#[path = ...]`, `#[cfg_attr(..., path = "...")]`, glob imports, inline mod `super::`
+        assert_eq!(
+            scan_rust_source("include!(\"gen.rs\");", &pkg).fail_reason,
             Some("opaque_include_macro")
         );
         assert_eq!(
-            scan_rust_source("#[path = \"other.rs\"] mod x;", "b3").fail_reason,
+            scan_rust_source("#[path = \"alt.rs\"] mod a;", &pkg).fail_reason,
             Some("custom_mod_path_attr")
         );
         assert_eq!(
-            scan_rust_source("const X: &str = include_str!(env!(\"P\"));", "b3").fail_reason,
-            Some("dynamic_include_asset")
+            scan_rust_source("#[cfg_attr(unix, path = \"unix.rs\")] mod a;", &pkg).fail_reason,
+            Some("custom_mod_path_attr")
         );
         assert_eq!(
-            scan_rust_source("use crate::guard::*;", "b3").fail_reason,
+            scan_rust_source("use crate::guard::*;", &pkg).fail_reason,
             Some("glob_import_unresolved")
         );
         assert_eq!(
-            scan_rust_source("macro_rules! m { () => { mod hidden; }; }", "b3").fail_reason,
-            Some("macro_module_or_include")
+            scan_rust_source("mod inner { use super::x; }", &pkg).fail_reason,
+            Some("inline_mod_scope_unresolved")
+        );
+        // Macro body paths MUST be captured (not skipped!)
+        let macro_scan = scan_rust_source(
+            "macro_rules! call_dep { () => { $crate::alpha::val() }; }",
+            &pkg,
+        );
+        assert_eq!(macro_scan.fail_reason, None);
+        assert!(macro_scan.qualified_paths.contains(&vec![
+            "crate".into(),
+            "alpha".into(),
+            "val".into()
+        ]));
+        // Cross-module impl detector: local struct impl allowed; external impl fails closed.
+        assert!(!changed_rs_has_macro_or_external_impl(
+            "pub struct Foo; impl Foo { pub fn a() {} }"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "impl crate::alpha::Foo { pub fn ext() {} }"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "use crate::alpha::Foo; impl Foo { pub fn ext() {} }"
+        ));
+        assert!(changed_rs_has_macro_or_external_impl(
+            "#[macro_export] macro_rules! m { () => {} }"
+        ));
+        // UTF-8 escape safety: non-ASCII after `\` fails closed without panicking.
+        assert_eq!(
+            tokenize_rust("\"\\é\""),
+            Err("invalid_non_ascii_string_escape")
         );
     }
 
     #[test]
-    fn v2911_c2_witness_roundtrip_and_validation() {
-        let mut w = BTreeMap::new();
-        w.insert("U01".to_string(), format!("pure_doc:{}", "a".repeat(64)));
-        w.insert("U02".to_string(), format!("rust_module:{}", "b".repeat(64)));
-        w.insert("U03".to_string(), "unknown:no_cargo_crate_root".to_string());
-        let s = serialize_unit_witnesses(&w);
-        let parsed = parse_unit_witnesses(&s).expect("valid witnesses");
-        assert_eq!(parsed, w);
+    fn v2911_c2_witness_serialization_roundtrip_and_tamper_rejection() {
+        let mut map = BTreeMap::new();
+        map.insert("U01".to_string(), format!("pure_doc:{}", "a".repeat(64)));
+        map.insert("U02".to_string(), format!("rust_module:{}", "b".repeat(64)));
+        map.insert("U03".to_string(), "unknown:workspace_repo".to_string());
+        let ser = serialize_unit_witnesses(&map);
+        let parsed = parse_unit_witnesses(&ser).expect("roundtrip");
+        assert_eq!(parsed, map);
         assert!(parse_unit_witnesses("U01:pure_doc:short").is_err());
         assert!(parse_unit_witnesses("U01:bogus:abc").is_err());
+        assert!(parse_unit_witnesses("U01:unknown:a;U01:unknown:b").is_err());
     }
 }

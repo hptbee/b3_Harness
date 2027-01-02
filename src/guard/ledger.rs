@@ -4060,7 +4060,7 @@ fn invoke_review_ledger_check_inner(
     let message = format!(
         "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag} {}",
         ledger.meta["risk_level"],
-        diag.format_compact(false)
+        diag.format_compact(true)
     );
     Ok(LedgerCheckResult { message, ledger })
 }
@@ -4536,27 +4536,34 @@ struct CapacityDiagnostics {
 }
 
 impl CapacityDiagnostics {
-    fn format_compact(&self, use_invalidated_count_key: bool) -> String {
-        let inv_key = if use_invalidated_count_key {
-            "invalidated_count"
+    fn format_compact(&self, include_base_counters: bool) -> String {
+        if include_base_counters {
+            format!(
+                "capacity={} spent={} remaining={} reviewed_applicable={} invalidated_count={} mandatory_remaining={} remaining_after_mandatory={} deficit={} capacity_origin={} headroom_status={} available_action={}",
+                self.capacity,
+                self.spent,
+                self.remaining,
+                self.reviewed_applicable,
+                self.invalidated_count,
+                self.mandatory_remaining,
+                self.remaining_after_mandatory,
+                self.deficit,
+                self.capacity_origin,
+                self.headroom_status,
+                self.available_action
+            )
         } else {
-            "invalidated"
-        };
-        format!(
-            "capacity={} spent={} remaining={} reviewed_applicable={} {}={} mandatory_remaining={} remaining_after_mandatory={} deficit={} capacity_origin={} headroom_status={} available_action={}",
-            self.capacity,
-            self.spent,
-            self.remaining,
-            self.reviewed_applicable,
-            inv_key,
-            self.invalidated_count,
-            self.mandatory_remaining,
-            self.remaining_after_mandatory,
-            self.deficit,
-            self.capacity_origin,
-            self.headroom_status,
-            self.available_action
-        )
+            format!(
+                "reviewed_applicable={} invalidated_count={} mandatory_remaining={} remaining_after_mandatory={} capacity_origin={} headroom_status={} available_action={}",
+                self.reviewed_applicable,
+                self.invalidated_count,
+                self.mandatory_remaining,
+                self.remaining_after_mandatory,
+                self.capacity_origin,
+                self.headroom_status,
+                self.available_action
+            )
+        }
     }
 }
 
@@ -4610,7 +4617,7 @@ fn compute_capacity_diagnostics(
     } else if ceiling_or_limit_blocked {
         "ESCALATE_CEILING_REACHED"
     } else {
-        "RUN_CAPACITY_PROPOSAL"
+        "ESCALATE_INELIGIBLE"
     };
     CapacityDiagnostics {
         capacity,
@@ -5569,6 +5576,13 @@ fn mandatory_adaptive_eligibility(
     if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
         return Ok((None, Some("EXHAUSTED"), max_remediation_cap));
     }
+    if ledger
+        .pass_entries
+        .iter()
+        .any(|p| p.scope == "manual" || p.kind == "explicit_passes")
+    {
+        return Ok((None, Some("EXPLICIT_PASS_INFLATION"), max_remediation_cap));
+    }
     let Some(cur_candidate_hash) = ledger.meta.get("reconcile_candidate_hash") else {
         return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
     };
@@ -6467,9 +6481,11 @@ fn reconcile_review_ledger(
         }
         rows.push((row, old_idx));
     }
+    let mut repartitioned = false;
     for (i, old) in ledger.units.iter().enumerate() {
         if !matched.contains(&i) {
             unit_changed = true;
+            repartitioned = true;
             if old.status == "BLOCKED" || contains_unresolved_finding_word(&old.findings) {
                 return Err(fail(
                     format!(
@@ -6480,6 +6496,9 @@ fn reconcile_review_ledger(
                 ));
             }
         }
+    }
+    if rows.iter().any(|(_, old_idx)| old_idx.is_none()) {
+        repartitioned = true;
     }
 
     let policy_changed = ledger
@@ -6507,6 +6526,8 @@ fn reconcile_review_ledger(
     }
     if policy_escalated {
         set_global!("policy_escalated");
+    } else if repartitioned {
+        set_global!("unit_repartitioned");
     } else if independence_required && ledger.meta["review_independence"] != "INDEPENDENT" {
         set_global!("independence_not_satisfied");
     } else if policy_changed {
@@ -6678,6 +6699,9 @@ fn reconcile_review_ledger(
             } else if delta.has_behavioral_instruction {
                 dependent_drift = true;
                 set_global!("behavioral_instruction_changed");
+            } else if delta.has_macro_or_external_impl {
+                dependent_drift = true;
+                set_global!("changed_macro_or_external_impl");
             } else if risk_noise_changed {
                 dependent_drift = true;
                 set_global!("risk_noise_changed");
@@ -7132,10 +7156,28 @@ fn reconcile_review_ledger(
     let max_rem_cap = tier_cap.saturating_mul(2);
     let cap_fixed = ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
         || ledger.meta.contains_key("adaptive_cap_restricted");
-    let mandatory_fits_ceiling =
-        !cap_fixed && !exhausted && spent.saturating_add(minimum) <= max_rem_cap;
-    let proposal_likely_eligible =
-        deficit > 0 && !cap_fixed && !exhausted && (tier_cap > cap || mandatory_fits_ceiling);
+    let shared_bugbot_unknown = cfg.review.bugbot != ReviewBugbotMode::Off || coord_root.is_some();
+    let rec_hist_count = inspect_reconciliation_history(
+        root,
+        ledger_full,
+        &ledger,
+        serialize_review_ledger(&ledger)?.as_bytes(),
+        false,
+    )
+    .ok()
+    .flatten()
+    .map(|h| h.mandatory_transition_count)
+    .unwrap_or(0);
+    let mandatory_fits_ceiling = !cap_fixed
+        && !exhausted
+        && !shared_bugbot_unknown
+        && rec_hist_count < MAX_MANDATORY_TRANSITIONS
+        && spent.saturating_add(minimum) <= max_rem_cap;
+    let proposal_likely_eligible = deficit > 0
+        && !cap_fixed
+        && !exhausted
+        && !shared_bugbot_unknown
+        && (tier_cap > cap || mandatory_fits_ceiling);
     let diag = compute_capacity_diagnostics(
         &ledger,
         cap,
@@ -7143,12 +7185,12 @@ fn reconcile_review_ledger(
         minimum,
         reused.len(),
         invalidated.len(),
-        cfg.review.bugbot == ReviewBugbotMode::Required,
+        shared_bugbot_unknown,
         proposal_likely_eligible,
-        deficit > 0 && !cap_fixed && !proposal_likely_eligible,
+        deficit > 0 && !cap_fixed && !shared_bugbot_unknown && !proposal_likely_eligible,
     );
     msg.push(' ');
-    msg.push_str(&diag.format_compact(true));
+    msg.push_str(&diag.format_compact(false));
     if deficit > 0 {
         let headroom_hint = if cap_fixed {
             "EXPLICIT_CAP_FIXED"
@@ -9260,6 +9302,36 @@ pub fn run_with_options(
                     u.risk = live_u_risk.risk_level.to_string();
                     u.unit_tree_hash = u_hash;
                     ledger.meta.insert("head_sha".to_string(), head_now);
+                    if ledger.meta.contains_key("reconcile_dep_witness_version") {
+                        if let (Some(w_snap), Some(w_raw)) = (
+                            ledger.meta.get("reconcile_dep_witness_snapshot").cloned(),
+                            ledger.meta.get("reconcile_unit_witnesses").cloned(),
+                        ) {
+                            if let Ok(w_map) =
+                                crate::guard::reconcile_dep::parse_unit_witnesses(&w_raw)
+                            {
+                                let rows_for_hash: Vec<(String, String, String)> = ledger
+                                    .units
+                                    .iter()
+                                    .map(|row| {
+                                        (
+                                            row.unit_id.clone(),
+                                            row.files_csv.clone(),
+                                            row.unit_tree_hash.clone(),
+                                        )
+                                    })
+                                    .collect();
+                                let refreshed = crate::guard::reconcile_dep::compute_witness_sha256(
+                                    &w_snap,
+                                    &w_map,
+                                    &rows_for_hash,
+                                );
+                                ledger
+                                    .meta
+                                    .insert("reconcile_dep_witness_sha256".to_string(), refreshed);
+                            }
+                        }
+                    }
                 }
             }
         }
