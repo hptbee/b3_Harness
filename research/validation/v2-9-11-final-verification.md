@@ -109,3 +109,16 @@ Status: **READY_FOR_OWNER_CI_DECISION (Draft PR #193)** under authoritative Ship
 | `Verify (ubuntu-latest / all)` (`cargo test --locked` + smoke) | Local WSL2 `Ubuntu-24.04` has `git 2.43.0` only (no `rustc`/`cargo` installed); static Unix portability audit caught & fixed `tests/adapters_and_hosts.rs` `ETXTBSY` (`copied_executable_output`) and `verify.rs` POSIX `if`/`then` keyword stripping (`F-R08-1`) | **PORTABILITY_AUDITED (WSL2 rustc unavailable)** | Native Linux execution verified by hosted CI |
 | `Verify (macos-latest / all)` (`cargo test --locked` + `clippy` + Bash 4+ + smoke) | Static macOS portability audit complete (`/var` vs `/private/var` lexical-safe, `#[cfg(unix)]` Clippy-clean, POSIX shell/newline portable); never simulated on Windows | **PORTABILITY_AUDITED (local macOS unavailable)** | Native macOS execution verified by hosted CI |
 | `CI Acceptance Gate` (`needs: [fast-gate, msrv, verify]`) | Local `mechanical-check` (`MECHANICAL_OK`), `git diff --check`, `plan-check` (`PLAN_OK: 48 tasks`), `merge-tree` clean, independent `b3-reviewer` + `b3-security-reviewer` ACCEPT, native `LEDGER_GATE_PASS` on frozen HEAD | **LOCAL_GATES_PASS** | Hosted aggregate gate verified on Ready PR #193 |
+
+---
+
+## Option C Final Frozen Candidate Verification Plan & Evidence Binding (`db91a61` + containing commit)
+
+- **Historical Hosted CI Baseline (`ea0dd0f`):** Run [`#53291260379`](https://github.com/hptbee/b3_Harness/actions/runs/53291260379) (`7/7` PASS) — preserved strictly as historical baseline, NOT reused as proof for Option C production changes (`7d02538`, `db3313b`, `db91a61`).
+- **Option C Local Parity Gates (executed on frozen containing commit before flipping PR #193 Ready):**
+  1. `cargo fmt --all -- --check` + `cargo clippy --offline --locked --all-targets -- -D warnings`
+  2. Rust MSRV `1.75.0`: `cargo +1.75.0 check --offline --locked --all-targets` + `cargo +1.75.0 test --offline --locked --lib -- --test-threads=6` (`270/270`)
+  3. Full Windows native verification receipt `T048_FINAL_<sha>.verify`: `cargo test --offline --locked -- --test-threads=6` (`--timeout-ms 1800000`)
+  4. Release binary build (`cargo build --release --offline --locked`, `SHA-256` recorded) + `b3 context measure --strict` (`13,567 B`, `0` warnings) + `b3 guard plan-check` (`PLAN_OK: kind=ship version=3 tasks=48`) + `git merge-tree` clean vs `origin/main`
+  5. Authoritative PR #193 Review Ledger reconciliation (`mandatory_v1`, zero Maintenance Exception) + genuine independent cumulative & security reviews -> **`LEDGER_GATE_PASS`**
+- **Hosted Cross-Platform CI (Windows / Linux / macOS / MSRV):** Triggered ONCE on the frozen containing commit after all local gates and `LEDGER_GATE_PASS` pass; final run URL and 7-job status table recorded in PR #193 description without introducing a post-freeze commit.

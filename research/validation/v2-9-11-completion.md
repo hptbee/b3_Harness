@@ -138,3 +138,11 @@ Status: **TECHNICAL & LEDGER GOVERNANCE COMPLETE; HOSTED CI WAITING OWNER READY-
 - Prior ledger state (`aaa9543`): `XXL` (`12` units), `24/32` spent, `8` remaining, `0` deficit, `LEDGER_GATE_PASS`.
 - Selective invalidation on frozen final candidate (`37cfceb` + this final docs commit): `U06`, `U09`, `U12`, `U15`, `U17` (5 changed units; 7 unchanged units legitimately reused) + `cross_unit` + `final_review` = **7 passes** → expected **`31/32` (`1` remaining, `0` deficit, ZERO Maintenance Exception)**.
 - Exact final `T048_FINAL` receipt, reconciled `LEDGER_GATE_PASS` output, and single hosted GitHub Actions CI run URL on this frozen final candidate HEAD are recorded in `{RUN_DIR}` artifacts (`ledger.md`, `evidence/T048_FINAL_*.verify`) and PR #193 description without introducing a post-freeze docs commit.
+
+---
+
+## Option C — Permanent Review Ledger Remediation Closure (`db91a61` + frozen docs commit)
+
+- **Root causes permanently resolved (C1–C7):** See [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-remediation.md) for deterministic v1 dependency witnesses (`src/guard/ledger/reconcile_dep.rs`), selective invalidation with conservative fail-closed fallback (`-50.0%` to `-83.3%` invalidated units on proven-independent scopes, `0` unsafe reuse), bounded `mandatory_v1` adaptive capacity (`<= 2 * scope_default`, max `2` transitions, distinct candidates, `EXPLICIT_PASS_INFLATION` rejection), unified `CapacityDiagnostics`, and exact v2.9.10 `adaptive_policy_sha256` (`203dcb79...`) parity via `src/guard/ledger/scope_advisory.rs`.
+- **Independent Reviews (Option C):** Both `b3-reviewer` (Iter 1–3) and `b3-security-reviewer` (Iter 1–2) returned **ACCEPT** on `db91a61` with `0` remaining blocking findings.
+- **Final Authoritative Reconciliation & Hosted CI (C8):** Executed on this frozen final candidate HEAD using the independently validated Option C release candidate CLI (`target/release/b3.exe`, preserving all `24` historical passes and archive chain via supported `mandatory_v1` transition -> `LEDGER_GATE_PASS`, zero Maintenance Exception) plus full local Windows + MSRV `1.75.0` verification and one hosted GitHub Actions CI run on Ready PR #193 (recorded in `{RUN_DIR}` and PR #193 description without creating a post-freeze commit).

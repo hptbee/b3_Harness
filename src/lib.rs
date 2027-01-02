@@ -628,7 +628,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     target_ref,
                     ignore_dirty_paths,
                 } => {
-                    return guard::scope_advisory::run_diff_scope(
+                    return guard::ledger::scope_advisory::run_diff_scope(
                         &repo_root,
                         &base_sha,
                         &prev_sha,

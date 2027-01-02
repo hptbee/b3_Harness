@@ -111,3 +111,17 @@ Per Master Plan §5.1, where production code in `src/guard/{ledger,scope,verify,
 | `S11_blocked_continuation` (4-task DAG, `T004` depends on `T001`) | Existing native DAG eligibility | `eligible=T001,T002,T003`; `T004` stays `WAITING_PREREQ(T001)` | Deterministic independent continuation validated (`exit=0`) | **UNCHANGED (ALREADY_SUFFICIENT)** |
 | `S12_lightweight_vs_full_context` | `always_on_total=13567 B`, `warnings=0` | `always_on_total=13567 B` (`+0 B`), `warnings=0`; XS/S skips `19,356 B` on-demand Ship/routing docs | `static_file_bytes_only`; **`runtime_tokens=UNKNOWN`** (never inferred from bytes) | **UNCHANGED (0 B bloat) / UNKNOWN (runtime tokens)** |
 | `S13_cross_agent_handover` (`run-check --resume-packet`, `n=5`) | Mean `6690.075 ms` (Med `6665.644`, SD `95.773`); `handover_*` absent | Mean `6592.446 ms` (Med `6585.591`, SD `131.131`); emits `handover_branch`, `handover_head=aaa9543...`, `handover_completed_tasks`, `handover_remaining_tasks`, `handover_auth_boundary=no_host_approval_transfer` | `-97.629 ms` parity + structured cross-agent handover contract | **IMPROVED (deterministic fixture)** |
+
+---
+
+## Option C — Permanent Review Ledger Remediation Matched Evaluation (`db91a61`, `n=5`)
+
+Full raw timing & counts in [`v2-9-11-ledger-remediation.md`](v2-9-11-ledger-remediation.md). Arm A = published v2.9.10 (`SHA-256: 5eb36963...`); Arm B = Option C v2.9.11 (`db91a61`, `SHA-256: e8f38d72...`).
+
+| Scenario | Published v2.9.10 | Option C v2.9.11 (`db91a61`) | Delta / Outcome |
+| --- | --- | --- | --- |
+| `W1` Pure unreferenced doc edit (6-unit Rust repo) | `6/6` invalidated (`0` reused, `7` mandatory); med `790.94 ms` | **`1/6` invalidated (`5` reused, `2` mandatory)**; med `1207.97 ms` | **`-83.33%` invalidated units** (`-71.43%` mandatory charges) |
+| `W2` Rust leaf edit w/ direct + transitive consumers | `6/6` invalidated (`0` reused, `7` mandatory); med `840.15 ms` | **`3/6` invalidated (`3` reused, `4` mandatory)**; med `1262.32 ms` | **`-50.00%` invalidated units** (`0` missed consumers) |
+| `W3` Referenced `include_str!` asset edit | `6/6` invalidated (`0` reused, `7` mandatory); med `864.41 ms` | **`3/6` invalidated (`3` reused, `4` mandatory)**; med `1201.57 ms` | **`-50.00%` invalidated units** (`0` missed asset consumers) |
+| `W4` Global manifest `Cargo.toml` edit | `7/7` invalidated (`0` reused, `8` mandatory); med `775.92 ms` | **`7/7` invalidated (`0` reused, `conservative`)**; med `1092.13 ms` | **100% fail-closed parity** |
+| `W5` Same-tier `L -> L` remediation deficit (`12/12`, `6` mandatory) | `LEDGER_CAPACITY_INELIGIBLE` (`NO_MATERIAL_SCOPE_GROWTH`, deadlocked); med `2595.09 ms` | **`LEDGER_CAPACITY_ELIGIBLE` (`mandatory_v1`, `12 -> 18`)**; med `2585.11 ms` | **Deadlock eliminated** (`0` Maintenance Exception, `-0.38%` med) |

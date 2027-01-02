@@ -1,3 +1,6 @@
+pub(crate) mod reconcile_dep;
+pub(crate) mod scope_advisory;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2605,7 +2608,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
         ));
     }
     if let Some(ver) = witness_ver {
-        if ver != crate::guard::reconcile_dep::WITNESS_VERSION {
+        if ver != reconcile_dep::WITNESS_VERSION {
             return Err(fail(
                 format!("LEDGER_CORRUPT: unsupported reconcile_dep_witness_version '{ver}'"),
                 1,
@@ -2620,7 +2623,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
                 1,
             ));
         }
-        let parsed_w = crate::guard::reconcile_dep::parse_unit_witnesses(w_raw)
+        let parsed_w = reconcile_dep::parse_unit_witnesses(w_raw)
             .map_err(|e| fail(format!("LEDGER_CORRUPT: {e}"), 1))?;
         let unit_rows: Vec<(String, String, String)> = units
             .iter()
@@ -2632,8 +2635,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
                 )
             })
             .collect();
-        let expected_sha =
-            crate::guard::reconcile_dep::compute_witness_sha256(w_snap, &parsed_w, &unit_rows);
+        let expected_sha = reconcile_dep::compute_witness_sha256(w_snap, &parsed_w, &unit_rows);
         if w_sha != &expected_sha {
             return Err(fail(
                 "LEDGER_CORRUPT: dependency witness sha256 mismatch",
@@ -6652,7 +6654,7 @@ fn reconcile_review_ledger(
         .meta
         .get("reconcile_dep_witness_version")
         .map(String::as_str)
-        == Some(crate::guard::reconcile_dep::WITNESS_VERSION)
+        == Some(reconcile_dep::WITNESS_VERSION)
         && ledger
             .meta
             .get("reconcile_dep_witness_snapshot")
@@ -6662,13 +6664,13 @@ fn reconcile_review_ledger(
         ledger
             .meta
             .get("reconcile_unit_witnesses")
-            .and_then(|raw_w| crate::guard::reconcile_dep::parse_unit_witnesses(raw_w).ok())
+            .and_then(|raw_w| reconcile_dep::parse_unit_witnesses(raw_w).ok())
     } else {
         None
     };
 
-    let mut delta_facts_opt: Option<crate::guard::reconcile_dep::DeltaFacts> = None;
-    let mut new_witness_bundle: Option<crate::guard::reconcile_dep::SnapshotWitnessBundle> = None;
+    let mut delta_facts_opt: Option<reconcile_dep::DeltaFacts> = None;
+    let mut new_witness_bundle: Option<reconcile_dep::SnapshotWitnessBundle> = None;
     let mut selective_active = false;
     if snapshot_changed && !dependent_drift {
         if target_commit.is_empty() {
@@ -6678,11 +6680,7 @@ fn reconcile_review_ledger(
             dependent_drift = true;
             set_global!("missing_dependency_proof");
         } else {
-            let delta = crate::guard::reconcile_dep::inspect_git_delta_between(
-                root,
-                &old_snapshot,
-                &snapshot,
-            )?;
+            let delta = reconcile_dep::inspect_git_delta_between(root, &old_snapshot, &snapshot)?;
             let risk_noise_changed = delta.changed_paths.iter().any(|p| {
                 risk_noise.iter().any(|rn| rn == p)
                     || crate::guard::scope::is_risk_bearing_noise_file(p, None)
@@ -6725,7 +6723,7 @@ fn reconcile_review_ledger(
                 )
             })
             .collect();
-        new_witness_bundle = Some(crate::guard::reconcile_dep::compute_snapshot_witnesses(
+        new_witness_bundle = Some(reconcile_dep::compute_snapshot_witnesses(
             root,
             &snapshot,
             &witness_inputs,
@@ -6791,7 +6789,7 @@ fn reconcile_review_ledger(
                         let non_rs_ref =
                             match (new_witness_bundle.as_ref(), delta_facts_opt.as_ref()) {
                                 (Some(b), Some(d)) => {
-                                    crate::guard::reconcile_dep::unit_references_changed_non_rs(
+                                    reconcile_dep::unit_references_changed_non_rs(
                                         b,
                                         &row.unit_id,
                                         &d.changed_non_rs_paths,
@@ -6883,7 +6881,7 @@ fn reconcile_review_ledger(
     if let Some(ref bundle) = new_witness_bundle {
         ledger.meta.insert(
             "reconcile_dep_witness_version".to_string(),
-            crate::guard::reconcile_dep::WITNESS_VERSION.to_string(),
+            reconcile_dep::WITNESS_VERSION.to_string(),
         );
         ledger.meta.insert(
             "reconcile_dep_witness_snapshot".to_string(),
@@ -6895,7 +6893,7 @@ fn reconcile_review_ledger(
         );
         ledger.meta.insert(
             "reconcile_unit_witnesses".to_string(),
-            crate::guard::reconcile_dep::serialize_unit_witnesses(&bundle.unit_witnesses),
+            reconcile_dep::serialize_unit_witnesses(&bundle.unit_witnesses),
         );
     } else if target_commit.is_empty() {
         for k in [
@@ -8356,14 +8354,14 @@ pub fn run_with_options(
                     )
                 })
                 .collect();
-            let wb = crate::guard::reconcile_dep::compute_snapshot_witnesses(
+            let wb = reconcile_dep::compute_snapshot_witnesses(
                 &repo_root,
                 &target_commit_sha,
                 &witness_inputs,
             )?;
             meta.insert(
                 "reconcile_dep_witness_version".to_string(),
-                crate::guard::reconcile_dep::WITNESS_VERSION.to_string(),
+                reconcile_dep::WITNESS_VERSION.to_string(),
             );
             meta.insert(
                 "reconcile_dep_witness_snapshot".to_string(),
@@ -8375,7 +8373,7 @@ pub fn run_with_options(
             );
             meta.insert(
                 "reconcile_unit_witnesses".to_string(),
-                crate::guard::reconcile_dep::serialize_unit_witnesses(&wb.unit_witnesses),
+                reconcile_dep::serialize_unit_witnesses(&wb.unit_witnesses),
             );
         }
 
@@ -9310,8 +9308,7 @@ pub fn run_with_options(
                         ledger.meta.get("reconcile_dep_witness_snapshot").cloned(),
                         ledger.meta.get("reconcile_unit_witnesses").cloned(),
                     ) {
-                        if let Ok(w_map) = crate::guard::reconcile_dep::parse_unit_witnesses(&w_raw)
-                        {
+                        if let Ok(w_map) = reconcile_dep::parse_unit_witnesses(&w_raw) {
                             let rows_for_hash: Vec<(String, String, String)> = ledger
                                 .units
                                 .iter()
@@ -9323,7 +9320,7 @@ pub fn run_with_options(
                                     )
                                 })
                                 .collect();
-                            let refreshed = crate::guard::reconcile_dep::compute_witness_sha256(
+                            let refreshed = reconcile_dep::compute_witness_sha256(
                                 &w_snap,
                                 &w_map,
                                 &rows_for_hash,
