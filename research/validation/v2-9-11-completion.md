@@ -55,3 +55,43 @@ Status: **TECHNICAL & LEDGER GOVERNANCE COMPLETE; HOSTED CI WAITING OWNER READY-
 | 6 | T015–T017 | **DONE (IMPLEMENTED & REMEDIATED)** | `U03_SEC.verify`, `F03_F05.verify`, `T017.verify`, `T023_FINAL.verify` (`36284fd`, `02cf809`, `6a0fb4b`, `734479a`, `3d13de0`) |
 | 7 | T018–T020 | `T018` **DONE** / `T019` **DEFERRED** / `T020` **ALREADY_SUFFICIENT** | `T018.verify`, `W23457.verify`, `T020.verify` (`99adcb0`) |
 | 8 | T021–T023 | **DONE (F01–F05 REMEDIATED)** | `F01_DOC.verify`, `T023_FINAL.verify`, `LEDGER_GATE_PASS` (`da95c6e` + final docs commit) |
+
+
+---
+
+## T047 — Expanded Campaign Completion & Native Governance Reconciliation (13 Waves / 48 Tasks)
+
+### 1. Frozen Expanded Code Candidate
+- **Baseline:** `3b849e6f8e3dc87bd6a5c7330284b3f689573b74` (published v2.9.10)
+- **Frozen Expanded Code Candidate:** `1b0db3a4ee374b8a0cd1df3daa32ad2600ff672a` (`tree=714ca7352709adbfd6e157204af56852c3716308`)
+- **Authoritative Ship Run:** `20270102-1054-v2911-adaptive-governance-dx` (preserved; no new run created to bypass accounting)
+- **Master Plan:** `research/validation/v2-9-11-master-plan.md` (`version: 3`, `PLAN_OK: kind=ship version=3 tasks=48`, 0 cycles)
+
+### 2. Native Review Ledger Accounting on `1b0db3a` (Honest Status)
+| Ledger Metric | Actual Value |
+| --- | --- |
+| Authoritative Ledger Path | `C:\Users\NCPC\.b3\state\b3-harness-f5477cad2a4b53b6\ship\runs\20270102-1054-v2911-adaptive-governance-dx\review-loop\final\ledger.md` |
+| Size / Risk | `XL` / `CRITICAL` (4 units: `U05`, `U06`, `U07`, `U08`) |
+| Capacity (`max_passes`) | `12` (original default; never bumped or reset) |
+| Historical Charges Preserved | `8` passes (from Waves 1–8 / `OWNER-F01`–`F05` through `da95c6e`) |
+| New Charges on `1b0db3a` | `2` passes (`U07` stamped `REVIEWED` w/ `b3-security-reviewer` ACCEPT; `U08` stamped `REVIEWED` w/ `b3-reviewer` ACCEPT; receipt `T048_FINAL_1b0db3a_v2.verify`) |
+| Total Spent / Remaining | `10 / 12` spent, `2` remaining |
+| Remaining Mandatory Obligations | `4` (`U05`, `U06`, `cross_unit`, `final_review`) → **net deficit = 2 passes** |
+| Native `capacity-proposal` Verdict | `LEDGER_CAPACITY_INELIGIBLE: NO_MATERIAL_SCOPE_GROWTH` (`historical_size=XL, historical_units=4 -> current_size=XL, current_units=4, proposed_cap=12, applied=false`) |
+| Native `review-ledger check` Status | `LEDGER_STALE` / **GOVERNANCE_CAP_REACHED** (historical charges preserved; no cap override, no ledger reset, no inherited v2.9.10 exception) |
+
+### 3. Independent Review Inventory (Expanded Campaign)
+| Scope | Reviewer Role | Candidate / Artifact | Verdict |
+| --- | --- | --- | --- |
+| Waves 9–12 Code & Workflows | `b3-reviewer` (Iter 1 REJECT 2 P1 + 2 P2 → Iter 2 delta) | `e8950bf` / `b6f5363` | **ACCEPT** |
+| `U07` Security Specialist (`src/**`) | `b3-security-reviewer` (Iter 1 REJECT `SEC-W12-1` → Iter 2 delta) | `1b0db3a` | **ACCEPT (`NO_BLOCKING_FINDINGS`)** |
+| `U08` Tests (`tests/**`) | `b3-reviewer` (T047 Cumulative) | `490aab0` → `1b0db3a` | **ACCEPT** |
+| T045 Statistical Recomputation | `b3-reviewer` (Statistical Evidence Reviewer) | `t045_matched_raw.json` on `1b0db3a` | **ACCEPT (50/50 exact match)** |
+| `U05` / `U06` Docs & Validation Sync | `b3-reviewer` (T047 Cumulative flagged `F1`/`F2`/`F3`/`F5`) | Final docs-only commit after `1b0db3a` | **REMEDIATED (docs-only delta; native ledger cap deficit=2 requires owner decision)** |
+
+### 4. Separation of Readiness States
+- **Implementation Complete (Waves 1–12, T001–T044 + OWNER-F01–F05):** **YES** (`1b0db3a`)
+- **Local Technical Verification Complete (T045, T046, T048):** **YES** (`T048_FINAL_1b0db3a_v2.verify` `VERIFY_PASS` 755.33s, MSRV `1.75.0` 263/263 PASS)
+- **Native Review Ledger Governance Complete (`LEDGER_GATE_PASS`):** **BLOCKED (`GOVERNANCE_CAP_REACHED`, 10/12 spent, deficit=2, `NO_MATERIAL_SCOPE_GROWTH`)** — requires explicit owner authorization for either capacity expansion or a fresh owner-approved review cycle for the 8→13 Wave expansion.
+- **Hosted Cross-Platform CI (Linux/macOS/Windows Actions):** **WAITING_OWNER_READY_FOR_REVIEW** (PR #193 remains Draft per owner directive).
+- **Release Ready:** **NO (pending owner governance cap decision + hosted CI + release authorization)**.

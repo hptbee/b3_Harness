@@ -35,3 +35,30 @@ Status: **READY_FOR_OWNER_CI_DECISION (Draft PR #193)** under authoritative Ship
 - **Hosted cross-platform CI (Linux / macOS):** `WAITING_OWNER_READY_FOR_REVIEW`. Owner must decide when to mark Draft PR #193 Ready for Review to trigger GitHub Actions matrix.
 - **Unverified / deferred boundaries:** Live IDE discovery (`NOT_VERIFIED`), runtime LLM token/cost telemetry (`UNKNOWN`), `T007` selective cross-tree invalidation (`NOT_DEMONSTRATED`), `T019` optional preview (`DEFERRED`), Windows FULL mutant (`not run`, disclosed in T003).
 - **Primary user branch:** `D:\Project\b3_Harness` (`docs/validation-maintainability-roadmap`) remains completely untouched.
+
+
+---
+
+## T048 — Exact Final Verification (Expanded 13-Wave / 48-Task Candidate)
+
+- **Verified Code Candidate SHA:** `1b0db3a4ee374b8a0cd1df3daa32ad2600ff672a`
+- **Verified Code Tree SHA:** `714ca7352709adbfd6e157204af56852c3716308`
+- **Release Binary SHA-256:** `7D25B3B70CF1CE9F7C2F99ED66C2C3DCB6032C9E7A2644F49784FDB55825EA54`
+- **Final Docs-Only Delta:** Updates only `CHANGELOG.md` and `research/validation/v2-9-11-{master-plan,before-after,completion,final-verification,cross-workflow-regression,wave10-test-opt}.md` (0 Rust/test/workflow logic changes after `1b0db3a`).
+
+| Gate | Candidate SHA | Status | Count / Output | Duration | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| Windows Full Locked Suite (`cargo test --offline --locked`) | `1b0db3a` | **PASS** | All unit + integration suites (`exit=0`) | 755.33s | `T048_FINAL_1b0db3a_v2.verify` (`VERIFY_PASS`) |
+| Rust MSRV `1.75.0` (`cargo +1.75.0 test --offline --locked --lib -- --test-threads=6`) | `1b0db3a` | **PASS** | `263 passed; 0 failed; 0 ignored` | 71.61s | `task-613.log` |
+| Format (`cargo fmt --all -- --check`) | `1b0db3a` | **PASS** | 0 diffs | < 1s | `task-613.log` |
+| Clippy (`cargo clippy --offline --locked --all-targets -- -D warnings`) | `1b0db3a` | **PASS** | 0 warnings | 0.15s | `task-613.log` |
+| Release Build (`cargo build --release --offline --locked`) | `1b0db3a` | **PASS** | SHA-256 `7D25B3B7...` | 167s | `task-590.log` |
+| Static Context Budget (`b3 context measure --strict`) | `1b0db3a` | **PASS** | `always_on_total=13567 B`, `context_routing=2952 B`, `warnings=0` | 20.4 ms | `t045_matched_raw.json` / `task-613.log` |
+| Native Plan Check (`b3 guard plan-check`) | `1b0db3a` | **PASS** | `PLAN_OK: kind=ship version=3 tasks=48` | 15.7 ms | `t045_matched_raw.json` |
+| Matched Evaluation (`T045`) | `1b0db3a` | **PASS (ACCEPT)** | `S1`–`S5` × 5 repeats (50/50 stats exact match) | ~100s | `v2-9-11-before-after.md` + `b3-reviewer` ACCEPT |
+| Independent Code & Security Reviews (`T047`) | `1b0db3a` | **PASS (ACCEPT)** | Waves 9–12 `b3-reviewer` ACCEPT; `U07` `b3-security-reviewer` ACCEPT (`SEC-W12-1/3/4` fixed); `U08` ACCEPT | N/A | `v2-9-11-completion.md` |
+| Native Review Ledger (`review-ledger check`) | `1b0db3a` | **BLOCKED (CAP)** | `10/12` spent (`U07`, `U08` REVIEWED); `deficit=2` (`NO_MATERIAL_SCOPE_GROWTH`) | N/A | `ledger.md` (`capacity-proposal` `applied=false`) |
+| Node/React/Vitest Proof (`T003`/`T018`) | `e40d8b9` (preserved) | **PASS** | Vitest `5.1.2` producer-consumer proof | N/A | `v2-9-11-vitest-proof.md` |
+| Linux Hosted CI (GitHub Actions) | `1b0db3a` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
+| macOS Hosted CI (GitHub Actions) | `1b0db3a` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
+| Live IDE Hook/Slash Discovery & Runtime Tokens | `1b0db3a` | **NOT_VERIFIED / UNKNOWN** | Outside deterministic local CLI scope | N/A | Honesty policy |

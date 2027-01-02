@@ -53,3 +53,38 @@ Per Master Plan §5.1, where production code in `src/guard/{ledger,scope,verify,
 | 50% reduction in task invalidation | `0%` additional (`0/75` false invalidations already observed on v2.9.10 noncontract edits; denominator = 0 false invalidations) | `ALREADY_SUFFICIENT` (`NOT_APPLICABLE` denominator) |
 | 30% reduction in repeated execution | `0%` additional (`VerifyExecutionClaim` and `VERIFY_REUSED` already eliminate duplicate same-snapshot execution in v2.9.10) | `ALREADY_SUFFICIENT` |
 | Runtime token / cost reduction | Not exposed by host CLI | `UNKNOWN` |
+
+
+---
+
+## T045 — Expanded Campaign Matched Before/After Evaluation (13 Waves / 48 Tasks)
+
+### 1. Frozen Candidate & Binary Identity
+- **Baseline (published v2.9.10):** `3b849e6f8e3dc87bd6a5c7330284b3f689573b74` (`tree=78fb6cdb788bc8496dcac5c1a8e6db319ba4b830`), binary `C:\Users\NCPC\.local\bin\b3.exe`, SHA-256 `5EB36963C1EAF41D133898208D7F6FD22EA2CE0107EA4B327A73B4B0E34ACB8B` (release profile).
+- **Candidate (frozen expanded v2.9.11):** `1b0db3a4ee374b8a0cd1df3daa32ad2600ff672a` (`tree=714ca7352709adbfd6e157204af56852c3716308`), binary `D:\Project\b3_Harness-v2.9.11\target\release\b3.exe`, SHA-256 `7D25B3B70CF1CE9F7C2F99ED66C2C3DCB6032C9E7A2644F49784FDB55825EA54` (release profile, `--offline --locked`).
+- **Environment:** Windows NT 10.0.26300.0, 20 logical CPUs, 31.77 GB RAM, isolated sub-ms `Stopwatch` harness, 1 warmup + 5 matched repetitions per arm, zero concurrent background builds/tests.
+- **Independent Statistical Verification:** `b3-reviewer` (T045 Statistical Evidence Reviewer) independently recomputed all 50 summary statistics (10 series × mean/median/min/max/Bessel `n-1` SD) from `t045_matched_raw.json` → **ACCEPT (50/50 exact match ≤ 0.001 ms)**.
+
+### 2. Matched 5-Repeat Results (`S1`–`S5`)
+
+| Scenario | Arm | Exit | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | SD (`n-1`, ms) | Behavioral Delta | Verdict |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `S1_context_measure_strict` | Base (v2.9.10) | 0 | 20.331 | 20.245 | 18.991 | 21.652 | 1.031 | `always_on_total=13567 B`, `warnings=0` | Parity (`+0.111 ms`) |
+| `S1_context_measure_strict` | Cand (`1b0db3a`) | 0 | 20.442 | 19.996 | 19.151 | 22.557 | 1.351 | `always_on_total=13567 B`, `context_routing=2952 B`, `warnings=0` | **0 B always-on bloat** |
+| `S2_plan_check_48_tasks` | Base (v2.9.10) | 0 | 16.158 | 16.345 | 14.804 | 17.900 | 1.195 | `PLAN_OK: kind=ship version=3 tasks=48` | Parity |
+| `S2_plan_check_48_tasks` | Cand (`1b0db3a`) | 0 | 15.725 | 15.816 | 15.148 | 16.269 | 0.436 | `PLAN_OK: kind=ship version=3 tasks=48` | **Parity (`-0.433 ms`)** |
+| `S3_diff_scope_prev_sha` | Base (v2.9.10) | 0 | 618.668 | 618.855 | 607.088 | 632.243 | 9.098 | `delta_affected_modules`: absent; `suggested_test_targets`: absent | Baseline |
+| `S3_diff_scope_prev_sha` | Cand (`1b0db3a`) | 0 | 620.448 | 621.108 | 610.591 | 635.540 | 9.813 | Emits `delta_affected_modules`, `delta_unchanged_modules`, `suggested_test_targets=full` (fail-closed) | **+0.29% latency for T024/T029 hints** |
+| `S4_ledger_idempotent_replay` | Base (v2.9.10) | 0 | 455.813 | 456.328 | 450.684 | 459.946 | 3.553 | `passes_used = [2,2,2,2,2]` on 1 identical replay | Baseline |
+| `S4_ledger_idempotent_replay` | Cand (`1b0db3a`) | 0 | 463.373 | 457.804 | 450.523 | 488.933 | 16.015 | `passes_used = [1,1,1,1,1]`, `idempotent_noop=true` | **50.0% charge reduction on identical replay** |
+| `S5_run_check_resume_packet` | Base (v2.9.10) | 2 | 6076.924 | 6043.811 | 6000.188 | 6168.000 | 70.006 | `handover_*`: absent (`RESUME_ATTENTION`) | Baseline |
+| `S5_run_check_resume_packet` | Cand (`1b0db3a`) | 2 | 6055.990 | 6066.159 | 6011.914 | 6112.598 | 42.447 | Emits `handover_branch`, `handover_head`, `handover_completed_tasks`, `handover_remaining_tasks`, `handover_auth_boundary=no_host_approval_transfer` | **Parity (`-20.934 ms`) + T042 handover** |
+
+### 3. Hypothesis Dispositions (Expanded Campaign)
+| Hypothesis | Measured Result | Disposition |
+| --- | --- | --- |
+| 50% reduction in review invalidation (`T007`/`T024`) | Cross-file dependency closure remains fail-closed; `diff-scope --prev-sha` now emits deterministic `delta_affected_modules` / `delta_unchanged_modules` for delta-only re-review routing (`T026`) | **NOT_DEMONSTRATED (unit-level) / IMPLEMENTED (delta-module routing)** |
+| 50% reduction in duplicate ledger replay charges (`T028`) | `S4`: `2 -> 1` pass across 5/5 repeats (`(2-1)/2 = 50.0%`) strictly scoped to identical `REVIEWED` replay with `--idempotent` | **DEMONSTRATED (identical-replay scope)** |
+| 30% reduction in full verification (`T009`/`T029`) | Mandatory `FULL` preserved fail-closed; `suggested_test_targets` maps localized Rust/Vitest targets and `none` for docs-only without weakening `FULL` | **ALREADY_SUFFICIENT + IMPLEMENTED (targeted hints)** |
+| 50% reduction in task invalidation (`T011`/`T012`) | Existing native `plan-check` fingerprinting & DAG invalidation already selective (`0` false invalidations) | **ALREADY_SUFFICIENT** |
+| Runtime token / cost savings (`T044`) | Static always-on bytes `13,567 B` (`+0 B`, 0 warnings); billed runtime tokens not measured | **UNKNOWN (runtime tokens never inferred from static bytes)** |
