@@ -6372,6 +6372,18 @@ fn reconcile_review_ledger(
         }
         msg.push_str(" unchanged=true");
     }
+    if deficit > 0 {
+        let tier_cap = proposal_default_cap(&inventory_again, &cfg)?;
+        let cap_fixed = ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default");
+        let headroom_hint = if cap_fixed {
+            "EXPLICIT_CAP_FIXED"
+        } else if tier_cap <= cap {
+            "NONE_WITHOUT_TIER_GROWTH"
+        } else {
+            "CHECK_CAPACITY_PROPOSAL"
+        };
+        msg.push_str(&format!(" adaptive_headroom={headroom_hint}"));
+    }
     if exhausted {
         msg.push_str(" budget_status=EXHAUSTED");
     }
@@ -6408,23 +6420,89 @@ fn extract_structured_finding_key(entry: &str) -> Option<(String, &str)> {
     Some((id_t.to_ascii_uppercase(), rest.trim()))
 }
 
-/// Deduplicates structured `<ID>:<STATUS>` finding entries by normalized key while preserving
-/// provenance and automatically transitioning previously `FIXED` findings to `REOPENED` on regression (T025).
-fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
-    let inc = incoming.trim();
-    if inc.eq_ignore_ascii_case("none") || inc.is_empty() {
-        return inc.to_string();
+/// Splits a structured finding payload (`<STATUS> [description]`) into `(status_upper, description)`.
+fn split_finding_status_and_desc(rest: &str) -> (&'static str, &str) {
+    const STATUS_TAGS: &[&str] = &[
+        "VERIFIED_FIXED",
+        "INVESTIGATING",
+        "UNRESOLVED",
+        "CONFIRMED",
+        "WONT_FIX",
+        "DISMISSED",
+        "REOPENED",
+        "BLOCKED",
+        "WAIVED",
+        "FIXED",
+        "OPEN",
+        "NEW",
+    ];
+    let trimmed = rest.trim();
+    let up = trimmed.to_ascii_uppercase();
+    for &tag in STATUS_TAGS {
+        if up == tag {
+            return (tag, "");
+        }
+        if up.starts_with(tag) {
+            let after = &trimmed[tag.len()..];
+            if let Some(first) = after.chars().next() {
+                if first.is_whitespace() || first == ':' {
+                    return (tag, after.trim_start_matches([':', ' ', '\t']));
+                }
+            }
+        }
     }
-    let (sep, parts): (char, Vec<&str>) = if inc.contains(';') {
+    ("", trimmed)
+}
+
+fn normalize_finding_desc(desc: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    for ch in desc.trim_start_matches([':', ' ', '\t']).trim_end().chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn is_word_prefix(short: &str, long: &str) -> bool {
+    if short.is_empty() || !long.starts_with(short) {
+        return false;
+    }
+    if short.len() == long.len() {
+        return true;
+    }
+    long[short.len()..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+/// Returns true only when two normalized descriptions for the same local finding ID
+/// represent the same defect (exact match, bare-ID status update, or word-bounded prefix refinement).
+fn finding_descs_match(a: &str, b: &str) -> bool {
+    a == b || a.is_empty() || b.is_empty() || is_word_prefix(a, b) || is_word_prefix(b, a)
+}
+
+fn split_finding_entries(raw: &str) -> (char, Vec<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.contains(';') {
         (
             ';',
-            inc.split(';')
+            trimmed
+                .split(';')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect(),
         )
     } else {
-        let comma_parts: Vec<&str> = inc
+        let comma_parts: Vec<&str> = trimmed
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -6436,9 +6514,38 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
         if structured_count >= 2 {
             (',', comma_parts)
         } else {
-            (';', vec![inc])
+            (';', vec![trimmed])
         }
-    };
+    }
+}
+
+fn entry_status_is_unresolved(st: &str, full_entry: &str) -> bool {
+    if !st.is_empty() {
+        matches!(
+            st,
+            "OPEN"
+                | "FIXED"
+                | "CONFIRMED"
+                | "NEW"
+                | "INVESTIGATING"
+                | "REOPENED"
+                | "UNRESOLVED"
+                | "BLOCKED"
+        )
+    } else {
+        contains_unresolved_finding_word(full_entry)
+    }
+}
+
+/// Deduplicates structured `<ID>:<STATUS>` finding entries without silently dropping distinct
+/// defects that share a local ID (R02), preserving fail-closed `SEC-W12-1` unresolved status
+/// and automatically transitioning previously `FIXED` findings to `REOPENED` on regression (T025).
+fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
+    let inc = incoming.trim();
+    if inc.eq_ignore_ascii_case("none") || inc.is_empty() {
+        return inc.to_string();
+    }
+    let (sep, parts) = split_finding_entries(inc);
     if parts.is_empty()
         || !parts
             .iter()
@@ -6446,61 +6553,120 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
     {
         return inc.to_string();
     }
-    let mut prev_fixed_keys: HashSet<String> = HashSet::new();
-    let prev_sep = if prev.contains(';') { ';' } else { ',' };
-    for p in prev.split(prev_sep).map(str::trim) {
+
+    let mut prev_fixed: Vec<(String, String)> = Vec::new();
+    let (_, prev_parts) = split_finding_entries(prev);
+    for p in prev_parts {
         if let Some((k, rest)) = extract_structured_finding_key(p) {
-            let up = rest.to_ascii_uppercase();
-            if up.starts_with("FIXED") || up.starts_with("VERIFIED_FIXED") {
-                prev_fixed_keys.insert(k);
+            let (st, desc) = split_finding_status_and_desc(rest);
+            if matches!(st, "FIXED" | "VERIFIED_FIXED") {
+                prev_fixed.push((k, normalize_finding_desc(desc)));
             }
         }
     }
-    let mut order: Vec<String> = Vec::new();
-    let mut by_key: HashMap<String, String> = HashMap::new();
+
+    struct FindingEntry {
+        id: Option<String>,
+        status_tag: &'static str,
+        desc_norm: String,
+        text: String,
+    }
+
+    let mut entries: Vec<FindingEntry> = Vec::with_capacity(parts.len());
     for part in parts {
         if let Some((k, rest)) = extract_structured_finding_key(part) {
-            let normalized_entry = if prev_fixed_keys.contains(&k) {
-                let up = rest.to_ascii_uppercase();
-                if let Some(tail) = ["OPEN", "CONFIRMED", "NEW"].iter().find_map(|tag| {
-                    if up == *tag {
-                        Some("")
-                    } else if up.starts_with(&format!("{tag} "))
-                        || up.starts_with(&format!("{tag}:"))
-                    {
-                        Some(&rest[tag.len()..])
-                    } else {
-                        None
-                    }
-                }) {
-                    format!("{k}:REOPENED{tail}")
-                } else {
-                    format!("{k}:{rest}")
-                }
+            let (st, desc) = split_finding_status_and_desc(rest);
+            let desc_norm = normalize_finding_desc(desc);
+            let was_fixed = prev_fixed
+                .iter()
+                .any(|(pid, pdesc)| pid == &k && finding_descs_match(pdesc, &desc_norm));
+            let effective_st = if was_fixed && matches!(st, "OPEN" | "CONFIRMED" | "NEW") {
+                "REOPENED"
+            } else {
+                st
+            };
+            let normalized_entry = if was_fixed && matches!(st, "OPEN" | "CONFIRMED" | "NEW") {
+                let tail = &rest[st.len()..];
+                format!("{k}:REOPENED{tail}")
             } else {
                 format!("{k}:{rest}")
             };
-            if let Some(existing) = by_key.get(&k) {
-                // SEC-W12-1: fail closed — never let a later duplicate key erase an unresolved/reopened status.
-                let existing_unresolved = contains_unresolved_finding_word(existing);
-                let incoming_unresolved = contains_unresolved_finding_word(&normalized_entry);
-                if existing_unresolved && !incoming_unresolved {
-                    continue;
-                }
+            // R02-2: classify unresolved status from parsed status tag (not description words like "(new)").
+            let incoming_unresolved = entry_status_is_unresolved(effective_st, &normalized_entry);
+
+            let matched_indices: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    (e.id.as_deref() == Some(k.as_str())
+                        && finding_descs_match(&e.desc_norm, &desc_norm))
+                    .then_some(idx)
+                })
+                .collect();
+
+            if matched_indices.is_empty() {
+                entries.push(FindingEntry {
+                    id: Some(k),
+                    status_tag: effective_st,
+                    desc_norm,
+                    text: normalized_entry,
+                });
             } else {
-                order.push(k.clone());
+                for idx in matched_indices {
+                    // SEC-W12-1 & R02-2: fail closed — never let a resolved entry overwrite an
+                    // unresolved/reopened entry, and never downgrade REOPENED to OPEN/CONFIRMED/NEW.
+                    let existing_unresolved =
+                        entry_status_is_unresolved(entries[idx].status_tag, &entries[idx].text);
+                    if existing_unresolved && !incoming_unresolved {
+                        continue;
+                    }
+                    if entries[idx].status_tag == "REOPENED" && effective_st != "REOPENED" {
+                        continue;
+                    }
+                    // Retain the richer description when updating status with a shorter/bare entry.
+                    let keep_existing_desc = !entries[idx].desc_norm.is_empty()
+                        && (desc_norm.is_empty()
+                            || (desc_norm.len() < entries[idx].desc_norm.len()
+                                && is_word_prefix(&desc_norm, &entries[idx].desc_norm)));
+                    if !keep_existing_desc {
+                        entries[idx].status_tag = effective_st;
+                        entries[idx].desc_norm = desc_norm.clone();
+                        entries[idx].text = normalized_entry.clone();
+                    } else {
+                        let updated = extract_structured_finding_key(&entries[idx].text).and_then(
+                            |(_, existing_rest)| {
+                                let (existing_st, existing_desc) =
+                                    split_finding_status_and_desc(existing_rest);
+                                let next_st = if !effective_st.is_empty() {
+                                    effective_st
+                                } else {
+                                    existing_st
+                                };
+                                (!next_st.is_empty() && !existing_desc.is_empty())
+                                    .then(|| (next_st, format!("{k}:{next_st} {existing_desc}")))
+                            },
+                        );
+                        if let Some((next_st, next_text)) = updated {
+                            entries[idx].status_tag = next_st;
+                            entries[idx].text = next_text;
+                        }
+                    }
+                }
             }
-            by_key.insert(k, normalized_entry);
         } else {
-            let fallback_k = format!("__RAW_{}", order.len());
-            order.push(fallback_k.clone());
-            by_key.insert(fallback_k, part.to_string());
+            entries.push(FindingEntry {
+                id: None,
+                status_tag: "",
+                desc_norm: String::new(),
+                text: part.to_string(),
+            });
         }
     }
+
     let joiner = if sep == ';' { "; " } else { ", " };
-    order
+    entries
         .into_iter()
-        .filter_map(|k| by_key.remove(&k))
+        .map(|e| e.text)
         .collect::<Vec<_>>()
         .join(joiner)
 }

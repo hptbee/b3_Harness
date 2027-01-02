@@ -347,6 +347,7 @@ const MANIFEST_EXACT_NAMES: &[&str] = &[
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "yarn.lock",
+    "bun.lock",
     "bun.lockb",
     "packages.lock.json",
     "composer.lock",
@@ -357,6 +358,10 @@ const MANIFEST_EXACT_NAMES: &[&str] = &[
     "biome.jsonc",
     "knip.json",
     "knip.jsonc",
+    "turbo.json",
+    "nx.json",
+    ".babelrc",
+    ".swcrc",
     ".editorconfig",
     "jsconfig.json",
     "go.mod",
@@ -413,6 +418,15 @@ const MANIFEST_GLOB_PATTERNS: &[&str] = &[
     "stylelint.config.*",
     "prettier.config.*",
     ".prettierrc.*",
+    "vitest.config.*",
+    "vitest.workspace.*",
+    "vite.config.*",
+    "jest.config.*",
+    "jest.setup.*",
+    "babel.config.*",
+    ".babelrc.*",
+    "playwright.config.*",
+    "cypress.config.*",
 ];
 
 const MANIFEST_EXTS: &[&str] = &["csproj", "sln"];
@@ -5500,10 +5514,482 @@ fn line_has_tool_unavailable(line_lower: &str) -> bool {
 
 const MAX_CAPTURED_LINE_BYTES: usize = 4096;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TestExecutionSummary {
+    cargo_summary_lines: u64,
+    cargo_passed: u64,
+    cargo_failed: u64,
+    cargo_ignored: u64,
+    cargo_measured: u64,
+    cargo_filtered_out: u64,
+    node_summary_seen: bool,
+    node_passed: u64,
+    node_skipped_or_todo: u64,
+    vitest_no_tests_found: bool,
+    vitest_summary_seen: bool,
+    vitest_passed: u64,
+    vitest_skipped: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DetectedTestRunners {
+    cargo_test: bool,
+    node_test: bool,
+    vitest: bool,
+}
+
+fn strip_ansi_sgr(raw: &str) -> String {
+    if !raw.as_bytes().contains(&0x1b) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(bytes[i] >= 0x40 && bytes[i] <= 0x7e) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Strictly parses a standard Rust `libtest` summary line:
+/// `test result: ok. P passed; F failed; I ignored; M measured; K filtered out; ...`
+fn parse_cargo_test_result_line(line: &str) -> Option<(u64, u64, u64, u64, u64)> {
+    let clean = strip_ansi_sgr(line);
+    let trimmed = clean.trim();
+    let rest = trimmed.strip_prefix("test result: ")?;
+    let body = rest
+        .strip_prefix("ok.")
+        .or_else(|| rest.strip_prefix("FAILED."))?
+        .trim();
+    let mut passed = None;
+    let mut failed = None;
+    let mut ignored = None;
+    let mut measured = None;
+    let mut filtered = None;
+    for seg in body.split(';') {
+        let s = seg.trim();
+        if let Some(n) = s
+            .strip_suffix(" passed")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            passed = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" failed")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            failed = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" ignored")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            ignored = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" measured")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            measured = Some(n);
+        } else if let Some(n) = s
+            .strip_suffix(" filtered out")
+            .and_then(|v| v.trim().parse().ok())
+        {
+            filtered = Some(n);
+        }
+    }
+    Some((passed?, failed?, ignored?, measured?, filtered?))
+}
+
+fn observe_test_execution_line(summary: &mut TestExecutionSummary, line: &str) {
+    if let Some((p, f, ig, m, flt)) = parse_cargo_test_result_line(line) {
+        summary.cargo_summary_lines = summary.cargo_summary_lines.saturating_add(1);
+        summary.cargo_passed = summary.cargo_passed.saturating_add(p);
+        summary.cargo_failed = summary.cargo_failed.saturating_add(f);
+        summary.cargo_ignored = summary.cargo_ignored.saturating_add(ig);
+        summary.cargo_measured = summary.cargo_measured.saturating_add(m);
+        summary.cargo_filtered_out = summary.cargo_filtered_out.saturating_add(flt);
+        return;
+    }
+    let clean = strip_ansi_sgr(line);
+    let trimmed = clean.trim();
+    // Node `node --test` TAP (`# ...`) and Node 20+ spec (`ℹ ...`) summary lines.
+    if let Some(rest) = trimmed
+        .strip_prefix("# ")
+        .or_else(|| trimmed.strip_prefix("ℹ "))
+    {
+        let mut it = rest.split_whitespace();
+        if let (Some(label), Some(num_str), None) = (it.next(), it.next(), it.next()) {
+            if let Ok(n) = num_str.parse::<u64>() {
+                match label {
+                    "tests" => summary.node_summary_seen = true,
+                    "pass" => {
+                        summary.node_summary_seen = true;
+                        summary.node_passed = summary.node_passed.saturating_add(n);
+                    }
+                    "skipped" | "todo" => {
+                        summary.node_summary_seen = true;
+                        summary.node_skipped_or_todo =
+                            summary.node_skipped_or_todo.saturating_add(n);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+    // Vitest unstructured zero-test and summary detection (default/verbose & JSON reporter).
+    if trimmed.contains("No test files found") || trimmed.contains("No tests found") {
+        summary.vitest_no_tests_found = true;
+        return;
+    }
+    if let Some(pos) = trimmed.find("\"numPassedTests\":") {
+        let num_part = trimmed[pos + "\"numPassedTests\":".len()..].trim_start();
+        let digits: String = num_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            summary.vitest_summary_seen = true;
+            summary.vitest_passed = summary.vitest_passed.saturating_add(n);
+            return;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Tests ") {
+        if rest.contains("passed") || rest.contains("skipped") || rest.contains("todo") {
+            summary.vitest_summary_seen = true;
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            for w in tokens.windows(2) {
+                if let Ok(n) = w[0].parse::<u64>() {
+                    if w[1].starts_with("passed") {
+                        summary.vitest_passed = summary.vitest_passed.saturating_add(n);
+                    } else if w[1].starts_with("skipped") || w[1].starts_with("todo") {
+                        summary.vitest_skipped = summary.vitest_skipped.saturating_add(n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Conservatively classifies which known test runners a verification command invokes across ALL
+/// command segments (R03, fixing compound-command masking and wrapper/flag/shell-c bypasses).
+fn detect_test_runners(verify_cmd: &str) -> DetectedTestRunners {
+    detect_test_runners_depth(verify_cmd, 0)
+}
+
+fn detect_test_runners_depth(verify_cmd: &str, depth: u8) -> DetectedTestRunners {
+    let mut found = DetectedTestRunners::default();
+    if depth > 2 {
+        return found;
+    }
+    // Split on shell command separators outside quotes.
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = verify_cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                cur_tok.push(chars[i]);
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                i += 1;
+            }
+            ';' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                i += 1;
+            }
+            '&' | '|' => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                if i + 1 < chars.len() && chars[i + 1] == ch {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                i += 1;
+            }
+            _ => {
+                cur_tok.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if !cur_tok.is_empty() {
+        cur_seg.push(cur_tok);
+    }
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+
+    for seg in segments {
+        let mut idx = 0;
+        while idx < seg.len() {
+            let t = &seg[idx];
+            if t == "env" {
+                idx += 1;
+                while idx < seg.len() {
+                    let f = seg[idx].as_str();
+                    if f == "--" {
+                        idx += 1;
+                        break;
+                    } else if matches!(f, "-i" | "-0" | "--ignore-environment")
+                        || (f.starts_with("-u") && f.len() > 2)
+                        || (f.starts_with("-C") && f.len() > 2)
+                        || f.starts_with("--unset=")
+                        || f.starts_with("--chdir=")
+                    {
+                        idx += 1;
+                    } else if matches!(f, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx += 2;
+                    } else if f.contains('=') && !f.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else if matches!(t.as_str(), "exec" | "command") {
+                idx += 1;
+            } else if t == "timeout" {
+                idx += 1;
+                while idx < seg.len() && seg[idx].starts_with('-') {
+                    if matches!(seg[idx].as_str(), "-k" | "-s" | "--signal" | "--kill-after") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if idx < seg.len() {
+                    idx += 1; // skip duration token
+                }
+            } else if t.contains('=') && !t.starts_with('-') {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx >= seg.len() {
+            continue;
+        }
+        let exe_leaf = Path::new(&seg[idx])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&seg[idx])
+            .to_ascii_lowercase();
+        let rest = &seg[idx + 1..];
+        // R03-2: unwrap shell command-string wrappers (`sh -c`, `bash -lc`, `cmd /c`, `pwsh -c`, `powershell -Command`).
+        if matches!(
+            exe_leaf.as_str(),
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "cmd"
+                | "cmd.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+        ) {
+            let mut k = 0;
+            while k < rest.len() {
+                let fl = rest[k].to_ascii_lowercase();
+                let is_cmd_flag = matches!(fl.as_str(), "-c" | "-lc" | "/c" | "-command");
+                if is_cmd_flag && k + 1 < rest.len() {
+                    let inner = rest[k + 1..].join(" ");
+                    let sub = detect_test_runners_depth(&inner, depth + 1);
+                    found.cargo_test |= sub.cargo_test;
+                    found.node_test |= sub.node_test;
+                    found.vitest |= sub.vitest;
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        if exe_leaf == "cargo" || exe_leaf == "cargo.exe" {
+            let mut j = 0;
+            if j < rest.len() && rest[j].starts_with('+') {
+                j += 1;
+            }
+            while j < rest.len() {
+                let flag = rest[j].as_str();
+                if matches!(
+                    flag,
+                    "--offline" | "--locked" | "--frozen" | "--quiet" | "--verbose"
+                ) || (flag.starts_with('-')
+                    && !flag.starts_with("--")
+                    && flag.len() > 1
+                    && flag[1..].bytes().all(|b| b == b'q' || b == b'v'))
+                {
+                    j += 1;
+                } else if matches!(
+                    flag,
+                    "--color" | "--manifest-path" | "--target-dir" | "--config" | "-Z" | "-C"
+                ) {
+                    j += 2;
+                } else if flag.starts_with("--color=")
+                    || flag.starts_with("--manifest-path=")
+                    || flag.starts_with("--target-dir=")
+                    || flag.starts_with("--config=")
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < rest.len() && matches!(rest[j].as_str(), "test" | "t") {
+                found.cargo_test = true;
+            }
+        } else if exe_leaf == "node" || exe_leaf == "node.exe" {
+            if rest.iter().any(|a| a == "--test")
+                && !rest
+                    .iter()
+                    .any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-v")
+            {
+                found.node_test = true;
+            }
+        } else if matches!(
+            exe_leaf.as_str(),
+            "vitest"
+                | "vitest.cmd"
+                | "vitest.exe"
+                | "npx"
+                | "npx.cmd"
+                | "pnpm"
+                | "pnpm.cmd"
+                | "yarn"
+                | "yarn.cmd"
+                | "bunx"
+        ) {
+            let is_direct = exe_leaf.starts_with("vitest");
+            let invokes_vitest = is_direct
+                || rest.iter().any(|a| {
+                    let al = a.to_ascii_lowercase();
+                    al == "vitest" || al.ends_with("/vitest") || al.ends_with("\\vitest")
+                });
+            if invokes_vitest
+                && !rest
+                    .iter()
+                    .any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-v")
+            {
+                found.vitest = true;
+            }
+        }
+    }
+    found
+}
+
+/// Fail-closed check rejecting zero-executed / all-ignored test-runner passes (R03).
+/// Preserves multi-binary Cargo runs (aggregate passed + measured > 0) and non-test commands.
+fn check_zero_test_execution(
+    verify_cmd: &str,
+    exec: &TestExecutionSummary,
+) -> Option<&'static str> {
+    let runners = detect_test_runners(verify_cmd);
+    if exec.cargo_summary_lines > 0 {
+        if exec.cargo_passed == 0 && exec.cargo_measured == 0 {
+            return Some(if exec.cargo_ignored > 0 {
+                "all_tests_ignored"
+            } else {
+                "zero_tests_executed"
+            });
+        }
+    } else if runners.cargo_test {
+        return Some("no_test_results_observed");
+    }
+
+    if exec.vitest_summary_seen {
+        if exec.vitest_passed == 0 {
+            return Some(if exec.vitest_skipped > 0 {
+                "all_tests_ignored"
+            } else {
+                "zero_tests_executed"
+            });
+        }
+    } else if exec.vitest_no_tests_found
+        && exec.cargo_passed == 0
+        && exec.cargo_measured == 0
+        && exec.node_passed == 0
+    {
+        return Some("zero_tests_executed");
+    } else if runners.vitest {
+        return Some("no_test_results_observed");
+    }
+
+    if exec.node_summary_seen {
+        if exec.node_passed == 0 {
+            return Some(if exec.node_skipped_or_todo > 0 {
+                "all_tests_ignored"
+            } else {
+                "zero_tests_executed"
+            });
+        }
+    } else if runners.node_test {
+        return Some("no_test_results_observed");
+    }
+    None
+}
+
 struct CapturedStreamSummary {
     raw_bytes: usize,
     total_lines: usize,
     tool_unavailable: bool,
+    test_exec: TestExecutionSummary,
     small_lines: Option<Vec<String>>,
     large_head: Vec<(bool, bool, String)>,
     large_diags: Vec<(usize, bool, String)>,
@@ -5857,6 +6343,8 @@ fn summarize_captured_streams(
     let mut total_lines = 0usize;
     let mut in_pem = false;
     let mut tool_unavailable = !timed_out && cmd_exit == 127;
+    let mut test_exec = TestExecutionSummary::default();
+    let collect_test_exec = !timed_out && cmd_exit == 0;
 
     let check_marker = !timed_out && cmd_exit != 0 && cmd_exit != 127;
     scan_bounded_stream_lines(out_buf, out_file, err_buf, err_file, |line, flags| {
@@ -5884,6 +6372,9 @@ fn summarize_captured_streams(
             in_pem
         };
 
+        if !pem_redacted && collect_test_exec {
+            observe_test_execution_line(&mut test_exec, line);
+        }
         if !pem_redacted
             && check_marker
             && !tool_unavailable
@@ -5948,6 +6439,7 @@ fn summarize_captured_streams(
         raw_bytes,
         total_lines,
         tool_unavailable,
+        test_exec,
         small_lines: small,
         large_head: head,
         large_diags: diags,
@@ -9506,6 +9998,9 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
             ));
             ("UNPROVEN", Some("case_unproven"))
         }
+    } else if let Some(reason) = check_zero_test_execution(verify_cmd, &summary.test_exec) {
+        unproven_reason = Some(reason.to_string());
+        ("UNPROVEN", Some("case_unproven"))
     } else {
         ("PASS", None)
     };
@@ -16314,5 +16809,156 @@ mod tests {
                 && t1_cross.contains("origin_attempt_id=T001#1\n"),
             "cross-attempt same-path reuse must bind attempt_id=T001#2 and origin_attempt_id=T001#1:\n{t1_cross}"
         );
+    }
+
+    #[test]
+    fn v2911_r03_zero_test_detection_matrix() {
+        use super::{
+            check_zero_test_execution, is_dependency_or_config_manifest,
+            observe_test_execution_line, TestExecutionSummary,
+        };
+        // A. Valid filter, executed > 0 -> PASS (None)
+        let mut s_ok = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_ok,
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.05s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib v2911_", &s_ok),
+            None
+        );
+
+        // B. Invalid filter, executed = 0, RC 0 -> UNPROVEN(zero_tests_executed)
+        let mut s_zero = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_zero,
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s",
+        );
+        assert_eq!(
+            check_zero_test_execution(
+                "cargo test --offline --locked --test guard_security_and_behavior v2911_w9_",
+                &s_zero
+            ),
+            Some("zero_tests_executed")
+        );
+
+        // D. All selected tests ignored -> UNPROVEN(all_tests_ignored)
+        let mut s_ign = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_ign,
+            "\x1b[32mtest result: ok.\x1b[0m 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --test foo ignored_only", &s_ign),
+            Some("all_tests_ignored")
+        );
+
+        // G. Test listing (-- --list) or --no-run emits 0 summary lines -> UNPROVEN(no_test_results_observed)
+        let s_empty = TestExecutionSummary::default();
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib -- --list", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo +1.75.0 test --no-run", &s_empty),
+            Some("no_test_results_observed")
+        );
+
+        // J. Valid non-test commands must NOT be rejected
+        for non_test in [
+            "cargo fmt --all -- --check",
+            "cargo clippy --offline --locked --all-targets -- -D warnings",
+            "git diff --check",
+            "b3 context measure --strict",
+            "b3 guard plan-check --plan-path research/validation/v2-9-11-master-plan.md",
+            "echo \"cargo test\"",
+        ] {
+            assert_eq!(
+                check_zero_test_execution(non_test, &s_empty),
+                None,
+                "non-test command falsely rejected: {non_test}"
+            );
+        }
+
+        // K/L. Multi-binary Cargo execution: 0-test main.rs + >0 lib/integration -> PASS (None)
+        let mut s_multi = TestExecutionSummary::default();
+        observe_test_execution_line(
+            &mut s_multi,
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        );
+        observe_test_execution_line(
+            &mut s_multi,
+            "test result: ok. 263 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s",
+        );
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked", &s_multi),
+            None
+        );
+
+        // M. Vitest zero-test pass (--passWithNoTests) -> UNPROVEN(zero_tests_executed)
+        let mut s_vitest = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_vitest, "No test files found, exiting with code 0");
+        assert_eq!(
+            check_zero_test_execution("npx vitest run --passWithNoTests nonexistent", &s_vitest),
+            Some("zero_tests_executed")
+        );
+
+        // N. Node --test zero-test / all-skipped (both TAP `#` and spec `ℹ`) -> UNPROVEN
+        let mut s_node_zero = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_node_zero, "ℹ tests 0");
+        observe_test_execution_line(&mut s_node_zero, "ℹ pass 0");
+        assert_eq!(
+            check_zero_test_execution("node --test empty.test.mjs", &s_node_zero),
+            Some("zero_tests_executed")
+        );
+        let mut s_node_skip = TestExecutionSummary::default();
+        observe_test_execution_line(&mut s_node_skip, "# tests 2");
+        observe_test_execution_line(&mut s_node_skip, "# pass 0");
+        observe_test_execution_line(&mut s_node_skip, "# skipped 2");
+        assert_eq!(
+            check_zero_test_execution("node --test skipped.test.mjs", &s_node_skip),
+            Some("all_tests_ignored")
+        );
+
+        // Compound & shell-wrapper bypass controls (R03-2)
+        assert_eq!(
+            check_zero_test_execution("node --test a.test.mjs && cargo test -- --list", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("{ cargo test --no-run; }", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("env -- cargo test --no-run", &s_empty),
+            Some("no_test_results_observed")
+        );
+        assert_eq!(
+            check_zero_test_execution("sh -c \"cargo test --no-run\"", &s_empty),
+            Some("no_test_results_observed")
+        );
+        // Passing cargo test printing "No tests found" in test log must NOT false-trigger
+        let mut s_pass_msg = s_ok;
+        observe_test_execution_line(&mut s_pass_msg, "No tests found");
+        assert_eq!(
+            check_zero_test_execution("cargo test --offline --locked --lib v2911_", &s_pass_msg),
+            None
+        );
+
+        // R05 manifest escalation: JS/TS test configs escalate to full
+        for cfg_path in [
+            "vitest.config.ts",
+            "jest.config.js",
+            "vite.config.mts",
+            "playwright.config.ts",
+            "babel.config.cjs",
+            "turbo.json",
+            "bun.lock",
+        ] {
+            assert!(
+                is_dependency_or_config_manifest(cfg_path),
+                "expected manifest escalation for {cfg_path}"
+            );
+        }
     }
 }

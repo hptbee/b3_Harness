@@ -14964,3 +14964,307 @@ fn v2910_f12_live_legacy_claim_cannot_be_recovered_by_digest() {
     assert_eq!(rc, 0, "{out}\n{err}");
     assert!(out.contains("VERIFY_VALID"), "{out}\n{err}");
 }
+
+#[test]
+fn v2911_r03_verify_run_rejects_zero_tests_and_all_ignored_while_allowing_non_test() {
+    let tmp = TempDirGuard::new("v2911-r03-zero-test");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let state_tmp = TempDirGuard::new("v2911-r03-state");
+    let state = state_tmp.path.to_str().unwrap();
+    let root = repo.to_str().unwrap();
+    write_lf(&repo.join("src/app.rs"), "pub fn v() -> i32 { 1 }\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "add app"]);
+    let (rc_nr, run_id, err_nr) = run_b3_env(
+        &[
+            "guard",
+            "new-run",
+            "--repo-root",
+            root,
+            "--slug",
+            "r03-zero",
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(rc_nr, 0, "{run_id}\n{err_nr}");
+    let run_id = run_id.trim();
+    let run_dir = fs::read_dir(state_tmp.path.clone())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("ship").join("runs").join(run_id))
+        .find(|p| p.is_dir())
+        .expect("locate new-run dir");
+
+    // 1. Simulated Cargo 0-test pass (RC 0, 0 passed) -> MUST fail closed as UNPROVEN (RC 1)
+    let rec_zero = run_dir.join("evidence/R03_ZERO.verify");
+    let cmd_zero = if cfg!(windows) {
+        "Write-Output 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s'"
+    } else {
+        "printf 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\\n'"
+    };
+    let (c1, o1, e1) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--task-id",
+            "R03_ZERO",
+            "--scope",
+            "targeted",
+            "--verify-cmd",
+            cmd_zero,
+            "--receipt-path",
+            rec_zero.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app.rs",
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(c1, 1, "R03: 0-test cargo pass must be rejected: {o1}\n{e1}");
+    let r1 = fs::read_to_string(&rec_zero).unwrap();
+    assert!(
+        r1.contains("status=UNPROVEN") && r1.contains("zero_tests_executed"),
+        "expected UNPROVEN + zero_tests_executed:\n{r1}"
+    );
+
+    // 2. Simulated Cargo all-ignored pass -> MUST fail closed as UNPROVEN (RC 1)
+    let rec_ign = run_dir.join("evidence/R03_IGN.verify");
+    let cmd_ign = if cfg!(windows) {
+        "Write-Output 'test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s'"
+    } else {
+        "printf 'test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n'"
+    };
+    let (c2, o2, e2) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--task-id",
+            "R03_IGN",
+            "--scope",
+            "targeted",
+            "--verify-cmd",
+            cmd_ign,
+            "--receipt-path",
+            rec_ign.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app.rs",
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(c2, 1, "R03: all-ignored pass must be rejected: {o2}\n{e2}");
+    let r2 = fs::read_to_string(&rec_ign).unwrap();
+    assert!(
+        r2.contains("status=UNPROVEN") && r2.contains("all_tests_ignored"),
+        "expected UNPROVEN + all_tests_ignored:\n{r2}"
+    );
+
+    // 3. Multi-binary Cargo (one 0-test binary + one passing binary) -> MUST PASS (RC 0)
+    let rec_multi = run_dir.join("evidence/R03_MULTI.verify");
+    let cmd_multi = if cfg!(windows) {
+        "Write-Output 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'; Write-Output 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s'"
+    } else {
+        "printf 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\\n'"
+    };
+    let (c3, o3, e3) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--task-id",
+            "R03_MULTI",
+            "--scope",
+            "targeted",
+            "--verify-cmd",
+            cmd_multi,
+            "--receipt-path",
+            rec_multi.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app.rs",
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(
+        c3, 0,
+        "R03: multi-binary with >0 aggregate passed must PASS: {o3}\n{e3}"
+    );
+    assert!(o3.contains("VERIFY_PASS"), "{o3}");
+
+    // 4. Legitimate non-test command -> MUST PASS (RC 0)
+    let rec_nontest = run_dir.join("evidence/R03_NONTEST.verify");
+    let (c4, o4, e4) = run_b3_env(
+        &[
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--task-id",
+            "R03_NONTEST",
+            "--scope",
+            "targeted",
+            "--verify-cmd",
+            "git diff --check",
+            "--receipt-path",
+            rec_nontest.to_str().unwrap(),
+            "--relevant-paths",
+            "src/app.rs",
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(
+        c4, 0,
+        "R03: non-test git diff --check must PASS: {o4}\n{e4}"
+    );
+    assert!(o4.contains("VERIFY_PASS"), "{o4}");
+}
+
+#[test]
+fn v2911_r04_r05_diff_scope_advisory_and_js_runner_cli() {
+    let tmp = TempDirGuard::new("v2911-r04-r05");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    write_lf(
+        &repo.join("package.json"),
+        r#"{"name":"demo","devDependencies":{"vitest":"^3.0.0"},"scripts":{"test":"vitest run"}}"#,
+    );
+    write_lf(
+        &repo.join("src/components/Button.tsx"),
+        "export const Button = () => 1;\n",
+    );
+    write_lf(
+        &repo.join("src/utils/format.ts"),
+        "export const fmt = (v: string) => v;\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed vitest react app"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Commit 1: edit format.ts
+    write_lf(
+        &repo.join("src/utils/format.ts"),
+        "export const fmt = (v: string) => v.trim();\n",
+    );
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "edit util"]);
+    let prev_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Working-tree delta: edit Button.tsx only
+    write_lf(
+        &repo.join("src/components/Button.tsx"),
+        "export const Button = () => 2;\n",
+    );
+    let (c1, o1, e1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        root,
+        "--base-sha",
+        &base_sha,
+        "--prev-sha",
+        &prev_sha,
+    ]);
+    assert_eq!(c1, 0, "{o1}\n{e1}");
+    assert!(
+        o1.contains("delta_affected_modules=src/components")
+            && o1.contains("delta_unchanged_modules=src/utils")
+            && o1.contains("delta_review_hint=advisory_path_groups_only")
+            && o1.contains("suggested_test_targets=vitest-related:src/components/Button.tsx"),
+        "expected R04 advisory hint and R05 vitest-related target:\n{o1}"
+    );
+
+    // Config change (vitest.config.ts) must widen BOTH review hint AND suggested_test_targets to full!
+    write_lf(
+        &repo.join("vitest.config.ts"),
+        "export default { test: {} };\n",
+    );
+    let (c2, o2, e2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        root,
+        "--base-sha",
+        &base_sha,
+        "--prev-sha",
+        &prev_sha,
+    ]);
+    assert_eq!(c2, 0, "{o2}\n{e2}");
+    assert!(
+        o2.contains("delta_review_hint=widen_cumulative:manifest_or_config")
+            && o2.contains("recommended_verify_scope=full")
+            && o2.contains("suggested_test_targets=full"),
+        "R04/R05: vitest.config.ts change must fail closed to full:\n{o2}"
+    );
+}
+
+#[test]
+fn v2911_w13_cross_workflow_regression_suite() {
+    // T046 integrated cross-workflow check: Jest runner isolation + unknown-runner fallback + delta widening
+    let tmp = TempDirGuard::new("v2911-w13-cross");
+    let repo = tmp.path.join("repo");
+    init_fresh_git_repo(&repo);
+    let root = repo.to_str().unwrap();
+    write_lf(
+        &repo.join("package.json"),
+        r#"{"name":"jest-demo","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"jest"}}"#,
+    );
+    write_lf(
+        &repo.join("src/Button.tsx"),
+        "export const Button = () => 1;\n",
+    );
+    write_lf(&repo.join("src/Button.test.tsx"), "test('ok', () => {});\n");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "seed jest app"]);
+    let base_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    write_lf(
+        &repo.join("src/Button.test.tsx"),
+        "test('ok2', () => {});\n",
+    );
+    let (c1, o1, e1) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        root,
+        "--base-sha",
+        &base_sha,
+    ]);
+    assert_eq!(c1, 0, "{o1}\n{e1}");
+    assert!(
+        o1.contains("suggested_test_targets=jest:src/Button.test.tsx") && !o1.contains("vitest:"),
+        "T046/R05: Jest repo must emit jest: and never vitest::\n{o1}"
+    );
+
+    // Deleting a tracked file in delta must widen review hint & fail closed suggested_test_targets to full
+    fs::remove_file(repo.join("src/Button.tsx")).unwrap();
+    let (c2, o2, e2) = run_b3(&[
+        "guard",
+        "diff-scope",
+        "--repo-root",
+        root,
+        "--base-sha",
+        &base_sha,
+        "--prev-sha",
+        &base_sha,
+    ]);
+    assert_eq!(c2, 0, "{o2}\n{e2}");
+    assert!(
+        o2.contains("delta_review_hint=widen_cumulative:deleted_or_renamed")
+            && o2.contains("suggested_test_targets=full"),
+        "T046/R04: deleted file must widen review hint and fail closed to full:\n{o2}"
+    );
+}

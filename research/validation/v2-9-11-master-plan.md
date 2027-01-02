@@ -338,7 +338,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Improve affected-scope resolution for incremental review (`diff-scope --prev-sha` / `review-inventory`) using explicit changed-file, symbol/contract, and test/config classification while strictly preserving conservative fallback on unknown/dynamic/policy/global deltas.
   - AC2: Positive isolated-delta tests prove unaffected units/paths are cleanly separated for advisory delta targeting; negative shared-contract/policy/unknown tests prove conservative widening.
-- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w9_
+- verification: cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_
 - owner: Wave 9 review-opt owner; independent reviewer; revert scoped diff only.
 
 ### T025
@@ -398,7 +398,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Emit actionable `suggested_test_targets` / impact hints in `diff-scope` for changed Rust integration tests, Node/TS/React/Vitest files, and docs-only deltas while strictly preserving mandatory `FULL` on critical/manifest/contract/config/unknown changes.
   - AC2: Positive tests verify targeted test selection hints on isolated React/TS/Rust/docs diffs; negative tests verify mandatory `FULL` and conservative widening on shared contracts/manifests/unknown impact.
-- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w10_
+- verification: cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_r05_
 - owner: Wave 10 test-opt owner; independent verification reviewer.
 
 ### T030
@@ -410,7 +410,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Audit and verify equivalent verification deduplication (`VerifyExecutionClaim`, `--reuse-from auto`, exact command/env/scope/required-case identity) and fix any reproducible duplicate-execution gap without allowing stale, subset-for-superset, or skipped-case reuse.
   - AC2: Positive equivalence & negative stale/subset/skipped tests pass cleanly.
-- verification: cargo test --offline --locked --test native_core_behaviors v2911_w10_
+- verification: cargo test --offline --locked --test native_core_behaviors v299_verification_tiers_preserve_scope_and_equivalent_execution
 - owner: Wave 10 test-opt owner; independent verification reviewer.
 
 ### T031
@@ -434,7 +434,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Verify legitimate reuse on unchanged inputs/command/env/coverage and prove invalidation on config, dependency, test, output, missing-receipt, stale-candidate, partial-coverage, and interrupted-execution negatives.
   - AC2: Reuse existing `b3-verify-v1` engine with zero new cache framework.
-- verification: cargo test --offline --locked --test native_core_behaviors v2911_w10_
+- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_r03_
 - owner: Wave 10 test-opt owner; independent reviewer.
 
 ### T033
@@ -470,7 +470,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Verify cross-wave eligible task selection (`plan-check` / `check-wave --partition`) allows independent tasks across waves to start as soon as their DAG prerequisites are met while preserving mandatory phase gates and disjoint file ownership.
   - AC2: Regression test proves cross-wave independent eligibility and blocked-dependent protection on a multi-wave DAG.
-- verification: cargo test --offline --locked --test plan_intelligence v2911_w11_
+- verification: cargo test --offline --locked --test plan_intelligence single_independent_chains_diamonds_and_fan_graphs
 - owner: Wave 11 execution-quality owner; independent reviewer.
 
 ### T036
@@ -657,5 +657,5 @@ All authorized tasks have actual observed disposition and independent coverage, 
 | R02 | P1 | T025, T026, T047 | `normalize_and_dedup_findings` keys solely on uppercased finding `<ID>`, risking silent overwrite when two distinct defects share a local ID (`F001:OPEN ...` vs `F001:OPEN ...`). | `src/guard/ledger.rs`, `tests/review_convergence_acceptance.rs` | Preserve distinct defects sharing the same local ID while deduplicating genuine identical findings; preserve `SEC-W12-1`, reopen semantics, provenance, and `--idempotent` compatibility; add positive/negative regression matrix. | `cargo test --offline --locked --test review_convergence_acceptance v2911_` | Pending | IN_PROGRESS | pending |
 | R03 | P0 | T024, T029, T030, T032, T035, T046, T048 | At least 6 task verification filters (`T024`, `T029`, `T030`, `T032`, `T035`, `T046`) may match 0 tests in their target binaries while exiting RC 0; audit all 48 tasks and `src/guard/verify.rs` zero-test handling. | `src/guard/verify.rs`, `research/validation/v2-9-11-master-plan.md`, `tests/guard_security_and_behavior.rs` | Audit all 48 task verification commands via `-- --list` discovery, fix stale/mismatched filters, add meaningful missing tests if any, harden `verify-run` against 0-executed / all-ignored test-runner false `VERIFY_PASS` while preserving non-test commands and multi-binary Cargo runs. | `cargo test --offline --locked --test guard_security_and_behavior v2911_r03_` | Pending | IN_PROGRESS | pending |
 | R04 | P2 | T024, T026, T027 | `derive_delta_affected_modules` uses module/path grouping, which is advisory and not a complete dependency-closure proof. | `src/guard/scope.rs`, `review-loop/convergence.md`, `research/validation/v2-9-11-wave9-review-opt.md` | Explicitly classify module grouping as advisory, ensure no consumer narrows mandatory review without proven closure, preserve conservative fallback on shared interfaces/config/deleted/renamed/unknown deps, and add positive/negative tests. | `cargo test --offline --locked --lib v2911_` | Pending | IN_PROGRESS | pending |
-| R05 | P1 | T029, T031, T032, T033 | `derive_suggested_test_targets` hardcoded `vitest:<path>` for `.test.ts`/`.test.tsx` without runner detection and fell back to `full` for production React/TS files (`Button.tsx`) even in confirmed Vitest/Jest projects. | `src/guard/scope.rs`, `tests/guard_security_and_behavior.rs`, `research/validation/v2-9-11-wave10-test-opt.md` | Detect actual project test runner read-only (`package.json` / Vitest / Jest / Node configs, workspace-aware), emit runner-native related-test suggestions for supported JS/TS/React files, fail closed to `full` on Jest/unknown/ambiguous/shared-config cases, separate suggestions from verified coverage. | `cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r05_` | Pending | IN_PROGRESS | pending |
+| R05 | P1 | T029, T031, T032, T033 | `derive_suggested_test_targets` hardcoded `vitest:<path>` for `.test.ts`/`.test.tsx` without runner detection and fell back to `full` for production React/TS files (`Button.tsx`) even in confirmed Vitest/Jest projects. | `src/guard/scope.rs`, `src/guard/verify.rs`, `tests/guard_security_and_behavior.rs`, `research/validation/v2-9-11-wave10-test-opt.md` | Detect actual project test runner read-only (`package.json` / Vitest / Jest / Node configs, workspace-aware), emit runner-native related-test suggestions (`vitest:`/`vitest-related:`, `jest:`/`jest-related:`, `node-test:`) for confirmed projects, fail closed to `full` on unknown/ambiguous/E2E-conflict/deleted/shared-config cases, separate suggestions from verified coverage. | `cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_r05_` | Pending | IN_PROGRESS | pending |
 | R06 | P2 | T045, T046, T047, T048 | `S1`–`S5` measured CLI speed & idempotent replay only; practical value across delta re-review, dedup, React/Vitest targeted verification, repeated reuse, parallel execution, blocked continuation, lightweight XS/S, and handover (`S6`–`S13`) needs matched evidence. | `research/validation/v2-9-11-before-after.md`, `research/validation/v2-9-11-cross-workflow-regression.md` | Preserve `S1`–`S5`, add matched representative scenarios `S6`–`S13` with honest verdicts (`IMPROVED`/`UNCHANGED`/`NOT_DEMONSTRATED`/`UNKNOWN`) and independent statistical/evidence recomputation. | `git diff --check` | Pending | IN_PROGRESS | pending |

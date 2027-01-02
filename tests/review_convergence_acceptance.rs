@@ -18166,3 +18166,210 @@ fn v2911_w9_idempotent_reviewed_update_and_finding_reopen() {
         "SEC-W12-1: expected unresolved F303:OPEN preserved in error: {out9}\n{err9}"
     );
 }
+
+#[test]
+fn v2911_r01_r02_reconcile_headroom_and_distinct_finding_ids() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v2911-r01-r02", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-r01-r02"]);
+    reconcile_write_commit(&repo, "src/file_a.rs", "pub fn a() -> i32 { 1 }\n");
+    let ledger = format!("{rd}/review-loop/r01-r02/ledger.md");
+
+    // Init with tight explicit cap=2 to test R01 reconcile adaptive_headroom diagnostic
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--max-passes",
+            "2",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+
+    // R02: Same local finding ID for two distinct defects MUST preserve BOTH (no silent overwrite)
+    let (rc1, out1, err1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F001:OPEN React state synchronization defect; F001:OPEN Missing API validation",
+        ],
+    );
+    assert_eq!(rc1, 0, "{out1}\n{err1}");
+    let body1 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        body1.contains("F001:OPEN React state synchronization defect")
+            && body1.contains("F001:OPEN Missing API validation"),
+        "R02: distinct defects sharing local ID F001 must both be preserved:\n{body1}"
+    );
+
+    // R02: Genuine exact duplicate collapses cleanly without losing the other distinct defect
+    let (rc2, out2, err2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F001:OPEN React state synchronization defect; F001:OPEN Missing API validation; F001:OPEN Missing API validation",
+        ],
+    );
+    assert_eq!(rc2, 0, "{out2}\n{err2}");
+    let body2 = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(
+        body2.matches("F001:OPEN Missing API validation").count(),
+        1,
+        "R02: exact duplicate must collapse to 1 occurrence:\n{body2}"
+    );
+    assert_eq!(
+        body2
+            .matches("F001:OPEN React state synchronization defect")
+            .count(),
+        1,
+        "R02: distinct defect must remain preserved:\n{body2}"
+    );
+
+    // R02: Scoped reopen — fixing ONLY React defect must NOT falsely reopen still-open Missing API validation
+    let (rc3, out3, err3) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F001:FIXED React state synchronization defect; F001:OPEN Missing API validation",
+        ],
+    );
+    assert_eq!(rc3, 0, "{out3}\n{err3}");
+    let (rc4, out4, err4) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "IN_PROGRESS",
+            "--findings",
+            "F001:OPEN Missing API validation",
+        ],
+    );
+    assert_eq!(rc4, 0, "{out4}\n{err4}");
+    let body4 = std::fs::read_to_string(&ledger).unwrap();
+    assert!(
+        body4.contains("F001:OPEN Missing API validation") && !body4.contains("F001:REOPENED"),
+        "R02: unrelated FIXED defect with same ID must not falsely reopen distinct OPEN defect:\n{body4}"
+    );
+
+    // R02-2: DISMISSED entry whose description mentions "(new)" must NOT overwrite OPEN
+    let (rc4b, out4b, err4b) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "F001:OPEN auth bypass; F001:DISMISSED auth bypass (new)",
+        ],
+    );
+    assert_ne!(
+        rc4b, 0,
+        "R02-2: DISMISSED with '(new)' in description must not overwrite OPEN: {out4b}\n{err4b}"
+    );
+    assert!(
+        format!("{out4b}\n{err4b}").contains("F001:OPEN auth bypass"),
+        "R02-2: expected F001:OPEN auth bypass preserved: {out4b}\n{err4b}"
+    );
+
+    // R01: Spend 2 passes (cap=2 -> remaining=0), mutate code, reconcile -> must report deficit>0 & adaptive_headroom=EXPLICIT_CAP_FIXED
+    let (rc5, out5, err5) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "none",
+        ],
+    );
+    assert_eq!(rc5, 0, "{out5}\n{err5}");
+    reconcile_write_commit(&repo, "src/file_a.rs", "pub fn a() -> i32 { 2 }\n");
+    let (rc_rec1, msg_rec1) = reconcile_native(&repo, &ledger, &base, &[]);
+    assert_eq!(rc_rec1, 0, "{msg_rec1}");
+    let (rc6, out6, err6) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--target-ref",
+            &git_in(&repo, &["rev-parse", "HEAD"]),
+            "--review-independence",
+            "INDEPENDENT",
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+        ],
+    );
+    assert_eq!(rc6, 0, "{out6}\n{err6}");
+    reconcile_write_commit(&repo, "src/file_a.rs", "pub fn a() -> i32 { 3 }\n");
+    let (rc_rec2, msg_rec2) = reconcile_native(&repo, &ledger, &base, &[]);
+    assert_eq!(rc_rec2, 2, "expected RC 2 on deficit: {msg_rec2}");
+    assert!(
+        msg_rec2.contains("deficit=1") && msg_rec2.contains("adaptive_headroom=EXPLICIT_CAP_FIXED"),
+        "R01: reconcile must emit explicit adaptive_headroom diagnostic on deficit: {msg_rec2}"
+    );
+}
