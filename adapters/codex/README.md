@@ -43,31 +43,32 @@ Writes `.b3/home`, thin `AGENTS.md` (when missing), `.b3/pr-feedback/`, `.b3/con
 
 **Install Script or legacy Setup Script**
 
-Run the [Linux source build](../README.md#build-from-source-on-linux-and-macos) in the provisioning phase, while Git and Cargo can access their inputs. For private repositories, use the environment's authorized credentials or Network Secrets during provisioning only. For an offline image, pre-stage a trusted Linux binary and its matching canonical checkout and set `B3_VERSION`, `B3_HOME` and `PATH` as in the build instructions.
+Run the [Linux source build](../README.md#build-from-source-on-linux-and-macos) in the provisioning phase, while Git and Cargo can access their inputs. For private repositories, use the environment's authorized credentials or Network Secrets during provisioning only. For an offline image, pre-stage a trusted Linux binary and its matching canonical checkout and set `B3_VERSION`, `B3_EXPECTED_COMMIT`, `B3_HOME` and `PATH` as in the build instructions.
 
 From the product root in the same shell, attach the adapter. Set `B3_STATE_DIR` to a writable, run-specific path outside the worktree if the default is unavailable. The preflight below also applies to offline images; stop on any failure before installing. Keep the canonical checkout separate from the product/install destination, and do not ignore mismatches or dirty source warnings.
 
 ```bash
 set -euo pipefail
 export B3_STATE_DIR="${B3_STATE_DIR:-$HOME/.b3/state}"
-[ "${B3_VERSION:-}" = "v2.9.9" ]
+[ "${B3_VERSION:-}" = "v2.9.10" ]
 : "${B3_HOME:?Set B3_HOME to the clean pinned canonical checkout}"
 repo_root=$(git -C "$B3_HOME" rev-parse --show-toplevel)
 [ "$(cd "$B3_HOME" && pwd -P)" = "$(cd "$repo_root" && pwd -P)" ]
 head=$(git -C "$B3_HOME" rev-parse HEAD)
-tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.9^{commit}")
+tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.10^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
 [ "$head" = "$tag" ]
-[ "$head" = "edb9a9ce2e2a6c2deac459bf51a638800291db5d" ]
+: "${B3_EXPECTED_COMMIT:?Set the independently verified full release commit from the official release/tag record}"
+[ "$head" = "$B3_EXPECTED_COMMIT" ]
 [ -z "$source_status" ]
 version=$(b3 --version)
-[ "$version" = "b3 2.9.9" ]
+[ "$version" = "b3 2.9.10" ]
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host codex
 ```
 
 **Start Skill or offline agent execution**
 
-Restore the same `PATH`, `B3_VERSION`, `B3_HOME` and `B3_STATE_DIR` in the execution environment. The native CLI and local skill files work without Cargo or a network connection. Check `b3 --version`, `AGENTS.md` and `.agents/skills/b3-ship/SKILL.md` before using `$b3-ship` or `$b3-plan`. Use `b3 guard run-check --resume-packet` only when resuming an existing run.
+Restore the same `PATH`, `B3_VERSION`, `B3_EXPECTED_COMMIT`, `B3_HOME` and `B3_STATE_DIR` in the execution environment. The native CLI and local skill files work without Cargo or a network connection. Check `b3 --version`, `AGENTS.md` and `.agents/skills/b3-ship/SKILL.md` before using `$b3-ship` or `$b3-plan`. Use `b3 guard run-check --resume-packet` only when resuming an existing run.
 
 - **Safe degradation:** When isolated parallel subagents or outbound internet are unavailable (including air-gapped Network Secrets restrictions), B3 degrades cleanly to `SEQUENTIAL` (`no_host_isolation` / `sequential_host_fallback` per [`../../workflows/references/dispatch-naming.md`](../../workflows/references/dispatch-naming.md)) and records `SINGLE_AGENT_LIMIT` / `UNKNOWN` where independent review is required. Remote `b3 pr` / `gh` operations cannot run offline and remain `UNKNOWN / INCOMPLETE`.
 - **Resume** — reuse `current/<wt-key>` only when the workspace and state volume persist at the same paths. Validate the repository, product root, harness home, task fingerprint and worktree ownership before continuing. Start a fresh run if identity checks fail or the state is gone. Commit verified changes to the working branch before discarding a sandbox.
@@ -84,7 +85,7 @@ Restore the same `PATH`, `B3_VERSION`, `B3_HOME` and `B3_STATE_DIR` in the execu
 
 ### Codex Cloud smoke test
 
-1. Repeat provisioning and attachment in a disposable product checkout. For v2.9.9, expect `b3 --version` to print `b3 2.9.9` and confirm `.agents/skills/b3-ship/SKILL.md` exists.
+1. Repeat provisioning and attachment in a disposable product checkout. For v2.9.10, expect `b3 --version` to print `b3 2.9.10` and confirm `.agents/skills/b3-ship/SKILL.md` exists.
 2. Negative control: with an isolated `B3_STATE_DIR`, run `b3 config validate` and `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`. Immediately run `b3 guard run-check --repo-root . --namespace ship --resume-packet`; expect RC1 with `RUN_CHECK_FAIL: missing plan file`. This empty run is not a resumable Ship session. Positive control: in a separate fresh isolated state directory, run an actual small Ship session that persists its plan and progress, then resume that same run (same state directory, repository, product and B3 identities); validate the packet and record the actual result. If state persistence or host execution is unavailable, report NOT_VERIFIED.
 3. Separately ask Codex to invoke `$b3-plan` on a small read-only task and confirm `AGENTS.md` + `.agents/skills/` activate cleanly without `HIGH`/`CRITICAL` `PASS` fabrication if single-agent (`SINGLE_AGENT_LIMIT`). A standalone plan request does not materialize the preceding empty Ship run.
 4. Record observed results under `research/validation/`.
