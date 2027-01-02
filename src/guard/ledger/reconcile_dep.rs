@@ -291,6 +291,13 @@ fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
                 i += 1;
             }
             Tok::Ident(id)
+                if id == "extern"
+                    && i + 1 < len
+                    && matches!(&toks[i + 1], Tok::Ident(kw) if kw == "crate") =>
+            {
+                return true;
+            }
+            Tok::Ident(id)
                 if id == "macro_rules" && i + 1 < len && toks[i + 1] == Tok::Punct('!') =>
             {
                 return true;
@@ -1783,6 +1790,13 @@ fn file_has_module_remap_or_macro_use(src: &str) -> Result<Option<&'static str>,
                 i += 1;
             }
             Tok::Ident(id)
+                if id == "extern"
+                    && i + 1 < len
+                    && matches!(&toks[i + 1], Tok::Ident(kw) if kw == "crate") =>
+            {
+                return Ok(Some("extern_crate_alias"));
+            }
+            Tok::Ident(id)
                 if id == "macro_rules" && i + 1 < len && toks[i + 1] == Tok::Punct('!') =>
             {
                 return Ok(Some("ancestor_macro_rules"));
@@ -2292,6 +2306,10 @@ mod tests {
         assert_eq!(
             scan_rust_source("extern crate self as alias;\nuse alias::u1::x;\n", &pkg).fail_reason,
             Some("extern_crate_alias")
+        );
+        assert_eq!(
+            file_has_module_remap_or_macro_use("extern crate self as alias;\npub mod u1;\n"),
+            Ok(Some("extern_crate_alias"))
         );
         assert_eq!(
             strip_toml_comment("foo = { git = \"https://ex/r#ref\", path = \"../dep\" } # cmt"),
