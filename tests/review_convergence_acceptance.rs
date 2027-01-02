@@ -18138,4 +18138,31 @@ fn v2911_w9_idempotent_reviewed_update_and_finding_reopen() {
         body8.contains("F202:OPEN deref in foo(a, b)"),
         "comma inside single finding must remain intact:\n{body8}"
     );
+
+    // 6. SEC-W12-1 fix: duplicate key in same --findings cannot erase OPEN with VERIFIED_FIXED to bypass REVIEWED
+    let (rc9, out9, err9) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "update",
+            "--ledger-path",
+            &ledger,
+            "--unit-id",
+            "U01",
+            "--status",
+            "REVIEWED",
+            "--findings",
+            "F303:OPEN; F303:VERIFIED_FIXED",
+        ],
+    );
+    assert_ne!(
+        rc9, 0,
+        "SEC-W12-1: duplicate key must not erase OPEN and allow REVIEWED: {out9}\n{err9}"
+    );
+    assert!(
+        format!("{out9}\n{err9}").contains("F303:OPEN"),
+        "SEC-W12-1: expected unresolved F303:OPEN preserved in error: {out9}\n{err9}"
+    );
 }

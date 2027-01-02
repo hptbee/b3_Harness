@@ -1833,14 +1833,26 @@ fn derive_suggested_test_targets(
         }
         let norm = raw.replace('\\', "/");
         let low = norm.to_ascii_lowercase();
+        let is_safe_target_token = |s: &str| -> bool {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && !s.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ',' | ';' | '|' | '&' | '$' | '`' | '"' | '\'' | '<' | '>' | '\0'
+                        )
+                })
+        };
         if let Some(stem) = norm
             .strip_prefix("tests/")
             .and_then(|r| r.strip_suffix(".rs"))
         {
-            if !stem.contains('/') && stem != "common" {
+            if !stem.contains('/') && stem != "common" && is_safe_target_token(stem) {
                 targets.insert(format!("cargo-test:{stem}"));
                 continue;
             }
+            return "full".to_string();
         }
         if low.starts_with("src/") && low.ends_with(".rs") {
             let mapped = if low.starts_with("src/hook/") {
@@ -1849,8 +1861,6 @@ fn derive_suggested_test_targets(
                 Some("adapters_and_hosts")
             } else if low.starts_with("src/pr/") {
                 Some("pr_feedback_lifecycle")
-            } else if low == "src/config.rs" {
-                Some("config_and_routing")
             } else if low == "src/guard/plan.rs" {
                 Some("plan_intelligence")
             } else if low.starts_with("src/guard/runs") || low.starts_with("src/guard/packets") {
@@ -1864,7 +1874,7 @@ fn derive_suggested_test_targets(
             } else if low.starts_with("src/guard/") {
                 Some("guard_security_and_behavior")
             } else {
-                // Shared core modules (src/lib.rs, src/cli.rs, src/fs.rs, src/git.rs, etc.) fail closed to full.
+                // Shared core modules (src/lib.rs, src/cli.rs, src/config.rs, src/fs.rs, src/git.rs, etc.) fail closed to full.
                 None
             };
             if let Some(target) = mapped {
@@ -1891,7 +1901,7 @@ fn derive_suggested_test_targets(
         ]
         .iter()
         .any(|ext| low.ends_with(ext));
-        if is_js_ts_test {
+        if is_js_ts_test && is_safe_target_token(&norm) {
             targets.insert(format!("vitest:{norm}"));
             continue;
         }

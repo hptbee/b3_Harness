@@ -6480,7 +6480,14 @@ fn normalize_and_dedup_findings(prev: &str, incoming: &str) -> String {
             } else {
                 format!("{k}:{rest}")
             };
-            if !by_key.contains_key(&k) {
+            if let Some(existing) = by_key.get(&k) {
+                // SEC-W12-1: fail closed — never let a later duplicate key erase an unresolved/reopened status.
+                let existing_unresolved = contains_unresolved_finding_word(existing);
+                let incoming_unresolved = contains_unresolved_finding_word(&normalized_entry);
+                if existing_unresolved && !incoming_unresolved {
+                    continue;
+                }
+            } else {
                 order.push(k.clone());
             }
             by_key.insert(k, normalized_entry);

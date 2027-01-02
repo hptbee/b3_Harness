@@ -2497,8 +2497,10 @@ pub(crate) fn render_resume_packet_compact(
         ),
         format!(
             "handover_branch={} handover_head={} handover_completed_tasks={} handover_remaining_tasks={} handover_auth_boundary=no_host_approval_transfer",
-            sanitize_compact_field(&st.progress.branch),
-            sanitize_compact_field(&st.live_head),
+            sanitize_compact_field(&st.progress.branch)
+                .replace(|c: char| c.is_whitespace() || c == '=', "_"),
+            sanitize_compact_field(&st.live_head)
+                .replace(|c: char| c.is_whitespace() || c == '=', "_"),
             join_or_none(comp_ids),
             join_or_none(&v.remaining_tasks)
         ),
