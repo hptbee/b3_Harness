@@ -69,6 +69,9 @@ v1 was **not** a live host-loader experiment. v2: Cursor **discovers** the initi
 | [v2-9-9-t001-baseline-identity.md](v2-9-9-t001-baseline-identity.md) | Exact published v2.9.8 and isolated v2.9.9 baseline identity. |
 | [v2-9-9-t002-execution-baseline.md](v2-9-9-t002-execution-baseline.md) | Historical measured execution baseline and daily evaluation protocol. |
 | [OBS-01 and OBS-02 from PR #148](v2-9-9-review-observations.md) | LOW investigations moved to [v2.9.10](../../docs/roadmap.md#v2910--harness-self-evaluation--workflow-quality). The filename preserves the original assignment. |
+| [v2-9-11-master-plan.md](v2-9-11-master-plan.md) | v2.9.11 plan v2, 23 tasks; scope frozen for handover. |
+| [v2-9-11-handover.md](v2-9-11-handover.md) | Antigravity checkpoint: actual Wave 1 baseline, custody, task dispositions and next steps. |
+| [Ledger](v2-9-11-ledger-baseline.md), [verification](v2-9-11-verification-baseline.md), [reconciliation](v2-9-11-reconciliation-baseline.md), [DX](v2-9-11-dx-baseline.md), [freeze draft](v2-9-11-baseline-measurements.md) | Preserved characterization; no final T006 freeze, production change or v2.9.11 readiness claim. |
 
 ## What was not done
 
