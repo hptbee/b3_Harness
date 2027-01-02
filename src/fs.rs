@@ -2402,6 +2402,9 @@ fn resolve_b3_home_from(explicit: &str, base_root: &Path) -> Result<PathBuf, B3E
             return resolve_b3_home_dir(trimmed, &abs_base);
         }
     }
+    if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home.local"), &abs_base) {
+        return Ok(p);
+    }
     if let Some(p) = read_b3_home_pointer(&abs_base.join(".b3").join("home"), &abs_base) {
         return Ok(p);
     }
@@ -2436,9 +2439,26 @@ pub fn resolve_b3_home_auto(explicit: &str) -> Result<PathBuf, B3Error> {
 pub fn resolve_b3_home_for_repo(repo_root: &Path) -> Result<PathBuf, B3Error> {
     let resolved = resolve_b3_home_from("", repo_root)?;
     if !is_valid_b3_target_dir(&resolved) {
+        let mut pointer_hint = String::new();
+        let b3_dir = repo_root.join(".b3");
+        if !is_reparse_or_symlink(&b3_dir) {
+            for rel in [".b3/home.local", ".b3/home"] {
+                let p = repo_root.join(rel);
+                if p.is_file() && !is_reparse_or_symlink(&p) {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        let t = raw.trim();
+                        if !t.is_empty() && !has_control_chars(t) {
+                            pointer_hint =
+                                format!("; {rel} points to invalid or missing path '{t}'");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         return Err(fail(
             format!(
-                "B3Home directory invalid or missing: {} (pass --b3-home <dir> or set B3_HOME)",
+                "B3Home directory invalid or missing: {}{pointer_hint} (pass --b3-home <dir>, set B3_HOME, or update .b3/home.local)",
                 resolved.display()
             ),
             1,
@@ -2457,7 +2477,9 @@ pub fn resolve_b3_repo_root_auto(repo_root_raw: &str) -> Result<PathBuf, B3Error
     }
     let cwd = normalize_repo_root(".")?;
     let has_b3_layout = cwd.join("skills").is_dir()
-        || (cwd.join("AGENTS.md").is_file() && !cwd.join(".b3").join("home").is_file());
+        || (cwd.join("AGENTS.md").is_file()
+            && !cwd.join(".b3").join("home").is_file()
+            && !cwd.join(".b3").join("home.local").is_file());
     if has_b3_layout {
         return Ok(cwd);
     }
