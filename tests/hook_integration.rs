@@ -3014,3 +3014,75 @@ fn v251_f04_hook_run_rejects_duplicate_json_keys() {
         );
     }
 }
+
+#[test]
+fn v2911_t016_hook_verify_and_status_distinguish_configured_vs_effective_binary() {
+    let tmp = TempDirGuard::new("v2911-t016-readiness");
+    let repo = tmp.path.join("repo");
+    let home = tmp.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _ = init_fresh_git_repo(&repo);
+
+    let r = repo.to_str().unwrap();
+    let h = home.to_str().unwrap();
+    let real_bin_str = common::b3_bin();
+
+    // 1. Install Cursor + Git hooks with the real existing binary -> structural VERIFY_OK + effective=READY + live=NOT_VERIFIED.
+    let (c_inst, o_inst, e_inst) =
+        hook_ctl("install", "cursor", r, Some(h), &["--b3-bin", real_bin_str]);
+    assert_eq!(c_inst, 0, "cursor install failed: {o_inst}\n{e_inst}");
+    let (c_ver, o_ver, e_ver) = hook_ctl("verify", "cursor", r, Some(h), &[]);
+    assert_eq!(c_ver, 0, "cursor verify failed: {o_ver}\n{e_ver}");
+    assert!(
+        o_ver.contains("VERIFY_OK: cursor (project)")
+            && o_ver.contains("effective=READY")
+            && o_ver.contains("live=NOT_VERIFIED"),
+        "expected READY + live=NOT_VERIFIED for real binary, got: {o_ver}"
+    );
+
+    // 2. Install Cursor + Git hooks pointing at a nonexistent absolute binary path:
+    //    structural VERIFY_OK + RC 0 preserved, but effective=NOT_READY(MISSING_BINARY) + actionable fix emitted!
+    let missing_bin =
+        tmp.path
+            .join("nonexistent-dir")
+            .join(if cfg!(windows) { "b3.exe" } else { "b3" });
+    let missing_bin_str = missing_bin.to_str().unwrap();
+
+    for host in ["cursor", "git"] {
+        let (ci, oi, ei) = hook_ctl("install", host, r, Some(h), &["--b3-bin", missing_bin_str]);
+        assert_eq!(ci, 0, "{host} install with missing bin failed: {oi}\n{ei}");
+        let (cv, ov, ev) = hook_ctl("verify", host, r, Some(h), &[]);
+        assert_eq!(
+            cv, 0,
+            "{host} structural verify RC must remain 0: {ov}\n{ev}"
+        );
+        assert!(
+            ov.contains(&format!("VERIFY_OK: {host} (project)"))
+                && ov.contains("effective=NOT_READY(MISSING_BINARY:")
+                && ov.contains("live=NOT_VERIFIED")
+                && ov.contains("fix: b3 hook install"),
+            "expected NOT_READY(MISSING_BINARY) diagnostic for {host}, got: {ov}"
+        );
+    }
+
+    // 3. `b3 hook status` surfaces the exact same configured vs effective distinction without mutating files.
+    let (cs, os, es) = run_b3_env(
+        &["hook", "status", "--repo-root", r, "--user-home", h],
+        None,
+        &[("B3_HOOK_MODE", ""), ("B3_CONFIG_PERSONAL", "")],
+        &[],
+    );
+    assert_eq!(cs, 0, "hook status failed: {os}\n{es}");
+    assert!(
+        os.contains("VERIFY_OK: cursor (project)")
+            && os.contains("VERIFY_OK: git (project)")
+            && os.contains("effective=NOT_READY(MISSING_BINARY:"),
+        "hook status must surface missing-binary readiness diagnostic:\n{os}"
+    );
+
+    // 4. Uninstall cleanly removes hooks and preserves custom user keys.
+    let (cu, ou, eu) = hook_ctl("uninstall", "cursor", r, Some(h), &[]);
+    assert_eq!(cu, 0, "uninstall cursor failed: {ou}\n{eu}");
+    let (cu2, ou2, eu2) = hook_ctl("uninstall", "git", r, Some(h), &[]);
+    assert_eq!(cu2, 0, "uninstall git failed: {ou2}\n{eu2}");
+}
