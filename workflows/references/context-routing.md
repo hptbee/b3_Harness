@@ -1,6 +1,6 @@
 # Context routing (on-demand)
 
-`0 B` always-on. Load `<=1x/phase` on monorepo/cross-file nav/cache reuse. **Short-task rule:** `XS`/`S` low-risk single-file edits skip this doc, extra summaries, `context-cache`, and `resume-packet`. Subagents: 1L `context_hint:`, never paste doc.
+`0 B` always-on; load `<=1x/phase`. **XS/S & lazy:** low-risk 1-file edits skip this doc, `context-cache`, and `resume-packet` (escalate on risk); load active slices only. Subagents: 1L `context_hint:`.
 
 ## 1. 5-Tier Live-First Code Navigation Ladder
 Detect tools once/phase (`both`|`codebase-memory`|`serena`|`neither`); never assume MCP, repeat absent probes, or edit host configs:
