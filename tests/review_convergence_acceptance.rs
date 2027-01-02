@@ -19008,7 +19008,8 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
         "C5: reconcile must emit unified CapacityDiagnostics: {msg_r1}"
     );
 
-    // C4/C5: Read-only capacity-proposal must be ELIGIBLE with transition_kind=mandatory_v1 & proposed_cap=18.
+    // C4/C5/C11: Read-only capacity-proposal must be ELIGIBLE with transition_kind=mandatory_v2,
+    // mandatory_floor=18, planning_reserve=ceil(6*0.25)=2, proposed_cap=20 <= 24.
     let ledger_before_prop = std::fs::read(&ledger).unwrap();
     let (rc_p1, out_p1, err_p1) = run_in_repo(
         &repo,
@@ -19038,12 +19039,22 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
     );
     assert_eq!(
         reconcile_value(&combined_p1, "transition_kind"),
-        "mandatory_v1",
+        "mandatory_v2",
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "mandatory_floor"),
+        "18",
+        "{combined_p1}"
+    );
+    assert_eq!(
+        reconcile_value(&combined_p1, "planning_reserve"),
+        "2",
         "{combined_p1}"
     );
     assert_eq!(
         reconcile_value(&combined_p1, "proposed_cap"),
-        "18",
+        "20",
         "{combined_p1}"
     );
     assert_eq!(
@@ -19052,8 +19063,13 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
         "{combined_p1}"
     );
     assert_eq!(
+        reconcile_value(&combined_p1, "remediation_ceiling"),
+        "24",
+        "{combined_p1}"
+    );
+    assert_eq!(
         reconcile_value(&combined_p1, "mandatory_transitions_used"),
-        "0/2",
+        "0",
         "{combined_p1}"
     );
     let prop_sha1 = reconcile_value(&combined_p1, "capacity_proposal_sha256").to_string();
@@ -19079,7 +19095,7 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
     assert_eq!(rc_bad_sha, 2, "{out_bad_sha}\n{err_bad_sha}");
     assert_eq!(std::fs::read(&ledger).unwrap(), ledger_before_prop);
 
-    // C04: Apply adapt-capacity with pinned --proposal-sha256 -> cap 12 -> 18, spent=12 preserved!
+    // C04/C11: Apply adapt-capacity with pinned --proposal-sha256 -> cap 12 -> 20 (18 floor + 2 reserve), spent=12 preserved!
     let (rc_a1, out_a1, err_a1) = run_in_repo(
         &repo,
         &[
@@ -19099,7 +19115,12 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
     );
     assert_eq!(rc_a1, 0, "{out_a1}\n{err_a1}");
     assert!(out_a1.contains("LEDGER_CAPACITY_ADAPTED"), "{out_a1}");
-    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "18");
+    assert_eq!(
+        reconcile_value(&out_a1, "planning_reserve"),
+        "2",
+        "{out_a1}"
+    );
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "20");
     assert_eq!(ledger_kv_value(&ledger, "passes_used"), "12");
 
     // C14: Immediate repeat adapt-capacity is idempotent (LEDGER_CAPACITY_UNCHANGED).
@@ -19124,13 +19145,17 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
         "{out_a1_rep}"
     );
 
-    // Complete 6 mandatory reviews (spent=18/18) -> LEDGER_GATE_PASS!
+    // Complete 6 mandatory reviews (spent=18/20, remaining=2 positive reserve!) -> LEDGER_GATE_PASS!
     review_cycle(&ledger);
     let (rc_chk1, msg_chk1) = pr103_check(&repo, &ledger);
-    assert_eq!(rc_chk1, 0, "check after mandatory_v1 #1: {msg_chk1}");
-    assert!(msg_chk1.contains("LEDGER_GATE_PASS"), "{msg_chk1}");
+    assert_eq!(rc_chk1, 0, "check after mandatory_v2 #1: {msg_chk1}");
+    assert!(
+        msg_chk1.contains("LEDGER_GATE_PASS") && msg_chk1.contains("remaining=2"),
+        "{msg_chk1}"
+    );
 
-    // Remediation cycle 2: commit 2nd fix -> reconcile -> spent=18, mandatory=6 -> proposed=24 <= 24 -> ELIGIBLE (#2)!
+    // Remediation cycle 2 (A11 ceiling clip): commit 2nd fix -> reconcile -> spent=18, cap=20, mandatory=6,
+    // floor=24, raw_reserve=2 clipped to ceiling 24 -> proposed=24 (applied_reserve=0) -> ELIGIBLE (#2)!
     reconcile_write_commit(
         &repo,
         "mod2/file1.ts",
@@ -19155,13 +19180,19 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
     );
     assert_eq!(rc_a2, 0, "{out_a2}\n{err_a2}");
     assert!(out_a2.contains("LEDGER_CAPACITY_ADAPTED"), "{out_a2}");
+    assert_eq!(
+        reconcile_value(&out_a2, "planning_reserve"),
+        "0",
+        "A11: reserve must clip cleanly at ceiling 24: {out_a2}"
+    );
     assert_eq!(ledger_kv_value(&ledger, "max_passes"), "24");
     assert_eq!(ledger_kv_value(&ledger, "passes_used"), "18");
 
     // Complete cycle 2 reviews (spent=24/24).
     review_cycle(&ledger);
 
-    // C18/C19: Remediation cycle 3 MUST FAIL CLOSED (limit=2 reached AND 24+6=30 > 24 ceiling)!
+    // A12: Remediation cycle 3 MUST FAIL CLOSED with MANDATORY_CEILING_EXCEEDED (floor=30 > 24 ceiling,
+    // NOT an arbitrary transition-count cap) and actionable ESCALATE_CEILING_REACHED!
     reconcile_write_commit(
         &repo,
         "mod3/file1.ts",
@@ -19188,8 +19219,9 @@ fn v2911_c4_c5_mandatory_capacity_bounds_and_diagnostics_matrix() {
     let combined_p3 = format!("{out_p3} {err_p3}");
     assert!(
         combined_p3.contains("LEDGER_CAPACITY_INELIGIBLE")
-            && combined_p3.contains("MANDATORY_TRANSITION_LIMIT_REACHED"),
-        "C18: 3rd mandatory transition must be blocked: {combined_p3}"
+            && combined_p3.contains("MANDATORY_CEILING_EXCEEDED")
+            && combined_p3.contains("available_action=ESCALATE_CEILING_REACHED"),
+        "A12: ceiling exhaustion must fail closed with actionable escalation: {combined_p3}"
     );
 }
 
@@ -19341,11 +19373,12 @@ fn v2911_c6_self_hosting_and_historical_v1_chain_compatibility() {
     let (rc_chk0, msg_chk0) = pr103_check(&repo, &ledger);
     assert_eq!(rc_chk0, 0, "{msg_chk0}");
 
-    // Now simulate a post-v1 remediation fix on SAME L class (9 + 6 = 15 > 12, deficit = 3) -> mandatory_v1 chains seamlessly onto v1 history!
+    // Now simulate a post-v1 remediation fix on SAME L class (9 + 6 = 15 > 12, deficit = 3)
+    // -> mandatory_v2 chains seamlessly onto v1 history with bounded 25% reserve (15 + 2 = 17 <= 24)!
     reconcile_write_commit(&repo, "pkg1/a.ts", "export const a_1 = 3;\n");
     let (rc_rec2, msg_rec2) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
     assert_eq!(rc_rec2, 2, "{msg_rec2}");
-    let (rc_mv1, out_mv1, err_mv1) = run_in_repo(
+    let (rc_mv2, out_mv2, err_mv2) = run_in_repo(
         &repo,
         &[
             "guard",
@@ -19360,13 +19393,19 @@ fn v2911_c6_self_hosting_and_historical_v1_chain_compatibility() {
             "HEAD",
         ],
     );
-    assert_eq!(rc_mv1, 0, "mandatory_v1 after v1: {out_mv1}\n{err_mv1}");
-    assert!(out_mv1.contains("LEDGER_CAPACITY_ADAPTED"), "{out_mv1}");
+    assert_eq!(rc_mv2, 0, "mandatory_v2 after v1: {out_mv2}\n{err_mv2}");
+    assert!(out_mv2.contains("LEDGER_CAPACITY_ADAPTED"), "{out_mv2}");
     assert_eq!(
-        reconcile_value(&out_mv1, "transition_kind"),
-        "mandatory_v1",
-        "{out_mv1}"
+        reconcile_value(&out_mv2, "transition_kind"),
+        "mandatory_v2",
+        "{out_mv2}"
     );
+    assert_eq!(
+        reconcile_value(&out_mv2, "planning_reserve"),
+        "2",
+        "{out_mv2}"
+    );
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "18");
     assert!(
         !ledger_kv_value(&ledger, "reconciled_from_sha256").is_empty(),
         "historical archive chain must remain linked"
@@ -19412,5 +19451,1369 @@ fn v2911_c6_self_hosting_and_historical_v1_chain_compatibility() {
     assert!(
         msg_final.contains("LEDGER_GATE_PASS"),
         "C6: chained v1 -> mandatory_v1 ledger must reach LEDGER_GATE_PASS: {msg_final}"
+    );
+}
+
+#[test]
+fn v2911_wsa_rust_custom_mod_path_mapping_matrix() {
+    // Parameterized coverage for Workstream A (A01-A12):
+    // 1. Crate-root #[path = "pricing_v2.rs"] with BOTH pricing.rs and pricing_v2.rs present (A02/A04/A08)
+    // 2. Crate-root #[cfg_attr(all(), path = "pricing_v2.rs")] with BOTH files present (A07)
+    // 3. Crate-root #[path = "pricing_v2.rs"] with default pricing.rs absent (A05)
+    for (label, lib_src, include_default_pricing) in [
+        (
+            "crate-root-path-both",
+            "#[path = \"pricing_v2.rs\"]\npub mod pricing;\npub mod checkout;\n",
+            true,
+        ),
+        (
+            "crate-root-cfg-attr-both",
+            "#[cfg_attr(all(), path = \"pricing_v2.rs\")]\npub mod pricing;\npub mod checkout;\n",
+            true,
+        ),
+        (
+            "crate-root-path-no-default",
+            "#[path = \"pricing_v2.rs\"]\npub mod pricing;\npub mod checkout;\n",
+            false,
+        ),
+    ] {
+        let (_tmp, repo, _init_base, rd) = setup_r0x_repo(&format!("v2911-wsa-{label}"), "off", "");
+        git_in(&repo, &["checkout", "-qb", "feat/wsa"]);
+        write_lf(
+            &repo.join("Cargo.toml"),
+            "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_lf(&repo.join("src/lib.rs"), lib_src);
+        if include_default_pricing {
+            write_lf(
+                &repo.join("src/pricing.rs"),
+                "pub fn calculate() -> i32 { 100 }\n",
+            );
+        }
+        write_lf(
+            &repo.join("src/pricing_v2.rs"),
+            "pub fn calculate() -> i32 { 200 }\n",
+        );
+        write_lf(
+            &repo.join("src/checkout/mod.rs"),
+            "use crate::pricing::calculate;\npub fn total() -> i32 { calculate() }\n",
+        );
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "base"]);
+        let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        write_lf(
+            &repo.join("src/checkout/mod.rs"),
+            "use crate::pricing::calculate;\npub fn total() -> i32 { calculate() + 1 }\n",
+        );
+        write_lf(
+            &repo.join("src/pricing_v2.rs"),
+            "pub fn calculate() -> i32 { 201 }\n",
+        );
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "feature"]);
+
+        let ledger = format!("{rd}/review-loop/wsa-{label}/ledger.md");
+        let (rc0, out0, err0) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--ledger-path",
+                &ledger,
+                "--base-sha",
+                &base,
+                "--target-ref",
+                "HEAD",
+                "--max-passes",
+                "20",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        );
+        assert_eq!(rc0, 0, "{label}: {out0}\n{err0}");
+        let u_checkout = c7_unit_id_for_file(&ledger, "src/checkout/mod.rs");
+        let u_pricing = c7_unit_id_for_file(&ledger, "src/pricing_v2.rs");
+        for uid in [&u_checkout, &u_pricing] {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                &ledger,
+                &[
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "{label} {uid}: {msg}");
+        }
+
+        // Mutate mapped dependency pricing_v2.rs -> checkout MUST be invalidated (unknown_custom_mod_path_attr), NEVER reused!
+        reconcile_write_commit(
+            &repo,
+            "src/pricing_v2.rs",
+            "pub fn calculate() -> i32 { 999 }\n",
+        );
+        let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+        assert_eq!(rc1, 0, "{label}: {msg1}");
+        assert_eq!(
+            reconcile_value(&msg1, "reused"),
+            "none",
+            "{label}: custom crate-root #[path] must NOT falsely reuse checkout: {msg1}"
+        );
+        assert_eq!(c7_unit_status(&ledger, &u_checkout), "STALE");
+        assert!(
+            msg1.contains("unknown_custom_mod_path_attr"),
+            "{label}: expected unknown_custom_mod_path_attr reason: {msg1}"
+        );
+    }
+
+    // 4. Intermediate module #[path] reached via `super::` sibling path (A03) while unrelated sibling & pure doc STILL reuse (A09/A11)!
+    {
+        let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-wsa-interm-super", "off", "");
+        git_in(&repo, &["checkout", "-qb", "feat/wsa-interm"]);
+        write_lf(
+            &repo.join("Cargo.toml"),
+            "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_lf(
+            &repo.join("src/lib.rs"),
+            "pub mod billing;\npub mod unrelated;\n",
+        );
+        write_lf(
+            &repo.join("src/billing/mod.rs"),
+            "#[path = \"pricing_v2.rs\"]\npub mod pricing;\npub mod other;\n",
+        );
+        write_lf(
+            &repo.join("src/billing/pricing.rs"),
+            "pub fn calculate() -> i32 { 100 }\n",
+        );
+        write_lf(
+            &repo.join("src/billing/pricing_v2.rs"),
+            "pub fn calculate() -> i32 { 200 }\n",
+        );
+        write_lf(
+            &repo.join("src/billing/other/mod.rs"),
+            "use super::pricing::calculate;\npub fn run() -> i32 { calculate() }\n",
+        );
+        write_lf(
+            &repo.join("src/unrelated/mod.rs"),
+            "pub fn ok() -> i32 { 1 }\n",
+        );
+        write_lf(&repo.join("docs/notes.md"), "# Notes v1\n");
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "base"]);
+        let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        write_lf(
+            &repo.join("src/billing/pricing_v2.rs"),
+            "pub fn calculate() -> i32 { 201 }\n",
+        );
+        write_lf(
+            &repo.join("src/billing/other/mod.rs"),
+            "use super::pricing::calculate;\npub fn run() -> i32 { calculate() + 1 }\n",
+        );
+        write_lf(
+            &repo.join("src/unrelated/mod.rs"),
+            "pub fn ok() -> i32 { 2 }\n",
+        );
+        write_lf(&repo.join("docs/notes.md"), "# Notes v2\n");
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "feature"]);
+
+        let ledger = format!("{rd}/review-loop/wsa-interm/ledger.md");
+        let (rc0, out0, err0) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "init",
+                "--ledger-path",
+                &ledger,
+                "--base-sha",
+                &base,
+                "--target-ref",
+                "HEAD",
+                "--max-passes",
+                "20",
+                "--review-independence",
+                "INDEPENDENT",
+            ],
+        );
+        assert_eq!(rc0, 0, "{out0}\n{err0}");
+        let u_other = c7_unit_id_for_file(&ledger, "src/billing/other/mod.rs");
+        let u_unrel = c7_unit_id_for_file(&ledger, "src/unrelated/mod.rs");
+        let u_docs = c7_unit_id_for_file(&ledger, "docs/notes.md");
+        let all_u: Vec<String> = std::fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("| U"))
+            .map(|l| l.split('|').nth(1).unwrap().trim().to_string())
+            .collect();
+        for uid in &all_u {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                &ledger,
+                &[
+                    "--unit-id",
+                    uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "{uid}: {msg}");
+        }
+
+        reconcile_write_commit(
+            &repo,
+            "src/billing/pricing_v2.rs",
+            "pub fn calculate() -> i32 { 999 }\n",
+        );
+        let (rc1, msg1) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+        assert_eq!(rc1, 0, "{msg1}");
+        assert_eq!(c7_unit_status(&ledger, &u_other), "STALE");
+        assert_eq!(c7_unit_status(&ledger, &u_unrel), "REVIEWED");
+        assert_eq!(c7_unit_status(&ledger, &u_docs), "REVIEWED");
+        let reused1 = reconcile_value(&msg1, "reused");
+        assert!(
+            reused1.contains(&u_unrel) && reused1.contains(&u_docs) && !reused1.contains(&u_other),
+            "A03/A09/A11: intermediate ancestor #[path] must invalidate billing/other while reusing unrelated & pure doc: {msg1}"
+        );
+    }
+}
+
+#[test]
+fn v2911_c15_multicycle_remediation_and_reserve_matrix() {
+    // Group A (A01-A15): 10 consecutive legitimate review-fix cycles across 6 mandatory_v2
+    // transitions (proving 3rd, 4th, 5th, 6th transitions succeed within the 2x ceiling),
+    // selective Rust unit reuse, reserve absorption with zero extra adaptation, explicit cap
+    // preservation, distinct non-tracked commit, and release-only Cargo.toml version bump.
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-c15-multicycle", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-c15-multi"]);
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let mut lib_rs = String::new();
+    for g in 1..=10 {
+        lib_rs.push_str(&format!("pub mod m{g};\n"));
+    }
+    write_lf(&repo.join("src/lib.rs"), &lib_rs);
+    for g in 1..=10 {
+        let mut mod_rs = String::new();
+        for f in 1..=3 {
+            mod_rs.push_str(&format!("pub mod f{f};\n"));
+            write_lf(
+                &repo.join(format!("src/m{g}/f{f}.rs")),
+                &format!("pub fn val_{g}_{f}() -> i32 {{ 1 }}\n"),
+            );
+        }
+        write_lf(&repo.join(format!("src/m{g}/mod.rs")), &mod_rs);
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base multi-unit rust crate"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Initial XXL feature touching 10 independent Rust submodules (30 files, >5400 LOC -> XXL class,
+    // 10 units, default max_passes = ((5*10+1)/2)+2 = 27, remediation_ceiling = 54).
+    for g in 1..=10 {
+        for f in 1..=3 {
+            let mut body = format!("pub fn val_{g}_{f}() -> i32 {{\n    let mut acc = 0;\n");
+            for k in 1..=180 {
+                body.push_str(&format!("    acc += {k};\n"));
+            }
+            body.push_str("    acc\n}\n");
+            write_lf(&repo.join(format!("src/m{g}/f{f}.rs")), &body);
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "initial XXL rust feature"]);
+
+    let ledger = format!("{rd}/review-loop/c15-multi/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    let init_cap: i64 = ledger_kv_value(&ledger, "max_passes").parse().unwrap();
+    let ceiling = init_cap * 2;
+    assert_eq!(
+        init_cap, 27,
+        "expected 10-unit XXL default cap=27 (ceiling=54)"
+    );
+
+    let review_pending = |ledger_p: &str| {
+        let raw = std::fs::read_to_string(ledger_p).unwrap();
+        let pending_units: Vec<String> = raw
+            .lines()
+            .filter(|l| l.starts_with("| U"))
+            .filter_map(|l| {
+                let cols: Vec<&str> = l.split('|').map(str::trim).collect();
+                if cols.get(8).copied() != Some("REVIEWED") {
+                    Some(cols[1].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for uid in pending_units {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                ledger_p,
+                &[
+                    "--unit-id",
+                    &uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "{uid}: {msg}");
+        }
+        if ledger_kv_value(ledger_p, "cross_unit_status") != "REVIEWED" {
+            let (rc, msg) = reconcile_update(&repo, ledger_p, &["--cross-unit-status", "REVIEWED"]);
+            assert_eq!(rc, 0, "cross_unit: {msg}");
+        }
+        if matches!(
+            ledger_kv_value(ledger_p, "final_review_status").as_str(),
+            "PENDING" | "STALE"
+        ) {
+            let bc_raw = ledger_kv_value(ledger_p, "behavioral_coverage");
+            let risk_now = ledger_kv_value(ledger_p, "risk_level");
+            let is_high = matches!(risk_now.as_str(), "HIGH" | "CRITICAL");
+            let target_state = if is_high { "VERIFIED" } else { "INSPECTED" };
+            let bc_arg: String = bc_raw
+                .split(',')
+                .filter_map(|p| p.split('=').next().map(str::trim))
+                .filter(|d| !d.is_empty() && *d != "none")
+                .map(|d| format!("{d}={target_state}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if is_high {
+                let rec_path = format!("{rd}/c15-verify.verify");
+                let (rc_v, out_v, err_v) = run_in_repo(
+                    &repo,
+                    &[
+                        "guard",
+                        "verify-run",
+                        "--command",
+                        "git status --short",
+                        "--receipt-path",
+                        &rec_path,
+                        "--relevant-paths",
+                        "all",
+                        "--target-ref",
+                        "HEAD",
+                    ],
+                );
+                assert_eq!(rc_v, 0, "verify-run: {out_v}\n{err_v}");
+                let (rc, msg) = reconcile_update(
+                    &repo,
+                    ledger_p,
+                    &[
+                        "--final-review-status",
+                        "REVIEWED",
+                        "--behavioral-coverage",
+                        &bc_arg,
+                        "--receipt-path",
+                        &rec_path,
+                    ],
+                );
+                assert_eq!(rc, 0, "final_review HIGH: {msg}");
+            } else {
+                let (rc, msg) = reconcile_update(
+                    &repo,
+                    ledger_p,
+                    &[
+                        "--final-review-status",
+                        "REVIEWED",
+                        "--behavioral-coverage",
+                        &bc_arg,
+                    ],
+                );
+                assert_eq!(rc, 0, "final_review: {msg}");
+            }
+        }
+    };
+
+    // Initial full review (12/27: 10 units + cross + final).
+    review_pending(&ledger);
+    let (rc_chk0, msg_chk0) = pr103_check(&repo, &ledger);
+    assert_eq!(rc_chk0, 0, "initial PASS: {msg_chk0}");
+
+    // A06 (cycles 1-5): 5 consecutive isolated Rust fixes (12 + 5*3 = 27/27, reaches full capacity).
+    let mut adaptations_used = 0usize;
+    let run_isolated_cycle = |cycle: usize, adaptations_used: &mut usize, expect_adapt: bool| {
+        let g = ((cycle - 1) % 10) + 1;
+        let mut body = format!("pub fn val_{g}_1() -> i32 {{\n    let mut acc = {cycle};\n");
+        for k in 1..=180 {
+            body.push_str(&format!("    acc += {k};\n"));
+        }
+        body.push_str("    acc\n}\n");
+        reconcile_write_commit(&repo, &format!("src/m{g}/f1.rs"), &body);
+
+        let (rc_rec, msg_rec) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+        assert!(
+            msg_rec.contains("reconcile_mode=selective"),
+            "cycle {cycle}: expected selective Rust reuse: {msg_rec}"
+        );
+        let expected_mand = if cycle <= 5 { "3" } else { "4" };
+        assert_eq!(
+            reconcile_value(&msg_rec, "mandatory_remaining"),
+            expected_mand,
+            "cycle {cycle}: isolated unit fix should require {expected_mand} passes: {msg_rec}"
+        );
+        if expect_adapt {
+            assert_eq!(rc_rec, 2, "cycle {cycle}: expected deficit: {msg_rec}");
+            assert!(
+                msg_rec.contains("available_action=RUN_CAPACITY_PROPOSAL"),
+                "cycle {cycle}: deficit must be actionable: {msg_rec}"
+            );
+            let (rc_prop, out_prop, err_prop) = run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "capacity-proposal",
+                    "--ledger-path",
+                    &ledger,
+                    "--base-sha",
+                    &base,
+                    "--target-ref",
+                    "HEAD",
+                ],
+            );
+            assert_eq!(rc_prop, 2, "cycle {cycle}: {out_prop}\n{err_prop}");
+            let combined = format!("{out_prop} {err_prop}");
+            assert!(
+                combined.contains("LEDGER_CAPACITY_ELIGIBLE")
+                    && reconcile_value(&combined, "transition_kind") == "mandatory_v2",
+                "cycle {cycle}: legitimate remediation must be eligible under mandatory_v2: {combined}"
+            );
+            let sha = reconcile_value(&combined, "capacity_proposal_sha256").to_string();
+            let (rc_ad, out_ad, err_ad) = run_in_repo(
+                &repo,
+                &[
+                    "guard",
+                    "review-ledger",
+                    "--action",
+                    "adapt-capacity",
+                    "--ledger-path",
+                    &ledger,
+                    "--base-sha",
+                    &base,
+                    "--target-ref",
+                    "HEAD",
+                    "--proposal-sha256",
+                    &sha,
+                ],
+            );
+            assert_eq!(rc_ad, 0, "cycle {cycle}: {out_ad}\n{err_ad}");
+            *adaptations_used += 1;
+        } else {
+            assert_eq!(
+                rc_rec, 0,
+                "cycle {cycle}: must fit inside existing cap/reserve with 0 adaptation: {msg_rec}"
+            );
+        }
+        review_pending(&ledger);
+        let (rc_c, msg_c) = pr103_check(&repo, &ledger);
+        assert_eq!(rc_c, 0, "cycle {cycle} check: {msg_c}");
+        assert!(msg_c.contains("LEDGER_GATE_PASS"), "cycle {cycle}: {msg_c}");
+    };
+
+    for cycle in 1..=5 {
+        run_isolated_cycle(cycle, &mut adaptations_used, false);
+    }
+    // A01: Full capacity (27/27) with no pending obligation -> LEDGER_GATE_PASS, NONE_REQUIRED.
+    assert_eq!(ledger_kv_value(&ledger, "passes_used"), "27");
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "27");
+
+    // A02 + A15: From 27/27 full capacity, genuine release-only Cargo.toml bump (0.1.0 -> 0.1.1)
+    // adds the manifest unit (10 -> 11 units, default 27 -> 30, ceiling 60). Structural v1 brings cap
+    // 27 -> 30 (signaling remaining_deficit=10, available_action=RUN_CAPACITY_PROPOSAL), then
+    // mandatory_v2 #1 covers the remaining deficit with bounded 25% reserve:
+    // floor=27+13=40, reserve=ceil(13*0.25)=4 => cap=44 <= 60!
+    reconcile_write_commit(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo_multi\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
+    );
+    let (rc_rel, msg_rel) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_rel, 2, "A15 release bump deficit: {msg_rel}");
+    let (rc_ar1, out_ar1, err_ar1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_ar1, 0, "A15 v1 structural adapt: {out_ar1}\n{err_ar1}");
+    assert_eq!(
+        reconcile_value(&out_ar1, "transition_kind"),
+        "v1",
+        "{out_ar1}"
+    );
+    assert_eq!(
+        reconcile_value(&out_ar1, "available_action"),
+        "RUN_CAPACITY_PROPOSAL",
+        "partial v1 adapt with remaining_deficit>0 must point directly to follow-up proposal: {out_ar1}"
+    );
+    let (rc_ar2, out_ar2, err_ar2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        rc_ar2, 0,
+        "A15 mandatory_v2 follow-up adapt: {out_ar2}\n{err_ar2}"
+    );
+    assert_eq!(
+        reconcile_value(&out_ar2, "transition_kind"),
+        "mandatory_v2",
+        "{out_ar2}"
+    );
+    assert_eq!(
+        reconcile_value(&out_ar2, "planning_reserve"),
+        "4",
+        "{out_ar2}"
+    );
+    assert_eq!(
+        reconcile_value(&out_ar2, "available_action"),
+        "PROCEED_MANDATORY_REVIEWS",
+        "{out_ar2}"
+    );
+    assert_eq!(ledger_kv_value(&ledger, "max_passes"), "44");
+    adaptations_used += 1;
+    review_pending(&ledger); // spent = 40/44 (remaining = 4 positive reserve!)
+    let (rc_rel_chk, msg_rel_chk) = pr103_check(&repo, &ledger);
+    assert_eq!(rc_rel_chk, 0, "A15 release bump PASS: {msg_rel_chk}");
+    assert!(msg_rel_chk.contains("remaining=4"), "{msg_rel_chk}");
+
+    // A10: Cycle 6 (isolated 3-pass fix) fits ENTIRELY inside the 4-pass planning reserve (40+3=43/44)
+    // with ZERO new adaptation!
+    run_isolated_cycle(6, &mut adaptations_used, false);
+    assert_eq!(
+        adaptations_used, 1,
+        "A10: Cycle 6 must consume reserve with 0 extra adaptation"
+    );
+
+    // A04/A05/A07: Cycles 7, 8, 9, 10 execute mandatory_v2 transitions #2, #3, #4, #5
+    // (proving 3rd, 4th, 5th mandatory transitions & 10 consecutive cycles all succeed inside ceiling=60)!
+    for cycle in 7..=10 {
+        run_isolated_cycle(cycle, &mut adaptations_used, true);
+    }
+    assert_eq!(
+        adaptations_used, 5,
+        "A04/A05/A07: expected 5 mandatory_v2 transitions across 10 cycles + release bump"
+    );
+    let cap_after_10: i64 = ledger_kv_value(&ledger, "max_passes").parse().unwrap();
+    let spent_after_10: i64 = ledger_kv_value(&ledger, "passes_used").parse().unwrap();
+    assert_eq!(spent_after_10, 60);
+    assert_eq!(cap_after_10, 60);
+    let _ = ceiling;
+
+    // B02: Distinct noise-only commit (untracked generated/minified file outside review scope)
+    // MUST NOT unlock additional capacity (NO_MATERIAL_SCOPE_GROWTH / ESCALATE_NO_PROGRESS).
+    reconcile_write_commit(&repo, "notes.min.js", "console.log(1);\n");
+    let (rc_nt, msg_nt) = reconcile_native(&repo, &ledger, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_nt, 2, "B02 noise-only commit at ceiling: {msg_nt}");
+    assert!(
+        msg_nt.contains("progress_reason=NO_MATERIAL_SCOPE_GROWTH")
+            && msg_nt.contains("available_action=ESCALATE_NO_PROGRESS"),
+        "B02: noise-only commit must fail closed as no-progress: {msg_nt}"
+    );
+    let (rc_ntp, out_ntp, err_ntp) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_ntp, 2, "{out_ntp}\n{err_ntp}");
+    let ntp_all = format!("{out_ntp} {err_ntp}");
+    assert!(
+        ntp_all.contains("LEDGER_CAPACITY_INELIGIBLE: NO_MATERIAL_SCOPE_GROWTH"),
+        "B02: capacity-proposal must reject noise-only commit: {ntp_all}"
+    );
+
+    // A13: Explicit owner --max-passes cap MUST still be preserved (ESCALATE_EXPLICIT_CAP).
+    let ledger_exp = format!("{rd}/review-loop/c15-explicit/ledger.md");
+    let (rc_e0, out_e0, err_e0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_exp,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--max-passes",
+            "13",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc_e0, 0, "{out_e0}\n{err_e0}");
+    review_pending(&ledger_exp);
+    reconcile_write_commit(&repo, "src/m1/f2.rs", "pub fn val_1_2() -> i32 { 999 }\n");
+    let (rc_er, msg_er) = reconcile_native(&repo, &ledger_exp, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_er, 2, "{msg_er}");
+    assert!(
+        msg_er.contains("available_action=ESCALATE_EXPLICIT_CAP"),
+        "A13: explicit cap must escalate cleanly: {msg_er}"
+    );
+    let (rc_ep, out_ep, err_ep) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_exp,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_ep, 2, "{out_ep}\n{err_ep}");
+    let ep_all = format!("{out_ep} {err_ep}");
+    assert!(
+        ep_all.contains("EXPLICIT_CAP_RESTRICTION")
+            && ep_all.contains("available_action=ESCALATE_EXPLICIT_CAP"),
+        "A13: {ep_all}"
+    );
+}
+
+#[test]
+fn v2911_c15_convergence_anti_abuse_and_compat_matrix() {
+    // Group B (B01-B13) + Group C (C01-C10): oscillation (A->B->A), formatting-only churn,
+    // untouched blocked unit, 3-strike unresolved finding stagnation vs B09/B10 legitimate
+    // remediation, manual pass inflation, legacy mandatory_v1 (2 prior transitions) -> 3rd
+    // mandatory_v2 seamless compatibility, and reserve absorption without extra adaptation.
+    let (_tmp, repo, _init_base, rd) = setup_r0x_repo("v2911-c15-conv", "off", "");
+    git_in(&repo, &["checkout", "-qb", "feat/v2911-c15-conv"]);
+    write_lf(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_conv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_lf(
+        &repo.join("src/lib.rs"),
+        "pub mod m1;\npub mod m2;\npub mod m3;\npub mod m4;\n",
+    );
+    for g in 1..=4 {
+        let mut mod_rs = String::new();
+        for f in 1..=6 {
+            mod_rs.push_str(&format!("pub mod f{f};\n"));
+            write_lf(
+                &repo.join(format!("src/m{g}/f{f}.rs")),
+                &format!("pub fn val_{g}_{f}() -> i32 {{ 1 }}\n"),
+            );
+        }
+        write_lf(&repo.join(format!("src/m{g}/mod.rs")), &mod_rs);
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "base conv"]);
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    // Initial L-class feature (24 files across 4 units -> default cap = 12, ceiling = 24).
+    let state_a = "pub fn val_1_1() -> i32 {\n    let x = 2;\n    x + 1\n}\n";
+    for g in 1..=4 {
+        for f in 1..=6 {
+            write_lf(
+                &repo.join(format!("src/m{g}/f{f}.rs")),
+                &format!("pub fn val_{g}_{f}() -> i32 {{\n    let x = 2;\n    x + 1\n}}\n"),
+            );
+        }
+    }
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "feature state A"]);
+
+    let review_pending_ok = |ledger_p: &str| {
+        let raw = std::fs::read_to_string(ledger_p).unwrap();
+        let pending_units: Vec<String> = raw
+            .lines()
+            .filter(|l| l.starts_with("| U"))
+            .filter_map(|l| {
+                let cols: Vec<&str> = l.split('|').map(str::trim).collect();
+                if cols.get(8).copied() != Some("REVIEWED") {
+                    Some(cols[1].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for uid in pending_units {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                ledger_p,
+                &[
+                    "--unit-id",
+                    &uid,
+                    "--status",
+                    "REVIEWED",
+                    "--findings",
+                    "none",
+                ],
+            );
+            assert_eq!(rc, 0, "{uid}: {msg}");
+        }
+        if ledger_kv_value(ledger_p, "cross_unit_status") != "REVIEWED" {
+            let (rc, msg) = reconcile_update(&repo, ledger_p, &["--cross-unit-status", "REVIEWED"]);
+            assert_eq!(rc, 0, "{msg}");
+        }
+        if matches!(
+            ledger_kv_value(ledger_p, "final_review_status").as_str(),
+            "PENDING" | "STALE"
+        ) {
+            let (rc, msg) = reconcile_update(
+                &repo,
+                ledger_p,
+                &[
+                    "--final-review-status",
+                    "REVIEWED",
+                    "--behavioral-coverage",
+                    "normal_execution=INSPECTED,boundary_inputs=INSPECTED,cross_component_integration=INSPECTED",
+                ],
+            );
+            assert_eq!(rc, 0, "{msg}");
+        }
+    };
+
+    // --- Sub-scenario 1: B07 (A -> B -> A oscillation) + Formatting-only churn + B02 noise ---
+    let ledger_osc = format!("{rd}/review-loop/c15-osc/ledger.md");
+    let (rc0, out0, err0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_osc,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc0, 0, "{out0}\n{err0}");
+    review_pending_ok(&ledger_osc); // 6/12
+
+    // Spend remaining 6 passes legitimately via 2 selective fixes (6 + 3 + 3 = 12/12).
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 3;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_osc, &base, &["--target-ref", "HEAD"]).0,
+        0
+    );
+    review_pending_ok(&ledger_osc); // 9/12
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 4;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_osc, &base, &["--target-ref", "HEAD"]).0,
+        0
+    );
+    review_pending_ok(&ledger_osc); // 12/12 (now at full capacity!)
+
+    // Formatting-only commit (blank lines & spaces only) MUST be rejected as NO_PROGRESS_FORMATTING_ONLY!
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n\n    let   x = 4;\n\n    x + 1\n}\n\n",
+    );
+    let (rc_fmt_rec, msg_fmt_rec) =
+        reconcile_native(&repo, &ledger_osc, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_fmt_rec, 2, "{msg_fmt_rec}");
+    let (rc_fmt_p, out_fmt_p, err_fmt_p) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_osc,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_fmt_p, 2, "{out_fmt_p}\n{err_fmt_p}");
+    let fmt_all = format!("{out_fmt_p} {err_fmt_p}");
+    assert!(
+        fmt_all.contains("NO_PROGRESS_FORMATTING_ONLY")
+            && fmt_all.contains("available_action=ESCALATE_NO_PROGRESS"),
+        "C12: formatting-only churn must fail closed: {fmt_all}"
+    );
+
+    // B07: Revert back to State A (A -> B -> A oscillation!) MUST be rejected as CANDIDATE_OSCILLATION!
+    reconcile_write_commit(&repo, "src/m1/f1.rs", state_a);
+    let (rc_osc_rec, msg_osc_rec) =
+        reconcile_native(&repo, &ledger_osc, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_osc_rec, 2, "{msg_osc_rec}");
+    let (rc_osc_p, out_osc_p, err_osc_p) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_osc,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_osc_p, 2, "{out_osc_p}\n{err_osc_p}");
+    let osc_all = format!("{out_osc_p} {err_osc_p}");
+    assert!(
+        osc_all.contains("CANDIDATE_OSCILLATION")
+            && osc_all.contains("available_action=ESCALATE_NO_PROGRESS"),
+        "B07: A->B->A oscillation must fail closed: {osc_all}"
+    );
+
+    // Genuine new fix after oscillation IS eligible and succeeds!
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 50;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_osc, &base, &["--target-ref", "HEAD"]).0,
+        2
+    );
+    let (rc_ok_ad, out_ok_ad, err_ok_ad) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger_osc,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        rc_ok_ad, 0,
+        "genuine fix after oscillation: {out_ok_ad}\n{err_ok_ad}"
+    );
+    review_pending_ok(&ledger_osc);
+    assert_eq!(pr103_check(&repo, &ledger_osc).0, 0);
+
+    // --- Sub-scenario 2: B08 (untouched blocked unit + 3-strike stagnation) vs B09/B10 ---
+    let ledger_stag = format!("{rd}/review-loop/c15-stag/ledger.md");
+    let (rc_s0, out_s0, err_s0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_stag,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc_s0, 0, "{out_s0}\n{err_s0}");
+    let u_m1 = c7_unit_id_for_file(&ledger_stag, "src/m1/f1.rs");
+    let u_m2 = c7_unit_id_for_file(&ledger_stag, "src/m2/f1.rs");
+    review_pending_ok(&ledger_stag); // 6/12
+                                     // Spend 6 more passes to reach 12/12, leaving u_m1 BLOCKED with F001:OPEN.
+    reconcile_write_commit(
+        &repo,
+        "src/m2/f1.rs",
+        "pub fn val_2_1() -> i32 {\n    let x = 20;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        0
+    );
+    review_pending_ok(&ledger_stag); // 9/12
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 60;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        0
+    );
+    // Mark u_m1 BLOCKED with F001:OPEN, plus cross+final attempt (consumes 3 passes -> 12/12).
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--unit-id",
+                &u_m1,
+                "--status",
+                "BLOCKED",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(&repo, &ledger_stag, &["--cross-unit-status", "REVIEWED"]).0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--final-review-status",
+                "INCOMPLETE",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(ledger_kv_value(&ledger_stag, "passes_used"), "12");
+
+    // B08a: Editing unrelated u_m2 while leaving blocked u_m1 completely untouched -> NO_PROGRESS_UNRESOLVED_FINDING!
+    reconcile_write_commit(
+        &repo,
+        "src/m2/f1.rs",
+        "pub fn val_2_1() -> i32 {\n    let x = 21;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        2
+    );
+    let (rc_ut, out_ut, err_ut) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_stag,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_ut, 2, "{out_ut}\n{err_ut}");
+    let ut_all = format!("{out_ut} {err_ut}");
+    assert!(
+        ut_all.contains("NO_PROGRESS_UNRESOLVED_FINDING")
+            && ut_all.contains("available_action=ESCALATE_NO_PROGRESS"),
+        "B08a: untouched blocked unit must be rejected: {ut_all}"
+    );
+    let _ = u_m2;
+
+    // B10 (Attempt #1 & #2 on u_m1): editing u_m1 IS eligible!
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 61;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        2
+    );
+    let (rc_st1, out_st1, err_st1) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger_stag,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_st1, 0, "attempt #1 adapt: {out_st1}\n{err_st1}");
+    // Reviewer still finds F001:OPEN on Attempt #1 (spends 1 unit + cross + final = 3 passes, 15/16 -> remaining 1).
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--unit-id",
+                &u_m1,
+                "--status",
+                "BLOCKED",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(&repo, &ledger_stag, &["--cross-unit-status", "REVIEWED"]).0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--final-review-status",
+                "INCOMPLETE",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+
+    // Attempt #2 (B10 genuinely revised second approach on u_m1): STILL eligible!
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 62;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        2
+    );
+    let (rc_st2, out_st2, err_st2) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger_stag,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        rc_st2, 0,
+        "B10 revised attempt #2 adapt: {out_st2}\n{err_st2}"
+    );
+    // Reviewer STILL finds the exact same F001:OPEN unresolved after Attempt #2 -> spend 3 passes.
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--unit-id",
+                &u_m1,
+                "--status",
+                "BLOCKED",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(&repo, &ledger_stag, &["--cross-unit-status", "REVIEWED"]).0,
+        0
+    );
+    assert_eq!(
+        reconcile_update(
+            &repo,
+            &ledger_stag,
+            &[
+                "--final-review-status",
+                "INCOMPLETE",
+                "--findings",
+                "F001:OPEN overflow guard missing",
+            ],
+        )
+        .0,
+        0
+    );
+
+    // B08b: 3rd consecutive attempt with the EXACT SAME unresolved finding and zero resolved -> NO_PROGRESS_STAGNATION!
+    reconcile_write_commit(
+        &repo,
+        "src/m1/f1.rs",
+        "pub fn val_1_1() -> i32 {\n    let x = 63;\n    x + 1\n}\n",
+    );
+    assert_eq!(
+        reconcile_native(&repo, &ledger_stag, &base, &["--target-ref", "HEAD"]).0,
+        2
+    );
+    let (rc_st3, out_st3, err_st3) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "capacity-proposal",
+            "--ledger-path",
+            &ledger_stag,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(rc_st3, 2, "{out_st3}\n{err_st3}");
+    let st3_all = format!("{out_st3} {err_st3}");
+    assert!(
+        st3_all.contains("NO_PROGRESS_STAGNATION")
+            && st3_all.contains("available_action=ESCALATE_NO_PROGRESS"),
+        "B08b: 3-strike identical unresolved finding must fail closed as stagnation: {st3_all}"
+    );
+
+    // --- Sub-scenario 3: C02/C04/C05 legacy 2x mandatory_v1 history -> 3rd mandatory_v2 seamless ---
+    // Simulate a legacy Option C Phase 1 ledger that already used 2/2 mandatory_v1 transitions
+    // (12 -> 15 -> 18) and prove Phase 2 validates both archived mandatory_v1 edges AND allows
+    // a 3rd legitimate remediation via mandatory_v2 (18 -> 22 <= 24) through to LEDGER_GATE_PASS!
+    let ledger_compat = format!("{rd}/review-loop/c15-compat-v1v2/ledger.md");
+    let (rc_c0, out_c0, err_c0) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "init",
+            "--ledger-path",
+            &ledger_compat,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+            "--review-independence",
+            "INDEPENDENT",
+        ],
+    );
+    assert_eq!(rc_c0, 0, "{out_c0}\n{err_c0}");
+    review_pending_ok(&ledger_compat); // 6/12
+    for step in 1..=2 {
+        reconcile_write_commit(
+            &repo,
+            "src/m3/f1.rs",
+            &format!(
+                "pub fn val_3_1() -> i32 {{\n    let x = {};\n    x + 1\n}}\n",
+                10 + step
+            ),
+        );
+        assert_eq!(
+            reconcile_native(&repo, &ledger_compat, &base, &["--target-ref", "HEAD"]).0,
+            0
+        );
+        review_pending_ok(&ledger_compat);
+    }
+    assert_eq!(ledger_kv_value(&ledger_compat, "passes_used"), "12");
+    assert_eq!(ledger_kv_value(&ledger_compat, "max_passes"), "12");
+
+    // Helper: create an authentic Phase 1 `mandatory_v1` archive edge (exact floor = spent + 3).
+    let apply_legacy_mandatory_v1 = |ledger_p: &str, new_cap: i64| {
+        let lp = std::path::Path::new(ledger_p);
+        let raw_bytes = std::fs::read(lp).unwrap();
+        let digest = b3::fs::sha256_bytes_hex(&raw_bytes);
+        let dir = lp.parent().unwrap();
+        let hist_prefix = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("ledger-history-") && n.ends_with(".md") {
+                    Some(n[..32].to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("expected existing ledger-history-<16hex>- prefix");
+        std::fs::write(dir.join(format!("{hist_prefix}{digest}.md")), &raw_bytes).unwrap();
+        let raw_str = String::from_utf8(raw_bytes).unwrap();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut replaced_cap = false;
+        let mut replaced_rec = false;
+        let mut replaced_at = false;
+        for ln in raw_str.lines() {
+            if ln.starts_with("max_passes=") {
+                out_lines.push(format!("max_passes={new_cap}"));
+                replaced_cap = true;
+            } else if ln.starts_with("reconciled_from_sha256=") {
+                out_lines.push(format!("reconciled_from_sha256={digest}"));
+                replaced_rec = true;
+            } else if ln.starts_with("adaptive_transition=") {
+                out_lines.push("adaptive_transition=mandatory_v1".to_string());
+                replaced_at = true;
+            } else {
+                out_lines.push(ln.to_string());
+                if ln.starts_with("reconcile_policy_sha256=") && !replaced_at {
+                    // keep canonical placement below after loop if not present
+                }
+            }
+        }
+        assert!(replaced_cap && replaced_rec);
+        if !replaced_at {
+            // Insert adaptive_transition=mandatory_v1 right after reconciled_from_sha256
+            let pos = out_lines
+                .iter()
+                .position(|l| l.starts_with("reconciled_from_sha256="))
+                .unwrap();
+            out_lines.insert(pos + 1, "adaptive_transition=mandatory_v1".to_string());
+        }
+        let mut rendered = out_lines.join("\n");
+        rendered.push('\n');
+        std::fs::write(lp, rendered.as_bytes()).unwrap();
+    };
+
+    // Legacy mandatory_v1 #1 (12 -> 15) and #2 (15 -> 18)
+    for (idx, new_cap) in [(1, 15i64), (2, 18i64)] {
+        reconcile_write_commit(
+            &repo,
+            "src/m3/f1.rs",
+            &format!(
+                "pub fn val_3_1() -> i32 {{\n    let x = {};\n    x + 1\n}}\n",
+                30 + idx
+            ),
+        );
+        assert_eq!(
+            reconcile_native(&repo, &ledger_compat, &base, &["--target-ref", "HEAD"]).0,
+            2
+        );
+        apply_legacy_mandatory_v1(&ledger_compat, new_cap);
+        review_pending_ok(&ledger_compat);
+        let (rc_v1c, msg_v1c) = pr103_check(&repo, &ledger_compat);
+        assert_eq!(rc_v1c, 0, "legacy mandatory_v1 #{idx} check: {msg_v1c}");
+    }
+    assert_eq!(ledger_kv_value(&ledger_compat, "passes_used"), "18");
+    assert_eq!(ledger_kv_value(&ledger_compat, "max_passes"), "18");
+
+    // C04/C05: 3rd legitimate remediation after 2 legacy mandatory_v1 transitions MUST succeed via mandatory_v2!
+    reconcile_write_commit(
+        &repo,
+        "src/m3/f1.rs",
+        "pub fn val_3_1() -> i32 {\n    let x = 33;\n    x + 1\n}\n",
+    );
+    let (rc_r3c, msg_r3c) =
+        reconcile_native(&repo, &ledger_compat, &base, &["--target-ref", "HEAD"]);
+    assert_eq!(rc_r3c, 2, "{msg_r3c}");
+    assert!(
+        msg_r3c.contains("mandatory_transitions_used=2")
+            && msg_r3c.contains("available_action=RUN_CAPACITY_PROPOSAL"),
+        "C04: 2 legacy mandatory_v1 transitions must not block 3rd legitimate remediation: {msg_r3c}"
+    );
+    let (rc_a3c, out_a3c, err_a3c) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-ledger",
+            "--action",
+            "adapt-capacity",
+            "--ledger-path",
+            &ledger_compat,
+            "--base-sha",
+            &base,
+            "--target-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        rc_a3c, 0,
+        "C04/C05 3rd mandatory_v2 after 2 mandatory_v1: {out_a3c}\n{err_a3c}"
+    );
+    assert_eq!(
+        reconcile_value(&out_a3c, "transition_kind"),
+        "mandatory_v2",
+        "{out_a3c}"
+    );
+    assert_eq!(
+        reconcile_value(&out_a3c, "mandatory_transitions_used"),
+        "3",
+        "{out_a3c}"
+    );
+    assert_eq!(ledger_kv_value(&ledger_compat, "max_passes"), "22"); // 18 + 3 + ceil(3*0.25)=1 = 22
+    review_pending_ok(&ledger_compat);
+    let (rc_c3_chk, msg_c3_chk) = pr103_check(&repo, &ledger_compat);
+    assert_eq!(rc_c3_chk, 0, "C05 final check: {msg_c3_chk}");
+    assert!(
+        msg_c3_chk.contains("LEDGER_GATE_PASS")
+            && msg_c3_chk.contains("mandatory_transitions_used=3")
+            && msg_c3_chk.contains("remaining=1"),
+        "{msg_c3_chk}"
     );
 }

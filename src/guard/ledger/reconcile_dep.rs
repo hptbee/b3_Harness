@@ -167,7 +167,7 @@ pub fn inspect_git_delta_between(
 
 /// Returns `true` (fail closed) if a changed `.rs` file cannot be tokenized cleanly, defines
 /// `macro_rules!` / `#[macro_export]` / `#[macro_use]`, or defines an `impl` targeting a type
-/// not declared (`struct`/`enum`/`union`/`trait`/`type`) in the same file.
+/// not declared (`struct`/`enum`/`union`/`trait`) in the same file.
 fn changed_rs_has_macro_or_external_impl(src: &str) -> bool {
     let Ok(toks) = tokenize_rust(src) else {
         return true;
@@ -402,6 +402,7 @@ struct CommittedTree {
     non_regular_paths: HashSet<String>,
     cache: HashMap<String, Option<String>>,
     scan_cache: HashMap<String, RustScanResult>,
+    remap_cache: HashMap<String, Option<&'static str>>,
     crate_info: CrateEligibility,
 }
 
@@ -460,6 +461,7 @@ impl CommittedTree {
             non_regular_paths,
             cache: HashMap::new(),
             scan_cache: HashMap::new(),
+            remap_cache: HashMap::new(),
             crate_info: CrateEligibility::Ineligible("no_cargo_crate_root"),
         };
         tree.crate_info = tree.detect_crate_eligibility(repo_root);
@@ -507,6 +509,25 @@ impl CommittedTree {
         res
     }
 
+    fn check_module_remap_cached(
+        &mut self,
+        repo_root: &Path,
+        rel_path: &str,
+    ) -> Option<&'static str> {
+        if let Some(&cached) = self.remap_cache.get(rel_path) {
+            return cached;
+        }
+        let res = match self.read_blob_text(repo_root, rel_path) {
+            Some(src) => match file_has_module_remap_or_macro_use(&src) {
+                Ok(reason) => reason,
+                Err(lex_err) => Some(lex_err),
+            },
+            None => Some("unreadable_rust_source"),
+        };
+        self.remap_cache.insert(rel_path.to_string(), res);
+        res
+    }
+
     fn detect_crate_eligibility(&mut self, repo_root: &Path) -> CrateEligibility {
         if !self.blobs.contains_key("Cargo.toml") {
             return CrateEligibility::Ineligible("no_cargo_crate_root");
@@ -530,14 +551,13 @@ impl CommittedTree {
         {
             return CrateEligibility::Ineligible("build_script_present");
         }
-        // Fail closed if crate roots use `#[macro_use]`, which injects unqualified macros across modules.
+        // Fail closed if crate roots declare custom module mapping (`#[path = ...]`,
+        // `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `include!(...)`, or `#[macro_use]`,
+        // because compiler module resolution can then diverge from lexical `src/` paths.
         for root_rs in ["src/lib.rs", "src/main.rs"] {
             if self.blobs.contains_key(root_rs) {
-                let Some(src) = self.read_blob_text(repo_root, root_rs) else {
-                    return CrateEligibility::Ineligible("unreadable_crate_root");
-                };
-                if src.contains("macro_use") {
-                    return CrateEligibility::Ineligible("macro_use_crate_root");
+                if let Some(reason) = self.check_module_remap_cached(repo_root, root_rs) {
+                    return CrateEligibility::Ineligible(reason);
                 }
             }
         }
@@ -1439,6 +1459,83 @@ fn resolve_qualified_path(
     None
 }
 
+/// Comment- and string-safe check for module-remapping attributes (`#[path = ...]`,
+/// `#![path = ...]`, `#[cfg_attr(..., path = ...)]`), `#[macro_use]`, or `include!(...)`.
+fn file_has_module_remap_or_macro_use(src: &str) -> Result<Option<&'static str>, &'static str> {
+    let toks = tokenize_rust(src)?;
+    let len = toks.len();
+    let mut i = 0usize;
+    while i < len {
+        match &toks[i] {
+            Tok::Punct('#') => {
+                let mut j = i + 1;
+                if j < len && toks[j] == Tok::Punct('!') {
+                    j += 1;
+                }
+                if j < len && toks[j] == Tok::Punct('[') {
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match &toks[j] {
+                            Tok::Punct('[') => depth += 1,
+                            Tok::Punct(']') => depth -= 1,
+                            Tok::Ident(id)
+                                if id == "path"
+                                    && j + 1 < len
+                                    && toks[j + 1] == Tok::Punct('=') =>
+                            {
+                                return Ok(Some("custom_mod_path_attr"));
+                            }
+                            Tok::Ident(id) if id == "macro_use" => {
+                                return Ok(Some("macro_use_attr"));
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            Tok::Ident(id)
+                if id == "include"
+                    && i + 2 < len
+                    && toks[i + 1] == Tok::Punct('!')
+                    && matches!(
+                        toks[i + 2],
+                        Tok::Punct('(') | Tok::Punct('[') | Tok::Punct('{')
+                    ) =>
+            {
+                return Ok(Some("opaque_include_macro"));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(None)
+}
+
+/// Returns filesystem ancestor module containers under `src/` (`{dir}/mod.rs` and `{dir}.rs`)
+/// for a Rust source path, excluding crate roots (`src/lib.rs`/`src/main.rs`, checked at crate
+/// eligibility) and excluding `rs_path` itself.
+fn ancestor_module_containers(rs_path: &str, blobs: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let parts: Vec<&str> = rs_path.split('/').collect();
+    if parts.len() < 3 || parts[0] != "src" {
+        return out;
+    }
+    // Walk intermediate directories under `src/` (e.g. `src/billing/sub/other.rs` -> `src/billing`, `src/billing/sub`).
+    for end in 2..parts.len() {
+        let dir = parts[..end].join("/");
+        for cand in [format!("{dir}/mod.rs"), format!("{dir}.rs")] {
+            if cand != rs_path && blobs.contains_key(&cand) && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
 fn is_separate_compilation_root_rs(rel_path: &str) -> bool {
     rel_path.starts_with("tests/")
         || rel_path.starts_with("benches/")
@@ -1508,6 +1605,15 @@ fn compute_rust_unit_witness(
         }
         if closure.len() > MAX_CLOSURE_FILES {
             return ("unknown:closure_bound_exceeded".to_string(), None);
+        }
+        // Fail closed if any ancestor module container declares custom `#[path = ...]`,
+        // `#[cfg_attr(..., path = ...)]`, `include!(...)`, or `#[macro_use]`, closing
+        // `super::` / sibling resolution divergence without pulling unrelated siblings into closure.
+        let ancestors = ancestor_module_containers(&cur_rs, &tree.blobs);
+        for anc in ancestors {
+            if let Some(reason) = tree.check_module_remap_cached(repo_root, &anc) {
+                return (format!("unknown:{reason}"), None);
+            }
         }
         let scan = tree.scan_cached(repo_root, &cur_rs, &pkg_idents);
         if let Some(reason) = scan.fail_reason {
@@ -1842,6 +1948,26 @@ mod tests {
         assert_eq!(
             scan_rust_source("#![doc = include_str!(\"../README.md\")]\n", &pkg).fail_reason,
             Some("attr_include_macro")
+        );
+        // Workstream A: token-aware `file_has_module_remap_or_macro_use` catches crate-root/ancestor
+        // `#[path]`, `#[cfg_attr(..., path=...)]`, `#[macro_use]`, `include!`, while ignoring comments/strings.
+        assert_eq!(
+            file_has_module_remap_or_macro_use(
+                "#[path = \"pricing_v2.rs\"]\npub mod pricing;\npub mod checkout;\n"
+            ),
+            Ok(Some("custom_mod_path_attr"))
+        );
+        assert_eq!(
+            file_has_module_remap_or_macro_use(
+                "#[cfg_attr(all(), path = \"pricing_v2.rs\")]\npub mod pricing;\n"
+            ),
+            Ok(Some("custom_mod_path_attr"))
+        );
+        assert_eq!(
+            file_has_module_remap_or_macro_use(
+                "// #[path = \"ignored_in_comment.rs\"]\nconst S: &str = \"#[path = \\\"ignored\\\"]\";\npub mod pricing;\n"
+            ),
+            Ok(None)
         );
     }
 

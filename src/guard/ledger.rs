@@ -1,7 +1,7 @@
 pub(crate) mod reconcile_dep;
 pub(crate) mod scope_advisory;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2495,7 +2495,7 @@ fn parse_review_ledger_text(raw: &str) -> Result<ReviewLedger, B3Error> {
         || (origin.is_some_and(|s| s == "explicit")
             && !meta.contains_key("adaptive_cap_restricted"))
         || meta.get("adaptive_transition").is_some_and(|s| {
-            !matches!(s.as_str(), "v1" | "mandatory_v1")
+            !matches!(s.as_str(), "v1" | "mandatory_v1" | "mandatory_v2")
                 || origin.map(String::as_str) != Some("default")
                 || !meta.contains_key("reconciled_from_sha256")
                 || meta.contains_key("adaptive_cap_restricted")
@@ -3489,7 +3489,8 @@ fn invoke_review_ledger_check_inner(
         None
     };
     let tree_snap = RepoTreeSnapshot::build(root, &target_commit_sha, ign_paths, pre_maps)?;
-    if validate_reconciliation_history(root, ledger_full, &ledger, &[], false)? {
+    let history_opt = inspect_reconciliation_history(root, ledger_full, &ledger, &[], false)?;
+    if history_opt.is_some() {
         let reconcile_hash = tree_snap.bugbot_tree_hash(root, &tracked_paths, ign_paths)?;
         require_reconciled_candidate(
             root,
@@ -4048,16 +4049,25 @@ fn invoke_review_ledger_check_inner(
 
     let cap_val = ledger.meta["max_passes"].parse::<i64>().unwrap_or(0);
     let spent_val = ledger.meta["passes_used"].parse::<i64>().unwrap_or(0);
+    let check_default_cap =
+        get_default_max_passes_with(norm_size, unit_count, cfg.review.max_iterations as i64);
+    let check_ceiling = check_default_cap.saturating_mul(2);
+    let check_mand_used = history_opt
+        .as_ref()
+        .map_or(0, |h| h.mandatory_transition_count);
     let diag = compute_capacity_diagnostics(
         &ledger,
         cap_val,
         spent_val,
         0,
+        0,
+        check_ceiling,
+        check_mand_used,
         ledger.units.len(),
         0,
         cfg.review.bugbot == ReviewBugbotMode::Required,
         false,
-        false,
+        None,
     );
     let message = format!(
         "LEDGER_GATE_PASS: size={norm_size} risk={} units={unit_count}/{unit_count} cross_unit={cu_status} review_independence={rev_indep}{bugbot_tag} {}",
@@ -4520,7 +4530,66 @@ fn validate_reconciliation_history(
         .map(|oldest| oldest.is_some())
 }
 
-const MAX_MANDATORY_TRANSITIONS: usize = 2;
+/// Legacy transition limit retained strictly for validating historical `mandatory_v1` archive edges.
+const LEGACY_MAX_MANDATORY_V1_TRANSITIONS: usize = 2;
+
+/// Number of consecutive prior mandatory adaptations carrying the exact same unresolved finding set
+/// before rejecting another adaptation as `NO_PROGRESS_STAGNATION` (allows a genuinely revised
+/// second attempt while preventing infinite loops on an unchanging blocking defect).
+const MAX_CONSECUTIVE_SAME_UNRESOLVED_ADAPTATIONS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MandatoryCapacityPlan {
+    mandatory_floor: i64,
+    raw_reserve: i64,
+    applied_reserve: i64,
+    proposed_cap: i64,
+    remediation_ceiling: i64,
+}
+
+/// Pure integer-safe C11 capacity formula for `mandatory_v2`:
+/// - `mandatory_floor = spent + mandatory_remaining`
+/// - `reserve = ceil(mandatory_remaining * 0.25) = (mandatory_remaining + 3) / 4` (only when `deficit > 0`)
+/// - `proposed_cap = min(remediation_ceiling, mandatory_floor + reserve)`
+///
+/// Returns `Ok(Ok(plan))` when eligible, `Ok(Err(reason))` when sufficient or ceiling exceeded.
+fn compute_mandatory_v2_capacity(
+    cap: i64,
+    spent: i64,
+    mandatory_remaining: i64,
+    remediation_ceiling: i64,
+) -> Result<Result<MandatoryCapacityPlan, &'static str>, B3Error> {
+    let remaining = cap - spent;
+    let deficit = (mandatory_remaining - remaining).max(0);
+    if deficit == 0 || mandatory_remaining <= 0 {
+        return Ok(Err("SUFFICIENT_CURRENT_CAPACITY"));
+    }
+    let mandatory_floor = spent
+        .checked_add(mandatory_remaining)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity overflow", 1))?;
+    if mandatory_floor <= cap {
+        return Ok(Err("SUFFICIENT_CURRENT_CAPACITY"));
+    }
+    if mandatory_floor > remediation_ceiling {
+        return Ok(Err("MANDATORY_CEILING_EXCEEDED"));
+    }
+    let raw_reserve = mandatory_remaining
+        .checked_add(3)
+        .map(|n| n / 4)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory reserve overflow", 1))?;
+    let unclipped = mandatory_floor
+        .checked_add(raw_reserve)
+        .ok_or_else(|| fail("LEDGER_FAIL: mandatory capacity overflow", 1))?;
+    let proposed_cap = unclipped.min(remediation_ceiling);
+    let applied_reserve = (proposed_cap - mandatory_floor).max(0);
+    Ok(Ok(MandatoryCapacityPlan {
+        mandatory_floor,
+        raw_reserve,
+        applied_reserve,
+        proposed_cap,
+        remediation_ceiling,
+    }))
+}
 
 #[derive(Debug, Clone)]
 struct CapacityDiagnostics {
@@ -4530,10 +4599,15 @@ struct CapacityDiagnostics {
     reviewed_applicable: usize,
     invalidated_count: usize,
     mandatory_remaining: i64,
+    mandatory_floor: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
     remaining_after_mandatory: i64,
     deficit: i64,
     capacity_origin: &'static str,
     headroom_status: &'static str,
+    progress_reason: &'static str,
     available_action: &'static str,
 }
 
@@ -4541,32 +4615,54 @@ impl CapacityDiagnostics {
     fn format_compact(&self, include_base_counters: bool) -> String {
         if include_base_counters {
             format!(
-                "capacity={} spent={} remaining={} reviewed_applicable={} invalidated_count={} mandatory_remaining={} remaining_after_mandatory={} deficit={} capacity_origin={} headroom_status={} available_action={}",
+                "capacity={} spent={} remaining={} reviewed_applicable={} invalidated_count={} mandatory_remaining={} mandatory_floor={} planning_reserve={} remediation_ceiling={} mandatory_transitions_used={} remaining_after_mandatory={} deficit={} capacity_origin={} headroom_status={} progress_reason={} available_action={}",
                 self.capacity,
                 self.spent,
                 self.remaining,
                 self.reviewed_applicable,
                 self.invalidated_count,
                 self.mandatory_remaining,
+                self.mandatory_floor,
+                self.planning_reserve,
+                self.remediation_ceiling,
+                self.mandatory_transitions_used,
                 self.remaining_after_mandatory,
                 self.deficit,
                 self.capacity_origin,
                 self.headroom_status,
+                self.progress_reason,
                 self.available_action
             )
         } else {
             format!(
-                "reviewed_applicable={} invalidated_count={} mandatory_remaining={} remaining_after_mandatory={} capacity_origin={} headroom_status={} available_action={}",
+                "reviewed_applicable={} invalidated_count={} mandatory_remaining={} mandatory_floor={} planning_reserve={} remediation_ceiling={} remaining_after_mandatory={} capacity_origin={} headroom_status={} progress_reason={} available_action={}",
                 self.reviewed_applicable,
                 self.invalidated_count,
                 self.mandatory_remaining,
+                self.mandatory_floor,
+                self.planning_reserve,
+                self.remediation_ceiling,
                 self.remaining_after_mandatory,
                 self.capacity_origin,
                 self.headroom_status,
+                self.progress_reason,
                 self.available_action
             )
         }
     }
+}
+
+fn is_no_progress_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "CANDIDATE_OSCILLATION"
+            | "DUPLICATE_MANDATORY_CANDIDATE"
+            | "NO_PROGRESS_FORMATTING_ONLY"
+            | "NO_PROGRESS_STAGNATION"
+            | "NO_PROGRESS_UNRESOLVED_FINDING"
+            | "EXPLICIT_PASS_INFLATION"
+            | "NO_MATERIAL_SCOPE_GROWTH"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4575,13 +4671,17 @@ fn compute_capacity_diagnostics(
     capacity: i64,
     spent: i64,
     mandatory_remaining: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
     reviewed_applicable: usize,
     invalidated_count: usize,
     shared_bugbot_unknown: bool,
     proposal_eligible: bool,
-    ceiling_or_limit_blocked: bool,
+    ineligible_reason: Option<&'static str>,
 ) -> CapacityDiagnostics {
     let remaining = (capacity - spent).max(0);
+    let mandatory_floor = spent.saturating_add(mandatory_remaining);
     let remaining_after_mandatory = remaining - mandatory_remaining;
     let deficit = (mandatory_remaining - remaining).max(0);
     let exhausted = ledger.meta.get("budget_status").map(String::as_str) == Some("EXHAUSTED")
@@ -4604,6 +4704,17 @@ fn compute_capacity_diagnostics(
     } else {
         "SUFFICIENT"
     };
+    let progress_reason = if shared_bugbot_unknown {
+        "UNKNOWN_SHARED_BUDGET"
+    } else if exhausted {
+        "EXHAUSTED"
+    } else if deficit == 0 {
+        "SUFFICIENT_CURRENT_CAPACITY"
+    } else if proposal_eligible {
+        "ELIGIBLE"
+    } else {
+        ineligible_reason.unwrap_or("INELIGIBLE")
+    };
     let available_action = if shared_bugbot_unknown {
         "RESOLVE_SHARED_BUDGET"
     } else if exhausted {
@@ -4616,8 +4727,13 @@ fn compute_capacity_diagnostics(
         "ESCALATE_UNKNOWN_ORIGIN"
     } else if proposal_eligible {
         "RUN_CAPACITY_PROPOSAL"
-    } else if ceiling_or_limit_blocked {
+    } else if matches!(
+        ineligible_reason,
+        Some("MANDATORY_CEILING_EXCEEDED" | "MANDATORY_TRANSITION_LIMIT_REACHED")
+    ) {
         "ESCALATE_CEILING_REACHED"
+    } else if ineligible_reason.is_some_and(is_no_progress_reason) {
+        "ESCALATE_NO_PROGRESS"
     } else {
         "ESCALATE_INELIGIBLE"
     };
@@ -4628,12 +4744,49 @@ fn compute_capacity_diagnostics(
         reviewed_applicable,
         invalidated_count,
         mandatory_remaining,
+        mandatory_floor,
+        planning_reserve,
+        remediation_ceiling,
+        mandatory_transitions_used,
         remaining_after_mandatory,
         deficit,
         capacity_origin,
         headroom_status,
+        progress_reason,
         available_action,
     }
+}
+
+/// Deterministic set of canonical unresolved finding identities across all units in a ledger.
+fn unresolved_finding_keys(ledger: &ReviewLedger) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for u in &ledger.units {
+        let raw = u.findings.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let (_, parts) = split_finding_entries(raw);
+        for part in parts {
+            if let Some((id, rest)) = extract_structured_finding_key(part) {
+                let (st, desc) = split_finding_status_and_desc(rest);
+                if entry_status_is_unresolved(st, part) {
+                    keys.insert(format!(
+                        "{}|{}|{}",
+                        u.unit_id,
+                        id,
+                        normalize_finding_desc(desc)
+                    ));
+                }
+            } else if contains_unresolved_finding_word(part) {
+                keys.insert(format!(
+                    "{}|RAW|{}",
+                    u.unit_id,
+                    normalize_finding_desc(part)
+                ));
+            }
+        }
+    }
+    keys
 }
 
 struct ReconciliationHistory {
@@ -4647,7 +4800,10 @@ struct ReconciliationHistory {
     final_was_applicable: bool,
     mandatory_transition_count: usize,
     mandatory_candidate_hashes: HashSet<String>,
+    prior_reconciled_candidates: HashSet<String>,
     last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
 }
 
 /// Return the oldest digest-validated predecessor and historical explicit obligations.
@@ -4881,7 +5037,10 @@ fn inspect_reconciliation_history(
     let mut earlier_final = false;
     let mut mandatory_transition_count = 0usize;
     let mut mandatory_candidate_hashes: HashSet<String> = HashSet::new();
+    let mut prior_reconciled_candidates: HashSet<String> = HashSet::new();
     let mut last_reconcile_edge: Option<(ReviewLedger, ReviewLedger)> = None;
+    let mut last_mandatory_unresolved_keys: BTreeSet<String> = BTreeSet::new();
+    let mut consecutive_same_unresolved_mandatory_cycles = 0usize;
     let mut expected_running_cap = descendant.meta["max_passes"].parse::<i64>().unwrap_or(0);
     for (digest, prev, next) in edges.iter().rev() {
         earlier_cross |= prev.meta["cross_unit_status"] != "N_A";
@@ -4893,6 +5052,19 @@ fn inspect_reconciliation_history(
         let next_cap = next.meta["max_passes"].parse::<i64>().unwrap_or(0);
         let prev_used = prev.meta["passes_used"].parse::<i64>().unwrap_or(0);
         let next_used = next.meta["passes_used"].parse::<i64>().unwrap_or(0);
+        let candidate_moved = prev.meta.get("reconcile_candidate_hash")
+            != next.meta.get("reconcile_candidate_hash")
+            || prev.meta["head_sha"] != next.meta["head_sha"]
+            || !prev.meta.contains_key("reconcile_candidate_hash");
+        if next_cap <= previous_cap
+            && !next.meta.contains_key("adaptive_transition")
+            && next.meta.contains_key("reconcile_candidate_hash")
+            && candidate_moved
+        {
+            if let Ok(prev_ch) = tracked_candidate_hash_for_historical_ledger(root, prev) {
+                prior_reconciled_candidates.insert(prev_ch);
+            }
+        }
         if next_cap > previous_cap {
             if restricted || previous_cap != expected_running_cap {
                 return Err(fail(
@@ -4917,6 +5089,48 @@ fn inspect_reconciliation_history(
                     &mandatory_candidate_hashes,
                     last_reconcile_edge.as_ref(),
                 )?;
+                let cur_unresolved = last_reconcile_edge
+                    .as_ref()
+                    .map(|(pre_r, _)| unresolved_finding_keys(pre_r))
+                    .unwrap_or_else(|| unresolved_finding_keys(prev));
+                if !cur_unresolved.is_empty() && cur_unresolved == last_mandatory_unresolved_keys {
+                    consecutive_same_unresolved_mandatory_cycles += 1;
+                } else {
+                    consecutive_same_unresolved_mandatory_cycles =
+                        usize::from(!cur_unresolved.is_empty());
+                    last_mandatory_unresolved_keys = cur_unresolved;
+                }
+                mandatory_transition_count += 1;
+                if let Some(ch) = prev.meta.get("reconcile_candidate_hash") {
+                    mandatory_candidate_hashes.insert(ch.clone());
+                }
+                accepted = Some((digest.clone(), next.clone()));
+                expected_running_cap = next_cap;
+            } else if transition_kind == "mandatory_v2" {
+                validate_mandatory_v2_adaptive_transition(
+                    root,
+                    prev,
+                    next,
+                    digest,
+                    earlier_cross,
+                    earlier_final,
+                    &mandatory_candidate_hashes,
+                    &prior_reconciled_candidates,
+                    last_reconcile_edge.as_ref(),
+                    &last_mandatory_unresolved_keys,
+                    consecutive_same_unresolved_mandatory_cycles,
+                )?;
+                let cur_unresolved = last_reconcile_edge
+                    .as_ref()
+                    .map(|(pre_r, _)| unresolved_finding_keys(pre_r))
+                    .unwrap_or_else(|| unresolved_finding_keys(prev));
+                if !cur_unresolved.is_empty() && cur_unresolved == last_mandatory_unresolved_keys {
+                    consecutive_same_unresolved_mandatory_cycles += 1;
+                } else {
+                    consecutive_same_unresolved_mandatory_cycles =
+                        usize::from(!cur_unresolved.is_empty());
+                    last_mandatory_unresolved_keys = cur_unresolved;
+                }
                 mandatory_transition_count += 1;
                 if let Some(ch) = prev.meta.get("reconcile_candidate_hash") {
                     mandatory_candidate_hashes.insert(ch.clone());
@@ -4946,10 +5160,7 @@ fn inspect_reconciliation_history(
             && next_used == prev_used
             && !next.meta.contains_key("adaptive_transition")
             && next.meta.contains_key("reconcile_candidate_hash")
-            && (prev.meta.get("reconcile_candidate_hash")
-                != next.meta.get("reconcile_candidate_hash")
-                || prev.meta["head_sha"] != next.meta["head_sha"]
-                || !prev.meta.contains_key("reconcile_candidate_hash"))
+            && candidate_moved
         {
             last_reconcile_edge = Some((prev.clone(), next.clone()));
         }
@@ -4970,7 +5181,10 @@ fn inspect_reconciliation_history(
         final_was_applicable,
         mandatory_transition_count,
         mandatory_candidate_hashes,
+        prior_reconciled_candidates,
         last_reconcile_edge,
+        last_mandatory_unresolved_keys,
+        consecutive_same_unresolved_mandatory_cycles,
     }))
 }
 
@@ -5621,7 +5835,7 @@ fn mandatory_adaptive_eligibility(
             max_remediation_cap,
         ));
     }
-    if mandatory_transition_count >= MAX_MANDATORY_TRANSITIONS {
+    if mandatory_transition_count >= LEGACY_MAX_MANDATORY_V1_TRANSITIONS {
         return Ok((
             None,
             Some("MANDATORY_TRANSITION_LIMIT_REACHED"),
@@ -5646,6 +5860,320 @@ fn mandatory_adaptive_eligibility(
         ));
     }
     Ok((Some(min_required_cap), None, max_remediation_cap))
+}
+
+fn is_whitespace_significant_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(base, "makefile" | "gnumakefile")
+        || [
+            ".py", ".pyi", ".yml", ".yaml", ".mk", ".haml", ".pug", ".sass",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns `true` when the committed delta between `pre_rec` and `post_rec` consists strictly of
+/// whitespace/blank-line formatting changes on existing non-whitespace-significant tracked files.
+fn is_formatting_only_commit_delta(
+    root: &Path,
+    pre_rec: &ReviewLedger,
+    post_rec: &ReviewLedger,
+) -> Result<bool, B3Error> {
+    if pre_rec.meta["target_ref"] == "working_tree" || post_rec.meta["target_ref"] == "working_tree"
+    {
+        return Ok(false);
+    }
+    let pre_head = &pre_rec.meta["head_sha"];
+    let post_head = &post_rec.meta["head_sha"];
+    if pre_head == post_head || !is_hex40(pre_head) || !is_hex40(post_head) {
+        return Ok(false);
+    }
+    let collect_unit_files = |l: &ReviewLedger| -> BTreeSet<String> {
+        l.units
+            .iter()
+            .flat_map(|u| split_canonical_path_csv(&u.files_csv))
+            .collect()
+    };
+    let pre_files = collect_unit_files(pre_rec);
+    let post_files = collect_unit_files(post_rec);
+    if pre_files != post_files || post_files.is_empty() {
+        return Ok(false);
+    }
+    let ns_out = run_git(
+        root,
+        &["diff", "--name-status", pre_head, post_head],
+        &[] as &[(&str, &str)],
+        None,
+    )?;
+    if ns_out.exit_code != 0 {
+        return Ok(false);
+    }
+    let ns_text = String::from_utf8_lossy(&ns_out.stdout);
+    let mut modified_tracked: Vec<String> = Vec::new();
+    for ln in ns_text.lines() {
+        let trimmed = ln.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((status, path)) = trimmed.split_once('\t') else {
+            return Ok(false);
+        };
+        let norm_path = path.replace('\\', "/");
+        if !post_files.contains(&norm_path) {
+            continue;
+        }
+        if status != "M" || is_whitespace_significant_path(&norm_path) {
+            return Ok(false);
+        }
+        modified_tracked.push(norm_path);
+    }
+    if modified_tracked.is_empty() {
+        return Ok(false);
+    }
+    let mut diff_args: Vec<&str> = vec![
+        "diff",
+        "-w",
+        "--ignore-blank-lines",
+        pre_head,
+        post_head,
+        "--",
+    ];
+    for p in &modified_tracked {
+        diff_args.push(p.as_str());
+    }
+    let diff_out = run_git(root, &diff_args, &[] as &[(&str, &str)], None)?;
+    Ok(diff_out.exit_code == 0 && String::from_utf8_lossy(&diff_out.stdout).trim().is_empty())
+}
+
+/// Returns `true` when `pre_rec` had a unit with unresolved findings whose own tree hash AND
+/// proven non-unknown dependency witness remained completely identical in `post_rec` (i.e. the
+/// candidate did not touch the blocked unit or its proven dependency closure).
+fn has_untouched_blocked_unit(pre_rec: &ReviewLedger, post_rec: &ReviewLedger) -> bool {
+    let pre_w = pre_rec
+        .meta
+        .get("reconcile_unit_witnesses")
+        .and_then(|s| reconcile_dep::parse_unit_witnesses(s).ok());
+    let post_w = post_rec
+        .meta
+        .get("reconcile_unit_witnesses")
+        .and_then(|s| reconcile_dep::parse_unit_witnesses(s).ok());
+    for u_old in &pre_rec.units {
+        if u_old.status != "BLOCKED" && !contains_unresolved_finding_word(&u_old.findings) {
+            continue;
+        }
+        let Some(u_new) = post_rec
+            .units
+            .iter()
+            .find(|u| u.unit_id == u_old.unit_id && u.files_csv == u_old.files_csv)
+        else {
+            continue;
+        };
+        if u_old.unit_tree_hash != u_new.unit_tree_hash {
+            continue;
+        }
+        let witness_unchanged = match (&pre_w, &post_w) {
+            (Some(pw), Some(nw)) => match (pw.get(&u_old.unit_id), nw.get(&u_new.unit_id)) {
+                (Some(a), Some(b)) => {
+                    !a.starts_with("unknown:") && !b.starts_with("unknown:") && a == b
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if witness_unchanged {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates whether a reconciled unchanged-size/tier ledger qualifies for Option C Phase 2
+/// progress-aware bounded-reserve capacity adaptation (`adaptive_transition=mandatory_v2`, C10-C12).
+#[allow(clippy::too_many_arguments)]
+fn mandatory_v2_adaptive_eligibility(
+    root: &Path,
+    ledger: &ReviewLedger,
+    current_inventory: &crate::guard::inventory::InventoryResult,
+    cfg: &crate::config::B3Config,
+    restricted: bool,
+    minimum: i64,
+    mandatory_candidate_hashes: &HashSet<String>,
+    prior_reconciled_candidates: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: &BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
+) -> Result<(Option<MandatoryCapacityPlan>, Option<&'static str>, i64), B3Error> {
+    let cap = ledger.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid capacity", 1))?;
+    let spent = ledger.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
+    let scope_default = proposal_default_cap(current_inventory, cfg)?;
+    let max_remediation_cap = scope_default
+        .checked_mul(2)
+        .ok_or_else(|| fail("LEDGER_FAIL: capacity ceiling overflow", 1))?;
+    let remaining = cap - spent;
+    let deficit_now = (minimum - remaining).max(0);
+    if deficit_now == 0 {
+        return Ok((
+            None,
+            Some("SUFFICIENT_CURRENT_CAPACITY"),
+            max_remediation_cap,
+        ));
+    }
+    if !ledger.meta.contains_key("adaptive_origin") {
+        return Ok((None, Some("CAP_ORIGIN_UNKNOWN"), max_remediation_cap));
+    }
+    if restricted
+        || ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
+        || ledger.meta.contains_key("adaptive_cap_restricted")
+    {
+        return Ok((None, Some("EXPLICIT_CAP_RESTRICTION"), max_remediation_cap));
+    }
+    if ledger.meta.get("adaptive_policy_sha256") != Some(&adaptive_policy_sha256(cfg))
+        || ledger.meta.get("adaptive_policy_values") != Some(&adaptive_policy_values(cfg))
+    {
+        return Ok((
+            None,
+            Some("CLASSIFICATION_POLICY_CHANGED"),
+            max_remediation_cap,
+        ));
+    }
+    if ledger.meta["budget_status"] == "EXHAUSTED" || spent > cap {
+        return Ok((None, Some("EXHAUSTED"), max_remediation_cap));
+    }
+    if ledger
+        .pass_entries
+        .iter()
+        .any(|p| p.scope == "manual" || p.kind.contains("explicit_passes"))
+    {
+        return Ok((None, Some("EXPLICIT_PASS_INFLATION"), max_remediation_cap));
+    }
+    let Some(cur_candidate_hash) = ledger.meta.get("reconcile_candidate_hash") else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    let Some((pre_rec, post_rec)) = last_reconcile_edge else {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    };
+    let pre_rec_hash = tracked_candidate_hash_for_historical_ledger(root, pre_rec)?;
+    let post_rec_hash = post_rec
+        .meta
+        .get("reconcile_candidate_hash")
+        .map(String::as_str)
+        .unwrap_or("");
+    if post_rec_hash != cur_candidate_hash || pre_rec_hash == post_rec_hash {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    let post_cap = post_rec.meta["max_passes"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile capacity", 1))?;
+    let post_spent = post_rec.meta["passes_used"]
+        .parse::<i64>()
+        .map_err(|_| fail("LEDGER_CORRUPT: invalid post-reconcile charges", 1))?;
+    let post_min = minimum_pending_review_charges(post_rec);
+    let deficit_at_reconcile = (post_min - (post_cap - post_spent)).max(0);
+    if deficit_at_reconcile == 0 || deficit_now > deficit_at_reconcile {
+        return Ok((None, Some("NO_MATERIAL_SCOPE_GROWTH"), max_remediation_cap));
+    }
+    if mandatory_candidate_hashes.contains(cur_candidate_hash) {
+        return Ok((
+            None,
+            Some("DUPLICATE_MANDATORY_CANDIDATE"),
+            max_remediation_cap,
+        ));
+    }
+    if prior_reconciled_candidates.contains(cur_candidate_hash) {
+        return Ok((None, Some("CANDIDATE_OSCILLATION"), max_remediation_cap));
+    }
+    if is_formatting_only_commit_delta(root, pre_rec, post_rec)? {
+        return Ok((
+            None,
+            Some("NO_PROGRESS_FORMATTING_ONLY"),
+            max_remediation_cap,
+        ));
+    }
+    if has_untouched_blocked_unit(pre_rec, post_rec) {
+        return Ok((
+            None,
+            Some("NO_PROGRESS_UNRESOLVED_FINDING"),
+            max_remediation_cap,
+        ));
+    }
+    let cur_unresolved = unresolved_finding_keys(pre_rec);
+    if !cur_unresolved.is_empty()
+        && &cur_unresolved == last_mandatory_unresolved_keys
+        && consecutive_same_unresolved_mandatory_cycles
+            >= MAX_CONSECUTIVE_SAME_UNRESOLVED_ADAPTATIONS
+    {
+        return Ok((None, Some("NO_PROGRESS_STAGNATION"), max_remediation_cap));
+    }
+    match compute_mandatory_v2_capacity(cap, spent, minimum, max_remediation_cap)? {
+        Ok(plan) => Ok((Some(plan), None, max_remediation_cap)),
+        Err(reason) => Ok((None, Some(reason), max_remediation_cap)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_mandatory_v2_adaptive_transition(
+    root: &Path,
+    prev: &ReviewLedger,
+    descendant: &ReviewLedger,
+    digest: &str,
+    historical_cross: bool,
+    historical_final: bool,
+    mandatory_candidate_hashes: &HashSet<String>,
+    prior_reconciled_candidates: &HashSet<String>,
+    last_reconcile_edge: Option<&(ReviewLedger, ReviewLedger)>,
+    last_mandatory_unresolved_keys: &BTreeSet<String>,
+    consecutive_same_unresolved_mandatory_cycles: usize,
+) -> Result<(), B3Error> {
+    validate_adaptive_source_identity(root, prev)?;
+    let frozen_cfg = historical_adaptive_policy(prev)?;
+    let cfg = &frozen_cfg;
+    let current = proposal_inventory(root, prev, &prev.meta["head_sha"], cfg)?;
+    let minimum = adaptive_minimum(prev, &current, historical_cross, historical_final)?;
+    let (eligible_plan, reason, _) = mandatory_v2_adaptive_eligibility(
+        root,
+        prev,
+        &current,
+        cfg,
+        false,
+        minimum,
+        mandatory_candidate_hashes,
+        prior_reconciled_candidates,
+        last_reconcile_edge,
+        last_mandatory_unresolved_keys,
+        consecutive_same_unresolved_mandatory_cycles,
+    )?;
+    let Some(plan) = eligible_plan else {
+        return Err(fail(
+            format!(
+                "LEDGER_CORRUPT: invalid mandatory_v2 adaptive history: {}",
+                reason.unwrap_or("INELIGIBLE")
+            ),
+            1,
+        ));
+    };
+    let mut expected = prev.clone();
+    expected
+        .meta
+        .insert("max_passes".to_string(), plan.proposed_cap.to_string());
+    expected
+        .meta
+        .insert("reconciled_from_sha256".to_string(), digest.to_string());
+    expected.meta.insert(
+        "adaptive_transition".to_string(),
+        "mandatory_v2".to_string(),
+    );
+    if serialize_review_ledger(descendant)? != serialize_review_ledger(&expected)? {
+        return Err(fail(
+            "LEDGER_CORRUPT: mandatory_v2 adaptive transition changed non-capacity state",
+            1,
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5769,6 +6297,9 @@ struct CapacityObservation {
     eligible_cap: Option<i64>,
     transition_tag: Option<&'static str>,
     minimum_remaining: i64,
+    planning_reserve: i64,
+    remediation_ceiling: i64,
+    mandatory_transitions_used: usize,
     unchanged: bool,
     raw: String,
 }
@@ -5953,26 +6484,30 @@ fn capacity_proposal_observation(
     )?;
     let mut transition_kind = if reason.is_none() { "v1" } else { "none" };
     let mut transition_tag: Option<&'static str> = reason.is_none().then_some("v1");
+    let mut planning_reserve = 0i64;
 
-    // Option C4: When structural growth does not apply on an unchanged size/tier with a genuine
-    // reconciled mandatory-review deficit, evaluate the bounded `mandatory_v1` transition.
+    // Option C Phase 2 (C10-C12): When structural growth does not apply on an unchanged size/tier
+    // with a genuine reconciled mandatory-review deficit, evaluate progress-aware `mandatory_v2`.
     if reason == Some("NO_MATERIAL_SCOPE_GROWTH") && minimum > cap - spent {
-        let (mand_cap, mand_reason, _) = mandatory_adaptive_eligibility(
+        let (mand_plan, mand_reason, _) = mandatory_v2_adaptive_eligibility(
             root,
             &ledger,
             &current_inventory,
             &cfg,
             history.cap_restricted,
             minimum,
-            history.mandatory_transition_count,
             &history.mandatory_candidate_hashes,
+            &history.prior_reconciled_candidates,
             history.last_reconcile_edge.as_ref(),
+            &history.last_mandatory_unresolved_keys,
+            history.consecutive_same_unresolved_mandatory_cycles,
         )?;
-        if let Some(mcap) = mand_cap {
+        if let Some(plan) = mand_plan {
             reason = None;
-            proposed = mcap;
-            transition_kind = "mandatory_v1";
-            transition_tag = Some("mandatory_v1");
+            proposed = plan.proposed_cap;
+            planning_reserve = plan.applied_reserve;
+            transition_kind = "mandatory_v2";
+            transition_tag = Some("mandatory_v2");
         } else if let Some(mr) = mand_reason {
             reason = Some(mr);
         }
@@ -6007,20 +6542,19 @@ fn capacity_proposal_observation(
         .filter(|u| u.status == "REVIEWED")
         .count();
     let invalidated_units_cnt = ledger.units.len().saturating_sub(reviewed_units_cnt);
-    let ceiling_blocked = matches!(
-        reason,
-        Some("MANDATORY_CEILING_EXCEEDED") | Some("MANDATORY_TRANSITION_LIMIT_REACHED")
-    );
     let mut diag = compute_capacity_diagnostics(
         &ledger,
         cap,
         spent,
         minimum,
+        planning_reserve,
+        max_remediation_cap,
+        history.mandatory_transition_count,
         reviewed_units_cnt,
         invalidated_units_cnt,
         false,
         reason.is_none(),
-        ceiling_blocked,
+        reason,
     );
     if reason.is_none() {
         diag.available_action = "APPLY_ADAPT_CAPACITY";
@@ -6033,7 +6567,7 @@ fn capacity_proposal_observation(
     let identity = &ledger.meta["reconcile_repo_identity"];
     let predecessor = &ledger.meta["reconciled_from_sha256"];
     let proposal = format!(
-        "repo_identity={identity} ledger_identity={ledger_path_hash} ledger_sha256={ledger_hash} historical_sha256={history_hash} predecessor_sha256={predecessor} base_sha={base} head_sha={head} tree={tree} target_ref={target} policy_sha256={policy_hash} candidate_hash={candidate_hash} historical_head={old_head} historical_size={} historical_units={} historical_default={historical_default} current_size={} current_units={} cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} deficit={} proposed_cap={proposed} additional_capacity={} proposed_remaining={after} planning_slack={slack} transition_kind={transition_kind} max_remediation_cap={max_remediation_cap} mandatory_transitions_used={}/{MAX_MANDATORY_TRANSITIONS} {} budget_scope=local_b3_lower_bound",
+        "repo_identity={identity} ledger_identity={ledger_path_hash} ledger_sha256={ledger_hash} historical_sha256={history_hash} predecessor_sha256={predecessor} base_sha={base} head_sha={head} tree={tree} target_ref={target} policy_sha256={policy_hash} candidate_hash={candidate_hash} historical_head={old_head} historical_size={} historical_units={} historical_default={historical_default} current_size={} current_units={} cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} deficit={} proposed_cap={proposed} additional_capacity={} proposed_remaining={after} planning_slack={slack} transition_kind={transition_kind} max_remediation_cap={max_remediation_cap} mandatory_transitions_used={} {} budget_scope=local_b3_lower_bound",
         old_inventory.size_class,
         old_inventory.units.len(),
         current_inventory.size_class,
@@ -6056,6 +6590,9 @@ fn capacity_proposal_observation(
         eligible_cap: reason.is_none().then_some(proposed),
         transition_tag,
         minimum_remaining: minimum,
+        planning_reserve,
+        remediation_ceiling: max_remediation_cap,
+        mandatory_transitions_used: history.mandatory_transition_count,
         unchanged,
         raw,
     })
@@ -6168,8 +6705,17 @@ fn adapt_review_capacity(
         .map_err(|_| fail("LEDGER_CORRUPT: invalid charges", 1))?;
     let remaining = cap - spent;
     let minimum = first.minimum_remaining;
+    let mandatory_floor = spent.saturating_add(minimum);
     let slack = remaining - minimum;
-    Ok((format!("LEDGER_CAPACITY_ADAPTED: previous_cap={previous} new_cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} planning_slack={slack} remaining_deficit={} transition_kind={transition_tag} historical_sha256={digest} applied=true gate_acceptance=NOT_EVALUATED", (-slack).max(0)), 0))
+    let new_mand_count = first.mandatory_transitions_used
+        + usize::from(matches!(transition_tag, "mandatory_v1" | "mandatory_v2"));
+    let remaining_deficit = (-slack).max(0);
+    let adapt_action = if remaining_deficit > 0 {
+        "RUN_CAPACITY_PROPOSAL"
+    } else {
+        "PROCEED_MANDATORY_REVIEWS"
+    };
+    Ok((format!("LEDGER_CAPACITY_ADAPTED: previous_cap={previous} new_cap={cap} spent={spent} remaining={remaining} minimum_remaining_charges={minimum} mandatory_floor={mandatory_floor} planning_reserve={} planning_slack={slack} remediation_ceiling={} remaining_deficit={remaining_deficit} transition_kind={transition_tag} mandatory_transitions_used={new_mand_count} available_action={adapt_action} historical_sha256={digest} applied=true gate_acceptance=NOT_EVALUATED", first.planning_reserve, first.remediation_ceiling), 0))
 }
 
 /// Repartition the existing review lineage; this never records a review or spends a pass.
@@ -7155,7 +7701,7 @@ fn reconcile_review_ledger(
     let cap_fixed = ledger.meta.get("adaptive_origin").map(String::as_str) != Some("default")
         || ledger.meta.contains_key("adaptive_cap_restricted");
     let shared_bugbot_unknown = cfg.review.bugbot != ReviewBugbotMode::Off || coord_root.is_some();
-    let rec_hist_count = inspect_reconciliation_history(
+    let rec_hist = inspect_reconciliation_history(
         root,
         ledger_full,
         &ledger,
@@ -7163,36 +7709,67 @@ fn reconcile_review_ledger(
         false,
     )
     .ok()
-    .flatten()
-    .map(|h| h.mandatory_transition_count)
-    .unwrap_or(0);
-    let mandatory_fits_ceiling = !cap_fixed
-        && !exhausted
-        && !shared_bugbot_unknown
-        && rec_hist_count < MAX_MANDATORY_TRANSITIONS
-        && spent.saturating_add(minimum) <= max_rem_cap;
+    .flatten();
+    let rec_hist_count = rec_hist
+        .as_ref()
+        .map_or(0, |h| h.mandatory_transition_count);
+    let (mandatory_plan_opt, mandatory_reason_opt) =
+        if deficit > 0 && !cap_fixed && !exhausted && !shared_bugbot_unknown && tier_cap <= cap {
+            if let Some(ref h) = rec_hist {
+                match mandatory_v2_adaptive_eligibility(
+                    root,
+                    &ledger,
+                    &inventory_again,
+                    &cfg,
+                    h.cap_restricted,
+                    minimum,
+                    &h.mandatory_candidate_hashes,
+                    &h.prior_reconciled_candidates,
+                    h.last_reconcile_edge.as_ref(),
+                    &h.last_mandatory_unresolved_keys,
+                    h.consecutive_same_unresolved_mandatory_cycles,
+                ) {
+                    Ok((plan, reason, _)) => (plan, reason),
+                    Err(_) => (None, Some("INELIGIBLE")),
+                }
+            } else {
+                (None, Some("NO_MATERIAL_SCOPE_GROWTH"))
+            }
+        } else {
+            (None, None)
+        };
+    let mandatory_eligible = mandatory_plan_opt.is_some();
+    let plan_reserve = mandatory_plan_opt.map_or(0, |p| p.applied_reserve);
     let proposal_likely_eligible = deficit > 0
         && !cap_fixed
         && !exhausted
         && !shared_bugbot_unknown
-        && (tier_cap > cap || mandatory_fits_ceiling);
+        && (tier_cap > cap || mandatory_eligible);
     let diag = compute_capacity_diagnostics(
         &ledger,
         cap,
         spent,
         minimum,
+        plan_reserve,
+        max_rem_cap,
+        rec_hist_count,
         reused.len(),
         invalidated.len(),
         shared_bugbot_unknown,
         proposal_likely_eligible,
-        deficit > 0 && !cap_fixed && !shared_bugbot_unknown && !proposal_likely_eligible,
+        if proposal_likely_eligible {
+            None
+        } else {
+            mandatory_reason_opt
+        },
     );
     msg.push(' ');
+    msg.push_str(&format!("mandatory_transitions_used={rec_hist_count} "));
     msg.push_str(&diag.format_compact(false));
     if deficit > 0 {
         let headroom_hint = if cap_fixed {
             "EXPLICIT_CAP_FIXED"
-        } else if tier_cap > cap || mandatory_fits_ceiling {
+        } else if tier_cap > cap || mandatory_eligible {
             "CHECK_CAPACITY_PROPOSAL"
         } else {
             "NONE_WITHOUT_TIER_GROWTH"
@@ -11980,6 +12557,70 @@ mod tests {
         assert_eq!(
             got, "203dcb799a1081a21ba85a2d5a1b421c92a7fb163aa60ca168c2e63784c045ee",
             "adaptive_policy_sha256 must match published v2.9.10 baseline (keep scope.rs and inventory.rs byte-identical to v2.9.10)"
+        );
+    }
+
+    #[test]
+    fn v2911_c11_mandatory_v2_bounded_reserve_and_ceiling_examples() {
+        use super::compute_mandatory_v2_capacity;
+
+        // Owner Example A: spent=24, mandatory=15, ceiling=70 -> floor=39, reserve=4, proposed=43
+        let a = compute_mandatory_v2_capacity(32, 24, 15, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.mandatory_floor, 39);
+        assert_eq!(a.raw_reserve, 4);
+        assert_eq!(a.applied_reserve, 4);
+        assert_eq!(a.proposed_cap, 43);
+
+        // Owner Example B: spent=39, mandatory=3, ceiling=70 -> floor=42, reserve=1, proposed=43
+        let b = compute_mandatory_v2_capacity(39, 39, 3, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.mandatory_floor, 42);
+        assert_eq!(b.raw_reserve, 1);
+        assert_eq!(b.applied_reserve, 1);
+        assert_eq!(b.proposed_cap, 43);
+
+        // Owner Example C: spent=62, mandatory=7, ceiling=70 -> floor=69, raw_reserve=2, clipped=1, proposed=70
+        let c = compute_mandatory_v2_capacity(62, 62, 7, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.mandatory_floor, 69);
+        assert_eq!(c.raw_reserve, 2);
+        assert_eq!(c.applied_reserve, 1);
+        assert_eq!(c.proposed_cap, 70);
+
+        // Owner Example D: spent=68, mandatory=5, ceiling=70 -> floor=73 > 70 -> MANDATORY_CEILING_EXCEEDED
+        let d = compute_mandatory_v2_capacity(68, 68, 5, 70).unwrap();
+        assert_eq!(d, Err("MANDATORY_CEILING_EXCEEDED"));
+
+        // Current PR #193 realistic shape: spent=39/39, mandatory=15, ceiling=70 -> floor=54, reserve=4, proposed=58
+        let pr193 = compute_mandatory_v2_capacity(39, 39, 15, 70)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr193.mandatory_floor, 54);
+        assert_eq!(pr193.applied_reserve, 4);
+        assert_eq!(pr193.proposed_cap, 58);
+
+        // Small scope S (default=5, ceiling=10): spent=5/5, mandatory=1 -> floor=6, reserve=1, proposed=7
+        let small = compute_mandatory_v2_capacity(5, 5, 1, 10).unwrap().unwrap();
+        assert_eq!(small.mandatory_floor, 6);
+        assert_eq!(small.applied_reserve, 1);
+        assert_eq!(small.proposed_cap, 7);
+
+        // Sufficient existing reserve MUST NOT allocate additional capacity.
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 3, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
+        );
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 4, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
+        );
+        assert_eq!(
+            compute_mandatory_v2_capacity(43, 39, 0, 70).unwrap(),
+            Err("SUFFICIENT_CURRENT_CAPACITY")
         );
     }
 }
