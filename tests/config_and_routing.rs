@@ -3931,6 +3931,8 @@ fn pr101sol_check_project_preference_write(missing: bool) {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "--local", "user.name", "B3 Tester"]);
+    git_in(&repo, &["config", "--local", "user.email", "test@b3.local"]);
     let file = repo.join(".b3/config.toml");
     write_lf(&repo.join(".gitignore"), ".b3/config.toml\n");
     git_in(&repo, &["add", ".gitignore"]);
@@ -3998,6 +4000,8 @@ fn r11_project_config_set_and_validate_check_merged_personal_layer() {
     fs::create_dir_all(home.join(".b3")).unwrap();
     fs::create_dir_all(repo.join(".b3")).unwrap();
     git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "--local", "user.name", "B3 Tester"]);
+    git_in(&repo, &["config", "--local", "user.email", "test@b3.local"]);
     write_lf(&repo.join(".gitignore"), ".b3/config.toml\n");
     git_in(&repo, &["add", ".gitignore"]);
     git_in(&repo, &["commit", "-m", "init"]);
@@ -4328,6 +4332,8 @@ fn r003_project_init_refuses_git_tracked_config() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "-b", "main"]);
+    git_in(&repo, &["config", "--local", "user.name", "B3 Tester"]);
+    git_in(&repo, &["config", "--local", "user.email", "test@b3.local"]);
     let file = repo.join(".b3/config.toml");
     write_lf(&repo.join(".gitignore"), ".b3/config.toml\n");
     git_in(&repo, &["add", ".gitignore"]);
@@ -5077,13 +5083,19 @@ fn v298_r02_empty_dependency_marker_preserves_verified_enclosing_config() {
             Some(expected_source),
             "{out}"
         );
+        let actual_path = Path::new(
+            json.get("project_path")
+                .and_then(JsonValue::as_str)
+                .unwrap(),
+        );
+        let suffix = Path::new(".b3/config.toml");
+        assert!(actual_path.ends_with(suffix), "{out}");
+        assert!(expected_path.ends_with(suffix));
+        // Compare the existing project roots, not the marker or config leaf:
+        // the latter may be missing or a deliberately unsafe symlink.
         assert_eq!(
-            Path::new(
-                json.get("project_path")
-                    .and_then(JsonValue::as_str)
-                    .unwrap()
-            ),
-            expected_path,
+            fs::canonicalize(actual_path.parent().unwrap().parent().unwrap()).unwrap(),
+            fs::canonicalize(expected_path.parent().unwrap().parent().unwrap()).unwrap(),
             "{out}"
         );
         json

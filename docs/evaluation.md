@@ -85,7 +85,7 @@ Live folder inventory and fixture counts across `skills/`, `rules/`, `agents/`, 
 
 See the [changelog](../CHANGELOG.md), [validation records](../research/validation/README.md) and [decision-020](../research/decisions/decision-020-v2-1-intelligent-minimalism.md) for historical milestones and per-release results. The repository covers the following areas.
 
-- **Static & schema contracts (`tests/eval_contracts.rs`, `b3 context measure --strict`):** `473` YAML fixtures (`evals/README.md`) covering canonical domain skills (including `dotnet-backend`, `nodejs-runtime`, `typescript-contracts`), strict static context caps (`runtime_tokens=UNKNOWN`), `skills/**` relative Markdown link integrity, bucket/owner/`preferred_skill` consistency, and deterministic domain behavioral discriminators (`decision-025`).
+- **Static & schema contracts (`tests/eval_contracts.rs`, `b3 context measure --strict`):** `476` YAML fixtures (`evals/README.md`) covering canonical domain skills (including `dotnet-backend`, `nodejs-runtime`, `typescript-contracts`), strict static context caps (`runtime_tokens=UNKNOWN`), `skills/**` relative Markdown link integrity, bucket/owner/`preferred_skill` consistency, and deterministic domain behavioral discriminators (`decision-025`).
 - **Deterministic CLI, guard, reliability & adapter suites (`cargo test`):** `13` Rust integration test binaries (including `tests/reliability/` single-owner submodules for parser roundtrips, seeded state-machine sequences, and concurrency/sensitivity from v2.9.3 PRs A–E), structured required-case proof (`src/guard/test_proof.rs`, `decision-024`), isolated 3-stage regression replays (`tests/fixtures/v292/`), and the paired pilot harness (`tests/fixtures/v292/paired-pilot/`).
 - **Explicitly unverified (`UNKNOWN / NOT_VERIFIED`):** live slash-command/skill auto-discovery, live IDE hook execution, host-owned compaction (`UNKNOWN(host_owned)`), Cursor Bugbot runtime, multi-run live LLM first-pass lift percentages, and billed runtime token/cost savings across Cursor, Codex, Claude Code, and Antigravity.
 
@@ -203,3 +203,19 @@ Start with six anonymized tasks per comparison, one attempt per arm per task (12
 4. Report first-pass and final acceptances against all assigned tasks per arm. Show missing attempts, retries, interventions and matched ties. Include failed attempts in total cost. With zero verified completions the cost per result is undefined. Missing usage stays `UNKNOWN`.
 
 Treat a small pilot as descriptive. If live attempts are unavailable, report only what deterministic replay exercised. The [v2.9.7 pilot](#v297-public-implementation-comparison) did not measure end-to-end review rounds.
+
+### v2.9.10 canonical guidance revalidation (T016)
+
+The Wave 6-12 canonical guidance, role fixtures and release pin evidence remains historical under Master Plan v9. Current revalidation covers the native eval contract suite and declared guidance dependencies; strict native context measurement observed 13,567 bytes and zero warnings, and the exact adapter materialization fixture selected one test and passed. These are static/native checks, not live host validation. F09 (ledger-required preflight routing) remains open for T022; no new Worktree Reuse acceptance is inferred.
+
+### v2.9.10 integrated canonical guidance revalidation (Master Plan v11)
+
+F08 now specifies proof-specific freshness, F09 requires preflight on every ledger-required route, and Worktree Lifecycle establishes explicit status/release/reuse for both workflows. Integrated scoped native fixture checks selected 38 eval-contract tests and passed all 38; strict context remained 13,567 bytes with zero warnings, and the current exact adapter materialization fixture passed 1/1. The v11 task receipt is obtained separately. Prior results remain historical; these checks do not establish full candidate, cumulative ledger, or live host acceptance.
+
+### v2.9.10 current frontdoor revalidation (Master Plan v12)
+
+T026 aligns four existing Ship/Research-Ship command and adapter entrypoints with lifecycle status before mutation, PREPARED blocking, read-only status without a work item, and verified explicit adoption. The isolated exact contract rejected five deliberate omissions (one for each frontdoor and the native command table); restoring all content passed, with command/adapter parity retained. The native reference documents status/release/reuse/recover with expected identity and explicit reason or slug as applicable. The integrated static suite passed 38/38 and the existing 14 commands and strict context caps remain unchanged. These recorded controls are static/native evidence, not a live IDE or final-candidate acceptance; the v12 task receipt is generated separately.
+
+### v2.9.10 cumulative guidance delta (Master Plan v12)
+
+Independent actual-delta review accepted the bounded U15 final gate correction: a successful verify-run can omit verify-check only with the applicable input-identity proof, not merely no edits; required full scope and ledger acceptance are preserved. U11 documentation now explicitly requires a clean live worktree for lifecycle release/reuse/recover, and U16 Unreleased records the scoped change without a release claim. These are canonical corrections; T016 native static revalidation is recorded independently, not evidence of the final committed T018 gate. Earlier abandoned T018 verification claims and historical receipts remain unaltered.

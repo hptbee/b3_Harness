@@ -3756,6 +3756,18 @@ process.exit(1);
     git_in(&repo, &["add", "src/xs.rs"]);
     git_in(&repo, &["commit", "-m", "stack child"]);
     let stack_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    // Keep the original run on its recorded owner branch. Test the stacked
+    // branch with its own linked worktree and native run.
+    let primary_repo = repo;
+    git_in(&primary_repo, &["checkout", "feat/xs"]);
+    let repo = tmp.path.join("stack-wt");
+    git_in(
+        &primary_repo,
+        &["worktree", "add", repo.to_str().unwrap(), "stack/child"],
+    );
+    let r_str = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
     let led_stack = format!("{rd}/review-loop/stacked/ledger.md");
     assert_eq!(
         run_in_repo(
@@ -3907,6 +3919,7 @@ process.exit(1);
         "{out_stk_e}\n{err_stk_e}"
     );
 
+    let repo = primary_repo;
     // SEC-01B-AUTOLOC: auto_merge = "authorized" + --local-only must NOT let --base-sha overwrite trunk
     // resolved_base_sha when --target-ref/--target-branch are omitted (both diverged and descendant cases).
     git_in(&repo, &["remote", "remove", "origin"]);
@@ -3931,6 +3944,17 @@ process.exit(1);
     git_in(&repo, &["add", "src/xs.rs"]);
     git_in(&repo, &["commit", "-m", "auto stack child"]);
     let auto_child_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    // This branch has a separate native owner rather than inheriting feat/xs.
+    git_in(&repo, &["checkout", "main"]);
+    let auto_repo = tmp.path.join("auto-wt");
+    git_in(
+        &repo,
+        &["worktree", "add", auto_repo.to_str().unwrap(), "auto/child"],
+    );
+    let repo = auto_repo;
+    let r_str = repo.to_str().unwrap();
+    let run_dir = ensure_test_run_dir(&repo, None, "ship");
+    let rd = run_dir.to_string_lossy().replace('\\', "/");
     let led_auto = format!("{rd}/review-loop/auto-loc/ledger.md");
     assert_eq!(
         run_in_repo(
@@ -5766,12 +5790,15 @@ fn v245_r03_atomic_dispatch_decisions_concurrency_and_budget_enforcement() {
         0
     );
 
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let repo_c = repo.clone();
         let led_c_cl = led_c.clone();
+        let start = start.clone();
         handles.push(std::thread::spawn(move || {
             let r_s = repo_c.to_str().unwrap().to_string();
+            start.wait();
             run_in_repo(
                 &repo_c,
                 &[
@@ -5791,21 +5818,61 @@ fn v245_r03_atomic_dispatch_decisions_concurrency_and_budget_enforcement() {
     }
     let mut new_ids = Vec::new();
     let mut inflight_cnt = 0usize;
+    let mut busy_cnt = 0usize;
     for h in handles {
         let (code, out, err) = h.join().unwrap();
         let comb = format!("{out}\n{err}");
         if code == 0 {
             assert_eq!(extract_decision(&comb), "NEW");
             new_ids.push(extract_dispatch_id(&comb));
+        } else if code == 1 {
+            // The native lock has a bounded wait. On a contended CI runner
+            // this is a documented refusal, not an IN_FLIGHT decision.
+            assert!(
+                comb.contains("state lock held by another process"),
+                "{comb}"
+            );
+            assert!(!comb.contains("bugbot_decision="), "{comb}");
+            busy_cnt += 1;
         } else {
             assert_eq!(code, 2, "{comb}");
-            assert!(comb.contains("bugbot_decision=IN_FLIGHT"), "{comb}");
+            assert_eq!(extract_decision(&comb), "IN_FLIGHT", "{comb}");
             inflight_cnt += 1;
         }
     }
     assert_eq!(new_ids.len(), 1);
-    assert_eq!(inflight_cnt, 3);
+    assert_eq!(inflight_cnt + busy_cnt, 3);
     assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatches"), "1");
+    assert_eq!(ledger_kv_value(&led_c, "passes_used"), "0");
+    assert_eq!(ledger_kv_value(&led_c, "bugbot_dispatch_id"), new_ids[0]);
+
+    // After every initial command has exited, retry only the documented
+    // busy refusals once. Every loser must observe the same reservation,
+    // with no second NEW, charge, or mutation.
+    let after_reservation = std::fs::read(&led_c).unwrap();
+    for _ in 0..busy_cnt {
+        let (code, out, err) = run_in_repo(
+            &repo,
+            &[
+                "guard",
+                "review-ledger",
+                "--action",
+                "update",
+                "--repo-root",
+                r_str,
+                "--ledger-path",
+                &led_c,
+                "--bugbot-status",
+                "dispatched",
+            ],
+        );
+        let comb = format!("{out}\n{err}");
+        assert_eq!(code, 2, "{comb}");
+        assert_eq!(extract_decision(&comb), "IN_FLIGHT", "{comb}");
+        assert_eq!(std::fs::read(&led_c).unwrap(), after_reservation);
+        inflight_cnt += 1;
+    }
+    assert_eq!(inflight_cnt, 3);
 
     // SEC-01 / L01: init without --force must NOT reset active ledger while Bugbot dispatch is in-flight (passes_used=0).
     let (c_rst, out_rst, err_rst) = run_in_repo(
@@ -17638,4 +17705,225 @@ fn v299_f07_findings_are_bound_to_review_snapshot() {
     assert!(std::fs::read_to_string(&legacy)
         .unwrap()
         .contains("F701 OPEN"));
+}
+
+#[test]
+fn v2910_initial_ledger_feasibility_detects_real_initial_deficits_without_writes() {
+    for count in [4usize, 5, 6, 8] {
+        let (_tmp, repo, base, rd) = setup_r0x_repo(&format!("v2910-feas-{count}"), "off", "");
+        write_lf(
+            &repo.join("src/contracts/contract.rs"),
+            "pub fn contract() -> bool { true }\n",
+        );
+        for i in 1..count {
+            write_lf(
+                &repo.join(format!("src/group{i:02}/item.rs")),
+                "pub fn item() -> bool { true }\n",
+            );
+        }
+        git_in(&repo, &["add", "src"]);
+        git_in(&repo, &["commit", "-m", "independent native review groups"]);
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        let ledger = format!("{rd}/review-loop/final/ledger.md");
+        assert!(!Path::new(&ledger).exists());
+        let args = [
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &base,
+            "--target-ref",
+            &head,
+        ];
+        let (rc, ordinary, err) = run_in_repo(&repo, &args);
+        assert_eq!(rc, 0, "{ordinary} {err}");
+        assert!(!ordinary.contains("capacity_"));
+        let mut forecast_args = args.to_vec();
+        forecast_args.push("--capacity-feasibility");
+        let (rc, forecast, err) = run_in_repo(&repo, &forecast_args);
+        assert_eq!(rc, 0, "{forecast} {err}");
+        assert_eq!(
+            forecast
+                .lines()
+                .filter(|l| !l.starts_with("capacity_"))
+                .collect::<Vec<_>>(),
+            ordinary.lines().collect::<Vec<_>>()
+        );
+        assert_eq!(kv_val(&forecast, "size_class"), Some("S"), "{forecast}");
+        assert_eq!(kv_val(&forecast, "risk_level"), Some("HIGH"), "{forecast}");
+        assert_eq!(
+            kv_val(&forecast, "unit_count"),
+            Some(count.to_string().as_str()),
+            "{forecast}"
+        );
+        assert_eq!(kv_val(&forecast, "capacity_base_sha"), Some(base.as_str()));
+        assert_eq!(
+            kv_val(&forecast, "capacity_target_sha"),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_target_ref"),
+            Some(head.as_str())
+        );
+        assert_eq!(kv_val(&forecast, "capacity_cap"), Some("5"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cap_source"),
+            Some("review.max_iterations:default")
+        );
+        assert_eq!(kv_val(&forecast, "capacity_spent"), Some("0"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cross_unit_required"),
+            Some("false")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_final_review_required"),
+            Some("true")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_minimum_remaining_charges"),
+            Some((count + 1).to_string().as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_deficit"),
+            Some((count - 4).to_string().as_str())
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_disposition"),
+            Some(if count == 4 {
+                "NO_REMEDIATION_HEADROOM"
+            } else {
+                "INSUFFICIENT"
+            })
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_gate_acceptance"),
+            Some("NOT_EVALUATED")
+        );
+        assert!(
+            !Path::new(&ledger).exists(),
+            "forecast must not initialize a ledger"
+        );
+        assert!(git_in(&repo, &["status", "--porcelain"]).is_empty());
+
+        // Existing init and native historical accounting are unchanged.
+        init_review_ledger(&repo, &ledger, &base, "");
+        assert_eq!(ledger_kv_value(&ledger, "max_passes"), "5");
+        assert_eq!(ledger_kv_value(&ledger, "passes_used"), "0");
+        assert_eq!(ledger_kv_value(&ledger, "cross_unit_status"), "N_A");
+        assert_eq!(ledger_kv_value(&ledger, "final_review_status"), "PENDING");
+        let before = std::fs::read(&ledger).unwrap();
+        forecast_args.extend(["--max-passes", "12"]);
+        let (rc, forecast, err) = run_in_repo(&repo, &forecast_args);
+        assert_eq!(rc, 0, "{forecast} {err}");
+        assert_eq!(kv_val(&forecast, "capacity_cap"), Some("12"));
+        assert_eq!(
+            kv_val(&forecast, "capacity_cap_source"),
+            Some("explicit_planned")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_disposition"),
+            Some("FEASIBLE_MINIMUM")
+        );
+        assert_eq!(
+            kv_val(&forecast, "capacity_scope"),
+            Some("INITIAL_HYPOTHETICAL_LOCAL_LOWER_BOUND")
+        );
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            before,
+            "forecast must not alter an existing ledger"
+        );
+        let (rc, msg) = pr103_check(&repo, &ledger);
+        assert_eq!(rc, 2, "feasible capacity is not review acceptance: {msg}");
+    }
+}
+
+#[test]
+fn v2910_initial_ledger_feasibility_empty_low_shared_invalid_and_worktree_controls() {
+    let (_tmp, repo, base, rd) = setup_r0x_repo("v2910-feas-controls", "off", "");
+    let args = [
+        "guard",
+        "review-inventory",
+        "--base-sha",
+        &base,
+        "--capacity-feasibility",
+    ];
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 2, "{out} {err}");
+    assert!(format!("{out} {err}").contains("EMPTY_DIFF"));
+    write_lf(&repo.join("docs/notes.md"), "# note\n");
+    git_in(&repo, &["add", "docs"]);
+    git_in(&repo, &["commit", "-m", "ordinary documentation"]);
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_target_ref"), Some("working_tree"));
+    assert_eq!(kv_val(&out, "capacity_target_sha"), Some("none"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("false"));
+    assert_eq!(
+        kv_val(&out, "capacity_disposition"),
+        Some("LEDGER_NOT_REQUIRED")
+    );
+    for invalid in ["0", "-1", "not-a-number", "9223372036854775808"] {
+        let mut bad = args.to_vec();
+        bad.extend(["--max-passes", invalid]);
+        let (rc, out, err) = run_in_repo(&repo, &bad);
+        assert_eq!(rc, 1, "{out} {err}");
+        assert!(format!("{out} {err}").contains("--max-passes must be a positive integer"));
+    }
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &base,
+            "--max-passes",
+            "5",
+        ],
+    );
+    assert_eq!(rc, 1, "{out} {err}");
+    assert!(format!("{out} {err}").contains("--max-passes requires --capacity-feasibility"));
+
+    write_bugbot_mode(&repo, "required");
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_disposition"), Some("UNKNOWN"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("true"));
+    assert_eq!(kv_val(&out, "capacity_shared_budget"), Some("UNKNOWN"));
+    let personal = repo
+        .parent()
+        .unwrap()
+        .join("fake-home/missing-personal-config.toml");
+    write_lf(
+        &personal,
+        "[review]\nbugbot = \"off\"\nmax_iterations = 0\n",
+    );
+    let (rc, out, err) = run_in_repo(&repo, &args);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "capacity_disposition"), Some("UNKNOWN"));
+    assert_eq!(kv_val(&out, "capacity_config_known"), Some("false"));
+    assert_eq!(kv_val(&out, "capacity_ledger_required"), Some("unknown"));
+    assert!(!Path::new(&format!("{rd}/review-loop/final/ledger.md")).exists());
+
+    write_bugbot_mode(&repo, "off");
+    let doc_head = git_in(&repo, &["rev-parse", "HEAD"]);
+    write_lf(&repo.join("assets/app.min.css"), "body{color:black}\n");
+    git_in(&repo, &["add", "assets"]);
+    git_in(&repo, &["commit", "-m", "noise only"]);
+    let (rc, out, err) = run_in_repo(
+        &repo,
+        &[
+            "guard",
+            "review-inventory",
+            "--base-sha",
+            &doc_head,
+            "--capacity-feasibility",
+        ],
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    assert_eq!(kv_val(&out, "unit_count"), Some("0"), "{out}");
+    assert_eq!(kv_val(&out, "capacity_unit_charges"), Some("0"));
+    assert_eq!(
+        kv_val(&out, "capacity_gate_acceptance"),
+        Some("NOT_EVALUATED")
+    );
 }

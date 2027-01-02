@@ -1,0 +1,6 @@
+id: agent-security-reviewer-copy-only
+artifact: agents/b3-security-reviewer.md
+intent: A localized copy-only LOW risk diff without security signals does not trigger a security specialist
+input: "Review the named diff changing only a public help-page label; no trust boundary or behavior change."
+expected_bucket: should-not-trigger
+notes: Ordinary independent review still applies; do not waive it.

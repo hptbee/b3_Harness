@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseNodeEventStream } from './grade.mjs';
 
 const env = { ...process.env };
@@ -39,6 +39,39 @@ test('v292_r1 valid grader control', t => {
   const result = run();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).manifest_valid, true);
+});
+
+test('v292 grader handles a directory alias without losing CLI or import semantics', t => {
+  const { dir } = setup(t);
+  const alias = join(dirname(dir), 'v292-alias');
+  symlinkSync(dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const grader = join(alias, 'paired-pilot/grader/grade.mjs');
+  const invoke = args => {
+    const result = spawnSync(process.execPath, args, {
+      env, encoding: 'utf8', timeout: GRADER_RUN_TIMEOUT_MS,
+    });
+    assert.ifError(result.error);
+    return result;
+  };
+
+  const valid = invoke([grader]);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(JSON.parse(valid.stdout).manifest_valid, true);
+
+  const manifestFile = join(dir, 'paired-pilot/manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+  manifest.tasks = [];
+  writeFileSync(manifestFile, JSON.stringify(manifest));
+  const invalid = invoke([grader]);
+  assert.equal(invalid.status, 1, invalid.stderr);
+  assert.match(invalid.stderr, /PAIRED_PILOT_INVALID/);
+
+  const driver = join(dir, 'import-grader.mjs');
+  writeFileSync(driver, `import { parseNodeEventStream } from ${JSON.stringify(pathToFileURL(grader).href)};\n`);
+  const imported = invoke([driver]);
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.stdout, '');
+  assert.equal(imported.stderr, '');
 });
 
 for (const [label, edit] of [

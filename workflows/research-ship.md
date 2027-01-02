@@ -6,12 +6,12 @@ Research-first delivery with optional implementation via [Ship](ship.md). Produc
 
 - `RESEARCHED != VERIFIED != IMPLEMENTED != RELEASED`; `PR_MERGED != RUNTIME_SERVED != DEPLOYED`; `TASK_VERIFIED != DEPENDENCY_OUTPUT_AVAILABLE`. Keep `research|engineering|editorial|release|merge|runtime|deployment` states distinct (`run-check --namespace research-ship`).
 - Missing/stale evidence, Owner decision, tool fail, or unmet gate → `INCOMPLETE`/`FAIL`/`BLOCKED`, never `PASS`/`PR_READY`. Never invent sources, witnesses, approvals, or checks. Follow product policy literally, incl. authorized AI editorial review.
-- `status [<run_id>|--all]`: read-only `b3 guard list-runs --namespace research-ship` / `run-check --namespace research-ship --include-worktrees`. `resume [<run_id>]`: [reconcile](references/research-ship-resume.md) and continue eligible units.
+- Status/no work item: read-only `worktree-lifecycle --namespace research-ship --action status` + `list-runs`/`run-check --include-worktrees` (same namespace); no allocate/adopt. `resume [<run_id>]`: [reconcile](references/research-ship-resume.md), continue eligible units.
 - `research-only`|`research+implement`|`research+governed-release`|`existing-plan`: initialize `{RUN_DIR}`. Local non-PR `research-only` stops after H and skips G/I–K.
 
 ## A. Preflight
 
-Resolve `B3_HOME` (env → `.b3/home` → host fallback → repo), product root, Git common dir, branch/base, optional open PR & `.b3/{research-profile.md,policy.toml}`. Record initial dirty/protected paths & existing plans/evidence; preserve research, decisions, evidence. Run `b3 guard new-run --namespace research-ship --slug <slug>` + `resolve-run` (`~/.b3/state/<repo-key>/research-ship/runs/<id>/` or `B3_STATE_DIR`). Load [templates](references/research-ship-templates.md).
+Resolve `B3_HOME` (env → `.b3/home` → host fallback → repo), product root, Git common dir, branch/base, optional open PR & `.b3/{research-profile.md,policy.toml}`. Record initial dirty/protected paths, plans/evidence; preserve research & decisions. [Worktree lifecycle](../docs/configuration.md#worktree-reuse) (`research-ship`); allocate/adopt + `resolve-run` (`~/.b3/state/<repo-key>/research-ship/runs/<id>/` or `B3_STATE_DIR`). Load [templates](references/research-ship-templates.md).
 - Parent discovers checks once ([L1-L5](references/static-analysis.md)). [Context routing](references/context-routing.md) is optional, for `repo-evidence` only.
 - Missing home or owned dirty overlap blocks affected work. Require `check-worktree --expected-root <root> --require-isolated` for `ISOLATED_WRITES`; fall back sequential only if safe. Readers need no isolated WT.
 

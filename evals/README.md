@@ -2,7 +2,7 @@
 
 Philosophy: [`docs/evaluation.md`](../docs/evaluation.md).
 
-**Status:** `473` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
+**Status:** `476` YAML activation, boundary, rule, review-loop, command, and workflow fixtures across 6 top-level categories. Automated LLM runner and CI **deferred** (decision-005).
 
 ```bash
 cargo test --test eval_contracts
@@ -14,7 +14,7 @@ Static contract assertions and YAML schema checks only — live behavioral AI ev
 | --- | ---: | --- |
 | `skills/` | 222 | `2/2/2` minimum across all `25` canonical skills (`should-trigger`, `should-not-trigger`, `near-miss`), including `6` fixtures each in `specification-engineering/`, `database-engineering/`, `observability-reliability/`, `concurrency-safety/`, `performance-engineering/`, `pr-feedback/`, `7` in `testing-strategy/` (incl. lean regression fixture reuse), `8` in `context-engineering/` and `api-design/`, `9` in `simplest-correct/`, `10` in `problem-solving/`, `accessibility/`, and `typescript-contracts/`, `12` in `react-performance/`, `13` in `nodejs-runtime/`, `14` in `dotnet-backend/` (consolidated ASP.NET + C# async), `15` in `react-components/` (components + hooks/effects/forms) and `code-review/`, and `16` in `threejs/` (Three.js + R3F ownership/delta) |
 | `rules/` | 10 | Comply/violate samples across `comply/` (`3`), `violate/` (`3`), `engineering-principles/` (`2`), and `portability/` (`2`) |
-| `agents/` | 15 | `b3-planner` (`6`, `3` should-trigger / `2` should-not-trigger / `1` near-miss), `b3-architecture-reviewer` (`4`, incl. `design-only` & security intentional complexity) and `b3-performance-reviewer` (`5`, incl. speculative hot-path cache); security still thin |
+| `agents/` | 18 | `b3-planner` (`6`, `3` should-trigger / `2` should-not-trigger / `1` near-miss), `b3-architecture-reviewer` (`4`, incl. `design-only` & security intentional complexity), `b3-performance-reviewer` (`5`, incl. speculative hot-path cache), and `b3-security-reviewer` (`3`, trigger/not-trigger/near-miss) |
 | `review-loop/` | 42 | Spec + orchestration scenarios across all `8` subfolders (`adaptive-sizing/`, `orchestration/`, `quality-gate/`, `false-positive/`, `false-convergence/`, `tool-failure/`, `iteration-limit/`, `finding-lifecycle/`, incl. v2.9.3 PR B.1 anti-layering, LOC-only block, and simplification-safety fixtures; see [`review-loop/README.md`](review-loop/README.md) and `cargo test --test eval_contracts`) |
 | `commands/` | 30 | Standalone, daily engineering (`research`, `audit`, `refactor`), PR-feedback, and canonical orchestration command boundaries, verify provenance, and loop convergence (`evals/commands/` + `cargo test --test eval_contracts`) |
 | `workflows/clarification/` | 17 | Requirement clarification gate heuristic threshold (`96%`), non-blocking material-ambiguity trigger, field-level config precedence, `A..F` partial-ambiguity isolation, Parent-only worker consolidation, targeted reassessment, and disabled-mode safety invariants (behavioral compliance **NOT VERIFIED**) |

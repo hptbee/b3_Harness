@@ -131,6 +131,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.shard }}-1.100.0-${{ hashFiles('Cargo.lock') }}-
 
+      - name: Prepare Bash 4+ for macOS release-proof tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! brew list --versions bash >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install bash
+          fi
+          bash_bin="$(brew --prefix bash)/bin"
+          "$bash_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          echo "$bash_bin" >> "$GITHUB_PATH"
+
       - name: Run platform Clippy lints
         if: matrix.run_clippy
         run: cargo clippy --locked --all-targets -- -D warnings

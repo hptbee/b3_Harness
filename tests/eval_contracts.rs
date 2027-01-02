@@ -607,11 +607,37 @@ fn eval_fixtures_schema_uniqueness_and_artifact_safety() {
         }
     }
 
-    // 436 (v2.9.1) + 6 (PR A #106 workflows/ship) + 25 (PR B #107 evals/skills) + 6 (v2.9.3 PR B.1) = 473.
+    // Security-role activation designs must retain all three boundaries.
+    // These are static checks, not proof of live agent behavior.
+    let security_role = fs::read_to_string(root.join("agents/b3-security-reviewer.md"))
+        .expect("read security reviewer role");
+    assert!(security_role.contains("readonly: true"));
+    assert!(security_role.contains("tools: Read, Glob, Grep"));
+    assert!(security_role.contains("Reports only; never implements fixes."));
+    assert!(security_role.contains("**Read-only.**"));
+    for (rel, bucket) in [
+        ("should-trigger/auth-boundary-diff.yaml", "should-trigger"),
+        ("should-not-trigger/copy-only.yaml", "should-not-trigger"),
+        ("near-miss/fix-in-review.yaml", "near-miss"),
+    ] {
+        let raw = fs::read_to_string(evals_dir.join("agents/b3-security-reviewer").join(rel))
+            .expect("read security reviewer fixture");
+        let fields = parse_eval_yaml_scalars(&raw).expect("parse security reviewer fixture");
+        assert_eq!(
+            fields.get("artifact").map(String::as_str),
+            Some("agents/b3-security-reviewer.md")
+        );
+        assert_eq!(
+            fields.get("expected_bucket").map(String::as_str),
+            Some(bucket)
+        );
+    }
+
+    // 473 prior fixtures + 3 (v2.9.10 security reviewer boundaries) = 476.
     assert_eq!(
         yaml_files.len(),
-        473,
-        "expected 473 eval fixtures, found {}",
+        476,
+        "expected 476 eval fixtures, found {}",
         yaml_files.len()
     );
     assert!(
@@ -1437,16 +1463,16 @@ fn continuous_scheduling_and_incremental_integration_contracts() {
 
     let evals_readme = read_lf("evals/README.md");
     assert!(
-        evals_readme.contains("`473` YAML")
+        evals_readme.contains("`476` YAML")
             && evals_readme.contains("| `skills/` | 222 |")
-            && evals_readme.contains("| `agents/` | 15 |")
+            && evals_readme.contains("| `agents/` | 18 |")
             && evals_readme.contains("| `workflows/ship/` | 76 |")
             && evals_readme.contains("| `workflows/clarification/` | 17 |")
             && evals_readme.contains("| `workflows/orchestration/` | 23 |")
             && evals_readme.contains("| `workflows/hooks/` | 8 |")
             && evals_readme.contains("| `workflows/static-analysis/` | 8 |")
             && evals_readme.contains("| `workflows/context-intelligence/` | 8 |"),
-        "evals/README.md inventory out of sync with 473 total / 222 skills / 15 agents / 76 workflows/ship"
+        "evals/README.md inventory out of sync with 476 total / 222 skills / 18 agents / 76 workflows/ship"
     );
 
     // 5. `scripts/README.md` flag documentation.
@@ -1697,6 +1723,48 @@ fn static_analysis_canonical_contract_and_anti_bloat() {
         "workflows/references/static-analysis.md ({} B) exceeds 6500 B static cap",
         contract.len()
     );
+
+    // F08: tree equality alone is insufficient for guard/lint reuse.
+    let proof_line = contract
+        .lines()
+        .find(|line| line.starts_with("- Pre-review verify-run/check/"))
+        .expect("pre-review reuse proof");
+    for witness in [
+        "Guard/lint exact base/HEAD/tree/scope/options",
+        "verify §1+HEAD if required",
+        "B3 binary/policy",
+        "resolved sizing/unit limits/concurrency",
+        "b3 config show --json",
+        "same root/home/env",
+        "Git/index/FS/case/worktree/ownership",
+        "cmd/OS/arch/runner/toolchain/version/env/config(+ext)/deps/cases",
+        "Hash valid inputs, no secrets",
+        "invalid/missing/mismatch: rerun affected check",
+        "verify-run without `--reuse-from`",
+    ] {
+        assert!(
+            proof_line.contains(witness),
+            "reuse proof missing '{witness}'"
+        );
+    }
+    assert!(contract.contains("§6: matching"));
+    assert!(!proof_line.contains("Reuse exact base/HEAD/tree/scope"));
+    for (rel, witness, obsolete) in [
+        (
+            "workflows/ship.md",
+            "Reuse guard per static-analysis §6 input proof",
+            "Reuse guard w/ matching base/tree/scope/options",
+        ),
+        (
+            "review-loop/strategy.md",
+            "with equivalent §6 input proof",
+            "if fresh base/HEAD/tree/scope/options",
+        ),
+    ] {
+        let body = normalize_lf(&fs::read_to_string(root.join(rel)).expect("read reuse guidance"));
+        assert!(body.contains(witness), "{rel}: missing input proof");
+        assert!(!body.contains(obsolete), "{rel}: obsolete tree-only reuse");
+    }
     for required in [
         "REUSE",
         "FALLBACK",
@@ -4898,6 +4966,98 @@ fn v251_f07_release_proof_detects_untracked_when_show_untracked_files_no() {
 }
 
 #[test]
+fn v2910_f09_capacity_preflight_contract_all_ledger_paths() {
+    let root = repo_root();
+    let read = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    for rel in [
+        "commands/b3-review-loop.md",
+        "adapters/command-skills/b3-review-loop/SKILL.md",
+    ] {
+        let body = read(rel);
+        let lean = body
+            .lines()
+            .find(|line| line.starts_with("- **Lean state:**"))
+            .unwrap();
+        assert!(lean.contains("skip L+ procedure, not required-ledger preflight"));
+        assert!(lean.contains("hierarchical.md#manual-capacity-planning"));
+        assert!(!lean.contains("and (`XS`/`S`/`M`) `hierarchical.md`"));
+    }
+    let strategy = read("review-loop/strategy.md");
+    let (_, paths) = strategy.split_once("## 1. XS / S / M").unwrap();
+    let (small, large) = paths.split_once("## 2. L / XL / XXL").unwrap();
+    let entry = small
+        .lines()
+        .find(|line| line.starts_with("1. **Reviewer:**"))
+        .unwrap();
+    assert!(
+        entry
+            .find("hierarchical.md#manual-capacity-planning")
+            .unwrap()
+            < entry.find("review-ledger --action init").unwrap()
+    );
+    assert!(entry.contains("or resume"));
+    assert!(large.contains("[preflight/init or resume](spec.md#ledger-charge-accounting)"));
+    assert!(strategy.contains("`hierarchical.md` (L+; preflight)"));
+
+    let ship = read("workflows/ship.md");
+    let fast = ship
+        .lines()
+        .find(|line| line.starts_with("- **XS/S Low-Risk Fast Path:**"))
+        .unwrap();
+    assert!(fast.contains("any `review.bugbot`"));
+    assert!(
+        fast.find("preflight if needed")
+            .expect("Ship fast path missing required-ledger preflight")
+            < fast.find("1 `b3-reviewer`").unwrap()
+    );
+    assert!(!fast.contains("(write [task ledger]"));
+    let normal = ship
+        .lines()
+        .find(|line| line.starts_with("2. **Reviewer & Fix:**"))
+        .unwrap();
+    assert!(normal.contains("if needed: preflight"));
+    assert!(ship.contains("[committed ledger](../review-loop/spec.md#ledger-charge-accounting)"));
+
+    let spec = read("review-loop/spec.md");
+    let (_, accounting) = spec.split_once("#### Ledger charge accounting").unwrap();
+    assert!(accounting.contains("For any required ledger, including reuse/resume"));
+    assert!(accounting.contains("before init, reuse/resume or new charges after drift"));
+    assert!(accounting.contains("native initial forecast is optional"));
+    assert!(accounting.contains("manual equivalent if unavailable"));
+    assert!(accounting.contains("reconcile actual spent capacity for existing ledgers"));
+    assert!(accounting.contains("Resolve UNKNOWN or a deficit"));
+    assert!(accounting.contains("zero headroom warns, never waives coverage"));
+
+    let hierarchy = read("review-loop/hierarchical.md");
+    let (_, tail) = hierarchy.split_once("## Manual capacity planning").unwrap();
+    let (preflight, l0) = tail.split_once("## Five Hierarchical Levels").unwrap();
+    for required in [
+        "Capacity preflight is mandatory",
+        "before init, reuse or resume of a required ledger at any size",
+        "For XS/S/M load only this section, not L0-L4",
+        "hypothetical (spent=0)",
+        "use the actual spent capacity and native capacity-proposal, not the fresh forecast",
+        "Resolve UNKNOWN before init or new charges",
+        "NO_REMEDIATION_HEADROOM",
+        "INSUFFICIENT",
+        "ledger-free optional paths stay optional",
+    ] {
+        assert!(
+            preflight.contains(required),
+            "capacity preflight missing {required}"
+        );
+    }
+    assert!(!l0.contains("capacity planning above is advisory"));
+    assert!(l0.contains("resume an existing one, never re-init"));
+    assert!(read("docs/configuration.md")
+        .contains("Capacity preflight is mandatory for every required ledger at any size"));
+}
+
+#[test]
 fn v2_9_review_effectiveness_and_deterministic_enforcement_contracts() {
     let root = repo_root();
     let read_lf = |rel: &str| -> String {
@@ -7237,4 +7397,138 @@ fn v299_t021_workflow_activation_and_omission_controls() {
         let missing = v299_workflow_activation_missing(&read_refs(&mutant));
         assert!(missing.contains(&expected), "{doc}/{clause}: {missing:?}");
     }
+}
+
+#[test]
+fn v2910_t024_worktree_lifecycle_workflow_contract() {
+    let root = repo_root();
+    let read = |rel: &str| {
+        fs::read_to_string(root.join(rel))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    for (rel, status) in [
+        ("commands/b3-ship.md", "worktree-lifecycle --action status"),
+        (
+            "adapters/command-skills/b3-ship/SKILL.md",
+            "worktree-lifecycle --action status",
+        ),
+        (
+            "commands/b3-research-ship.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+        (
+            "adapters/command-skills/b3-research-ship/SKILL.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let body = read(rel);
+        let lifecycle = body
+            .find(status)
+            .expect("frontdoor lifecycle status missing");
+        assert!(lifecycle < body.find("resolve-run --set-current").unwrap());
+        assert!(body.contains("`PREPARED` blocks resume/writes"));
+        assert!(body.contains("`status [<run_id>|--all]`/no work item → read-only"));
+        assert!(
+            !body.contains("b3 guard new-run"),
+            "{rel}: blind allocation"
+        );
+        assert!(body.contains("verify") && body.contains("--set-current"));
+    }
+    let native = read("scripts/README.md");
+    let row = native
+        .lines()
+        .find(|line| line.starts_with("| `worktree-lifecycle`"))
+        .unwrap();
+    for token in [
+        "status\\|release\\|reuse\\|recover",
+        "--expected-token",
+        "--expected-head",
+        "--expected-branch",
+        "--slug",
+        "--reason",
+        "Parent only, status read-only",
+        "../docs/configuration.md#worktree-reuse",
+    ] {
+        assert!(
+            row.contains(token),
+            "native lifecycle reference missing {token}"
+        );
+    }
+    let ship = read("workflows/ship.md");
+    let research = read("workflows/research-ship.md");
+    let (_, ship_entry) = ship.split_once("## Input & Preflight").unwrap();
+    let (ship_entry, _) = ship_entry.split_once("## Execution").unwrap();
+    let (_, research_entry) = research.split_once("## A. Preflight").unwrap();
+    let (research_entry, _) = research_entry.split_once("## B. Plan").unwrap();
+    for body in [ship_entry, research_entry] {
+        assert!(body.contains("../docs/configuration.md#worktree-reuse"));
+        assert!(!body.contains("guard new-run"), "blind allocation bypass");
+    }
+    for (body, status) in [
+        (ship_entry, "worktree-lifecycle --action status"),
+        (
+            research.as_str(),
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let status_line = body
+            .lines()
+            .find(|line| line.contains("Status/no work item: read-only"))
+            .expect("missing read-only status route");
+        assert!(status_line.contains(status));
+        assert!(status_line.contains("no allocate/adopt"));
+    }
+    for (rel, status) in [
+        (
+            "workflows/references/ship-resume.md",
+            "worktree-lifecycle --action status",
+        ),
+        (
+            "workflows/references/research-ship-resume.md",
+            "worktree-lifecycle --namespace research-ship --action status",
+        ),
+    ] {
+        let body = read(rel);
+        assert!(body.find(status).unwrap() < body.find("--set-current").unwrap());
+        assert!(body.contains("`PREPARED`→BLOCKED"));
+    }
+    assert!(ship_entry.contains("same-branch unfinished"));
+    assert!(ship_entry.contains("verify before `--set-current`"));
+    assert!(research.contains("`resume [<run_id>]`: [reconcile]"));
+    let doc = read("docs/configuration.md");
+    let (_, section) = doc.split_once("#### Worktree reuse").unwrap();
+    let (section, _) = section.split_once("### 2.2").unwrap();
+    for required in [
+        "--action status",
+        "--action reuse",
+        "--action release",
+        "--action recover",
+        "--expected-token",
+        "--expected-head",
+        "--expected-branch",
+        "wrong-branch resume blocks",
+        "clean idle PASS",
+        "both namespaces",
+        "owner-free first allocation",
+        "before reuse",
+        "initialization_candidate",
+        "pristine allocation",
+        "A→B→A",
+        "not an authorization",
+        "older binaries concurrently",
+        "binary lacking the lifecycle guard MUST NOT mutate managed state",
+        "Status-only or no clear work item is read-only",
+        "`transition=PREPARED` blocks normal resume and writes",
+        "explicit validated retry or recovery",
+        "caches, dependencies or build outputs",
+        "automatically checkout branches",
+        "preserve its actual historical status",
+    ] {
+        assert!(
+            section.contains(required),
+            "lifecycle guidance missing {required}"
+        );
+    }
+    assert!(read("CHANGELOG.md").contains("## [Unreleased]"));
 }

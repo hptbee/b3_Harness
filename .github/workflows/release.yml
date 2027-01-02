@@ -177,6 +177,17 @@ jobs:
             ${{ runner.os }}-verify-release-${{ matrix.shard }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
             ${{ runner.os }}-verify-release-${{ matrix.shard }}-${{ matrix.toolchain }}-
 
+      - name: Prepare Bash 4+ for macOS release-proof tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! brew list --versions bash >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install bash
+          fi
+          bash_bin="$(brew --prefix bash)/bin"
+          "$bash_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          echo "$bash_bin" >> "$GITHUB_PATH"
+
       - name: Check formatting and strict context budget
         if: matrix.run_fmt_ctx
         shell: bash

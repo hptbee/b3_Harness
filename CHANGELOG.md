@@ -3,9 +3,24 @@
 All notable changes to **B3 Harness** are documented in this file.
 Verification scope follows B3 honesty rules: deterministic native CLI/test suites are executed locally and in CI; live IDE hook/slash discovery and billed token telemetry remain `NOT_VERIFIED` / `UNKNOWN` unless explicitly cited.
 
-## [Unreleased] — v2.9.9 Execution Efficiency & Token Optimization
+## [Unreleased]
 
-Candidate package version 2.9.9; not a published release. Installation remains pinned to the actual published v2.9.8. Final cumulative review, exact-candidate verification, packaging and owner readiness decisions remain separate gates.
+## [2.9.10] — Harness Self-Evaluation & Workflow Quality (2027-01-02)
+
+- **CI portability:** Isolate Git fixture identity and branch ownership, retain exact lock-contention outcomes, canonicalize existing macOS worktree identities before deletion and verified bare/inner config fixture roots, provision Bash 4+ for release-proof tests, and resolve paired-pilot grader entrypoints through physical file identity. All platform suites and acceptance gates remain unchanged; the pre-version-bump candidate passed hosted Windows, Linux and macOS verification. Final release evidence is tracked in [PR #192](https://github.com/hptbee/b3_Harness/pull/192).
+
+- **Verification and reuse ownership:** Revalidate exact acquired reservation identities under native coordination before managed receipt/log mutation and rollback; reject conflicting prepared Worktree Reuse before allocation. Add narrowly bounded opt-in V3 prelaunch recovery for supported Windows inline Parent verification; preserve interrupted disposition, require fresh verification, and refuse ambiguous legacy or post-admission claims. Short state-lock holders on validated local fixed NTFS use same-path process-owned delete-on-close exclusion; no legacy reclaim or general protected-transaction/descendant termination inference.
+
+- **Verification reservation diagnosis:** Read-only native status for an explicit run reports bounded identities, digests and conservative ownership/destination observations. Status alone never grants recovery; explicit preview must establish eligibility, and actual original legacy recovery remains blocked.
+
+- **Ledger planning and proof-gated efficiency:** Optional read-only initial capacity forecast; mandatory applicable preflight for every required ledger, including reuse/resume and drift. Actual spent charges and existing coverage remain authoritative. Reuse matching guard and verification evidence only with proof-specific execution inputs; avoid duplicate work without weakening mandatory gates.
+- **Reliability and verification:** Correct Windows optional-directory metadata race while preserving ancestor and lock ownership checks. Require exact committed candidate receipts, distinct applicable platform evidence and exact staged path scope; retain failure history. Final exact acceptance and publication remain separate.
+- **Evidence integrity and guidance:** Distinguish review approval from reusable technical receipts and duplicate work from mandatory revalidation; record actual native route/exit-code evidence, align canonical/adapters and add three static security-reviewer fixtures. No inferred token, cost, live-host or general workflow-quality improvement.
+- **Worktree reuse:** Ship and Research Ship share explicit native worktree lifecycle routing. Parent may reuse a clean idle PASS owner on a new branch, explicitly release reconciled unfinished work, or recover a pristine interrupted allocation using exact live identity and native ownership checks. Historical evidence and charges remain unchanged; no automatic checkout, deletion, reset or concurrent older-binary mutation. See [worktree reuse](docs/configuration.md#worktree-reuse).
+
+## [2.9.9] — Execution Efficiency & Token Optimization (2026-12-30)
+
+Published [v2.9.9](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.9) at `edb9a9ce2e2a6c2deac459bf51a638800291db5d` ([PR #184](https://github.com/hptbee/b3_Harness/pull/184)). Exact merged SHA Windows 895/895 and Linux WSL2 908/908 native tests passed; canonical release proof on both platforms, Windows packaging 15/15 and post-publication remote verification 10/10. Windows x64 EXE and SHA256SUMS only; Linux/macOS build from source. macOS NOT_VERIFIED, execution deferred by owner for v2.9.9 only; optional live IDE workflows NOT_VERIFIED. Historical ledger 17/40 retained, native ledger remained BLOCKED; the owner approved a release-specific exception for unavailable native ledger custody and macOS execution. No exception transfers to future campaigns. Hosted Actions DEFERRED_BY_OWNER. Installation remains pinned to published v2.9.9, not the development candidate.
 
 - **Execution and verification:** One native execution reservation for equivalent run-local auto-reuse requests; read-only run-check/resume attention for active or abandoned claims, without PID reclamation or false proof. Preserve exact completed receipt reuse, required-case parser provenance, explicit raw result-file obligations and configuration freshness (including extensionless Cargo configuration).
 - **Review and readiness:** Preserve historical charges and blockers during native ledger continuity, mandatory review and capacity checks. Distinguish local/provider PR readiness observations, optional UNKNOWN CI, and merge authority; no automatic approval or new scheduler.
@@ -14,7 +29,7 @@ Candidate package version 2.9.9; not a published release. Installation remains p
 - **State durability:** Parent-only native snapshots, independently pinned manifest validation, and non-authoritative quarantine recovery of complete verified run subtrees at quiescent boundaries. No overwrite, activation, charge reset or historical approval transfer; original missing lineage remains blocked. See [recovery procedure](research/validation/v2-9-9-t029-state-recovery.md).
 - **Windows junction portability:** Preserve standard native long-path handling when opening the created junction, with existing no-follow access/share flags and cleanup unchanged. Actual long-path RED/GREEN and unchanged ownership control recorded in [junction evidence](research/validation/v2-9-9-junction-long-path.md).
 - **Measured parallel feedback:** A quiet matched four-case Windows review workload reduced median from 8.516 to 5.652 seconds at four versus two threads, with 16/16 parity; retain optional scoped guidance only, not a universal or full-suite speed claim. See [parallel profile](research/validation/v2-9-9-t031-parallel-test-profile.md).
-- Preserve zero Cargo dependencies, Rust MSRV 1.75, 14 slash commands, existing roles and static always-on context. No new release asset, publication or hosted CI claim.
+- Preserve zero Cargo dependencies, Rust MSRV 1.75, 14 slash commands, existing roles and static always-on context. No generalized performance, runtime token or cost savings claim.
 
 ## [2.9.8] — Reliability & Correctness Hotfix (2026-12-29)
 

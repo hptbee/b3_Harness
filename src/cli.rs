@@ -228,6 +228,33 @@ pub enum GuardSubcommand {
         timestamp: String,
         namespace: String,
     },
+    WorktreeLifecycle {
+        repo_root: String,
+        namespace: String,
+        action: String,
+        run_id: String,
+        token: String,
+        head: String,
+        branch: String,
+        slug: String,
+        reason: String,
+    },
+    VerifyClaimRecovery {
+        repo_root: String,
+        namespace: String,
+        run_id: String,
+        receipt_path: String,
+        log_path: String,
+        generation: String,
+        preview: bool,
+    },
+    VerifyClaimStatus {
+        repo_root: String,
+        namespace: String,
+        run_id: String,
+        receipt_path: String,
+        log_path: String,
+    },
     StateBackup {
         repo_root: String,
         namespace: String,
@@ -277,6 +304,7 @@ pub enum GuardSubcommand {
         test_results_format: String,
         test_results_file: String,
         attempt_id: String,
+        recoverable_prelaunch: bool,
     },
     VerifyCheck {
         repo_root: String,
@@ -370,6 +398,14 @@ pub enum GuardSubcommand {
         ignore_dirty_paths: String,
         max_concurrency: i32,
     },
+    ReviewInventoryFeasibility {
+        repo_root: String,
+        base_sha: String,
+        target_ref: String,
+        ignore_dirty_paths: String,
+        max_concurrency: i32,
+        max_passes: Option<i64>,
+    },
     ReviewLedger {
         repo_root: String,
         action: String,
@@ -461,7 +497,7 @@ GUARD SUBCOMMANDS:
   check-freshness   Verify HEAD & working tree freshness vs approach/base SHAs
   snapshot          Create snapshot commit excluding .b3 checkpoint dirs
   precommit         Validate staged index, allowed paths, secrets, and verify receipts
-  verify-run        Execute verification command and write b3-verify-v1 receipt (--timeout-ms <ms>, 0=unbounded; default 600000)
+  verify-run        Execute verification and write receipt (--timeout-ms <ms>, 0=unbounded; default 600000; --recoverable-prelaunch for Windows inline Parent)
   verify-check      Validate b3-verify-v1 receipt against working tree or target commit
   check-worktree    Validate worktree identity, isolation, and peer non-overlap (or --health)
   check-wave        Validate wave task ownership conflicts, reads, and partition plan
@@ -476,6 +512,8 @@ GUARD SUBCOMMANDS:
   merge-policy-check Enforce provider-neutral pre-merge and post-merge governance policy
   state-backup      Snapshot, verify or quarantine terminal idle native run state
   new-run           Create a timestamped run directory under ~/.b3/state and update current pointer
+  worktree-lifecycle Inspect, release, or atomically reuse a worktree's run ownership
+  verify-recovery   Read-only claim status; preview/recover exact V3 prelaunch cohort (Windows; --generation <sha256>, --receipt-path, --log-path)
   resolve-run       Resolve active/named run path (use --run-id <id> --set-current to adopt safely)
   list-runs         List runs for a namespace
   prune             Prune older PASS runs keeping the newest N
@@ -1797,6 +1835,67 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 namespace,
             })
         }
+        "worktree-lifecycle" => {
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut action, mut run_id, mut token, mut head, mut branch, mut slug, mut reason) =
+                Default::default();
+            parse_flags!("WORKTREE_LIFECYCLE_FAIL"; str: {
+                "--repo-root" => repo_root,
+                "--namespace" => namespace,
+                "--action" => action,
+                "--run-id" => run_id,
+                "--expected-token" => token,
+                "--expected-head" => head,
+                "--expected-branch" => branch,
+                "--slug" => slug,
+                "--reason" => reason,
+            });
+            Ok(GuardSubcommand::WorktreeLifecycle {
+                repo_root,
+                namespace,
+                action,
+                run_id,
+                token,
+                head,
+                branch,
+                slug,
+                reason,
+            })
+        }
+        "verify-recovery" => {
+            let (mut repo_root, mut namespace) = (".".into(), "ship".into());
+            let (mut action, mut run_id, mut receipt_path, mut log_path, mut generation) =
+                Default::default();
+            parse_flags!("VERIFY_RECOVERY_FAIL"; str: {
+                "--repo-root" => repo_root,
+                "--namespace" => namespace,
+                "--action" => action,
+                "--run-id" => run_id,
+                "--receipt-path" => receipt_path,
+                "--log-path" => log_path,
+                "--generation" => generation,
+            });
+            if run_id.trim().is_empty() {
+                return Err(fail("VERIFY_RECOVERY_FAIL: explicit --run-id required", 1));
+            }
+            match action.as_str() {
+                "status" if generation.is_empty() => Ok(GuardSubcommand::VerifyClaimStatus {
+                    repo_root, namespace, run_id, receipt_path, log_path,
+                }),
+                "preview" | "recover" if crate::fs::is_hex64_lower(&generation)
+                    && !receipt_path.trim().is_empty() && !log_path.trim().is_empty() =>
+                {
+                    Ok(GuardSubcommand::VerifyClaimRecovery {
+                        repo_root, namespace, run_id, receipt_path, log_path, generation,
+                        preview: action == "preview",
+                    })
+                }
+                _ => Err(fail(
+                    "VERIFY_RECOVERY_FAIL: use --action status, or preview|recover with exact --generation, --receipt-path and --log-path",
+                    1,
+                )),
+            }
+        }
         "state-backup" => {
             let (mut repo_root, mut namespace) = (".".into(), "ship".into());
             let (mut run_id, mut action, mut archive_dir, mut manifest_sha256, mut quarantine_dir) =
@@ -1974,6 +2073,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut test_results_format = String::new();
             let mut test_results_file = String::new();
             let mut attempt_id = String::new();
+            let mut recoverable_prelaunch = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2028,6 +2128,9 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                     "--attempt-id" => {
                         attempt_id = take_val(rest, &mut i, "--attempt-id", iv, "VERIFY_RUN_FAIL")?;
                     }
+                    "--recoverable-prelaunch" if iv.is_none() => {
+                        recoverable_prelaunch = true;
+                    }
                     "--timeout-ms" => {
                         let raw = take_val(rest, &mut i, "--timeout-ms", iv, "VERIFY_RUN_FAIL")?;
                         let parsed = raw.trim().parse::<u64>().map_err(|_| {
@@ -2045,7 +2148,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                         timeout_ms = Some(parsed);
                     }
                     "-h" | "--help" if iv.is_none() => {
-                        return Err(fail("Usage: b3 guard verify-run [flags]", 0));
+                        return Err(fail("Usage: b3 guard verify-run [flags] [--recoverable-prelaunch] (Windows inline Parent only; no reuse/required/raw results)", 0));
                     }
                     other => {
                         return Err(fail(
@@ -2071,6 +2174,7 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 test_results_format,
                 test_results_file,
                 attempt_id,
+                recoverable_prelaunch,
             })
         }
         "verify-check" => {
@@ -2536,6 +2640,8 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
             let mut target_ref = String::new();
             let mut ignore_dirty_paths = String::new();
             let mut max_concurrency = 0i32;
+            let mut capacity_feasibility = false;
+            let mut max_passes = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, iv) = parse_opt(&rest[i]);
@@ -2558,8 +2664,21 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                             take_val(rest, &mut i, "--max-concurrency", iv, "INVENTORY_FAIL")?;
                         max_concurrency = parse_max_concurrency(&raw, "INVENTORY_FAIL")?;
                     }
+                    "--capacity-feasibility" if iv.is_none() => capacity_feasibility = true,
+                    "--max-passes" => {
+                        let raw = take_val(rest, &mut i, "--max-passes", iv, "INVENTORY_FAIL")?;
+                        let cap = raw
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|cap| *cap > 0)
+                            .ok_or_else(|| {
+                                fail("INVENTORY_FAIL: --max-passes must be a positive integer", 1)
+                            })?;
+                        max_passes = Some(cap);
+                    }
                     "-h" | "--help" if iv.is_none() => {
-                        return Err(fail("Usage: b3 guard review-inventory [flags]", 0));
+                        return Err(fail("Usage: b3 guard review-inventory [flags] [--capacity-feasibility [--max-passes <positive-integer>]]", 0));
                     }
                     other => {
                         return Err(fail(format!("INVENTORY_FAIL: unknown option '{other}'"), 1));
@@ -2567,13 +2686,29 @@ fn parse_guard(args: &[String]) -> Result<GuardSubcommand, B3Error> {
                 }
                 i += 1;
             }
-            Ok(GuardSubcommand::ReviewInventory {
-                repo_root,
-                base_sha,
-                target_ref,
-                ignore_dirty_paths,
-                max_concurrency,
-            })
+            if capacity_feasibility {
+                Ok(GuardSubcommand::ReviewInventoryFeasibility {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                    max_passes,
+                })
+            } else if max_passes.is_some() {
+                Err(fail(
+                    "INVENTORY_FAIL: --max-passes requires --capacity-feasibility",
+                    1,
+                ))
+            } else {
+                Ok(GuardSubcommand::ReviewInventory {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                })
+            }
         }
         "review-ledger" => {
             let mut repo_root = ".".to_string();

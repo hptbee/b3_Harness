@@ -1,6 +1,6 @@
 # Research Ship Resume & Status
 
-Reconcile [Research Ship](../research-ship.md) on resume/replan.
+First `worktree-lifecycle --namespace research-ship --action status`; `PREPARED`→BLOCKED.
 
 ## 1. Status
 

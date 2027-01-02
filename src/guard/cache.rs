@@ -1355,6 +1355,11 @@ pub fn run(
         else {
             return Err(fail("CONTEXT_ERROR: invalid cache_path", 1));
         };
+        let _owner_locks = super::paths::acquire_owner_publication_locks(
+            &repo_root,
+            &cache_full,
+            "CONTEXT_ERROR",
+        )?;
         check_run_write_target(&repo_root, &cache_full, RunWriteAccess::OwnerOnly)?;
         let scope_val = scope_id.trim();
         if !is_valid_context_scope_id(scope_val) {
@@ -1527,7 +1532,7 @@ mod tests {
     use super::{inspect_context_cache_with_maps, run as cache_run};
     use crate::fs::write_atomic_lf;
     use crate::guard::runs::{new_run, resolve_run};
-    use crate::guard::test_support::{git_ok, init_test_repo};
+    use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
     use crate::guard::verify::collect_tree_fingerprint_maps;
     use std::collections::HashMap;
     use std::fs;
@@ -1992,7 +1997,8 @@ mod tests {
         write_atomic_lf(&repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
 
         // 5. Cross-worktree check fails closed with worktree_mismatch.
-        let wt2 = repo.parent().unwrap().join("wt2-v27-cache");
+        let linked_root = TempDirGuard::new_non_git("v27-cache-linked");
+        let wt2 = linked_root.path.join("wt2");
         let wt2_s = wt2.to_string_lossy().to_string();
         git_ok(repo, &["worktree", "add", "-q", "-b", "wt2-branch", &wt2_s]);
         let (wt_out, wt_c) = cache_run(

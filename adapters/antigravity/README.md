@@ -100,25 +100,26 @@ b3 install product --product-root /path/to/your-product --host antigravity
 
 ## 4. Remote Agents (Linux Sandbox)
 
-During provisioning, run the [Linux source build](../README.md#build-from-source-on-linux-and-macos). In an air-gapped sandbox, stage a trusted native Linux binary and matching checkout before restricting access, then set `B3_VERSION`, `B3_HOME` and `PATH`. Use `--release-dir` only with a verified bundle for the native target.
+During provisioning, run the [Linux source build](../README.md#build-from-source-on-linux-and-macos). In an air-gapped sandbox, stage a trusted native Linux binary and matching checkout before restricting access, then set `B3_VERSION`, `B3_EXPECTED_COMMIT`, `B3_HOME` and `PATH`. Use `--release-dir` only with a verified bundle for the native target.
 
 From the product root in the same shell, attach the adapter. Use a writable `B3_STATE_DIR` outside the worktree. Apply this preflight to staged/offline binaries too; stop on any failure before product or global plugin installation. Keep the canonical checkout separate from the install destination; do not ignore mismatches or dirty source warnings.
 
 ```bash
 set -euo pipefail
 export B3_STATE_DIR="${B3_STATE_DIR:-$HOME/.b3/state}"
-[ "${B3_VERSION:-}" = "v2.9.8" ]
+[ "${B3_VERSION:-}" = "v2.9.10" ]
 : "${B3_HOME:?Set B3_HOME to the clean pinned canonical checkout}"
 repo_root=$(git -C "$B3_HOME" rev-parse --show-toplevel)
 [ "$(cd "$B3_HOME" && pwd -P)" = "$(cd "$repo_root" && pwd -P)" ]
 head=$(git -C "$B3_HOME" rev-parse HEAD)
-tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.8^{commit}")
+tag=$(git -C "$B3_HOME" rev-parse "refs/tags/v2.9.10^{commit}")
 source_status=$(git -C "$B3_HOME" status --porcelain --untracked-files=all --ignored)
 [ "$head" = "$tag" ]
-[ "$head" = "97b3ad1afb6527fdb4062861bf77936067d4a997" ]
+: "${B3_EXPECTED_COMMIT:?Set the independently verified full release commit from the official release/tag record}"
+[ "$head" = "$B3_EXPECTED_COMMIT" ]
 [ -z "$source_status" ]
 version=$(b3 --version)
-[ "$version" = "b3 2.9.8" ]
+[ "$version" = "b3 2.9.10" ]
 B3_SKIP_CONFIG_INIT=1 b3 install product --product-root . --b3-home "$B3_HOME" --host antigravity
 ```
 
@@ -145,7 +146,7 @@ Run this manual verification in two local repositories (`repo-a`, `repo-b`) that
 
 ### Remote Agent cloud smoke test
 
-1. Provision the Linux sandbox with the source build or staged Linux binary above. For v2.9.8, expect `b3 --version` to print `b3 2.9.8`.
+1. Provision the Linux sandbox with the source build or staged Linux binary above. For v2.9.10, expect `b3 --version` to print `b3 2.9.10`.
 2. Verify adapter state: `ls .agents/skills/b3-ship/SKILL.md` (for `b3 install product`) or `b3 install antigravity verify --b3-home "$B3_HOME"` (when `~/.gemini/config` is writable).
 3. Negative control: with an isolated `B3_STATE_DIR`, run `b3 config validate` and `b3 guard new-run --repo-root . --namespace ship --slug cloud-smoke`. Immediately run `b3 guard run-check --repo-root . --namespace ship --resume-packet`; expect RC1 with `RUN_CHECK_FAIL: missing plan file`. This empty run is not a resumable Ship session. Positive control: use a separate fresh isolated state directory for an actual small Ship session with a persisted plan and progress, then resume that same run (same state directory, repository, product and B3 identities); validate the packet and record actual results, or NOT_VERIFIED if host execution/state persistence is unavailable. Separately trigger `/b3-plan` to observe runtime discovery; it does not materialize the preceding empty Ship run. Record observed runtime results under `research/validation/`.
 

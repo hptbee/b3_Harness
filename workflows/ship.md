@@ -4,7 +4,7 @@
 Preflight → Plan → continuous Scope/Build/Verify/Review/Commit → Finalize
 ```
 
-Links: [impl](feature-implementation.md), [resume](references/ship-resume.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
+Links: [impl](feature-implementation.md), [dispatch](references/dispatch-naming.md), [routing](references/context-routing.md); `b3 guard`.
 
 ## Roots & hosts
 
@@ -19,13 +19,13 @@ Links: [impl](feature-implementation.md), [resume](references/ship-resume.md), [
 
 ## Input & Preflight
 
-1. `status [<run_id>|--all]`→`list-runs`/`run-check --include-worktrees` (0 edits); empty+no checkpoint→`BLOCKED`.
-2. `resume [<run_id>]` or bare `/b3-ship` (`run_status!=PASS`)→**Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
-3. `new-run`. Record `initial_dirty_paths`; discover checks once. Verify failure: run `run_base_sha` checks (`baseline_status: PASS|FAIL(...)|NOT_RUN(verify_green)`). Reuse/write [master-plan.md](references/ship-templates.md). `>=M`/`>=MEDIUM`: `planning` + `specification-engineering` + `simplest-correct`; read-only `b3-planner` preferred for material gaps. `XS`/`S`+`LOW` can skip spec/planner. [Clarify](references/clarification-gate.md); block dirty overlap/unauthorized ops/unasked breaking changes.
+1. Status/no work item: read-only `worktree-lifecycle --action status` + `list-runs`/`run-check --include-worktrees`; no allocate/adopt; empty→BLOCKED.
+2. [Lifecycle](../docs/configuration.md#worktree-reuse) first; same-branch unfinished/resume→**Scenario C** ([resume](references/ship-resume.md); verify before `--set-current`).
+3. Record `initial_dirty_paths`; discover checks 1x. Verify fail: check `run_base_sha` (`baseline_status: PASS|FAIL(...)|NOT_RUN(verify_green)`). Reuse/write [plan](references/ship-templates.md). `>=M`/`>=MEDIUM`: `planning` + `specification-engineering` + `simplest-correct`; prefer read-only `b3-planner` for material gaps. `XS`/`S`+`LOW` may skip spec/planner. [Clarify](references/clarification-gate.md); block dirty overlap/unauthorized ops/unasked breaking changes.
 
 ## Execution
 
-- **XS/S Low-Risk Fast Path:** Clear 1-task `XS`/`S`+`LOW`+`inline`, any `review.bugbot`, compatible model/effort, no §Scope.2 promotion, `final_review_required=false`. Skip optional clarification/routing/static-analysis; Scope→Build→Guard→Verify (`FULL` if needed) → 1 `b3-reviewer` (write [task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed) + Bugbot → Commit → Finalize.
+- **XS/S Low-Risk Fast Path:** Clear 1-task `XS`/`S`+`LOW`+`inline`, any `review.bugbot`, model/effort match, no §Scope.2 promotion, `final_review_required=false`. Skip optional clarify/routing/static-analysis; Scope→Build→Guard→Verify (`FULL` if needed) → [task ledger](../review-loop/spec.md#ledger-charge-accounting) preflight if needed → 1 `b3-reviewer` + Bugbot → Commit → Finalize.
 - **Init:** `progress.md` w/ `plan_id` (`run_base_sha`, else `INCOMPLETE`); `plan-check` (optional `XS`/`S`+`LOW`, [dispatch](references/dispatch-naming.md)); `task_base`=`HEAD`→**Scope**.
 
 ### Scope (Just-in-Time planning + Gate)
@@ -44,8 +44,8 @@ Even with plan: [debugging](../skills/engineering/debugging/SKILL.md) for regres
 
 ### Review (Guard → Reviewer → Fix) & Commit
 
-1. **Guard:** Reuse `diff-scope` or `review-inventory` for matching base/tree/scope/options. Else run `diff-scope --base-sha {task_base}`. Require `mechanical-check` (`--allowed-paths`, `--worker-bases`, `--protected-paths`, `--obsoletes`) + `symbol-check` (refactors). `exit 2` blocks; pass `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
-2. **Reviewer & Fix:** [Task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed; 1L `context_hint:`. `inline`+`XS`/`S`+`LOW` gets one fresh `b3-reviewer.md`; escalate confirmed blockers. Else use [review-loop](../review-loop/strategy.md). `off` skips all Bugbot work. Parent `auto`/`required`: [convergence §5](../review-loop/convergence.md#5-optional-bugbot-integration-dispatch--cross-stage-reuse). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
+1. **Guard:** Reuse guard per static-analysis §6 input proof; else review-inventory known L+/req ledger, diff-scope otherwise (--base-sha {task_base}). Require `mechanical-check` (`--allowed-paths`, `--worker-bases`, `--protected-paths`, `--obsoletes`) + `symbol-check` (refactors). `exit 2` blocks; pass `exit 0` `MECHANICAL_ADVISORY`/`SYMBOL_ADVISORY`+lint to Reviewer.
+2. **Reviewer & Fix:** [Task ledger](../review-loop/spec.md#ledger-charge-accounting) if needed: preflight; 1L `context_hint:`. `inline`+`XS`/`S`+`LOW` gets one fresh `b3-reviewer.md`; escalate confirmed blockers. Else use [review-loop](../review-loop/strategy.md). `off` skips all Bugbot work. Parent `auto`/`required`: [convergence §5](../review-loop/convergence.md#5-optional-bugbot-integration-dispatch--cross-stage-reuse). `SINGLE_AGENT_LIMIT` blocks `PASS` on `HIGH`/`CRITICAL`.
 3. **Commit:** commit verified, reviewed units at earliest safe opportunity (`ISOLATED_WRITES` when independent commits boost throughput; wait in shared WT while peer writers run via `output_ready`+`--verified-dirty-paths`; set `integrated` first in isolated WTs). Needs ACs, 0 blockers, & `precommit --require-verify-receipt ... --expected-cmd <cmd> --relevant-paths <csv>` (+ `--required-case` when set). Commit 1x (no `--no-verify`/amend/reset), record SHA+`completed`, collapse `T00N`, run `check-freshness`; parallel waves run post-integration verify+cross-unit review.
 
 ## Finalize & Outcomes

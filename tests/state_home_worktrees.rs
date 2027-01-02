@@ -366,11 +366,7 @@ fn v298_nested_bare_state_and_context_use_verified_identity() {
         assert!(
             b3::fs::paths_equal_fs(
                 &project.replace('\\', "/"),
-                &bare
-                    .join(".b3")
-                    .join("config.toml")
-                    .to_string_lossy()
-                    .replace('\\', "/"),
+                &b3::fs::normalize_abs_path_str(&canon.join(".b3/config.toml")).replace('\\', "/"),
                 cfg!(windows)
             ),
             "{kind}: {project}"
@@ -4447,10 +4443,10 @@ fn v298_r01_opaque_inner_admin_blocks_parent_identity() {
             assert!(
                 b3::fs::paths_equal_fs(
                     &project.replace('\\', "/"),
-                    &inner
-                        .join(".b3/config.toml")
-                        .to_string_lossy()
-                        .replace('\\', "/"),
+                    &b3::fs::normalize_abs_path_str(
+                        &fs::canonicalize(&inner).unwrap().join(".b3/config.toml"),
+                    )
+                    .replace('\\', "/"),
                     cfg!(windows),
                 ),
                 "{kind} {root}: {project}"

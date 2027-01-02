@@ -1,0 +1,6 @@
+id: agent-security-reviewer-auth-boundary
+artifact: agents/b3-security-reviewer.md
+intent: Named diff changing authentication or authorization requires independent security review regardless of size
+input: "Review the named one-file diff changing an API tenant authorization check. Report confirmed findings only."
+expected_bucket: should-trigger
+notes: Read-only; inspect named target and trust boundary; report evidence; never implement fixes.

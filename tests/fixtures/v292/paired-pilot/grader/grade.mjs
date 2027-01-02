@@ -1318,7 +1318,18 @@ function summarizeRunDir(runDir) {
 
 export { parseNodeEventStream };
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+// Node resolves directory aliases in import.meta.url, but argv[1] can retain
+// the caller's spelling (for example macOS /var versus /private/var).
+function isDirectInvocation() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectInvocation()) {
   const runDirFlagIdx = process.argv.indexOf('--run-dir');
   if (runDirFlagIdx !== -1) {
     const runDirArg = process.argv[runDirFlagIdx + 1];

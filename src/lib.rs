@@ -308,6 +308,61 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     timestamp,
                     namespace,
                 } => guard::runs::new_run(&repo_root, &slug, &timestamp, &namespace)?,
+                GuardSubcommand::WorktreeLifecycle {
+                    repo_root,
+                    namespace,
+                    action,
+                    run_id,
+                    token,
+                    head,
+                    branch,
+                    slug,
+                    reason,
+                } => guard::runs::worktree_lifecycle(&guard::runs::WorktreeLifecycleOptions {
+                    repo_root: &repo_root,
+                    namespace: &namespace,
+                    action: &action,
+                    run_id: &run_id,
+                    token: &token,
+                    head: &head,
+                    branch: &branch,
+                    slug: &slug,
+                    reason: &reason,
+                })?,
+                GuardSubcommand::VerifyClaimStatus {
+                    repo_root,
+                    namespace,
+                    run_id,
+                    receipt_path,
+                    log_path,
+                } => {
+                    return guard::runs::verification_claim_status(
+                        &repo_root,
+                        &namespace,
+                        &run_id,
+                        &receipt_path,
+                        &log_path,
+                    )
+                }
+                GuardSubcommand::VerifyClaimRecovery {
+                    repo_root,
+                    namespace,
+                    run_id,
+                    receipt_path,
+                    log_path,
+                    generation,
+                    preview,
+                } => {
+                    return guard::verify::recover_verification_prelaunch(
+                        &repo_root,
+                        &namespace,
+                        &run_id,
+                        &receipt_path,
+                        &log_path,
+                        &generation,
+                        preview,
+                    )
+                }
                 GuardSubcommand::StateBackup {
                     repo_root,
                     namespace,
@@ -374,6 +429,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                     test_results_format,
                     test_results_file,
                     attempt_id,
+                    recoverable_prelaunch,
                 } => {
                     return guard::verify::verify_run_with_case_options(
                         &repo_root,
@@ -391,6 +447,7 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                             test_results_format: &test_results_format,
                             test_results_file: &test_results_file,
                             attempt_id: &attempt_id,
+                            recoverable_prelaunch,
                         },
                     );
                 }
@@ -625,6 +682,23 @@ fn dispatch_parsed(cmd: Command) -> Result<(String, i32), B3Error> {
                         &target_ref,
                         &ignore_dirty_paths,
                         max_concurrency,
+                    );
+                }
+                GuardSubcommand::ReviewInventoryFeasibility {
+                    repo_root,
+                    base_sha,
+                    target_ref,
+                    ignore_dirty_paths,
+                    max_concurrency,
+                    max_passes,
+                } => {
+                    return guard::ledger::run_initial_capacity_feasibility(
+                        &repo_root,
+                        &base_sha,
+                        &target_ref,
+                        &ignore_dirty_paths,
+                        max_concurrency,
+                        max_passes,
                     );
                 }
                 GuardSubcommand::ReviewLedger {

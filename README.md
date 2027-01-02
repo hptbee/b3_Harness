@@ -69,8 +69,8 @@ Evidence over opinion. Progressive disclosure. Small composable skills. Research
 
 Full per-host setup, coexistence guards, native binary distribution, and manual smoke checklists live in [`adapters/README.md`](adapters/README.md) (`adapters/{cursor,codex,claude,antigravity}/README.md`).
 
-- **Windows x64** — [v2.9.8](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.8) ships a native binary and `SHA256SUMS.txt`. Run `.\scripts\bootstrap-b3.ps1 -Version v2.9.8` from the matching checkout.
-- **Linux and macOS** — [build from the pinned source](adapters/README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`. This release has no prebuilt assets for these platforms.
+- **Windows x64** — [v2.9.10 release](https://github.com/hptbee/b3_Harness/releases/tag/v2.9.10): when the native binary and `SHA256SUMS.txt` are available, run `.\scripts\bootstrap-b3.ps1 -Version v2.9.10` from the matching checkout.
+- **Linux and macOS** — [build from the pinned source](adapters/README.md#build-from-source-on-linux-and-macos) with `cargo build --release --locked`. Use a matching verified release asset when available; otherwise use the pinned source build.
 - **Before activation** — pair the binary with the matching `B3_HOME` checkout. See [release availability](adapters/README.md#release-availability) for setup and the [roadmap](docs/roadmap.md) for work in progress.
 - **Native subcommands** include `b3 config <show|get|set|validate|init>`, `b3 guard <cmd>`, `b3 hook <run|install|uninstall|verify|status>`, `b3 pr <cmd>`, `b3 sync --host <host>`, `b3 install <product|cursor|antigravity|global>` and `b3 context <measure|resolve>`. Install Git for repository operations and authenticate `gh` for GitHub PR operations.
 - **Machine-global install (Cursor & Antigravity):**

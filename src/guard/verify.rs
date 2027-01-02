@@ -6234,6 +6234,7 @@ pub struct VerifyCaseOptions<'a> {
     pub test_results_format: &'a str,
     pub test_results_file: &'a str,
     pub attempt_id: &'a str,
+    pub recoverable_prelaunch: bool,
 }
 
 /// Executes `verify_cmd` with optional receipt reuse, explicit timeout, and required-case proof.
@@ -7096,6 +7097,8 @@ fn verify_execution_claim_key(
     Ok(hasher.finalize_hex())
 }
 
+mod recovery;
+
 const ACTIVE_CLAIM_PREFIX: &str = ".verify-active-";
 const DESTINATION_CLAIM_PREFIX: &str = ".verify-dest-";
 
@@ -7104,7 +7107,30 @@ pub(crate) fn is_verification_claim_filename(name: &str) -> bool {
     lower.starts_with(ACTIVE_CLAIM_PREFIX) || lower.starts_with(DESTINATION_CLAIM_PREFIX)
 }
 
+/// Parse the same exact lowercase claim names used by native admission.
+fn verification_claim_filename_parts(name: &str) -> Option<(&'static str, &str, Option<&str>)> {
+    let (kind, key) = if let Some(s) = name.strip_prefix(ACTIVE_CLAIM_PREFIX) {
+        ("execution", s)
+    } else {
+        ("destination", name.strip_prefix(DESTINATION_CLAIM_PREFIX)?)
+    };
+    let key = key.strip_suffix(".lock")?;
+    if is_hex64_lower(key) {
+        return Some((kind, key, None));
+    }
+    if kind == "destination" {
+        let (path, attempt) = key.split_once('-')?;
+        if is_hex64_lower(path) && is_hex64_lower(attempt) {
+            return Some((kind, path, Some(attempt)));
+        }
+    }
+    None
+}
+
 fn verification_claim_owner(s: &str) -> Option<Option<&str>> {
+    if let Some(c) = recovery::Cohort::parse(s) {
+        return Some(Some(c.root));
+    }
     let (token, owner) = if let Some((token, owner)) = s.split_once("\nroot=") {
         if !super::paths::is_safe_abs_worker_root(owner) {
             return None;
@@ -7135,18 +7161,18 @@ fn valid_active_claim_token(s: &str) -> bool {
 pub(crate) fn active_verification_claims(run_dir: &Path) -> Result<Vec<(String, String)>, B3Error> {
     Ok(read_verification_claims(run_dir)?
         .into_iter()
-        .map(|(name, digest, _)| (name, digest))
+        .map(|(name, digest, _, _)| (name, digest))
         .collect())
 }
 
 pub(crate) fn active_verification_roots(run_dir: &Path) -> Result<Vec<Option<String>>, B3Error> {
     Ok(read_verification_claims(run_dir)?
         .into_iter()
-        .map(|(_, _, root)| root)
+        .map(|(_, _, root, _)| root)
         .collect())
 }
 
-type VerificationClaim = (String, String, Option<String>);
+type VerificationClaim = (String, String, Option<String>, Option<(String, String)>);
 
 fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3Error> {
     const MAX_CLAIMS: usize = 4096;
@@ -7173,24 +7199,10 @@ fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3
         let entry = entry.map_err(|_| invalid())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let lower_name = name.to_ascii_lowercase();
-        let prefix = if lower_name.starts_with(ACTIVE_CLAIM_PREFIX) {
-            ACTIVE_CLAIM_PREFIX
-        } else if lower_name.starts_with(DESTINATION_CLAIM_PREFIX) {
-            DESTINATION_CLAIM_PREFIX
-        } else {
+        if !is_verification_claim_filename(&name) {
             continue;
-        };
-        name.strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(".lock"))
-            .filter(|s| {
-                is_hex64_lower(s)
-                    || (prefix == DESTINATION_CLAIM_PREFIX
-                        && s.split_once('-').is_some_and(|(path, attempt)| {
-                            is_hex64_lower(path) && is_hex64_lower(attempt)
-                        }))
-            })
-            .ok_or_else(invalid)?;
+        }
+        verification_claim_filename_parts(&name).ok_or_else(invalid)?;
         if claims.len() >= MAX_CLAIMS {
             return Err(fail(
                 "RUN_CHECK_FAIL: active verification claim limit exceeded",
@@ -7204,16 +7216,141 @@ fn read_verification_claims(run_dir: &Path) -> Result<Vec<VerificationClaim>, B3
         let token = crate::fs::read_small_nonlink_file(&path)
             .filter(|s| valid_active_claim_token(s))
             .ok_or_else(invalid)?;
+        let logical_keys = if let Some(cohort) = recovery::Cohort::parse(&token) {
+            if !cohort.valid_name(&name) {
+                return Err(invalid());
+            }
+            Some(cohort.logical_keys(run_dir).ok_or_else(invalid)?)
+        } else {
+            None
+        };
         claims.push((
             name.to_string(),
             crate::fs::sha256_bytes_hex(token.as_bytes()),
             verification_claim_owner(&token)
                 .ok_or_else(invalid)?
                 .map(str::to_owned),
+            logical_keys,
         ));
     }
     claims.sort_unstable();
     Ok(claims)
+}
+
+/// A read-only diagnostic. An intact token proves reservation bytes, not
+/// process identity, liveness, termination, or authority to reclaim it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerificationClaimObservation {
+    pub(crate) kind: &'static str,
+    pub(crate) identity: String,
+    pub(crate) key: Option<String>,
+    pub(crate) attempt_key: Option<String>,
+    pub(crate) digest: Option<String>,
+    pub(crate) root: Option<String>,
+    pub(crate) reason: &'static str,
+    pub(crate) recorded_destinations: Option<(String, String)>,
+}
+
+pub(crate) fn observe_verification_claims(
+    run_dir: &Path,
+) -> Result<Vec<VerificationClaimObservation>, B3Error> {
+    const MAX_CLAIMS: usize = 4096;
+    if !is_safe_existing_nonlink_dir(run_dir) {
+        return Err(fail("VERIFY_RECOVERY_FAIL: unsafe claim directory", 2));
+    }
+    let entries = std::fs::read_dir(run_dir)
+        .map_err(|_| fail("VERIFY_RECOVERY_FAIL: cannot inspect claim directory", 2))?;
+    let mut observations = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|_| fail("VERIFY_RECOVERY_FAIL: unreadable claim directory entry", 2))?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        if !is_verification_claim_filename(&name) {
+            continue;
+        }
+        if observations.len() >= MAX_CLAIMS {
+            return Err(fail(
+                "VERIFY_RECOVERY_FAIL: claim observation limit exceeded",
+                2,
+            ));
+        }
+        let kind = if name.to_ascii_lowercase().starts_with(ACTIVE_CLAIM_PREFIX) {
+            "execution"
+        } else {
+            "destination"
+        };
+        let mut row = VerificationClaimObservation {
+            kind,
+            identity: format!(
+                "INVALID_NAME_SHA256:{}",
+                sha256_bytes_hex(raw_name.as_encoded_bytes())
+            ),
+            key: None,
+            attempt_key: None,
+            digest: None,
+            root: None,
+            reason: "MALFORMED_FILENAME",
+            recorded_destinations: None,
+        };
+        if let Some((_, key, attempt_key)) = verification_claim_filename_parts(&name) {
+            row.identity = name.to_string();
+            row.key = Some(key.to_owned());
+            row.attempt_key = attempt_key.map(str::to_owned);
+            row.reason = "UNSAFE_OR_MALFORMED_TOKEN";
+            let path = entry.path();
+            if !crate::fs::has_reparse_in_path_steps(run_dir, &path) {
+                if let Some(token) = crate::fs::read_small_nonlink_file(&path) {
+                    if let Some(owner) = verification_claim_owner(&token).filter(|_| {
+                        recovery::Cohort::parse(&token).map_or(true, |c| c.valid_name(&name))
+                    }) {
+                        row.digest = Some(sha256_bytes_hex(token.as_bytes()));
+                        row.root = owner.map(str::to_owned);
+                        row.reason = "QUIESCENCE_UNPROVEN";
+                        if let Some(c) = recovery::Cohort::parse(&token) {
+                            if row.kind == "execution" && c.logical_keys(run_dir).is_some() {
+                                row.recorded_destinations =
+                                    Some((c.receipt_path.to_owned(), c.log_path.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        observations.push(row);
+    }
+    observations.sort_unstable_by(|a, b| a.identity.cmp(&b.identity));
+    Ok(observations)
+}
+
+/// Match only explicit contained receipt/log destinations, using the exact
+/// native reservation identity. No artifact is opened or created.
+pub(crate) fn observation_destination_key(
+    repo_root: &Path,
+    run_dir: &Path,
+    path: &str,
+    purpose: ArtifactPurpose,
+) -> Result<Option<(String, String)>, B3Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || {
+        fail(
+            "VERIFY_RECOVERY_FAIL: invalid destination for selected run",
+            1,
+        )
+    };
+    let (full, _) = resolve_artifact_path(repo_root, path, purpose).ok_or_else(invalid)?;
+    let case_ins = cfg!(any(windows, target_os = "macos"))
+        || crate::git::test_repo_case_insensitive(repo_root);
+    if !is_strict_descendant(&full, run_dir, case_ins) {
+        return Err(invalid());
+    }
+    let display = super::paths::canonical_display_path(&full).replace('\\', "/");
+    Ok(Some((
+        sha256_bytes_hex(display.to_lowercase().as_bytes()),
+        display,
+    )))
 }
 
 /// A fail-closed, per-run execution claim, held through terminal receipt
@@ -7225,6 +7362,11 @@ struct VerifyExecutionClaim {
 }
 
 impl VerifyExecutionClaim {
+    fn is_current(&self) -> bool {
+        !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
+            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
+    }
+
     fn acquire(run_dir: &Path, key: &str, root: &Path) -> Result<Self, B3Error> {
         Self::acquire_with_prefix(run_dir, ACTIVE_CLAIM_PREFIX, key, Some(root))
     }
@@ -7304,7 +7446,16 @@ impl VerifyExecutionClaim {
         let base_name = format!("{DESTINATION_CLAIM_PREFIX}{destination_key}");
         let bare_name = format!("{base_name}.lock");
         let attempt_prefix = format!("{base_name}-");
-        for (name, _) in active_verification_claims(run_dir)? {
+        for (name, _, _, logical) in read_verification_claims(run_dir)? {
+            if logical
+                .as_ref()
+                .is_some_and(|(r, l)| r == &destination_key || l == &destination_key)
+            {
+                return Err(fail(
+                    "VERIFY_RUNNING: artifact destination reserved by recoverable cohort",
+                    2,
+                ));
+            }
             if (name == bare_name || name.starts_with(&attempt_prefix))
                 && !superseded_keys.contains(&name)
             {
@@ -7410,12 +7561,84 @@ impl VerifyExecutionClaim {
 
 impl Drop for VerifyExecutionClaim {
     fn drop(&mut self) {
-        if !crate::fs::has_reparse_in_path_steps(&self.path, &self.path)
-            && crate::fs::read_small_nonlink_file(&self.path).as_deref() == Some(&self.token)
-        {
+        if self.is_current() {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Native narrowly bounded recovery of a V3 interrupted verification before
+/// any writer was admitted. Preview and mutation share the same validation.
+pub fn recover_verification_prelaunch(
+    repo_root: &str,
+    namespace: &str,
+    run_id: &str,
+    receipt: &str,
+    log: &str,
+    generation: &str,
+    preview: bool,
+) -> Result<(String, i32), B3Error> {
+    recovery::recover(
+        &normalize_repo_root(repo_root)?,
+        namespace,
+        run_id,
+        receipt,
+        log,
+        generation,
+        preview,
+    )
+}
+
+#[cfg(all(test, windows))]
+fn recovery_test_prelaunch_barrier() {
+    // Only the dedicated subprocess fixture sets this thread-local hook.
+    RECOVERY_TEST_BARRIER.with(|hook| {
+        if let Some(f) = hook.borrow_mut().take() {
+            f();
+        }
+    });
+}
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static RECOVERY_TEST_BARRIER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static RECOVERY_TEST_RELEASE_BARRIER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, windows))]
+fn recovery_test_release_barrier() {
+    RECOVERY_TEST_RELEASE_BARRIER.with(|hook| {
+        if let Some(f) = hook.borrow_mut().take() {
+            f();
+        }
+    });
+}
+
+/// Recheck the exact reservation cohort acquired at admission, not merely the
+/// current run or attempt identity. Call under the namespace mutation lock
+/// before managed artifact mutation; no claim replacement or recovery occurs.
+fn validate_verify_reservations(
+    managed: bool,
+    coordinated: bool,
+    destinations: Option<&(VerifyExecutionClaim, VerifyExecutionClaim)>,
+    execution: Option<&VerifyExecutionClaim>,
+) -> Result<(), B3Error> {
+    let valid = match (managed, destinations) {
+        (false, None) => !coordinated && execution.is_none(),
+        (true, Some((receipt, log))) => {
+            coordinated == execution.is_some()
+                && receipt.is_current()
+                && log.is_current()
+                && execution.map_or(true, VerifyExecutionClaim::is_current)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(fail(
+            "VERIFY_RUN_FAIL: exact verification reservation set changed or is unavailable",
+            1,
+        ));
+    }
+    Ok(())
 }
 
 fn is_strict_descendant(cand: &Path, base: &Path, case_ins: bool) -> bool {
@@ -8088,59 +8311,109 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     // Auto-reuse additionally reserves the execution identity before scanning
     // completed evidence. A distinct command/tree may still execute in parallel
     // when its destinations are distinct, but cannot replace an active writer.
-    let (_destination_claims, _execution_claim, coordinated_key) =
-        if let Some(run_dir) = receipt_run.as_deref() {
-            let key = if reuse_from.trim() == "auto" {
-                let snapshot = get_tree_fingerprint_snapshot(
-                    &repo_root,
-                    &rel_arr,
-                    &ignored,
-                    "",
-                    true,
-                    read_ign_cfg,
-                )?;
-                Some(verify_execution_claim_key(
-                    &repo_root,
-                    &snapshot,
-                    verify_cmd,
-                    &eff_scope,
-                    &ignored,
-                    eff_timeout_ms,
-                    &parsed_required_cases,
-                    &case_opts,
-                )?)
-            } else {
-                None
-            };
-            let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?
-                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no validated namespace lock", 1))?;
-            // Serialize admission with dispatch, replacement, adoption and
-            // prune in the existing repo→namespace lock order. The actual
-            // command and terminal publication hold no repository lock.
-            let (_repo_lock, _ns_lock) =
-                super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
-            recheck_write_targets()?;
-            let state_root = ns_dir
-                .parent()
-                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no state root", 1))?;
-            let ns = ns_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no namespace identity", 1))?;
-            let wt_root = super::paths::checked_wt_root(&repo_root)?;
-            super::runs::ensure_worktree_not_reserved_by_active_dispatch(
-                state_root,
-                &wt_root,
-                Some((ns, &dest_run_id)),
-                matches!(&write_lease, super::paths::VerifyWriteLease::Worker { .. }),
-                false,
-                "VERIFY_RUN_FAIL",
+    if case_opts.recoverable_prelaunch
+        && (!cfg!(windows)
+            || !matches!(
+                &write_lease,
+                super::paths::VerifyWriteLease::Parent {
+                    bound_attempt: None,
+                    ..
+                }
+            )
+            || receipt_run.is_none()
+            || has_reuse
+            || !parsed_required_cases.is_empty())
+    {
+        return Err(fail(
+            "VERIFY_RECOVERY_FAIL: recoverable-prelaunch requires Windows inline Parent, run-local destinations, no reuse or required/raw results",
+            2,
+        ));
+    }
+    // Declared before member claim guards: custody survives their cleanup.
+    #[cfg(windows)]
+    let mut recoverable_group = None;
+    let (destination_claims, execution_claim, coordinated_key) = if let Some(run_dir) =
+        receipt_run.as_deref()
+    {
+        let invocation = if reuse_from.trim() == "auto" || case_opts.recoverable_prelaunch {
+            let snapshot = get_tree_fingerprint_snapshot(
+                &repo_root,
+                &rel_arr,
+                &ignored,
+                "",
+                true,
+                read_ign_cfg,
             )?;
-            let execution_claim = key
-                .as_ref()
-                .map(|key| VerifyExecutionClaim::acquire(run_dir, key, &wt_root))
-                .transpose()?;
-            let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+            Some(verify_execution_claim_key(
+                &repo_root,
+                &snapshot,
+                verify_cmd,
+                &eff_scope,
+                &ignored,
+                eff_timeout_ms,
+                &parsed_required_cases,
+                &case_opts,
+            )?)
+        } else {
+            None
+        };
+        let key = if reuse_from.trim() == "auto" {
+            invocation.clone()
+        } else {
+            None
+        };
+        let ns_dir = verify_run_lock_dir(&repo_root, &full_receipt)?
+            .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no validated namespace lock", 1))?;
+        // Serialize admission with dispatch, replacement, adoption and
+        // prune in the existing repo→namespace lock order. The actual
+        // command and terminal publication hold no repository lock.
+        let (_repo_lock, _ns_lock) =
+            super::runs::acquire_repo_and_ns_locks(&ns_dir, "VERIFY_RUN_FAIL")?;
+        recheck_write_targets()?;
+        let state_root = ns_dir
+            .parent()
+            .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no state root", 1))?;
+        let ns = ns_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| fail("VERIFY_RUN_FAIL: run has no namespace identity", 1))?;
+        let wt_root = super::paths::checked_wt_root(&repo_root)?;
+        super::runs::ensure_worktree_not_reserved_by_active_dispatch(
+            state_root,
+            &wt_root,
+            Some((ns, &dest_run_id)),
+            matches!(&write_lease, super::paths::VerifyWriteLease::Worker { .. }),
+            false,
+            "VERIFY_RUN_FAIL",
+        )?;
+        #[cfg(windows)]
+        if case_opts.recoverable_prelaunch {
+            recoverable_group = Some(recovery::Guard::create(
+                run_dir,
+                &wt_root,
+                &full_receipt,
+                &full_log,
+                &eff_task_id,
+                invocation
+                    .as_deref()
+                    .ok_or_else(|| fail("VERIFY_RECOVERY_FAIL: missing invocation identity", 2))?,
+            )?);
+        }
+        let execution_claim = key
+            .as_ref()
+            .map(|key| VerifyExecutionClaim::acquire(run_dir, key, &wt_root))
+            .transpose()?;
+        let lease_case_ins = cfg!(any(windows, target_os = "macos")) || repo_case_ins;
+        #[cfg(windows)]
+        let recoverable_members = recoverable_group
+            .as_ref()
+            .map(|group| group.acquire_members(run_dir))
+            .transpose()?;
+        #[cfg(not(windows))]
+        let recoverable_members: Option<(VerifyExecutionClaim, VerifyExecutionClaim)> = None;
+        let (receipt_claim, log_claim) = if let Some(members) = recoverable_members {
+            members
+        } else {
             let receipt_claim = VerifyExecutionClaim::acquire_destination_for_root(
                 run_dir,
                 &full_receipt,
@@ -8155,10 +8428,40 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                 lease_case_ins,
                 Some(&wt_root),
             )?;
-            (Some((receipt_claim, log_claim)), execution_claim, key)
-        } else {
-            (None, None, None)
+            (receipt_claim, log_claim)
         };
+        (Some((receipt_claim, log_claim)), execution_claim, key)
+    } else {
+        (None, None, None)
+    };
+    // No managed artifact mutation or command execution can occur before
+    // this durable transition. Process death before it is recoverable;
+    // anything after it remains fail-closed without descendant proof.
+    #[cfg(windows)]
+    if let Some(group) = &recoverable_group {
+        #[cfg(test)]
+        recovery_test_prelaunch_barrier();
+        let _ns_lock = acquire_verify_mutation_lock()?;
+        recheck_write_targets()?;
+        group.arm()?;
+    }
+    let coordinated = coordinated_key.is_some();
+    let recheck_reservations = || {
+        #[cfg(windows)]
+        if let Some(group) = &recoverable_group {
+            group.validate_armed()?;
+        }
+        validate_verify_reservations(
+            receipt_run.is_some(),
+            coordinated,
+            destination_claims.as_ref(),
+            execution_claim.as_ref(),
+        )
+    };
+    let recheck_reserved_write_targets = || -> Result<bool, B3Error> {
+        recheck_reservations()?;
+        recheck_write_targets()
+    };
 
     // An explicit raw results destination requires fresh execution and
     // the existing path validation/lock below. A completed receipt cannot
@@ -8449,7 +8752,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             };
                             if same_run {
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
-                                recheck_write_targets()?;
+                                recheck_reserved_write_targets()?;
                                 let mut cand_log_file =
                                     match super::paths::open_nonlink_file_unbounded(
                                         &cand_log_full,
@@ -8488,7 +8791,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                                 // source log inside the destination run so `b3 guard prune` of
                                 // the source run never leaves the destination receipt broken.
                                 reuse_ns_lock = acquire_verify_mutation_lock()?;
-                                recheck_write_targets()?;
+                                recheck_reserved_write_targets()?;
                                 check_case_collision(&full_receipt, "receipt")?;
                                 let pre_own = check_dest_receipt_task_id(
                                     &full_receipt,
@@ -8752,11 +9055,15 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                             }
                             check_case_collision(&full_receipt, "receipt")?;
                             check_dest_receipt_task_id(&full_receipt, &eff_task_id, &receipt_rel)?;
+                            recheck_reservations()?;
                             write_atomic_lf(&full_receipt, &receipt_body)?;
                             Ok(())
                         })();
                         if let Err(e) = publish_res {
-                            if wrote_cross_run_log && !cross_run_log_existed {
+                            if wrote_cross_run_log
+                                && !cross_run_log_existed
+                                && recheck_reservations().is_ok()
+                            {
                                 rollback_created_log_if_safe(
                                     &full_log,
                                     &full_receipt,
@@ -8767,7 +9074,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                         }
                         drop(reuse_ns_lock);
                     } else {
-                        recheck_write_targets()?;
+                        let _ns_lock = acquire_verify_mutation_lock()?;
+                        recheck_reserved_write_targets()?;
                     }
                     let short_tree = &kv["tree_hash"][..12];
                     return Ok((
@@ -8801,7 +9109,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
 
     let (enforce_dest_owner, pre_existing_own_receipt) = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        let has_registered_tasks_pre = recheck_write_targets()?;
+        let has_registered_tasks_pre = recheck_reserved_write_targets()?;
         // Reject case-insensitive filename collisions (e.g. existing `t1.verify` vs target `T1.verify`)
         // before deleting or writing so sibling case-variant task proofs/logs are never destroyed.
         check_case_collision(&full_receipt, "receipt")?;
@@ -8912,6 +9220,8 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     let err_cb_sink = Arc::clone(&err_sink);
 
     if let Some(ref p) = explicit_results_path {
+        let _ns_lock = acquire_verify_mutation_lock()?;
+        recheck_reserved_write_targets()?;
         // Invalidate any pre-existing results file before execution so stale/static files cannot
         // be replayed as proof of the current run.
         match std::fs::symlink_metadata(p) {
@@ -9228,7 +9538,7 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
     }
     let log_disp = {
         let _ns_lock = acquire_verify_mutation_lock()?;
-        let has_registered_tasks_now = recheck_write_targets()?;
+        let has_registered_tasks_now = recheck_reserved_write_targets()?;
 
         // Recheck receipt case collision and ownership before writing the sibling log so a rejected
         // destination receipt never clobbers its log file.
@@ -9364,11 +9674,12 @@ fn verify_run_with_options_with_cfg_reader_and_cases(
                     )?;
                 }
             }
+            recheck_reservations()?;
             write_atomic_lf(&full_receipt, &receipt_body)?;
             Ok(())
         })();
         if let Err(e) = publish_res {
-            if wrote_fresh_log && !log_existed_now {
+            if wrote_fresh_log && !log_existed_now && recheck_reservations().is_ok() {
                 rollback_created_log_if_safe(
                     &full_log,
                     &full_receipt,
@@ -10953,6 +11264,703 @@ mod tests {
         drop(owner);
         assert!(active_verification_claims(&tmp).unwrap().is_empty());
         let _next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+    }
+
+    #[test]
+    fn v2910_f11_f13_exact_reservation_cohort_rejects_changed_members() {
+        use super::{validate_verify_reservations, VerifyExecutionClaim};
+        use crate::guard::test_support::TempDirGuard;
+
+        let tmp = TempDirGuard::new("verify-exact-reservation-cohort");
+        let receipt = tmp.join("T001.verify");
+        let log = tmp.join("T001.log");
+        let destinations = (
+            VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap(),
+            VerifyExecutionClaim::acquire_destination(&tmp, &log, None, false).unwrap(),
+        );
+        let execution_key = "a".repeat(64);
+        let execution = VerifyExecutionClaim::acquire_with_prefix(
+            &tmp,
+            super::ACTIVE_CLAIM_PREFIX,
+            &execution_key,
+            None,
+        )
+        .unwrap();
+        let validate =
+            |execution| validate_verify_reservations(true, true, Some(&destinations), execution);
+        let reject = |result: Result<(), crate::error::B3Error>| {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err
+                .message
+                .contains("exact verification reservation set changed"));
+        };
+
+        assert!(validate_verify_reservations(false, false, None, None).is_ok());
+        assert!(validate_verify_reservations(true, false, Some(&destinations), None).is_ok());
+        assert!(validate(Some(&execution)).is_ok());
+        reject(validate(None));
+        reject(validate_verify_reservations(true, false, None, None));
+        reject(validate_verify_reservations(
+            false,
+            false,
+            Some(&destinations),
+            None,
+        ));
+        reject(validate_verify_reservations(
+            true,
+            false,
+            Some(&destinations),
+            Some(&execution),
+        ));
+
+        // A valid token in the wrong reserved path is insufficient. Losing
+        // any member fences the whole cohort, even when the other two survive.
+        for (claim, different) in [
+            (&destinations.0, &destinations.1.token),
+            (&destinations.1, &execution.token),
+            (&execution, &destinations.0.token),
+        ] {
+            std::fs::remove_file(&claim.path).unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, different).unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, "malformed").unwrap();
+            reject(validate(Some(&execution)));
+            std::fs::write(&claim.path, &claim.token).unwrap();
+            assert!(validate(Some(&execution)).is_ok());
+        }
+
+        // This simulates a later writer in a disposable fixture, not a native
+        // recovery operation. Dropping the old reservation must not remove it.
+        std::fs::remove_file(&destinations.0.path).unwrap();
+        let next = VerifyExecutionClaim::acquire_destination(&tmp, &receipt, None, false).unwrap();
+        reject(validate(Some(&execution)));
+        drop(destinations);
+        assert!(next.is_current());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2910_f10_prelaunch_native_process_recovery() {
+        use crate::guard::{
+            paths,
+            test_support::{git_ok, init_test_repo},
+        };
+        use std::{
+            fs,
+            path::Path,
+            process::{Child, Command},
+            time::{Duration, Instant},
+        };
+
+        const TEST: &str = "guard::verify::tests::v2910_f10_prelaunch_native_process_recovery";
+        const CMD: &str =
+            "Set-Content -LiteralPath '.b3/spawned' 'ran'; Write-Output ('x' * 20000)";
+        const ENV: &str = "B3_INTERNAL_PRELAUNCH_TEST_ROOT";
+        const POST_CMD: &str = "Set-Content -LiteralPath '.b3/armed-child' 'ran'; Start-Sleep -Seconds 10; Write-Output owned-child";
+        // Run the actual verifier in a separate test process. The only test
+        // hook is a thread-local barrier immediately before the real arm.
+        // No claim file is fabricated or forcibly replaced by the fixture.
+        if let Some(root) = std::env::var_os(ENV) {
+            let root = root.to_string_lossy();
+            let receipt = std::env::var("B3_INTERNAL_PRELAUNCH_TEST_RECEIPT").unwrap();
+            let log = format!("{receipt}.log");
+            if std::env::var_os("B3_INTERNAL_PRELAUNCH_TEST_POSTLAUNCH").is_some() {
+                super::verify_run_with_case_options(
+                    &root,
+                    POST_CMD,
+                    &receipt,
+                    "T002",
+                    "full",
+                    "",
+                    "",
+                    &log,
+                    "",
+                    Some(30000),
+                    super::VerifyCaseOptions {
+                        recoverable_prelaunch: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                panic!("fixture verifier must be interrupted during owned child execution");
+            }
+            if let Ok(generation) = std::env::var("B3_INTERNAL_PRELAUNCH_TEST_RECOVERY") {
+                let run_id = std::env::var("B3_INTERNAL_PRELAUNCH_TEST_RUN").unwrap();
+                let barrier = Path::new(root.as_ref()).join(".b3/recovery-ready");
+                super::RECOVERY_TEST_RELEASE_BARRIER.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        fs::write(barrier, b"ready").unwrap();
+                        loop {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }));
+                });
+                super::recover_verification_prelaunch(
+                    &root,
+                    "ship",
+                    &run_id,
+                    &receipt,
+                    &log,
+                    &generation,
+                    false,
+                )
+                .unwrap();
+                panic!("fixture recovery must be interrupted after first member release");
+            }
+            let barrier = Path::new(root.as_ref()).join(".b3/prelaunch-ready");
+            super::RECOVERY_TEST_BARRIER.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    fs::write(barrier, b"ready").unwrap();
+                    loop {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }));
+            });
+            super::verify_run_with_case_options(
+                &root,
+                CMD,
+                &receipt,
+                "T001",
+                "full",
+                "",
+                "",
+                &log,
+                "",
+                None,
+                super::VerifyCaseOptions {
+                    recoverable_prelaunch: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            panic!("the fixture supervisor must be interrupted at its prelaunch barrier");
+        }
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let (tmp, _state) = init_test_repo("native-prelaunch-recovery");
+        fs::create_dir_all(tmp.join(".b3")).unwrap();
+        fs::write(
+            tmp.join(".gitignore"),
+            ".b3/spawned\n.b3/prelaunch-ready\n.b3/recovery-ready\n.b3/armed-child\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("source.txt"), "seed\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "source.txt"]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        let root = tmp.as_str();
+        let run_id =
+            crate::guard::runs::new_run(&root, "native-prelaunch", "20261231-0100", "ship")
+                .unwrap();
+        let run = crate::guard::runs::resolve_run(&root, &run_id, "ship", false).unwrap();
+        let run = Path::new(&run);
+        let receipt = run.join("evidence/T001.verify");
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        let receipt = receipt.to_str().unwrap();
+        let log = format!("{receipt}.log");
+        let state = paths::resolve_base_state_dir().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ENV, &root)
+            .env("B3_INTERNAL_PRELAUNCH_TEST_RECEIPT", receipt)
+            .env("B3_STATE_DIR", &state)
+            .env_remove("B3_DISPATCH_ATTEMPT_ID")
+            .env_remove("B3_RUN_ID")
+            .spawn()
+            .unwrap();
+        let mut child = ChildGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !tmp.join(".b3/prelaunch-ready").is_file() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "verifier exited before barrier"
+            );
+            assert!(Instant::now() < deadline, "prelaunch barrier timeout");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let claims = super::active_verification_claims(run).unwrap();
+        assert_eq!(claims.len(), 3, "{claims:?}");
+        let (marker_name, generation) = claims
+            .iter()
+            .find(|(name, _)| name.starts_with(".verify-active-"))
+            .unwrap();
+        assert_eq!(marker_name, &format!(".verify-active-{generation}.lock"));
+        assert!(!tmp.join(".b3/spawned").exists());
+        assert!(!Path::new(receipt).exists());
+        assert!(!Path::new(&log).exists());
+        let recover = |preview, generation: &str, selected_log: &str| {
+            super::recover_verification_prelaunch(
+                &root,
+                "ship",
+                &run_id,
+                receipt,
+                selected_log,
+                generation,
+                preview,
+            )
+        };
+        let denied = recover(true, generation, &log).unwrap_err();
+        assert_eq!(denied.code, 2);
+        assert!(
+            denied.message.contains("custody unavailable"),
+            "{}",
+            denied.message
+        );
+        assert_eq!(super::active_verification_claims(run).unwrap(), claims);
+
+        // When an exact prior release artifact is supplied independently,
+        // prove actual mixed binary refusal, not merely parser resemblance.
+        if let Some(old) = std::env::var_os("B3_PREVIOUS_TEST_BINARY") {
+            let old_receipt = run.join("evidence/T002.verify");
+            let out = Command::new(old)
+                .args([
+                    "guard",
+                    "verify-run",
+                    "--repo-root",
+                    &root,
+                    "--task-id",
+                    "T002",
+                    "--scope",
+                    "full",
+                    "--verify-cmd",
+                    "Write-Output old-binary",
+                    "--receipt-path",
+                    old_receipt.to_str().unwrap(),
+                ])
+                .env("B3_STATE_DIR", &state)
+                .env_remove("B3_DISPATCH_ATTEMPT_ID")
+                .env_remove("B3_RUN_ID")
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "old binary unexpectedly admitted a write"
+            );
+            let observed = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                observed.contains("malformed active verification claim"),
+                "{observed}"
+            );
+            assert!(!old_receipt.exists());
+            eprintln!(
+                "actual prior binary refused V3 generation (RC {:?})",
+                out.status.code()
+            );
+        }
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!tmp.join(".b3/spawned").exists());
+        let wrong = recover(true, generation, &format!("{log}.wrong.log")).unwrap_err();
+        assert_eq!(wrong.code, 2);
+        assert_eq!(super::active_verification_claims(run).unwrap(), claims);
+        let branch = git_ok(&tmp, &["symbolic-ref", "--short", "HEAD"]);
+        git_ok(&tmp, &["checkout", "-b", "other-recovery-branch"]);
+        let changed_branch = recover(true, generation, &log).unwrap_err();
+        assert_eq!(changed_branch.code, 2);
+        assert_eq!(super::active_verification_claims(run).unwrap(), claims);
+        git_ok(&tmp, &["checkout", &branch]);
+        let preview = recover(true, generation, &log).unwrap();
+        assert_eq!(preview.1, 0);
+        assert!(preview.0.contains("VERIFY_RECOVERY_PREVIEW_OK"));
+        assert_eq!(super::active_verification_claims(run).unwrap(), claims);
+        // Crash an actual recovery process after the durable audit and first
+        // member release. The surviving marker logically reserves both paths.
+        let recovery_child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ENV, &root)
+            .env("B3_INTERNAL_PRELAUNCH_TEST_RECOVERY", generation)
+            .env("B3_INTERNAL_PRELAUNCH_TEST_RUN", &run_id)
+            .env("B3_INTERNAL_PRELAUNCH_TEST_RECEIPT", receipt)
+            .env("B3_STATE_DIR", &state)
+            .env_remove("B3_DISPATCH_ATTEMPT_ID")
+            .env_remove("B3_RUN_ID")
+            .spawn()
+            .unwrap();
+        let mut recovery_child = ChildGuard(recovery_child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !tmp.join(".b3/recovery-ready").is_file() {
+            assert!(
+                recovery_child.0.try_wait().unwrap().is_none(),
+                "recovery exited before barrier"
+            );
+            assert!(Instant::now() < deadline, "recovery barrier timeout");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let remaining = super::active_verification_claims(run).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&(marker_name.clone(), generation.clone())));
+        let audit = run.join(format!(".verify-cohort-{generation}.recovery"));
+        let original_audit = fs::read(&audit).unwrap();
+        recovery_child.0.kill().unwrap();
+        recovery_child.0.wait().unwrap();
+        let different_receipt = run.join("evidence/T002.verify");
+        let denied = super::verify_run_with_options(
+            &root,
+            CMD,
+            different_receipt.to_str().unwrap(),
+            "T002",
+            "full",
+            "",
+            "",
+            &log,
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, 2);
+        assert!(
+            denied.message.contains("reserved by recoverable cohort"),
+            "{}",
+            denied.message
+        );
+        assert_eq!(super::active_verification_claims(run).unwrap(), remaining);
+        assert!(!different_receipt.exists());
+        let cli = std::env::var_os("B3_CURRENT_TEST_BINARY");
+        let invoke = |args: &[&str]| {
+            let cli = cli.as_ref().expect("current binary explicitly supplied");
+            let out = Command::new(cli)
+                .args(args)
+                .env("B3_STATE_DIR", &state)
+                .env_remove("B3_DISPATCH_ATTEMPT_ID")
+                .env_remove("B3_RUN_ID")
+                .output()
+                .unwrap();
+            let observed = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "native CLI RC {:?}: {observed}",
+                out.status.code()
+            );
+            observed
+        };
+        let recovered = if let Some(current_cli) = &cli {
+            // Discover the original destinations from native status alone.
+            // No receipt/log arguments are supplied, even after the first
+            // member has been released by the interrupted recovery.
+            let status = Command::new(current_cli)
+                .args([
+                    "guard",
+                    "verify-recovery",
+                    "--repo-root",
+                    &root,
+                    "--namespace",
+                    "ship",
+                    "--run-id",
+                    &run_id,
+                    "--action",
+                    "status",
+                ])
+                .env("B3_STATE_DIR", &state)
+                .env_remove("B3_DISPATCH_ATTEMPT_ID")
+                .env_remove("B3_RUN_ID")
+                .output()
+                .unwrap();
+            let status_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+            assert_eq!(status.status.code(), Some(2), "{status_text}");
+            let want_receipt = paths::canonical_display_path(Path::new(receipt)).replace('\\', "/");
+            let want_log = paths::canonical_display_path(Path::new(&log)).replace('\\', "/");
+            assert!(status_text.contains(&format!("recorded_generation={generation}|recorded_receipt={want_receipt:?}|recorded_log={want_log:?}")),
+                "{status_text}");
+            assert_eq!(super::active_verification_claims(run).unwrap(), remaining);
+            eprintln!("actual CLI status discovered exact original V3 generation and both destinations (RC2)");
+            let call = |action| {
+                invoke(&[
+                    "guard",
+                    "verify-recovery",
+                    "--repo-root",
+                    &root,
+                    "--namespace",
+                    "ship",
+                    "--run-id",
+                    &run_id,
+                    "--action",
+                    action,
+                    "--generation",
+                    generation,
+                    "--receipt-path",
+                    receipt,
+                    "--log-path",
+                    &log,
+                ])
+            };
+            assert!(call("preview").contains("VERIFY_RECOVERY_PREVIEW_OK"));
+            assert_eq!(super::active_verification_claims(run).unwrap(), remaining);
+            let result = call("recover");
+            eprintln!("actual CLI preview/recover: RC0");
+            (result, 0)
+        } else {
+            recover(false, generation, &log).unwrap()
+        };
+        assert_eq!(recovered.1, 0);
+        assert!(recovered.0.contains("VERIFY_RECOVERY_OK"));
+        assert!(super::active_verification_claims(run).unwrap().is_empty());
+        assert!(!Path::new(receipt).exists());
+        assert!(!Path::new(&log).exists());
+        let audit = run.join(format!(".verify-cohort-{generation}.recovery"));
+        let audit_bytes = fs::read(&audit).unwrap();
+        assert_eq!(audit_bytes, original_audit);
+        assert!(String::from_utf8_lossy(&audit_bytes).contains("b3-verify-cohort-v3"));
+        assert!(recover(false, generation, &log)
+            .unwrap()
+            .0
+            .contains("ALREADY_COMPLETE"));
+
+        let fresh = if cli.is_some() {
+            let observed = invoke(&[
+                "guard",
+                "verify-run",
+                "--repo-root",
+                &root,
+                "--task-id",
+                "T001",
+                "--scope",
+                "full",
+                "--verify-cmd",
+                CMD,
+                "--receipt-path",
+                receipt,
+                "--log-path",
+                &log,
+                "--recoverable-prelaunch",
+            ]);
+            assert!(invoke(&[
+                "guard",
+                "verify-check",
+                "--repo-root",
+                &root,
+                "--receipt-path",
+                receipt,
+                "--expected-cmd",
+                CMD,
+                "--expected-scope",
+                "full"
+            ])
+            .contains("VERIFY_VALID"));
+            eprintln!("actual CLI fresh verification and exact receipt check: RC0");
+            (observed, 0)
+        } else {
+            super::verify_run_with_case_options(
+                &root,
+                CMD,
+                receipt,
+                "T001",
+                "full",
+                "",
+                "",
+                &log,
+                "",
+                None,
+                super::VerifyCaseOptions {
+                    recoverable_prelaunch: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(fresh.1, 0, "{}", fresh.0);
+        assert!(tmp.join(".b3/spawned").is_file());
+        let checked = super::test_verify_receipt(&tmp, receipt, &[], CMD, "", "");
+        assert_eq!(checked.code, 0, "{}", checked.message);
+        let fresh_bytes = fs::read(receipt).unwrap();
+        let fresh_log = fs::read(&log).unwrap();
+        assert!(recover(false, generation, &log)
+            .unwrap()
+            .0
+            .contains("ALREADY_COMPLETE"));
+        assert_eq!(fs::read(receipt).unwrap(), fresh_bytes);
+        assert_eq!(fs::read(&log).unwrap(), fresh_log);
+        assert_eq!(fs::read(audit).unwrap(), audit_bytes);
+        assert!(super::active_verification_claims(run).unwrap().is_empty());
+        for suffix in ["phase", "custody", "recovery", "verify", "log"] {
+            let name = format!(".verify-cohort-{generation}.{suffix}");
+            assert_eq!(
+                paths::classify_state_rel_path(&format!("ship/runs/{run_id}/{name}")),
+                paths::StatePathClass::NativeOwned
+            );
+            for purpose in [
+                paths::ArtifactPurpose::VerifyReceipt,
+                paths::ArtifactPurpose::VerifyLog,
+                paths::ArtifactPurpose::RunArtifact,
+                paths::ArtifactPurpose::EvidenceSource,
+            ] {
+                assert!(paths::resolve_artifact_path(
+                    &tmp,
+                    run.join(&name).to_str().unwrap(),
+                    purpose
+                )
+                .is_none());
+            }
+        }
+
+        // A separate real child process is admitted only after MAY_WRITE.
+        // Its benign command has a finite wall-clock lifetime and no detached
+        // descendants; killing its owned verifier is a controlled fixture.
+        let post_receipt = run.join("evidence/T002.verify");
+        let post_receipt = post_receipt.to_str().unwrap();
+        let post_log = format!("{post_receipt}.log");
+        let post = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ENV, &root)
+            .env("B3_INTERNAL_PRELAUNCH_TEST_POSTLAUNCH", "1")
+            .env("B3_INTERNAL_PRELAUNCH_TEST_RECEIPT", post_receipt)
+            .env("B3_STATE_DIR", &state)
+            .env_remove("B3_DISPATCH_ATTEMPT_ID")
+            .env_remove("B3_RUN_ID")
+            .spawn()
+            .unwrap();
+        let mut post = ChildGuard(post);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !tmp.join(".b3/armed-child").is_file() {
+            assert!(
+                post.0.try_wait().unwrap().is_none(),
+                "postlaunch verifier exited before child marker"
+            );
+            assert!(Instant::now() < deadline, "owned child marker timeout");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let armed_claims = super::active_verification_claims(run).unwrap();
+        assert_eq!(armed_claims.len(), 3);
+        let (_, armed_gen) = armed_claims
+            .iter()
+            .find(|(name, _)| name.starts_with(".verify-active-"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(run.join(format!(".verify-cohort-{armed_gen}.phase"))).unwrap(),
+            format!("MAY_WRITE:{armed_gen}")
+        );
+        post.0.kill().unwrap();
+        post.0.wait().unwrap();
+        let denied = super::recover_verification_prelaunch(
+            &root,
+            "ship",
+            &run_id,
+            post_receipt,
+            &post_log,
+            armed_gen,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, 2);
+        assert!(
+            denied
+                .message
+                .contains("external writer may have been admitted"),
+            "{}",
+            denied.message
+        );
+        assert_eq!(
+            super::active_verification_claims(run).unwrap(),
+            armed_claims
+        );
+        assert!(!Path::new(post_receipt).exists());
+        assert!(!Path::new(&post_log).exists());
+    }
+
+    #[test]
+    fn v2910_f11_f13_late_publication_preserves_replacement_evidence() {
+        use super::{
+            active_verification_claims, read_ignored_b3_config_entry_with_mode,
+            verify_run_with_options_with_cfg_reader, IgnoredB3ConfigMode, VerifyExecutionClaim,
+        };
+        use crate::fs::write_atomic_lf;
+        use crate::guard::test_support::{git_ok, init_test_repo, TempDirGuard};
+        use std::path::Path;
+
+        let (tmp, _state) = init_test_repo("verify-late-reservation-change");
+        std::fs::create_dir_all(tmp.join(".b3")).unwrap();
+        write_atomic_lf(&tmp.join(".gitignore"), ".b3/config.toml\n.b3/spawned\n").unwrap();
+        write_atomic_lf(&tmp.join("source.txt"), "seed\n").unwrap();
+        git_ok(&tmp, &["add", ".gitignore", "source.txt"]);
+        git_ok(&tmp, &["commit", "-m", "seed"]);
+        write_atomic_lf(&tmp.join(".b3/config.toml"), "[review]\nbugbot = 'off'\n").unwrap();
+        let root = tmp.as_str();
+        let id = crate::guard::runs::new_run(&root, "late-claim", "20261231-0100", "ship").unwrap();
+        let run = crate::guard::runs::resolve_run(&root, &id, "ship", false).unwrap();
+        let receipt = format!("{run}/evidence/late.verify");
+        let log = format!("{receipt}.log");
+        std::fs::create_dir_all(Path::new(&receipt).parent().unwrap()).unwrap();
+        let command = if cfg!(windows) {
+            "Set-Content -LiteralPath '.b3/spawned' 'ran'; Write-Output 'old'; exit 1"
+        } else {
+            "printf ran > .b3/spawned; printf old; exit 1"
+        };
+        let token_dir = TempDirGuard::new("verify-late-reservation-token");
+        let wt_root = crate::guard::paths::checked_wt_root(Path::new(&root)).unwrap();
+        let replacement = VerifyExecutionClaim::acquire_with_prefix(
+            &token_dir,
+            super::DESTINATION_CLAIM_PREFIX,
+            &"a".repeat(64),
+            Some(&wt_root),
+        )
+        .unwrap();
+        let mut reads = 0;
+        let mut replaced_path = None;
+        let mut reader = |repo: &Path, ignored: &[String], mode: IgnoredB3ConfigMode| {
+            reads += 1;
+            let observed = read_ignored_b3_config_entry_with_mode(repo, ignored, mode);
+            if reads == 2 {
+                assert!(tmp.join(".b3/spawned").is_file(), "command has executed");
+                let claims = active_verification_claims(Path::new(&run)).unwrap();
+                assert_eq!(claims.len(), 2);
+                let path = Path::new(&run).join(&claims[0].0);
+                // Test-only interleave in an isolated fixture after the old
+                // command exits; never a supported claim recovery operation.
+                std::fs::write(&path, &replacement.token).unwrap();
+                replaced_path = Some(path);
+                std::fs::write(&receipt, "replacement receipt").unwrap();
+                std::fs::write(&log, "replacement log").unwrap();
+            }
+            observed
+        };
+        let err = verify_run_with_options_with_cfg_reader(
+            &root,
+            command,
+            &receipt,
+            "T001",
+            "full",
+            "",
+            "",
+            "",
+            "",
+            None,
+            &mut reader,
+        )
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(err.code, 1);
+        assert!(err
+            .message
+            .contains("exact verification reservation set changed"));
+        assert_eq!(
+            std::fs::read_to_string(&receipt).unwrap(),
+            "replacement receipt"
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "replacement log");
+        assert_eq!(
+            std::fs::read_to_string(replaced_path.unwrap()).unwrap(),
+            replacement.token
+        );
     }
 
     #[test]

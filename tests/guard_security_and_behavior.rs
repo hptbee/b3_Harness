@@ -14531,3 +14531,436 @@ fn v299_t012_explicit_parser_and_results_path_reuse_contract() {
     assert_eq!(fs::read(&unsafe_path).unwrap(), raw_input);
     assert_eq!(fs::read_to_string(&source).unwrap(), original);
 }
+
+// v16 independent CLI controls: never infer authority from arbitrary generation,
+// a status digest, the caller's choice of namespace, or an unsupported writer mode.
+fn v2910_recovery_fixture_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    fn walk(root: &Path, dir: &Path, entries: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+        for entry in fs::read_dir(dir).expect("fixture state directory") {
+            let entry = entry.expect("fixture state entry");
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            let ty = entry.file_type().unwrap();
+            assert!(!ty.is_symlink(), "unexpected fixture link: {rel:?}");
+            if ty.is_dir() {
+                entries.push((rel, None));
+                walk(root, &path, entries);
+            } else {
+                entries.push((rel, Some(fs::read(path).unwrap())));
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    walk(root, root, &mut entries);
+    entries.sort();
+    entries
+}
+
+#[test]
+fn v2910_f10_recovery_cli_rejects_unbound_identity_and_unsupported_execution() {
+    let tmp = TempDirGuard::new_non_git("v16-recovery-cli");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_root = tmp.path.join("state");
+    let state = state_root.to_str().unwrap();
+    let root = repo.to_str().unwrap();
+    let run = ensure_test_run_dir(&repo, Some(&state_root), "ship");
+    let peer_repo = tmp.path.join("peer-repo");
+    clone_seeded_git_repo(&peer_repo);
+    let peer = ensure_test_run_dir(&peer_repo, Some(&state_root), "research-ship");
+    let run_id = run.file_name().unwrap().to_str().unwrap();
+    let peer_id = peer.file_name().unwrap().to_str().unwrap();
+    let receipt = run.join("evidence/T001.verify");
+    let log = run.join("logs/T001.log");
+    let peer_receipt = peer.join("evidence/T001.verify");
+    let marker = tmp.path.join("unexpected-child");
+    let receipt = receipt.to_str().unwrap();
+    let log = log.to_str().unwrap();
+    let peer_receipt = peer_receipt.to_str().unwrap();
+    let raw_path = run.join("logs/raw-results.json");
+    let raw_path = raw_path.to_str().unwrap();
+    let touch = verify_cmd_touch_sentinel(&marker);
+    // A successful short log is intentionally omitted. Force the existing
+    // raw-byte retention threshold so this positive also checks log custody.
+    let child_cmd = if cfg!(windows) {
+        format!(
+            "{}; [Console]::Out.WriteLine(('P' * 16384)); exit 0",
+            touch.trim_end_matches("; exit 0")
+        )
+    } else {
+        format!("{touch}; printf '%16384s' P")
+    };
+    let generation = "0".repeat(64);
+    let invoke = |args: &[&str]| {
+        run_b3_env(
+            args,
+            Some(&repo),
+            &[("B3_STATE_DIR", state)],
+            &["B3_RUN_ID"],
+        )
+    };
+    let query = |action: &str, ns: &str, id: &str, extra: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "verify-recovery",
+            "--repo-root",
+            root,
+            "--namespace",
+            ns,
+            "--run-id",
+            id,
+            "--action",
+            action,
+        ];
+        args.extend_from_slice(extra);
+        invoke(&args)
+    };
+    let before = v2910_recovery_fixture_snapshot(&state_root);
+    for action in ["preview", "recover"] {
+        for (case, (ns, id, opts)) in [
+            (
+                "ship",
+                run_id,
+                vec!["--receipt-path", receipt, "--log-path", log],
+            ),
+            (
+                "ship",
+                run_id,
+                vec![
+                    "--generation",
+                    "malformed-generation",
+                    "--receipt-path",
+                    receipt,
+                    "--log-path",
+                    log,
+                ],
+            ),
+            (
+                "ship",
+                run_id,
+                vec![
+                    "--generation",
+                    &generation,
+                    "--receipt-path",
+                    receipt,
+                    "--log-path",
+                    log,
+                ],
+            ),
+            (
+                "ship",
+                "absent-run-id",
+                vec![
+                    "--generation",
+                    &generation,
+                    "--receipt-path",
+                    receipt,
+                    "--log-path",
+                    log,
+                ],
+            ),
+            (
+                "research-ship",
+                peer_id,
+                vec![
+                    "--generation",
+                    &generation,
+                    "--receipt-path",
+                    receipt,
+                    "--log-path",
+                    log,
+                ],
+            ),
+            (
+                "ship",
+                run_id,
+                vec![
+                    "--generation",
+                    &generation,
+                    "--receipt-path",
+                    peer_receipt,
+                    "--log-path",
+                    log,
+                ],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (rc, out, err) = query(action, ns, id, &opts);
+            let diag = format!("{out}\n{err}");
+            if case < 2 {
+                assert_eq!(rc, 1, "{action} invalid generation: {diag}");
+                assert!(
+                    diag.contains("preview|recover with exact --generation"),
+                    "{diag}"
+                );
+            } else {
+                assert_eq!(rc, 2, "{action} unbound identity: {diag}");
+                assert!(diag.contains("VERIFY_RECOVERY_FAIL"), "{diag}");
+                if case == 2 && cfg!(windows) {
+                    assert!(
+                        diag.contains("unknown generation")
+                            || diag.contains("not a recoverable V3 cohort"),
+                        "{diag}"
+                    );
+                }
+            }
+            assert_eq!(v2910_recovery_fixture_snapshot(&state_root), before);
+        }
+    }
+    for opts in [
+        vec!["--reuse-from", "auto"],
+        vec![
+            "--required-case",
+            "file=src/app.txt|case=probe",
+            "--test-results-format",
+            "b3-test-results-v1",
+            "--test-results-file",
+            raw_path,
+        ],
+    ] {
+        let mut args = vec![
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--receipt-path",
+            receipt,
+            "--log-path",
+            log,
+            "--task-id",
+            "T001",
+            "--scope",
+            "full",
+            "--verify-cmd",
+            &child_cmd,
+            "--recoverable-prelaunch",
+        ];
+        args.extend(opts);
+        let (rc, out, err) = invoke(&args);
+        assert_eq!(rc, 2, "unsupported writer mode not refused: {out}\n{err}");
+        assert!(
+            format!("{out}\n{err}")
+                .contains("recoverable-prelaunch requires Windows inline Parent"),
+            "{out}\n{err}"
+        );
+        assert!(!marker.exists(), "rejected verification started a child");
+        assert_eq!(v2910_recovery_fixture_snapshot(&state_root), before);
+    }
+
+    // Activation discriminator: the supported opt-in path must actually run
+    // a normal child on Windows, not merely reject every invocation.
+    let result = invoke(&[
+        "guard",
+        "verify-run",
+        "--repo-root",
+        root,
+        "--receipt-path",
+        receipt,
+        "--log-path",
+        log,
+        "--task-id",
+        "T001",
+        "--scope",
+        "full",
+        "--verify-cmd",
+        &child_cmd,
+        "--recoverable-prelaunch",
+    ]);
+    if cfg!(windows) {
+        assert_eq!(result.0, 0, "{result:?}");
+        assert!(result.1.contains("VERIFY_PASS"), "{result:?}");
+        assert!(
+            marker.exists(),
+            "supported verification never entered child"
+        );
+        assert!(Path::new(receipt).is_file());
+        assert!(Path::new(log).is_file());
+        let check = invoke(&[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            root,
+            "--receipt-path",
+            receipt,
+        ]);
+        assert_eq!(check.0, 0, "{check:?}");
+        assert!(check.1.contains("VERIFY_VALID"), "{check:?}");
+    } else {
+        assert_eq!(result.0, 2, "{result:?}");
+        assert!(
+            result
+                .1
+                .contains("recoverable-prelaunch requires Windows inline Parent"),
+            "{result:?}"
+        );
+        assert!(!marker.exists(), "unsupported host entered child");
+        assert_eq!(v2910_recovery_fixture_snapshot(&state_root), before);
+    }
+}
+
+#[test]
+fn v2910_f12_live_legacy_claim_cannot_be_recovered_by_digest() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDirGuard::new_non_git("v16-recovery-legacy");
+    let repo = tmp.path.join("repo");
+    clone_seeded_git_repo(&repo);
+    let state_root = tmp.path.join("state");
+    let state = state_root.to_str().unwrap();
+    let root = repo.to_str().unwrap();
+    let run = ensure_test_run_dir(&repo, Some(&state_root), "ship");
+    let run_id = run.file_name().unwrap().to_str().unwrap();
+    let receipt = run.join("evidence/T001.verify");
+    let log = run.join("logs/T001.log");
+    let marker = tmp.path.join("child-ready");
+    let release = tmp.path.join("release");
+    let receipt = receipt.to_str().unwrap();
+    let log = log.to_str().unwrap();
+    let mark = marker.to_string_lossy().replace('\\', "/");
+    let gate = release.to_string_lossy().replace('\\', "/");
+    let cmd = if cfg!(windows) {
+        let mark = mark.replace('\'', "''");
+        let gate = gate.replace('\'', "''");
+        format!("Set-Content -LiteralPath '{mark}' 'ready'; $deadline=[DateTime]::UtcNow.AddSeconds(60); while (!(Test-Path -LiteralPath '{gate}') -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 20 }}; if (!(Test-Path -LiteralPath '{gate}')) {{ exit 91 }}; Write-Output 'done'")
+    } else {
+        let mark = mark.replace('\'', "'\\''");
+        let gate = gate.replace('\'', "'\\''");
+        format!("printf ready > '{mark}'; i=0; while [ ! -e '{gate}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i+1)); done; if [ ! -e '{gate}' ]; then exit 91; fi; printf done")
+    };
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"go");
+        }
+    }
+    let _release = ReleaseOnDrop(&release);
+    let mut owner = Command::new(env!("CARGO_BIN_EXE_b3"))
+        .current_dir(&repo)
+        .env("B3_STATE_DIR", state)
+        .env_remove("B3_RUN_ID")
+        .args([
+            "guard",
+            "verify-run",
+            "--repo-root",
+            root,
+            "--receipt-path",
+            receipt,
+            "--log-path",
+            log,
+            "--scope",
+            "full",
+            "--task-id",
+            "T001",
+            "--verify-cmd",
+            &cmd,
+            "--timeout-ms",
+            "90000",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start native legacy verification");
+    let started = Instant::now();
+    while !marker.exists()
+        && owner.try_wait().unwrap().is_none()
+        && started.elapsed() < Duration::from_secs(30)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = marker.exists() && owner.try_wait().unwrap().is_none();
+    if !held {
+        write_lf(&release, "go");
+        let result = owner.wait_with_output().unwrap();
+        panic!(
+            "legacy child never held: {:?}, {}, {}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let claims: Vec<_> = fs::read_dir(&run)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".verify-dest-")
+        })
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    let invoke = |extra: &[&str]| {
+        let mut args = vec![
+            "guard",
+            "verify-recovery",
+            "--repo-root",
+            root,
+            "--run-id",
+            run_id,
+            "--namespace",
+            "ship",
+            "--receipt-path",
+            receipt,
+            "--log-path",
+            log,
+        ];
+        args.extend_from_slice(extra);
+        run_b3_env(
+            &args,
+            Some(&repo),
+            &[("B3_STATE_DIR", state)],
+            &["B3_RUN_ID"],
+        )
+    };
+    let before = v2910_recovery_fixture_snapshot(&state_root);
+    let status = invoke(&["--action", "status"]);
+    let mut refusals = Vec::new();
+    for claim in &claims {
+        let digest = b3::fs::sha256_bytes_hex(claim);
+        for action in ["preview", "recover"] {
+            let result = invoke(&["--action", action, "--generation", &digest]);
+            let after = v2910_recovery_fixture_snapshot(&state_root);
+            refusals.push((result, after));
+        }
+    }
+    let still_held = owner.try_wait().unwrap().is_none();
+    write_lf(&release, "go");
+    let result = owner.wait_with_output().expect("join legacy verification");
+    assert_eq!(claims.len(), 2, "exact native receipt/log claim pair");
+    assert!(held && still_held, "legacy child exited before refusal");
+    assert_eq!(status.0, 2, "{status:?}");
+    assert!(status.1.contains("ACTIVE_OR_ABANDONED"), "{status:?}");
+    assert_eq!(refusals.len(), 4);
+    for ((rc, out, err), after) in refusals {
+        assert_eq!(rc, 2, "legacy claim was not refused: {out}\n{err}");
+        assert!(
+            format!("{out}\n{err}").contains("VERIFY_RECOVERY_FAIL"),
+            "{out}\n{err}"
+        );
+        assert_eq!(after, before, "denied operation mutated managed state");
+    }
+    assert!(
+        result.status.success(),
+        "normal legacy owner must still finish: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (rc, out, err) = run_b3_env(
+        &[
+            "guard",
+            "verify-check",
+            "--repo-root",
+            root,
+            "--receipt-path",
+            receipt,
+        ],
+        Some(&repo),
+        &[("B3_STATE_DIR", state)],
+        &["B3_RUN_ID"],
+    );
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(out.contains("VERIFY_VALID"), "{out}\n{err}");
+}
