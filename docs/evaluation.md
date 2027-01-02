@@ -193,7 +193,7 @@ Equivalently, `Efficiency (proposed) = Verified useful results / Total execution
 
 ### Matched task pilot
 
-The [roadmap](roadmap.md#proposed-follow-up-milestones) separates two questions. For v2.9.9 compare B3 before and after **one optimization**. For v2.9.10 compare **the same host with and without B3**. Keep the two comparisons separate. This proposed pilot is optional and has no results yet.
+The [roadmap](roadmap.md#proposed-follow-up-milestones) separates two questions. For v2.9.9 compare B3 before and after **one optimization**. For v2.9.10 compare **the same host with and without B3**. Keep the two comparisons separate. These comparison protocols are optional; the [historical benchmark reports](../research/validation/v2-9-9-benchmark-summary.md) are descriptive and do not establish general improvement.
 
 Start with six anonymized tasks per comparison, one attempt per arm per task (12 initial attempts). Include two small fixes, an asynchronous UI race, an API change affecting an unchanged consumer, a multi-module refactor and recovery after interruption. Use public substitutes where needed. Keep private source, transcripts and usage logs out of the repository.
 

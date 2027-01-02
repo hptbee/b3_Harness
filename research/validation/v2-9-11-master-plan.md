@@ -1,6 +1,6 @@
 # v2.9.11 Master Plan — Adaptive Governance, Execution Efficiency & Developer Experience
 - plan_id: v2911-adaptive-governance-dx
-- version: 1
+- version: 2
 - source: Owner-approved v2.9.11 campaign, 2027-01-02; [roadmap](../../docs/roadmap.md#v2911--developer-experience--product-integration)
 
 ## Original requirements
@@ -41,7 +41,7 @@ Native inventory classification is an authority for mandatory coverage, not a de
 Existing guard modules, native inventory, task graph/fingerprint, receipts, review-loop and thin adapters remain single sources of truth. Separate baseline evidence, bounded implementation, candidate validation and final handoff. Prefer no new production behavior where existing contracts already satisfy cases; report `ALREADY_SUFFICIENT`, `NOT_DEMONSTRATED` or `DEFERRED` with real evidence. Serially own overlapping source/test files; safe independent tasks may be admitted in parallel after actual `run-check`/`check-wave --partition`. Existing `REUSE|LOCAL|BATCH|FULL` tiers only.
 
 ## Assumptions
-Previous release publication may still be pending while planning; do not claim released until tag workflow and assets verified. Exact published executable identity to be captured when available; source currently verified. Historical benchmarks are not re-executed or generalized. Genuine unavailable tool/host or dependency proof remains UNKNOWN, and independent work continues. User primary dirty branch is untouched.
+Previous release publication, tagged workflow and assets are verified; capture the exact published executable identity for the actual baseline environment before measurements. Historical benchmarks are not re-executed or generalized. Genuine unavailable tool/host or dependency proof remains UNKNOWN, and independent work continues. User primary dirty branch is untouched.
 
 ## Risks
 Unsafe approval reuse if heuristic imports are treated as proof; false localized verification if unchanged consumers or shared config omitted; task invalidation weakened by cosmetic semantic guesses; cap accounting drift; tracked pointer migration damages user index; unavailable Vitest or live IDE evidence misunderstood. Controls: complete native identity/witness or fallback, exact positive/negative/sibling checks, single writer, measured paired cohorts and independent reviewers; no new recovery architecture. Roll back only scoped verified implementation commits, retain all logs and original state.
@@ -56,14 +56,14 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 ### T001
 - objective: Release handoff and plan/roadmap authority
 - depends_on: []
-- scope: research/validation/v2-9-11-master-plan.md, docs/roadmap.md
-- read_only_deps: AGENTS.md, docs/precedence.md, docs/evaluation.md, docs/configuration.md, workflows/ship.md, workflows/references/ship-templates.md
+- scope: research/validation/v2-9-11-master-plan.md, docs/roadmap.md, README.md, adapters/README.md, docs/ci-architecture.md, docs/system-lifecycle.md, CHANGELOG.md, docs/evaluation.md
+- read_only_deps: AGENTS.md, docs/precedence.md, docs/configuration.md, workflows/ship.md, workflows/references/ship-templates.md
 - reqs: REQ1, INV1, INV3, INV4
 - acceptance_criteria:
   - AC1: Verify actual main/tag/release status and independently published binary checksum/version after publication; historical v2.9.10 native state untouched. Fresh local branch/worktree/state, baseline identities and actual dirty work preserved.
-  - AC2: Validate this plan natively, independent plan review, roadmap version scope and exact release boundary; record prior limitations and checkpoint readback, initial inventory/capacity forecast before actual review init. Plan-only work allowed while old publication pending, no new feature implementation until handoff.
+  - AC2: Validate this plan natively, independent plan review, roadmap version scope and exact release boundary; record prior limitations and checkpoint readback, initial inventory/capacity forecast before actual review init. Plan-only work allowed while old publication pending, no new feature implementation until handoff. Correct stale current release facts in the listed documentation while preserving historical evidence and all platform/authorization contracts.
 - verification: b3 guard plan-check --plan-path research/validation/v2-9-11-master-plan.md
-- owner: Parent; read-only reviewer; rollback only scoped plan/roadmap text, no historical mutation.
+- owner: Parent; read-only reviewer; rollback only scoped plan/roadmap and factual release-documentation text, no historical mutation.
 
 ### T002
 - objective: Ledger and review baseline
@@ -334,3 +334,4 @@ All authorized tasks have actual observed disposition and independent coverage, 
 
 ## Plan changes
 - v1: Owner-approved scope and independent read-only source audit; define eight waves, characterization-first adoption and actual evidence boundaries. No implementation or measured improvement presumed.
+- v2: Owner-requested factual release-documentation correction after confirmed v2.9.10 publication; extend T001 write scope to the seven exact documentation files, preserving original global scope, all 23 task identities, original dependencies and semantic obligations. No inherited release exception or new implementation scope.
