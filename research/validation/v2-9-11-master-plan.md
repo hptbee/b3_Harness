@@ -350,7 +350,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Support structured semantic finding deduplication (root cause + location/behavior identity, not title-only) while preserving reviewer provenance, severity, and reopen semantics on regression.
   - AC2: Positive dedup test merges duplicate reports of same root cause without losing provenance; negative tests keep distinct root causes separate and reopen fixed findings on regression.
-- verification: cargo test --offline --locked --test review_convergence_acceptance v2911_w9_
+- verification: cargo test --offline --locked --lib --test review_convergence_acceptance v2911_
 - owner: Wave 9 review-opt owner; independent accounting reviewer.
 
 ### T026
@@ -386,7 +386,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Prevent accidental duplicate ledger charge consumption on identical-snapshot re-submissions (`--idempotent` or exact duplicate detection without mutating/erasing historical charges or bypassing mandatory charges).
   - AC2: Preserve exact accounting, capacity cap, archive immutability, and explicit-cap restriction; add positive idempotency and negative distinct-review charge tests.
-- verification: cargo test --offline --locked --test review_convergence_acceptance v2911_w9_
+- verification: cargo test --offline --locked --test review_convergence_acceptance v2911_
 - owner: Wave 9 governance/ledger owner; independent accounting reviewer.
 
 ### T029
@@ -398,7 +398,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Emit actionable `suggested_test_targets` / impact hints in `diff-scope` for changed Rust integration tests, Node/TS/React/Vitest files, and docs-only deltas while strictly preserving mandatory `FULL` on critical/manifest/contract/config/unknown changes.
   - AC2: Positive tests verify targeted test selection hints on isolated React/TS/Rust/docs diffs; negative tests verify mandatory `FULL` and conservative widening on shared contracts/manifests/unknown impact.
-- verification: cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_r05_
+- verification: cargo test --offline --locked --lib --test guard_security_and_behavior -- v2911_w9_w10_ v2911_r04_r05_
 - owner: Wave 10 test-opt owner; independent verification reviewer.
 
 ### T030
@@ -410,7 +410,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Audit and verify equivalent verification deduplication (`VerifyExecutionClaim`, `--reuse-from auto`, exact command/env/scope/required-case identity) and fix any reproducible duplicate-execution gap without allowing stale, subset-for-superset, or skipped-case reuse.
   - AC2: Positive equivalence & negative stale/subset/skipped tests pass cleanly.
-- verification: cargo test --offline --locked --test native_core_behaviors v299_verification_tiers_preserve_scope_and_equivalent_execution
+- verification: cargo test --offline --locked --test native_core_behaviors --test guard_security_and_behavior -- v299_verification_tiers_preserve_scope_and_equivalent_execution v24_adaptive_verify_scope_recommendation_and_auto_reuse v299_t005_equivalent_execution_ownership_signal_barrier v292_required_case_proof_portable_b3_schema_and_disambiguation
 - owner: Wave 10 test-opt owner; independent verification reviewer.
 
 ### T031
@@ -434,7 +434,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Verify legitimate reuse on unchanged inputs/command/env/coverage and prove invalidation on config, dependency, test, output, missing-receipt, stale-candidate, partial-coverage, and interrupted-execution negatives.
   - AC2: Reuse existing `b3-verify-v1` engine with zero new cache framework.
-- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_r03_
+- verification: cargo test --offline --locked --test native_core_behaviors --test guard_security_and_behavior -- v2911_r09_t032_ adaptive_verify_reuse_scope_all_and_invalidation adaptive_verify_command_env_and_full_scope_hardening verify_run_reuse_interruption_write_failure_and_env_provenance v299_t012_explicit_parser_and_results_path_reuse_contract v292_required_case_proof_portable_b3_schema_and_disambiguation
 - owner: Wave 10 test-opt owner; independent reviewer.
 
 ### T033
@@ -470,7 +470,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Verify cross-wave eligible task selection (`plan-check` / `check-wave --partition`) allows independent tasks across waves to start as soon as their DAG prerequisites are met while preserving mandatory phase gates and disjoint file ownership.
   - AC2: Regression test proves cross-wave independent eligibility and blocked-dependent protection on a multi-wave DAG.
-- verification: cargo test --offline --locked --test plan_intelligence single_independent_chains_diamonds_and_fan_graphs
+- verification: cargo test --offline --locked --test plan_intelligence --test guard_security_and_behavior -- single_independent_chains_diamonds_and_fan_graphs continuous_wave_abcde_release_with_active_and_verified_dirty_scope continuous_wave_cross_wave_
 - owner: Wave 11 execution-quality owner; independent reviewer.
 
 ### T036
@@ -602,7 +602,7 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - acceptance_criteria:
   - AC1: Verify integrated cross-workflow behavior across XS low-risk vs small high-risk, shared contract, delta re-review, dedup/reopen, blocked-task continuation, stale verification, cross-agent handover/resume, unknown-dependency fallback, and mandatory full release gate.
   - AC2: All targeted & integrated regression tests pass with zero unsafe reuse.
-- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w13_
+- verification: cargo test --offline --locked --lib --test guard_security_and_behavior --test review_convergence_acceptance --test run_intelligence --test native_core_behaviors -- v2911_w13_ v2911_w9_ v2911_r01_r02_ v2911_r07_ v2911_r08_ v2911_r09_t032_ v2911_w12_ f13_delta_manifest_lockfile_and_contract_changes_preserve_full_verify_scope v299_verification_tiers_preserve_scope_and_equivalent_execution
 - owner: Wave 13 integration owner; independent reviewer.
 
 ### T047
@@ -659,3 +659,12 @@ All authorized tasks have actual observed disposition and independent coverage, 
 | R04 | P2 | T024, T026, T027 | Confirmed `derive_delta_affected_modules` is lexical path grouping (zero Rust code consumers; `convergence.md:46` needed explicit advisory classification). | `src/guard/scope.rs`, `review-loop/convergence.md`, `tests/guard_security_and_behavior.rs` | Added additive `delta_review_hint=advisory_path_groups_only|widen_cumulative:<reason>` (incl. committed `--target-ref` `git cat-file -e` deletion check) and tightened `review-loop/convergence.md:46` so lexical path groups are explicitly advisory only. | `cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_` | `b3-reviewer` ACCEPT; `b3-security-reviewer` ACCEPT | VERIFIED | `aaa9543` |
 | R05 | P1 | T029, T031, T032, T033 | Confirmed `.test.ts`/`.test.tsx` hardcoded `vitest:` without runner detection, production React/TS files fell back to `full`, and JS/TS test configs were missing from `verify.rs` manifest escalation. | `src/guard/scope.rs`, `src/guard/verify.rs`, `tests/guard_security_and_behavior.rs` | Added zero-dep read-only `detect_js_test_runner_for_path` (`Vitest`/`Jest`/`NodeTest`/`UnknownOrAmbiguous`, bounded `.take(262_145)`, reparse/symlink & monorepo E2E fail-closed, strict token allowlist), emitted `vitest-related:`/`jest-related:` for prod files, added JS/TS test configs to `MANIFEST_*` in `verify.rs`. | `cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r04_r05_` | `b3-reviewer` ACCEPT; `b3-security-reviewer` ACCEPT | VERIFIED | `aaa9543` |
 | R06 | P2 | T045, T046, T047, T048 | Preserved `S1`–`S5` and executed practical matched evaluation `S6`–`S13` on `aaa9543` (`SHA-256: 6F845C26...`) vs published v2.9.10 (`5EB36963...`). | `research/validation/v2-9-11-before-after.md`, `research/validation/v2-9-11-completion.md`, `research/validation/v2-9-11-final-verification.md` | Measured `S6`–`S13` (`S10` `-14.86%` mean / `-14.03%` median batched Cargo speedup, `S8b` zero-test false-PASS elimination, `S7` collision preservation, `S9`/`S11`/`S12`/`S13`); independent `b3-reviewer` recomputed 30/30 stats exact match (`ACCEPT`). | `git diff --check` | `b3-reviewer` ACCEPT (30/30 stats) | VERIFIED | containing commit |
+
+
+### FINAL INDEPENDENT REVIEW CORRECTIONS — R07–R09 (2027-01-02; 13 Waves / 48 Tasks preserved)
+
+| ID | Priority | Related Tasks | Evidence / Confirmed Root Cause | Affected Files | Correction & Regression Coverage | Verification Command | Independent Review | Status | Commit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R07 | P1 | T025, T026, T047 | Confirmed in `src/guard/ledger.rs`: `is_word_prefix` silently collapsed distinct prefix-sharing findings (`F001:OPEN Missing validation` vs `... in payment service`), `for idx in matched_indices` allowed bare-ID `F001:FIXED` to bulk-mutate multiple distinct findings, and `prev_fixed` mis-reopened ambiguous/prefix findings. | `src/guard/ledger.rs`, `tests/review_convergence_acceptance.rs` | Removed `is_word_prefix`, precomputed order-independent per-ID `incoming_nonempty_descs` / `prev_all_descs` / `prev_fixed_descs`, replaced loop with single `matched_idx`, preserved exact duplicates, unambiguous single bare-ID updates, `FIXED->REOPENED`, `SEC-W12-1`, `R02-2`, and `--idempotent`. | `cargo test --offline --locked --lib --test review_convergence_acceptance v2911_r07_` | `b3-reviewer` ACCEPT; `b3-security-reviewer` ACCEPT | VERIFIED | `46285da` |
+| R08 | P1 | T030, T032, T038, T046, T048 | Confirmed in `src/guard/verify.rs`: `DetectedTestRunners` used flat bools and `TestExecutionSummary` summed globally, allowing chained same-runner commands (`cargo test a && cargo test empty`, multi-Vitest, multi-Node, discovery + real) to mask 0-test invocations; Jest was suggested by `scope.rs` without verification runner/zero-test support. | `src/guard/verify.rs`, `tests/guard_security_and_behavior.rs`, `tests/adapters_and_hosts.rs` | Counted per-runner invocations + discovery flags (`--no-run`/`-- --list`/`vitest list`/`jest --listTests`), added POSIX shell keyword stripping (`if`/`then`/`else`/`do`/`!`/`time`), combined Unix shell flag unwrapping (`-ec`/`-xc`/`-elc`), `depth > 2` fail-closed `nested_shell_overflow`, package-runner `npm <flag> exec` / `npx -c` / `@version` support, Cargo `Finished`/`Running` bijection + `-q` fail-closed fallback, Node per-block state machine, per-runner Vitest/Jest CLI vs JSON attribution, additive `verify_gate_policy=r08-v1` rejecting pre-R08 multi-command/Jest/multiline receipts without breaking single-command v2.9.10 receipts; also wrapped copied-binary spawns in `adapters_and_hosts.rs` with `copied_executable_output` preventing Linux `ETXTBSY`. | `cargo test --offline --locked --lib --test guard_security_and_behavior v2911_r08_` | `b3-reviewer` ACCEPT (Iter 1 `F-R08-1`/`F-R08-2` fixed → Iter 2 ACCEPT); `b3-security-reviewer` ACCEPT (Iter 1 `SEC-R08-1`..`4` fixed → Iter 2 ACCEPT) | VERIFIED | `e6e8cfb` |
+| R09 | P2 | T032, T046, T048 | Confirmed `T032` mapped to `v2911_r03_` (0/12 reuse items covered). Semantic audit of 10 affected tasks found `T032` (`UNRELATED_COVERAGE`) + 7 `PARTIAL_COVERAGE` (`T025`, `T028`, `T029`, `T030`, `T035`, `T038`, `T046`) and 2 narrow T032 CLI gaps (changed test input, dependency lockfile invalidation). | `research/validation/v2-9-11-master-plan.md`, `tests/native_core_behaviors.rs`, `tests/eval_contracts.rs` | Added `v2911_r09_t032_verification_reuse_controls_and_negative_proofs` + `v2911_r09_t038_evidence_based_completion_contract`, realigned `T025`/`T028`/`T029`/`T030`/`T032`/`T035`/`T046` verification commands to exact executed proofs. | `cargo test --offline --locked --test native_core_behaviors --test guard_security_and_behavior -- v2911_r09_t032_ adaptive_verify_reuse_scope_all_and_invalidation adaptive_verify_command_env_and_full_scope_hardening verify_run_reuse_interruption_write_failure_and_env_provenance v299_t012_explicit_parser_and_results_path_reuse_contract v292_required_case_proof_portable_b3_schema_and_disambiguation` | `b3-reviewer` ACCEPT | VERIFIED | `37cfceb` + containing commit |

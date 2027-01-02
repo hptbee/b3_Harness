@@ -88,3 +88,24 @@ Status: **READY_FOR_OWNER_CI_DECISION (Draft PR #193)** under authoritative Ship
 | Linux Hosted CI (GitHub Actions) | `aaa9543` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
 | macOS Hosted CI (GitHub Actions) | `aaa9543` | **WAITING_OWNER_READY_FOR_REVIEW** | Draft PR #193 | N/A | GitHub Actions policy |
 | Live IDE Discovery & Runtime Tokens | `aaa9543` | **NOT_VERIFIED / UNKNOWN** | Outside deterministic local CLI scope | N/A | Honesty policy |
+
+
+---
+
+## T048 — Local CI Parity & Final Verification Post-R07–R09 (`37cfceb` + frozen candidate)
+
+- **Verified Code+Tests Candidate SHA:** `37cfceb` (`46285da` R07 + `e6e8cfb` R08/Linux-ETXTBSY + `37cfceb` R09)
+- **Release Binary SHA-256 (`target/release/b3.exe`):** `dad08f90695ccaa8e28ab77e35dad234297c4d1d9aca97503cf8a38950fbbc28`
+- **Documentation Freeze Policy:** All documentation updates land in this single final commit so the exact frozen candidate HEAD receives ONE full `T048_FINAL` verification receipt, ONE final `review-ledger reconcile` (`31/32`, `LEDGER_GATE_PASS`), and ONE hosted GitHub Actions CI run (results published in PR #193 description and `{RUN_DIR}` without adding post-freeze commits).
+
+### Local CI Parity Matrix (vs `.github/workflows/ci.yml`)
+
+| Hosted CI Job | Local Equivalent Executed | Status | Remaining Gap |
+| --- | --- | --- | --- |
+| `Fast Feedback Gate` (`ubuntu-latest`, Rust `1.100.0`: `fmt`, `clippy -D warnings`, `build --bin b3`, `context measure --strict`, `--lib --test eval_contracts`) | Windows Rust `1.100.0`: `cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo build --offline --locked --bin b3`, `b3 context measure --strict` (`13,567 B`, `warnings=0`), `--lib` + `eval_contracts` | **PASS (local Windows)** | Linux runner execution verified by hosted CI |
+| `MSRV (Rust 1.75.0)` (`ubuntu-latest`: `cargo check --locked --all-targets`, `cargo test --locked --lib`) | Windows Rust `1.75.0`: `cargo +1.75.0 check --offline --locked --all-targets` (`0.06s`), `cargo +1.75.0 test --offline --locked --lib -- --test-threads=6` (`267/267 PASS`, `66.99s`) | **PASS (local Windows)** | Linux runner execution verified by hosted CI |
+| `Verify (windows-latest / core)` (9 test targets + `clippy` + smoke) | Local Windows `clippy` (`0 warnings`), smoke (`--version`, `sync --host antigravity/cursor --dry-run`, `guard fingerprint`), full `cargo test --offline --locked` (`T048_FINAL` on frozen HEAD) | **PASS (local Windows)** | Hosted runner confirmation |
+| `Verify (windows-latest / security)` (4 test targets: `merge_policy_security`, `guard_security_and_behavior`, `hook_integration`, `review_convergence_acceptance`) | Local Windows targeted R07/R08/R09/T032/T046 PASS + full `cargo test --offline --locked` (`T048_FINAL` on frozen HEAD) | **PASS (local Windows)** | Hosted runner confirmation |
+| `Verify (ubuntu-latest / all)` (`cargo test --locked` + smoke) | Local WSL2 `Ubuntu-24.04` has `git 2.43.0` only (no `rustc`/`cargo` installed); static Unix portability audit caught & fixed `tests/adapters_and_hosts.rs` `ETXTBSY` (`copied_executable_output`) and `verify.rs` POSIX `if`/`then` keyword stripping (`F-R08-1`) | **PORTABILITY_AUDITED (WSL2 rustc unavailable)** | Native Linux execution verified by hosted CI |
+| `Verify (macos-latest / all)` (`cargo test --locked` + `clippy` + Bash 4+ + smoke) | Static macOS portability audit complete (`/var` vs `/private/var` lexical-safe, `#[cfg(unix)]` Clippy-clean, POSIX shell/newline portable); never simulated on Windows | **PORTABILITY_AUDITED (local macOS unavailable)** | Native macOS execution verified by hosted CI |
+| `CI Acceptance Gate` (`needs: [fast-gate, msrv, verify]`) | Local `mechanical-check` (`MECHANICAL_OK`), `git diff --check`, `plan-check` (`PLAN_OK: 48 tasks`), `merge-tree` clean, independent `b3-reviewer` + `b3-security-reviewer` ACCEPT, native `LEDGER_GATE_PASS` on frozen HEAD | **LOCAL_GATES_PASS** | Hosted aggregate gate verified on Ready PR #193 |

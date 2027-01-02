@@ -9,7 +9,7 @@ Status: **IMPLEMENTED & VERIFIED** under authoritative Ship run `20270102-1054-v
 - **T028 (Review Ledger consumption optimization, `src/guard/ledger.rs`, `src/cli.rs`, `src/lib.rs`):** Added opt-in `--idempotent` flag to `b3 guard review-ledger --action update` so replaying an identical `REVIEWED` update on the exact same `unit_tree_hash`, `findings`, `specialists`, `rationale`, and `verify_receipt` incurs `0` additional pass charge (`idempotent_noop=true`), while preserving default behavior and all historical charges.
 
 ## Verification
-- `cargo test --offline --locked --lib v2911_w9_w10_` (`src/guard/scope.rs`)
-- `cargo test --offline --locked --test review_convergence_acceptance v2911_w9_` (dedup, `FIXED→REOPENED` blocking `REVIEWED`, and `--idempotent` zero extra pass charge)
+- `cargo test --offline --locked --lib --test review_convergence_acceptance v2911_` (R01 headroom, R02 distinct local IDs, **R07** ambiguous-prefix & order-independent bare-ID protection, `FIXED→REOPENED` blocking `REVIEWED`, and `--idempotent` zero extra pass charge)
+- `cargo test --offline --locked --lib --test guard_security_and_behavior -- v2911_r04_ v2911_w9_w10_` (`src/guard/scope.rs` advisory `delta_affected_modules` + `delta_review_hint`)
 - `cargo test --offline --locked --test eval_contracts`
 - `b3 context measure --strict`: `13,567 B`, 0 warnings.
