@@ -1,28 +1,55 @@
-# v2.9.11 T021 — Matched before/after evaluation
+# v2.9.11 T021 — Matched before/after evaluation (F01 remediated)
 
-Status: **COMPLETED** under authoritative Ship run `20270102-1054-v2911-adaptive-governance-dx` on candidate `99adcb0` (base `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, v2.9.10).
+Status: **COMPLETED & INDEPENDENTLY RECOMPUTED** under authoritative Ship run `20270102-1054-v2911-adaptive-governance-dx`.
 
-## Immutable identities
-- **Baseline:** v2.9.10 commit `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, tree `78fb6cdb788bc8496dcac5c1a8e6db319ba4b830`, published Windows binary SHA-256 `5eb36963c1eaf41d133898208d7f6fd22ea2ce0107ea4b327a73b4b0e34acb8b`.
-- **Candidate:** `release/v2.9.11` commit `99adcb0` (containing T015 `36284fd` and T016 `02cf809`), Rust `1.100.0` (MSRV `1.75.0`), offline locked Cargo, 6 build jobs.
-- **Telemetry boundary:** Runtime LLM tokens/cost remain `UNKNOWN` (never inferred from static bytes).
+## 1. Immutable identities & environment
 
-## Matched before/after comparison
+| Field | Baseline (v2.9.10) | Candidate (v2.9.11) |
+| --- | --- | --- |
+| Git commit | `3b849e6f8e3dc87bd6a5c7330284b3f689573b74` | `734479aa51b16ea40689f1f48e70cca620979c09` |
+| Git tree | `78fb6cdb788bc8496dcac5c1a8e6db319ba4b830` | `42d8e62046170a1d24223b38d630d22f6dbf2fce` |
+| Release binary SHA-256 | `5eb36963c1eaf41d133898208d7f6fd22ea2ce0107ea4b327a73b4b0e34acb8b` (published v2.9.10) | `0c3192a9bf716e656b5301b47bdc920061e067641ca5954897ea5f161ecc1a62` (`cargo build --release --offline --locked`) |
+| Build profile / toolchain | Release optimized (`b3 2.9.10`) | Release optimized, `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| OS / hardware | Microsoft Windows NT 10.0.26300.0, 20 logical CPUs, 31.77 GB RAM | Identical host, alternating serialized pairs |
+| Cache / warmup protocol | 1 uncounted `--version` warmup per arm; warm binary page cache; 5 alternating matched repeats | Identical |
+| Raw evidence JSON SHA-256 | `9b96462ab128b35db1126a08243df6c6700ddc0784d01efafa7c1262fa8265f4` (private scratch `f01_matched_raw.json`) | Identical |
 
-| Area / Metric | Baseline (v2.9.10) | Candidate (v2.9.11) | Observed Delta / Disposition |
-| --- | --- | --- | --- |
-| **F05: Second-checkout attach with tracked `.b3/home`** | Refuses without `--force` (RC 1); `--force` dirties tracked `.b3/home` | Succeeds RC 0 without `--force`; writes gitignored `.b3/home.local`; tracked `.b3/home` and Git index **0 bytes changed**; emits `LEGACY_POINTER_NOTICE` + `git rm --cached .b3/home` | **Resolved** (`v2911_t015_` PASS; 39/39 `adapters_and_hosts` PASS) |
-| **F05: Missing pointer target diagnostic** | `B3Home directory invalid or missing: <product_root>` (hides broken pointer) | Identifies exact broken pointer file (`.b3/home.local` / `.b3/home`) and missing target path | **Resolved** (RC 1 preserved) |
-| **F06–F08: Hook `verify`/`status` with missing binary** | Reports bare `VERIFY_OK` (RC 0) with no binary-availability warning | Preserves structural `VERIFY_OK` (RC 0) + reports `effective=NOT_READY(MISSING_BINARY: ...)` and `live=NOT_VERIFIED` + actionable `fix:` command; rejects UNC paths before `symlink_metadata` | **Resolved** (`v2911_t016_` PASS; 26/26 `hook_integration` PASS) |
-| **Wave 2: Material-tree review invalidation** | 0/4 retained on material change; 4/4 on same-tree; 0 unsafe reuse | Unchanged (`0%` reduction on material deltas; `0` unsafe reuse) | **`NOT_DEMONSTRATED`** — heuristic import grouping is not a complete dependency-closure proof (INV1 preserved) |
-| **Wave 3: Impact-based verification & reuse** | `REUSE|LOCAL|BATCH|FULL` + `VerifyExecutionClaim` + `scope_satisfies`; Node/TS fixture LOCAL −26.5% mean wall time, Vitest LOCAL −5.42% (descriptive) | Unchanged; mandatory `FULL` triggers preserved | **`ALREADY_SUFFICIENT`** — zero unsafe downgrade |
-| **Wave 4: Plan fingerprint & task invalidation** | 0/75 false invalidations on noncontract changes; exact transitive invalidation | Unchanged | **`ALREADY_SUFFICIENT`** — no redundant graph engine |
-| **Wave 5: Adaptive review depth & budget** | Risk-derived tiers + `adapt-capacity` + `EXPLICIT_CAP_RESTRICTION` + atomic Bugbot reservation | Unchanged | **`ALREADY_SUFFICIENT`** |
-| **Static always-on context (`b3 context measure --strict`)** | `13,567 B`, 0 warnings | `13,567 B`, 0 warnings | **0 B growth** (invariant met) |
-| **Commands / Cargo dependencies / Unsafe reuse** | 14 commands / 0 deps / 0 unsafe reuse | 14 commands / 0 deps / 0 unsafe reuse | **Preserved** |
+Runtime LLM tokens and billed cost remain `UNKNOWN` (never inferred from static context bytes).
 
-## Hypothesis accounting (INV6)
-The Master Plan's speculative percentage hypotheses (`50%` review invalidation, `30%` full reduction, `50%` task invalidation, `30%` repeats) are **not claimed as achieved**:
-- Task invalidation (`T004`/`T011`) and verification tier reuse (`T003`/`T009`/`T010`) already satisfied all safe selective cases in v2.9.10 without over-invalidating noncontract edits.
-- Material-tree review invalidation (`T007`) was honestly dispositioned `NOT_DEMONSTRATED` rather than introducing unsafe heuristic reuse.
-- Concrete, verified improvements were delivered in Wave 6 (`T015` F05 portable local pointer + missing-pointer diagnostics; `T016` F06–F08 configured-vs-effective hook readiness diagnostics) with zero regressions and zero unsafe reuse.
+## 2. Matched 5-repeat release-vs-release measurements
+
+All timings measured with `[System.Diagnostics.Process]` + `Stopwatch` (sub-millisecond resolution, no `Start-Process` polling floor). Sample standard deviation (`SD`, `n-1` denominator) computed over `n=5` repetitions.
+
+| Scenario / Metric | Arm | Outcome / Count | Mean (ms) | Median (ms) | Min (ms) | Max (ms) | SD (ms) | Repeats | Verdict |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **G. Portable install F05** (tracked `.b3/home` → different `B3_HOME`, no `--force`) | v2.9.10 | **0/5 PASS** (5/5 RC 1 refusal; 0 `.b3/home.local`) | 14.557 | 14.374 | 13.533 | 15.650 | 0.872 | 5 | Baseline fails fast |
+| **G. Portable install F05** | v2.9.11 | **5/5 PASS** (5/5 RC 0; 5/5 `.b3/home.local`; 5/5 tracked `.b3/home` & Git index unchanged; 5/5 `LEGACY_POINTER_NOTICE`) | 51.429 | 51.412 | 50.462 | 53.106 | 1.051 | 5 | **RESOLVED** (+36.872 ms vs fail-fast RC 1 because candidate performs full attach & junction creation) |
+| **H. Hook readiness F03/F06–F08** (`hook verify --host git`, `B3_BIN` stripped from `pre-push` only) | v2.9.10 | **0/5 detected** (bare `VERIFY_OK` RC 0) | 86.112 | 85.323 | 80.919 | 92.753 | 4.463 | 5 | Baseline misses partial broken hook |
+| **H. Hook readiness F03/F06–F08** | v2.9.11 | **5/5 detected** (`VERIFY_OK` RC 0 + `effective=NOT_READY(MISSING_BINARY: pre-push ...)` + `live=NOT_VERIFIED`) | 88.024 | 89.285 | 82.181 | 94.643 | 5.353 | 5 | **RESOLVED** (+1.912 ms / +2.22% read-only metadata overhead) |
+| **I. Static context budget** (`context measure --strict`) | v2.9.10 | 5/5 RC 0; `13,567 B`, 0 warnings | 21.480 | 21.506 | 20.960 | 21.829 | 0.360 | 5 | Baseline |
+| **I. Static context budget** | v2.9.11 | 5/5 RC 0; `13,567 B`, 0 warnings | 21.380 | 21.758 | 20.039 | 22.555 | 1.001 | 5 | **PRESERVED** (0 B growth; −0.47% mean latency, within noise) |
+| **E. Plan validation** (`guard plan-check`) | v2.9.10 | 5/5 `PLAN_OK` (23 tasks) | 14.964 | 14.988 | 13.910 | 15.850 | 0.709 | 5 | Baseline |
+| **E. Plan validation** | v2.9.11 | 5/5 `PLAN_OK` (23 tasks) | 14.159 | 14.375 | 13.390 | 14.811 | 0.614 | 5 | **PARITY** (−5.38% mean latency, within noise) |
+
+## 3. Reused frozen Wave 1 evidence (unchanged subsystems)
+
+Per Master Plan §5.1, where production code in `src/guard/{ledger,scope,verify,plan,runs}.rs` was intentionally unchanged (`NOT_DEMONSTRATED` or `ALREADY_SUFFICIENT`), frozen Wave 1 raw evidence remains valid and is not fabricated or duplicated:
+
+| Metric / Subsystem | Baseline (v2.9.10) | Candidate (v2.9.11) | Delta | Repeats | Verdict |
+| --- | --- | --- | --- | ---: | --- |
+| **A. Review invalidation** (`ledger.rs`) | 4/4 retained on same-tree; 0/4 on 13 material/policy/graph/rename/delete/opaque mutations; 0 unsafe reuse | Identical (`T007.verify` `v297_reconcile_` 8/8 PASS) | `0%` | 14 scenarios + 8 Rust tests | `NOT_DEMONSTRATED` (conservative invalidation retained per INV1) |
+| **B. Review Ledger charges** | `6/12` preserved across all 14 archive cases; `adapt-capacity` `12→32`; `EXPLICIT_CAP_RESTRICTION` enforced | Identical (`T008`/`T014` PASS; campaign ledger initialized `cap=12`, `spent` tracked natively) | `0` charge drift | 8 forecasts + 2 growth + native ledger | `ALREADY_SUFFICIENT` |
+| **C/D. Impact verification & Node/Vitest fixtures** | Linux Node/TS LOCAL mean `1293.968 ms` vs FULL `1760.069 ms` (−26.5%, 20 runs); Windows React/Vitest 5.1.2 LOCAL mean `1351.482 ms` vs FULL `1428.978 ms` (−5.42%, 10 runs); producer mutant caught by consumer/FULL | Identical (`scope.rs`/`verify.rs` unchanged; `T009`/`T010`/`T018` PASS) | `0%` additional | 5/arm (frozen T003) | `ALREADY_SUFFICIENT` (mandatory FULL preserved) |
+| **E. Task reconciliation** (`plan.rs`/`runs.rs`) | 0/75 false invalidations on noncontract edits; exact transitive invalidation; wrong dispatch owner rejected RC 2 | Identical (`T011`/`T012` PASS) | `0%` additional | 75 probes (frozen T004) | `ALREADY_SUFFICIENT` |
+| **F. Repeated verification reuse** | Same-snapshot `VERIFY_REUSED` (`45.341 ms`, 0 child exec); stale/scope/case mismatches rejected | Identical (`T003`/`T010` PASS) | `0%` additional | Frozen T003 | `ALREADY_SUFFICIENT` |
+| **False blockers / Missed defects** | 0 false blockers in controls; F05 tracked-pointer refusal (5/5) & F03/F06–F08 missing-binary blind spot (5/5) | 0 false blockers; F05 & F03/F06–F08 defects resolved (5/5 each); 0 unsafe reuse | **2 DX defect classes eliminated** | 5/arm | **VERIFIED** |
+
+## 4. Original hypothesis evaluation (INV6)
+
+| Hypothesis | Measured result | Disposition |
+| --- | --- | --- |
+| 50% reduction in review invalidation | `0%` on material-tree changes (4/4→4/4 same-tree, 0/4→0/4 material); no complete native dependency-closure proof without heuristic elevation | `NOT_DEMONSTRATED` |
+| 30% reduction in full verification | `0%` additional beyond v2.9.10 (every `FULL` trigger in `scope.rs` protects a mandatory safety boundary; fixture-only LOCAL vs FULL already −26.5% Node / −5.42% Vitest in v2.9.10) | `ALREADY_SUFFICIENT` |
+| 50% reduction in task invalidation | `0%` additional (`0/75` false invalidations already observed on v2.9.10 noncontract edits; denominator = 0 false invalidations) | `ALREADY_SUFFICIENT` (`NOT_APPLICABLE` denominator) |
+| 30% reduction in repeated execution | `0%` additional (`VerifyExecutionClaim` and `VERIFY_REUSED` already eliminate duplicate same-snapshot execution in v2.9.10) | `ALREADY_SUFFICIENT` |
+| Runtime token / cost reduction | Not exposed by host CLI | `UNKNOWN` |
