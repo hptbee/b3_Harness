@@ -1629,7 +1629,8 @@ fn verify_git_hooks(repo_root: Option<&Path>) -> Result<(String, bool), B3Error>
         ));
     }
     let mut errors = Vec::new();
-    let mut configured_bins: Vec<String> = Vec::new();
+    let mut hook_bins: Vec<(&'static str, Option<String>)> =
+        Vec::with_capacity(GIT_HOOK_NAMES.len());
     for &hook_name in GIT_HOOK_NAMES {
         let hook_path = hooks_dir.join(hook_name);
         if is_reparse_or_symlink(&hook_path) {
@@ -1641,11 +1642,7 @@ fn verify_git_hooks(repo_root: Option<&Path>) -> Result<(String, bool), B3Error>
             if !shim_raw.contains(GIT_HOOK_MARKER) {
                 errors.push(format!("{hook_name} not B3-managed"));
             } else {
-                if let Some(bin) = extract_git_shim_b3_bin(&shim_raw) {
-                    if !configured_bins.contains(&bin) {
-                        configured_bins.push(bin);
-                    }
-                }
+                hook_bins.push((hook_name, extract_git_shim_b3_bin(&shim_raw)));
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1659,19 +1656,23 @@ fn verify_git_hooks(repo_root: Option<&Path>) -> Result<(String, bool), B3Error>
         }
     }
     if errors.is_empty() {
-        let mut not_ready: Option<(&'static str, String)> = if configured_bins.is_empty() {
-            Some((
-                "MISSING_BINARY",
-                "no B3_BIN path found in Git hook shim".to_string(),
-            ))
-        } else {
-            None
-        };
-        for bin in &configured_bins {
-            let (code, detail) = inspect_configured_b3_binary(bin);
-            if code != "READY" {
-                not_ready = Some((code, detail));
-                break;
+        let mut not_ready: Option<(&'static str, String)> = None;
+        for (hook_name, bin_opt) in &hook_bins {
+            match bin_opt {
+                None => {
+                    not_ready = Some((
+                        "MISSING_BINARY",
+                        format!("{hook_name}: no B3_BIN assignment found in Git hook shim"),
+                    ));
+                    break;
+                }
+                Some(bin) => {
+                    let (code, detail) = inspect_configured_b3_binary(bin);
+                    if code != "READY" {
+                        not_ready = Some((code, format!("{hook_name}: {detail}")));
+                        break;
+                    }
+                }
             }
         }
         let readiness = match not_ready {
