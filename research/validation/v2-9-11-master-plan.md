@@ -1,7 +1,7 @@
 # v2.9.11 Master Plan — Adaptive Governance, Execution Efficiency & Developer Experience
 - plan_id: v2911-adaptive-governance-dx
-- version: 2
-- source: Owner-approved v2.9.11 campaign, 2027-01-02; [roadmap](../../docs/roadmap.md#v2911--developer-experience--product-integration)
+- version: 3
+- source: Owner-approved v2.9.11 expanded campaign (13 Waves / 48 tasks), 2027-01-02; [roadmap](../../docs/roadmap.md#v2911--developer-experience--product-integration)
 
 ## Original requirements
 - REQ1: Complete v2.9.10 handoff separately; fresh v2.9.11 campaign from verified current main, one cumulative Draft PR, no inherited exception or historical mutation.
@@ -329,6 +329,306 @@ Unsafe approval reuse if heuristic imports are treated as proof; false localized
 - verification: cargo test --offline --locked
 - owner: Parent final verification, independent reviewers; revert only confirmed scoped changes, retain failures.
 
+### T024
+- objective: Incremental review affected-scope resolution (Wave 9)
+- depends_on: [T007,T008]
+- scope: src/guard/scope.rs, src/guard/inventory.rs, tests/guard_security_and_behavior.rs, research/validation/v2-9-11-wave9-review-opt.md
+- read_only_deps: src/guard/ledger.rs, review-loop/spec.md, research/validation/v2-9-11-review-invalidation.md
+- reqs: REQ3, INV1, INV3, INV6
+- acceptance_criteria:
+  - AC1: Improve affected-scope resolution for incremental review (`diff-scope --prev-sha` / `review-inventory`) using explicit changed-file, symbol/contract, and test/config classification while strictly preserving conservative fallback on unknown/dynamic/policy/global deltas.
+  - AC2: Positive isolated-delta tests prove unaffected units/paths are cleanly separated for advisory delta targeting; negative shared-contract/policy/unknown tests prove conservative widening.
+- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w9_
+- owner: Wave 9 review-opt owner; independent reviewer; revert scoped diff only.
+
+### T025
+- objective: Review finding deduplication with root-cause provenance (Wave 9)
+- depends_on: [T024]
+- scope: src/guard/ledger.rs, tests/review_convergence_acceptance.rs, review-loop/convergence.md
+- read_only_deps: review-loop/spec.md, review-loop/strategy.md
+- reqs: REQ3, REQ6, INV1, INV3
+- acceptance_criteria:
+  - AC1: Support structured semantic finding deduplication (root cause + location/behavior identity, not title-only) while preserving reviewer provenance, severity, and reopen semantics on regression.
+  - AC2: Positive dedup test merges duplicate reports of same root cause without losing provenance; negative tests keep distinct root causes separate and reopen fixed findings on regression.
+- verification: cargo test --offline --locked --test review_convergence_acceptance v2911_w9_
+- owner: Wave 9 review-opt owner; independent accounting reviewer.
+
+### T026
+- objective: Delta-only re-review after correction (Wave 9)
+- depends_on: [T025]
+- scope: review-loop/strategy.md, review-loop/convergence.md, tests/eval_contracts.rs
+- read_only_deps: src/guard/scope.rs, src/guard/ledger.rs, review-loop/spec.md
+- reqs: REQ3, REQ6, INV1, INV3, INV5
+- acceptance_criteria:
+  - AC1: Codify delta-only re-review routing (`diff-scope --prev-sha`) after targeted fixes so unchanged valid units are not unconditionally re-reviewed, while automatically widening on contract, boundary, shared-behavior, or unknown impact.
+  - AC2: Preserve mandatory cumulative/final gate and verify via `eval_contracts` without growing always-on context.
+- verification: cargo test --offline --locked --test eval_contracts
+- owner: Wave 9 review-opt owner; independent review-quality reviewer.
+
+### T027
+- objective: Adaptive review termination criteria (Wave 9)
+- depends_on: [T026]
+- scope: review-loop/convergence.md, review-loop/strategy.md, tests/eval_contracts.rs
+- read_only_deps: review-loop/hierarchical.md, review-loop/spec.md
+- reqs: REQ6, INV1, INV3, INV5
+- acceptance_criteria:
+  - AC1: Clearly distinguish blocking defects/regressions from optional suggestions, style preferences, duplicates, and out-of-scope observations so review loops terminate cleanly once blocking items are resolved and verified.
+  - AC2: Prevent dropping confirmed defects on iteration cap and require approach change/escalation on repeated unchanged findings.
+- verification: cargo test --offline --locked --test eval_contracts
+- owner: Wave 9 review-opt owner; independent review-quality reviewer.
+
+### T028
+- objective: Review Ledger consumption optimization (Wave 9)
+- depends_on: [T025,T027]
+- scope: src/guard/ledger.rs, tests/review_convergence_acceptance.rs, research/validation/v2-9-11-wave9-review-opt.md
+- read_only_deps: review-loop/spec.md, src/guard/inventory.rs
+- reqs: REQ3, REQ6, INV1, INV3, INV6
+- acceptance_criteria:
+  - AC1: Prevent accidental duplicate ledger charge consumption on identical-snapshot re-submissions (`--idempotent` or exact duplicate detection without mutating/erasing historical charges or bypassing mandatory charges).
+  - AC2: Preserve exact accounting, capacity cap, archive immutability, and explicit-cap restriction; add positive idempotency and negative distinct-review charge tests.
+- verification: cargo test --offline --locked --test review_convergence_acceptance v2911_w9_
+- owner: Wave 9 governance/ledger owner; independent accounting reviewer.
+
+### T029
+- objective: Impact-based test selection diagnostics for React/TS/Node/Vitest/Rust (Wave 10)
+- depends_on: [T009,T010]
+- scope: src/guard/scope.rs, tests/guard_security_and_behavior.rs, research/validation/v2-9-11-wave10-test-opt.md
+- read_only_deps: src/guard/verify.rs, workflows/references/static-analysis.md
+- reqs: REQ4, INV1, INV2, INV5, INV6
+- acceptance_criteria:
+  - AC1: Emit actionable `suggested_test_targets` / impact hints in `diff-scope` for changed Rust integration tests, Node/TS/React/Vitest files, and docs-only deltas while strictly preserving mandatory `FULL` on critical/manifest/contract/config/unknown changes.
+  - AC2: Positive tests verify targeted test selection hints on isolated React/TS/Rust/docs diffs; negative tests verify mandatory `FULL` and conservative widening on shared contracts/manifests/unknown impact.
+- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w10_
+- owner: Wave 10 test-opt owner; independent verification reviewer.
+
+### T030
+- objective: Test execution deduplication (Wave 10)
+- depends_on: [T029]
+- scope: src/guard/verify.rs, tests/native_core_behaviors.rs, research/validation/v2-9-11-wave10-test-opt.md
+- read_only_deps: src/guard/scope.rs, workflows/references/static-analysis.md
+- reqs: REQ4, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Audit and verify equivalent verification deduplication (`VerifyExecutionClaim`, `--reuse-from auto`, exact command/env/scope/required-case identity) and fix any reproducible duplicate-execution gap without allowing stale, subset-for-superset, or skipped-case reuse.
+  - AC2: Positive equivalence & negative stale/subset/skipped tests pass cleanly.
+- verification: cargo test --offline --locked --test native_core_behaviors v2911_w10_
+- owner: Wave 10 test-opt owner; independent verification reviewer.
+
+### T031
+- objective: Dependency-aware parallel test execution planning (Wave 10)
+- depends_on: [T030]
+- scope: workflows/references/static-analysis.md, workflows/references/dispatch-naming.md, research/validation/v2-9-11-wave10-test-opt.md
+- read_only_deps: src/guard/verify.rs, src/config.rs
+- reqs: REQ4, INV2, INV4, INV5
+- acceptance_criteria:
+  - AC1: Document and enforce concrete Cargo single-invocation multi-target batching, target-lock avoidance, Windows/WSL2 isolated target-dir separation, and serial vs parallel test group classification.
+  - AC2: Zero custom scheduler daemon; preserve child-process failure propagation and test isolation.
+- verification: b3 context measure --strict
+- owner: Wave 10 test-opt owner; independent reviewer.
+
+### T032
+- objective: Verification result reuse controls and negative proofs (Wave 10)
+- depends_on: [T030]
+- scope: tests/native_core_behaviors.rs, research/validation/v2-9-11-wave10-test-opt.md
+- read_only_deps: src/guard/verify.rs, src/guard/scope.rs
+- reqs: REQ4, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Verify legitimate reuse on unchanged inputs/command/env/coverage and prove invalidation on config, dependency, test, output, missing-receipt, stale-candidate, partial-coverage, and interrupted-execution negatives.
+  - AC2: Reuse existing `b3-verify-v1` engine with zero new cache framework.
+- verification: cargo test --offline --locked --test native_core_behaviors v2911_w10_
+- owner: Wave 10 test-opt owner; independent reviewer.
+
+### T033
+- objective: Resource-aware concurrency guidance and bounded defaults (Wave 10)
+- depends_on: [T031,T032]
+- scope: src/config.rs, tests/config_and_routing.rs, research/validation/v2-9-11-wave10-test-opt.md
+- read_only_deps: workflows/references/static-analysis.md
+- reqs: REQ4, INV2, INV5, INV6
+- acceptance_criteria:
+  - AC1: Verify bounded concurrency defaults (`parallel.max_concurrency`, `auto` resolution, conservative fallback when hardware unknown) and document measured resource-aware scheduling for Windows/WSL2 without OOM or lock contention.
+  - AC2: Regression tests confirm `auto` and explicit bounds preserve compatibility and fail closed on invalid values.
+- verification: cargo test --offline --locked --test config_and_routing
+- owner: Wave 10 test-opt owner; independent reviewer.
+
+### T034
+- objective: Automatic continuation and blocker handling (Wave 11)
+- depends_on: [T011,T012]
+- scope: workflows/ship.md, workflows/references/ship-resume.md, research/validation/v2-9-11-wave11-execution.md
+- read_only_deps: src/guard/runs.rs, src/guard/plan.rs
+- reqs: REQ5, INV4, INV5
+- acceptance_criteria:
+  - AC1: Codify structured blocker classification (technical, missing-input, env, dependency, authz, reviewer, CI, governance, optional) and non-blocking continuation so eligible independent tasks continue while blocked dependents wait cleanly.
+  - AC2: Preserve mandatory dependency ordering and never assume owner authorization; static context remains within cap.
+- verification: b3 context measure --strict
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T035
+- objective: Dependency-aware task scheduling across waves (Wave 11)
+- depends_on: [T034]
+- scope: src/guard/plan.rs, tests/plan_intelligence.rs, workflows/references/dispatch-naming.md
+- read_only_deps: src/guard/runs.rs, workflows/ship.md
+- reqs: REQ5, INV4, INV5
+- acceptance_criteria:
+  - AC1: Verify cross-wave eligible task selection (`plan-check` / `check-wave --partition`) allows independent tasks across waves to start as soon as their DAG prerequisites are met while preserving mandatory phase gates and disjoint file ownership.
+  - AC2: Regression test proves cross-wave independent eligibility and blocked-dependent protection on a multi-wave DAG.
+- verification: cargo test --offline --locked --test plan_intelligence v2911_w11_
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T036
+- objective: Scope creep prevention protocol (Wave 11)
+- depends_on: [T034]
+- scope: workflows/ship.md, workflows/feature-implementation.md, research/validation/v2-9-11-wave11-execution.md
+- read_only_deps: rules/engineering-principles.md, docs/precedence.md
+- reqs: REQ5, INV4, INV5
+- acceptance_criteria:
+  - AC1: Codify classification of mid-execution discoveries (required AC fix, direct regression, mandatory prerequisite, owner-authorized expansion vs optional improvement/future feature/unrelated cleanup) so optional refactors go to brief backlog instead of expanding scope.
+  - AC2: Preserve zero always-on context growth (`<= 13,567 B`, 0 warnings).
+- verification: b3 context measure --strict
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T037
+- objective: Progress checkpoint and incremental push policy (Wave 11)
+- depends_on: [T034]
+- scope: workflows/ship.md, workflows/references/ship-resume.md, research/validation/v2-9-11-wave11-execution.md
+- read_only_deps: workflows/references/pr-template.md
+- reqs: REQ5, INV4, INV5
+- acceptance_criteria:
+  - AC1: Codify logical-milestone checkpoint and incremental push workflow (including pushing completed independent work while another task is blocked, verifying remote HEAD, and keeping local-only status honest when push is unauthorized).
+  - AC2: Zero empty commits, zero force-push, zero unrelated dirty-file staging.
+- verification: b3 context measure --strict
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T038
+- objective: Evidence-based task completion enforcement (Wave 11)
+- depends_on: [T034,T035]
+- scope: workflows/ship.md, workflows/references/ship-templates.md, tests/eval_contracts.rs, research/validation/v2-9-11-wave11-execution.md
+- read_only_deps: src/guard/runs.rs, rules/verification.md
+- reqs: REQ1, REQ5, INV1, INV2, INV6
+- acceptance_criteria:
+  - AC1: Enforce strict separation of disposition vs delivery (`IMPLEMENTED`, `VERIFIED`, `REVIEWED`, `ACCEPTED`, `BLOCKED`, `DEFERRED`, `NOT_APPLICABLE`, `ALREADY_SUFFICIENT`, `NOT_DEMONSTRATED`) mapped cleanly onto existing native schema, requiring executed proof + controls for `ALREADY_SUFFICIENT` and forbidding `DONE` on missing evidence.
+  - AC2: `eval_contracts` and `context measure --strict` pass with zero warnings.
+- verification: cargo test --offline --locked --test eval_contracts
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T039
+- objective: Stalled execution detection and recovery guidance (Wave 11)
+- depends_on: [T034,T038]
+- scope: review-loop/convergence.md, workflows/references/ship-resume.md, research/validation/v2-9-11-wave11-execution.md
+- read_only_deps: src/guard/runs.rs, workflows/ship.md
+- reqs: REQ5, REQ6, INV1, INV5
+- acceptance_criteria:
+  - AC1: Codify concrete stall signatures (repeating identical failed command, unchanged review finding, repeated planning without edits, repeated full suite without code delta) and deterministic recovery actions (identify signature, gather missing input, change approach, shrink repro, continue independent task, escalate when needed) with zero background daemon.
+  - AC2: Preserve fail-closed verification (never drop tests or treat timeout as PASS).
+- verification: b3 context measure --strict
+- owner: Wave 11 execution-quality owner; independent reviewer.
+
+### T040
+- objective: Lightweight execution path for XS/S low-risk tasks (Wave 12)
+- depends_on: [T013,T016]
+- scope: workflows/feature-implementation.md, workflows/ship.md, research/validation/v2-9-11-wave12-lightweight-handover.md
+- read_only_deps: src/guard/scope.rs, rules/engineering-principles.md
+- reqs: REQ6, REQ7, INV1, INV5
+- acceptance_criteria:
+  - AC1: Streamline XS (implement → relevant verification) and S (brief plan → implement → targeted test → risk-based review) fast paths without requiring full Master Plan ceremonies, while strictly preserving automatic promotion on auth/authz, data integrity, shared API contracts, migrations, critical workflows, or release infra.
+  - AC2: Verify high-risk small-LOC override remains enforced by native `diff-scope` / `review-inventory`.
+- verification: b3 context measure --strict
+- owner: Wave 12 lightweight/handover owner; independent reviewer.
+
+### T041
+- objective: Adaptive workflow selection routing (Wave 12)
+- depends_on: [T040]
+- scope: workflows/feature-implementation.md, workflows/references/context-routing.md, research/validation/v2-9-11-wave12-lightweight-handover.md
+- read_only_deps: src/guard/scope.rs, src/config.rs
+- reqs: REQ6, REQ7, INV5
+- acceptance_criteria:
+  - AC1: Define explicit XS/S/M/L/XL adaptive workflow routing matrix based on size, risk, module blast radius, and existing plan without requiring users to declare size manually, upgrading dynamically when newly discovered impact raises risk.
+  - AC2: Preserve existing 14 commands and backward workflow compatibility.
+- verification: b3 context measure --strict
+- owner: Wave 12 lightweight/handover owner; independent reviewer.
+
+### T042
+- objective: Standardized cross-agent handover contract and native generator (Wave 12)
+- depends_on: [T037,T038]
+- scope: src/guard/runs.rs, tests/run_intelligence.rs, workflows/references/ship-resume.md, research/validation/v2-9-11-wave12-lightweight-handover.md
+- read_only_deps: research/validation/v2-9-11-handover.md, workflows/references/ship-templates.md
+- reqs: REQ7, INV1, INV4, INV5
+- acceptance_criteria:
+  - AC1: Enhance `b3 guard run-check --resume-packet` (existing native command, zero new command) to include portable cross-agent handover fields (branch, HEAD, run_id, completed/in-progress/remaining tasks, blockers, next eligible action, authorization boundary note) using shared Git/Markdown artifacts without relying on private conversation state or transferring host-specific approval.
+  - AC2: Positive & negative tests in `tests/run_intelligence.rs` verify cross-agent resume packet fields, stale-HEAD detection, and non-transfer of host approval.
+- verification: cargo test --offline --locked --test run_intelligence v2911_w12_
+- owner: Wave 12 lightweight/handover owner; independent reviewer.
+
+### T043
+- objective: Resume from existing checkpoint across hosts/sessions (Wave 12)
+- depends_on: [T042]
+- scope: workflows/references/ship-resume.md, tests/run_intelligence.rs, research/validation/v2-9-11-wave12-lightweight-handover.md
+- read_only_deps: src/guard/runs.rs, workflows/ship.md
+- reqs: REQ7, INV1, INV4, INV5
+- acceptance_criteria:
+  - AC1: Verify deterministic resume across same-host new session, cross-host same branch, updated remote HEAD, missing local evidence, partial handover, interrupted task, invalidated dependency, and active ownership conflict without restarting the campaign or trusting stale checkpoints.
+  - AC2: Regression tests cover stale-checkpoint and ownership-conflict fail-closed behavior.
+- verification: cargo test --offline --locked --test run_intelligence v2911_w12_
+- owner: Wave 12 lightweight/handover owner; independent reviewer.
+
+### T044
+- objective: Context loading optimization and progressive disclosure audit (Wave 12)
+- depends_on: [T040,T041]
+- scope: workflows/references/context-routing.md, research/validation/v2-9-11-wave12-lightweight-handover.md
+- read_only_deps: src/context/mod.rs, tests/eval_contracts.rs
+- reqs: REQ7, INV5, INV6
+- acceptance_criteria:
+  - AC1: Audit static always-on bytes (`<= 13,567 B`, 0 warnings), on-demand load slices, and progressive disclosure guidance so agents avoid whole-repo scans and repeated doc reads while preserving mandatory rules.
+  - AC2: Report exact static byte measurements (`b3 context measure --strict`) without inferring runtime tokens.
+- verification: b3 context measure --strict
+- owner: Wave 12 lightweight/handover owner; independent reviewer.
+
+### T045
+- objective: Matched performance evaluation for expanded 13-Wave candidate (Wave 13)
+- depends_on: [T028,T033,T039,T044]
+- scope: research/validation/v2-9-11-before-after.md
+- read_only_deps: research/validation/v2-9-11-baseline-measurements.md, research/validation/v2-9-11-wave9-review-opt.md, research/validation/v2-9-11-wave10-test-opt.md, research/validation/v2-9-11-wave11-execution.md, research/validation/v2-9-11-wave12-lightweight-handover.md
+- reqs: REQ9, INV2, INV3, INV6
+- acceptance_criteria:
+  - AC1: Execute matched 5-repeat release-vs-release measurements comparing published v2.9.10 against final expanded v2.9.11 candidate across review optimization, test selection, portable installation, hook readiness, cross-agent handover resume-packet, and static context budget; record exact binary SHAs, mean/median/min/max/SD, counts, and honest hypothesis verdicts.
+  - AC2: Independent reviewer recomputes all statistics from raw observations; zero fabricated claims or runtime token inferences.
+- verification: git diff --check
+- owner: Wave 13 evaluation owner; independent statistics reviewer.
+
+### T046
+- objective: Cross-workflow regression suite (Wave 13)
+- depends_on: [T045]
+- scope: tests/guard_security_and_behavior.rs, research/validation/v2-9-11-cross-workflow-regression.md
+- read_only_deps: tests/review_convergence_acceptance.rs, tests/native_core_behaviors.rs, tests/run_intelligence.rs, tests/adapters_and_hosts.rs, tests/hook_integration.rs
+- reqs: REQ9, INV1, INV2, INV3, INV4, INV5
+- acceptance_criteria:
+  - AC1: Verify integrated cross-workflow behavior across XS low-risk vs small high-risk, shared contract, delta re-review, dedup/reopen, blocked-task continuation, stale verification, cross-agent handover/resume, unknown-dependency fallback, and mandatory full release gate.
+  - AC2: All targeted & integrated regression tests pass with zero unsafe reuse.
+- verification: cargo test --offline --locked --test guard_security_and_behavior v2911_w13_
+- owner: Wave 13 integration owner; independent reviewer.
+
+### T047
+- objective: Independent cumulative review and native Review Ledger reconciliation (Wave 13)
+- depends_on: [T046]
+- scope: research/validation/v2-9-11-completion.md, CHANGELOG.md, docs/roadmap.md
+- read_only_deps: research/validation/v2-9-11-master-plan.md, research/validation/v2-9-11-before-after.md, research/validation/v2-9-11-cross-workflow-regression.md
+- reqs: REQ9, INV1, INV2, INV3, INV4, INV5
+- acceptance_criteria:
+  - AC1: Reconcile native Review Ledger onto final expanded frozen code candidate (preserving all historical charges, using supported `adapt-capacity` if scope growth requires it, never resetting), complete genuine independent unit/specialist/cross-unit/final reviews, and pass `b3 guard review-ledger --action check` (`LEDGER_GATE_PASS`).
+  - AC2: Reconcile all 48 tasks honestly separating implementation, confirmed existing capability, deferred, and not-demonstrated; sync `CHANGELOG.md` `[Unreleased]` and `docs/roadmap.md`.
+- verification: b3 guard plan-check --plan-path research/validation/v2-9-11-master-plan.md
+- owner: Parent integration owner + independent cumulative reviewers.
+
+### T048
+- objective: Exact final verification and release readiness handoff (Wave 13)
+- depends_on: [T047]
+- scope: research/validation/v2-9-11-final-verification.md
+- read_only_deps: research/validation/v2-9-11-master-plan.md, research/validation/v2-9-11-completion.md, Cargo.toml, Cargo.lock
+- reqs: REQ9, INV1, INV2, INV3, INV4, INV5, INV6
+- acceptance_criteria:
+  - AC1: Freeze final expanded code candidate, run full `cargo test --offline --locked`, MSRV `1.75.0` `--lib`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release --offline --locked`, `b3 context measure --strict`, `plan-check`, `run-check`, and `review-ledger check`; record exact SHAs, counts, durations, and honest Linux/macOS hosted CI status (`WAITING_OWNER_READY_FOR_REVIEW` on Draft PR #193).
+  - AC2: Update single Draft PR #193 with full 13-Wave / 48-task summary; no version bump, merge, tag, or release without separate owner authorization.
+- verification: cargo test --offline --locked
+- owner: Parent final verification + independent reviewers.
+
 ## Completion criteria
 All authorized tasks have actual observed disposition and independent coverage, all required current gates actually pass or precise blocker/DEFERRED/UNKNOWN stated. Document measurable before/after effects with genuinely comparable evidence and zero demonstrated unsafe reuse. Preserve native ledger/accounting, old claims and evidence; no v2.9.10 exception inheritance. Current exact full verification/CI and native governance separate, no fake acceptance, single Draft PR, no merge/tag/release. v2.9.12 and distribution editions deferred.
 
@@ -336,7 +636,7 @@ All authorized tasks have actual observed disposition and independent coverage, 
 - v1: Owner-approved scope and independent read-only source audit; define eight waves, characterization-first adoption and actual evidence boundaries. No implementation or measured improvement presumed.
 - v2: Owner-requested factual release-documentation correction after confirmed v2.9.10 publication; extend T001 write scope to the seven exact documentation files, preserving original global scope, all 23 task identities, original dependencies and semantic obligations. No inherited release exception or new implementation scope.
 
-- Handover checkpoint (2027-01-02; non-semantic status only, v2 contract unchanged): Owner stopped implementation and transferred orchestration to Antigravity. T001 was accepted in the prior native run; T002, T004 and T005 characterization reviewed but not accepted as campaign tasks; T003 Node proof reviewed and separate Windows Vitest supplement WIP; T006 not frozen or accepted; T007–T023 not started. See [handover](v2-9-11-handover.md) for exact evidence, blockers and next actions. No task/dependency/invariant amendment or release authorization.
+- v3: Owner-authorized scope expansion (2027-01-02) from 8 Waves / 23 tasks to 13 Waves / 48 tasks (`T024`–`T048` added across Waves 9–13: Review Loop Optimization, Test Execution Optimization, Agent Execution Quality, Lightweight Workflow & Handover, Final Evaluation & Release Readiness). Preserves `T001`–`T023`, all original requirements/invariants, and verified `OWNER-F01`–`OWNER-F05` remediation history; package version remains `2.9.10` and single Draft PR #193 remains in Draft pending owner authorization.
 
 ### FINAL OWNER REVIEW — F01–F05 (2027-01-02 remediation mapping; 23 tasks & contracts unchanged)
 

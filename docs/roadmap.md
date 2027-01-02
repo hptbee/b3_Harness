@@ -10,9 +10,9 @@ Keep the [architecture](architecture.md) host-neutral: the host runs the model a
 
 ## Path to v3.0 Stable
 
-v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8, v2.9.9 and v2.9.10 milestones below are historical; v2.9.10 was merged in [PR #192](https://github.com/hptbee/b3_Harness/pull/192), tagged at `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, and published by the canonical release workflow. v2.9.11 campaign execution was handed over to Antigravity on 2027-01-02 ([handover](../research/validation/v2-9-11-handover.md)) and completed through Wave 8 in Draft [PR #193](https://github.com/hptbee/b3_Harness/pull/193) ([completion report](../research/validation/v2-9-11-completion.md)); merge, tag and release remain pending owner authorization. Later milestones describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
+v2.9.8 isolated correctness fixes so that later comparisons start from a reliable baseline. Next, measure repeated work, evaluate review quality and test the developer experience across installations. [Decision 030](../research/decisions/decision-030-post-v2-9-7-roadmap.md) records how the product audit changed the sequence. The v2.9.8, v2.9.9 and v2.9.10 milestones below are historical; v2.9.10 was merged in [PR #192](https://github.com/hptbee/b3_Harness/pull/192), tagged at `3b849e6f8e3dc87bd6a5c7330284b3f689573b74`, and published by the canonical release workflow. v2.9.11 was expanded by owner authorization on 2027-01-02 to **13 Waves / 48 tasks** ([Master Plan v3](../research/validation/v2-9-11-master-plan.md)) in cumulative Draft [PR #193](https://github.com/hptbee/b3_Harness/pull/193); merge, tag and release remain pending owner authorization. Later milestones (`v2.9.12`, `v2.9.13`, `v3.0 RC`, `v3.0 Stable`) describe proposed work. The [release history](../CHANGELOG.md) records what shipped.
 
-[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v2.9.12 agent autonomy](#v2912--agent-autonomy--workflow-efficiency) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
+[v2.9.8 hotfix](#v298--reliability--correctness-hotfix) · [v2.9.9 efficiency](#v299--execution-efficiency--token-optimization) · [v2.9.10 evaluation](#v2910--harness-self-evaluation--workflow-quality) · [v2.9.11 developer experience](#v2911--developer-experience--product-integration) · [v2.9.12 agent autonomy](#v2912--advanced-agent-autonomy--multi-agent-coordination) · [v2.9.13 B3 Lite](#v2913--b3-lite--distribution-profiles) · [v3.0 release criteria](#v30-release-candidate--v30-stable)
 
 ```mermaid
 flowchart TD
@@ -23,9 +23,10 @@ flowchart TD
     Audit --> Patch["v2.9.8 released: Reliability and correctness hotfix"]
     Patch --> Cost["v2.9.9 · Execution efficiency and token optimization"]
     Cost --> Evaluate["v2.9.10 · Harness self-evaluation and workflow quality"]
-    Evaluate --> DX["v2.9.11 · Developer experience and product integration"]
-    DX --> Autonomy["v2.9.12 · Agent autonomy and workflow efficiency"]
-    Autonomy --> RC["v3.0 Release Candidate"]
+    Evaluate --> DX["v2.9.11 · Adaptive Governance, Execution Efficiency & DX (13 Waves)"]
+    DX --> Autonomy["v2.9.12 · Advanced Agent Autonomy & Multi-Agent Coordination"]
+    Autonomy --> Lite["v2.9.13 · B3 Lite & Distribution Profiles"]
+    Lite --> RC["v3.0 Release Candidate"]
     RC --> Q{"Release evidence complete?"}
     Q -->|Yes| S["v3.0 Stable"]
     Q -->|No| Fix["Stay on 2.x and close gaps"]
@@ -216,15 +217,17 @@ Use the existing [read-only audit](../commands/b3-audit.md) and [skill evaluatio
 | Project-native proof | Reuse the [T007 Vitest experiment](../research/validation/v2-9-7-vitest-evidence.md) with a real producer and consumer and the existing `b3-test-results-v1` format. | Verify the intended failure and repair. Reject ambiguous, stale, skipped, missing and zero-selected evidence. Adopt an adapter only for a demonstrated gap. |
 | Recovery and diagnostics (F09–F10) | Exercise interrupted verification, lost sessions and cancellation. Evaluate shared redaction and bounded process output. | Distinguish requested cancellation from confirmed termination. Reject partial proof, preserve cleanup and surface truncation explicitly. Use synthetic sensitive data only. |
 
-**Owner-approved v2.9.11 execution order (2027-01-02).** [Master Plan v2](../research/validation/v2-9-11-master-plan.md) starts with measured baseline governance/workflow evidence (Wave 1), then bounded incremental review invalidation, impact-based verification, dependency-aware task reconciliation, adaptive review depth/budget (P0, Waves 2–5), installation/CLI/hooks and project-native Vitest proof with optional preview (P1, Waves 6–7), then matched before/after evaluation and exact candidate gates (Wave 8). Adopt only reproducible improvements preserving native contracts, independence, required FULL and actual coverage; numerical reductions are hypotheses, not PASS criteria. One cumulative Draft PR; no merge/tag/release or inherited v2.9.10 exception. No further supersession/recovery/migration architecture, v2.9.12 or additional distribution editions.
+**Owner-approved v2.9.11 expanded scope (2027-01-02, 13 Waves / 48 tasks).** [Master Plan v3](../research/validation/v2-9-11-master-plan.md) preserves Waves 1–8 (`T001`–`T023`) and `OWNER-F01`–`OWNER-F05` remediation, and expands into **Wave 9** (Review Loop Optimization: incremental affected-scope resolution, finding deduplication, delta-only re-review, adaptive termination, ledger consumption optimization), **Wave 10** (Test Execution Optimization: impact-based test selection, deduplication, dependency-aware parallel planning, verification reuse, resource-aware concurrency), **Wave 11** (Agent Execution Quality: automatic continuation/blocker handling, cross-wave scheduling, scope-creep prevention, incremental checkpoint/push, evidence-based completion, stall detection), **Wave 12** (Lightweight Workflow & Handover: XS/S fast path, adaptive workflow selection, cross-agent handover, checkpoint resume, context loading optimization), and **Wave 13** (Matched evaluation, cross-workflow regression, independent cumulative review, exact final verification). One cumulative Draft PR (#193); no merge/tag/release or inherited v2.9.10 exception.
 
-**Adaptive governance and efficiency candidates.** Evaluate incremental review invalidation, impact-based verification, dependency-aware task reconciliation, adaptive review depth and review-budget optimization against actual correctness, freshness and measured overhead. Reuse existing contracts; adopt only evidence-backed improvements without weakening gates.
+**Exit criterion.** Deliver concrete, verified improvements across review/test efficiency, agent execution continuity, lightweight workflows, cross-agent handover, portable installation and hook readiness while preserving host-neutral contracts, zero Cargo dependencies, Rust MSRV 1.75, 14 commands, and static context discipline.
 
-**Exit criterion.** Record which changes reduce confusion, rework or recovery failures. Keep previews conditional and require executed evidence for behavioral claims. Defer unsupported integrations.
+#### v2.9.12 — Advanced Agent Autonomy & Multi-Agent Coordination
 
-#### v2.9.12 — Agent Autonomy & Workflow Efficiency
+Proposed future milestone (not implemented in v2.9.11): advanced delegation strategies, multi-agent coordination improvements, higher-level autonomy, flexible model routing, and advanced campaign coordination beyond v2.9.11. Use measured independent controls to justify adoption; preserve host-neutral contracts and existing quality gates.
 
-Evaluate flexible model routing, adaptive planning depth, worktree lifecycle optimization and representative workflow benchmarks. Use measured independent controls to justify adoption; defer unproven or unnecessary recovery architecture. Preserve stable host-neutral contracts and existing quality gates.
+#### v2.9.13 — B3 Lite & Distribution Profiles
+
+Proposed future milestone (not implemented in v2.9.11): lightweight distribution profiles, Markdown-first adoption, installation profiles, optional native CLI adoption, and profile compatibility assessment.
 
 ### v3.0 Release Candidate → v3.0 Stable
 
